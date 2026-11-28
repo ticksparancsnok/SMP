@@ -85,6 +85,7 @@ impl Agent {
         // Hybrid HTTPS: the LAN address the server named last time, tried before the first
         // config arrives (it is replaced or cleared by every config, see `apply_routes`).
         client.set_lan_route(state.lan());
+        client.routes().set_known_ips(state.public_addrs());
         Ok(Self { client, state, state_path: state_path.to_path_buf(), contact: Contact::new() })
     }
 
@@ -136,6 +137,18 @@ impl Agent {
         }
         self.client.set_building(self.state.building.clone());
         Ok(())
+    }
+
+    /// Keep the addresses the server's name last resolved to in agent.json (when they changed),
+    /// for the time the system can't resolve it (core/route.rs).
+    fn save_public_ips(&mut self) {
+        if let Some(ips) = self.client.routes().take_dirty_ips() {
+            if self.state.set_public_addrs(&ips) {
+                if let Err(e) = self.state.save(&self.state_path) {
+                    log::warn!("couldn't save the server's addresses: {e:#}");
+                }
+            }
+        }
     }
 
     fn save_device_id(&mut self, device_id: &str) {
@@ -265,6 +278,7 @@ impl Agent {
                     self.contact.touch();
                     self.remember_certificate();
                     self.save_device_id(&resp.device_id);
+                    self.save_public_ips();
                     self.apply_routes(&resp.config);
                     if !confirmed {
                         update::confirm(&self.state_dir()); // we got through: an update to us worked
@@ -279,7 +293,7 @@ impl Agent {
                 }
                 Err(ApiError::Unauthorized) => {
                     log::warn!("the server no longer accepts this computer (removed or identity reset); asking to join again");
-                    registry.apply(&serde_json::json!({})); // stop every capability
+                    registry.suspend(); // stop every capability (no config came from the server)
                     version = None;
                     approved = false;
                 }

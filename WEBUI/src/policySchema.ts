@@ -4,9 +4,9 @@
 
 // Helpers for editing a policy's `data` with the SchemaForm instead of raw JSON.
 // A kind gets the form only when its schema is "simple": every property is something
-// SchemaForm can render (boolean, integer/number, string, list of strings, each
-// optionally nullable). Anything else (enum, $ref, nested objects, ...) keeps the
-// JSON textarea.
+// SchemaForm can render (boolean, integer/number, string, string enum, list of
+// strings, each optionally nullable). Anything else ($ref, non-string enum, nested
+// objects, ...) keeps the JSON textarea.
 import type { JsonSchema } from './api/types'
 
 type Data = Record<string, unknown>
@@ -15,10 +15,12 @@ interface FieldShape {
   /** boolean | integer | number | string | array:string */
   type: string
   nullable: boolean
+  /** Allowed values of a string enum (pydantic Literal). */
+  enum?: string[]
 }
 
 // Keywords SchemaForm has no widget for: a property using one is not simple.
-const UNSUPPORTED = ['$ref', 'enum', 'const', 'oneOf', 'allOf', 'not', 'patternProperties']
+const UNSUPPORTED = ['$ref', 'const', 'oneOf', 'allOf', 'not', 'patternProperties']
 
 function fieldShape(s: JsonSchema): FieldShape | null {
   const variants = s.anyOf ?? [s]
@@ -32,9 +34,13 @@ function fieldShape(s: JsonSchema): FieldShape | null {
     case 'integer':
     case 'number':
     case 'string':
-      return { type: main.type, nullable }
+      if (!main.enum) return { type: main.type, nullable }
+      // A string enum (pydantic Literal['a', 'b']) is a select; anything else in it is not simple.
+      return main.enum.length && main.enum.every((v) => typeof v === 'string')
+        ? { type: main.type, nullable, enum: main.enum as string[] }
+        : null
     case 'array':
-      return main.items?.type === 'string' && !UNSUPPORTED.some((k) => k in main.items!)
+      return main.items?.type === 'string' && !UNSUPPORTED.some((k) => k in main.items!) && !main.items.enum
         ? { type: 'array:string', nullable }
         : null
   }
@@ -92,7 +98,7 @@ export function dataFitsSchema(schema: JsonSchema | null | undefined, data: unkn
         if (typeof v !== 'number') return false
         break
       case 'string':
-        if (typeof v !== 'string') return false
+        if (typeof v !== 'string' || (f.enum && !f.enum.includes(v))) return false
         break
       case 'array:string':
         if (!Array.isArray(v) || !v.every((x) => typeof x === 'string')) return false

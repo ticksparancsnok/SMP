@@ -162,6 +162,11 @@ pub fn uninstall(purge: bool) -> Result<()> {
         Err(_) => println!("The SMP Agent service isn't installed."),
     }
     super::tray_visibility::remove_windows10_policy();
+    // the DNS resolver's changes: the adapters' servers and the browser policy values
+    match super::dns::restore_all(&super::state_dir()) {
+        Ok(what) => println!("{what}."),
+        Err(e) => println!("Couldn't undo all of the DNS changes ({e}); run `smp-agent dns-restore` again, or fix the adapters' DNS settings by hand."),
+    }
     if purge {
         let dir = super::state_dir();
         if dir.exists() {
@@ -294,6 +299,9 @@ fn run_service() -> Result<()> {
     while !agent.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
+    // Whatever the agent did on its way out (or didn't, when it was stuck in a long poll):
+    // the adapters must never keep pointing at a resolver that is gone. From the file alone.
+    super::dns::restore_adapters_from_file(&super::state_dir());
     let exit_code = match agent.is_finished().then(|| agent.join()) {
         Some(Ok(Err(e))) => {
             log::error!("agent: {e:#}");

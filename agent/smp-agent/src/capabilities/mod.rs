@@ -4,6 +4,7 @@
 
 //! Everything the agent can do, each in its own module (see core/capability.rs).
 
+pub mod dns;
 pub mod lock;
 pub mod remote;
 pub mod screen;
@@ -25,6 +26,7 @@ pub fn all(client: Arc<Client>, state_dir: PathBuf) -> Vec<Box<dyn Capability>> 
         Box::new(remote::Remote::new(client.clone(), crate::platform::remote_screen(), crate::platform::input_sink())),
         Box::new(software::Software::new(client.clone(), state_dir.clone(), crate::platform::software_installer())),
         Box::new(tunnel::Tunnel::new(client.clone(), &state_dir, crate::platform::tun_backend())),
+        Box::new(dns::Dns::new(client.clone(), &state_dir, crate::platform::dns_backend(state_dir.clone()))),
         Box::new(update::Updater::new(client, state_dir)),
     ]
 }

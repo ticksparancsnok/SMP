@@ -87,7 +87,11 @@ impl PresenceProbe {
                 return None;
             }
             self.last_lookup = Some(Instant::now());
-            self.target = self.server.to_socket_addrs().ok()?.next();
+            let resolved = self.server.to_socket_addrs().ok().and_then(|mut addrs| addrs.next());
+            // The name doesn't resolve (the PC's DNS is the agent's own resolver, which needs the
+            // server): the addresses it had last time.
+            let remembered = || self.routes.as_ref().and_then(|r| r.known_addrs().into_iter().next());
+            self.target = resolved.or_else(remembered);
         }
         self.target
     }

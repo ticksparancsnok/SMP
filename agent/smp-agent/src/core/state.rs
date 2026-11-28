@@ -8,7 +8,7 @@
 //! the key encrypted with DPAPI for this Windows installation (platform/win/security.rs).
 //! Elsewhere (development): a 0600 file.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -46,6 +46,11 @@ pub struct State {
     pub lan_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_port: Option<u16>,
+    /// The addresses the server's public hostname last resolved to (core/route.rs): used
+    /// when the system can't resolve it, e.g. once the agent's own DNS resolver is the PC's
+    /// DNS server and needs the server to answer. Optional like `lan_host`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_ips: Vec<String>,
 }
 
 /// The longest building hint accepted (an id is 36 characters; names are short).
@@ -72,7 +77,19 @@ impl State {
             building: None,
             lan_host: None,
             lan_port: None,
+            public_ips: Vec::new(),
         })
+    }
+
+    /// The remembered addresses of the public hostname (unusable entries skipped).
+    pub fn public_addrs(&self) -> Vec<IpAddr> {
+        self.public_ips.iter().filter_map(|ip| ip.parse().ok()).collect()
+    }
+
+    /// Remember the public hostname's addresses; true when that changed the state.
+    pub fn set_public_addrs(&mut self, ips: &[IpAddr]) -> bool {
+        let ips: Vec<String> = ips.iter().map(IpAddr::to_string).collect();
+        std::mem::replace(&mut self.public_ips, ips.clone()) != ips
     }
 
     /// The remembered LAN address (None: none, or not valid).
@@ -192,6 +209,25 @@ mod tests {
         bad.lan_host = Some("not-an-ip".into());
         bad.lan_port = Some(443);
         assert_eq!(bad.lan(), None);
+    }
+
+    #[test]
+    fn the_public_addresses_round_trip_and_are_left_out_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.json");
+        let mut state = State::new("https://smp.example", &Identity::generate()).unwrap();
+        state.save(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("public_ips"));
+        assert!(State::load(&path).unwrap().unwrap().public_addrs().is_empty());
+
+        let ips: Vec<IpAddr> = vec!["203.0.113.7".parse().unwrap(), "2001:db8::7".parse().unwrap()];
+        assert!(state.set_public_addrs(&ips));
+        assert!(!state.set_public_addrs(&ips), "no change");
+        state.save(&path).unwrap();
+        assert_eq!(State::load(&path).unwrap().unwrap().public_addrs(), ips);
+        // damaged entries are skipped, not fatal
+        state.public_ips.push("banana".into());
+        assert_eq!(state.public_addrs(), ips);
     }
 
     #[test]

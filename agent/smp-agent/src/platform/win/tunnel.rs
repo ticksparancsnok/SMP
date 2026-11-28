@@ -50,10 +50,10 @@ use crate::capabilities::tunnel::tun::{TunBackend, TunDevice, TunError, TunSpec}
 use crate::capabilities::tunnel::wintun_file;
 
 /// The adapter's name in Windows ("SMP"), and its tunnel type (Wintun's own grouping).
-const ADAPTER_NAME: &str = "SMP";
+pub(super) const ADAPTER_NAME: &str = "SMP";
 /// The adapter keeps this GUID, so Windows sees the same network every time (no new
 /// "Unidentified network N" and firewall profile at each start).
-const ADAPTER_GUID: GUID = GUID::from_u128(0x5d3c_9b12_7e4a_4f1b_9c60_3a8e_2f71_d5b4);
+pub(super) const ADAPTER_GUID: GUID = GUID::from_u128(0x5d3c_9b12_7e4a_4f1b_9c60_3a8e_2f71_d5b4);
 /// Size of Wintun's packet rings (a power of two between 128 KiB and 64 MiB).
 const RING_CAPACITY: u32 = 0x40_0000;
 

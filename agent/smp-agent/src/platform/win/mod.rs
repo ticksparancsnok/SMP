@@ -22,14 +22,18 @@
 //!                a process in it.
 //!   security.rs  DPAPI for the key file, and file permissions (SYSTEM + admins only).
 //!   tunnel.rs    the device tunnel's network adapter (Wintun, loaded at run time).
+//!   dns.rs       the DNS resolver's sockets, the adapters' DNS servers (with a snapshot to
+//!                restore) and the browsers' secure-DNS policies; registry.rs: small helpers.
 //!   software.rs  installing software for capabilities/software: msiexec, detection
 //!                rules (Windows Installer, registry), restarts (shutdown.exe).
 
 mod capture;
+pub mod dns;
 pub mod helper;
 mod input_block;
 mod input_inject;
 mod lock_window;
+mod registry;
 mod security;
 mod session;
 mod software;
@@ -187,6 +191,11 @@ pub fn input_sink() -> Box<dyn crate::capabilities::remote::InputSink> {
 /// The device tunnel's network adapter (capabilities/tunnel): Wintun, from the service.
 pub fn tun_backend() -> Box<dyn crate::capabilities::tunnel::tun::TunBackend> {
     Box::new(tunnel::WintunBackend::new(state_dir()))
+}
+
+/// The DNS resolver's sockets, adapters and browser policies (capabilities/dns).
+pub fn dns_backend(state_dir: PathBuf) -> Box<dyn crate::capabilities::dns::backend::DnsBackend> {
+    Box::new(dns::WindowsDnsBackend::new(state_dir))
 }
 
 /// Is Windows' display language Hungarian? (The tray tooltip is Hungarian or English;

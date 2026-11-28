@@ -173,6 +173,8 @@ pub struct Client {
     clock_offset: AtomicI64,
     /// Counts requests made with `unique` (see there).
     request_counter: AtomicU64,
+    /// Goes up whenever the network or the route to the server changed (`net_epoch`).
+    net_epoch: AtomicU64,
     /// Sent with every join request (State::building); set once the state is loaded,
     /// or when the installer answers the question after the first request.
     building: RwLock<Option<String>>,
@@ -196,6 +198,7 @@ impl Client {
             strict,
             clock_offset: AtomicI64::new(0),
             request_counter: AtomicU64::new(0),
+            net_epoch: AtomicU64::new(0),
             building: RwLock::new(None),
         }
     }
@@ -208,6 +211,13 @@ impl Client {
     /// already running on an old connection still finish or time out on their own.
     pub fn reset_connections(&self) {
         *self.http.write().unwrap() = new_http(&self.routes, &self.verifier, &self.strict);
+    }
+
+    /// A number that changes whenever this computer's network address changed or the route to
+    /// the server did (LAN <-> public): what the DNS resolver (capabilities/dns) watches, to
+    /// forget what it learned about its own routes.
+    pub fn net_epoch(&self) -> u64 {
+        self.net_epoch.load(Ordering::Relaxed)
     }
 
     /// The route decision, shared with the presence probe (core/presence.rs).
@@ -239,6 +249,7 @@ impl Client {
     /// The network address changed: the connections are dead, and the LAN may (not) be
     /// reachable from the new network.
     pub fn network_changed(&self) {
+        self.net_epoch.fetch_add(1, Ordering::Relaxed);
         self.reset_connections();
         self.reevaluate_route(Why::NetworkChange);
     }
@@ -261,6 +272,7 @@ impl Client {
             return false;
         };
         log::info!("route: {} -> {} ({why:?})", before.label(), now.label());
+        self.net_epoch.fetch_add(1, Ordering::Relaxed);
         self.reset_connections();
         true
     }
@@ -270,8 +282,14 @@ impl Client {
     fn lan_failed(&self, why: &str) {
         if self.routes.lan_failed(Instant::now()) {
             log::warn!("the LAN route failed ({why}); using the public route");
+            self.net_epoch.fetch_add(1, Ordering::Relaxed);
             self.reset_connections();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_verifier(server: &str, identity: Identity, verifier: Arc<PinningVerifier>) -> Self {
+        Self::with_verifier(server, identity, verifier)
     }
 
     #[cfg(test)]
@@ -519,6 +537,26 @@ impl Client {
         Ok(())
     }
 
+    /// A signed POST of raw bytes answered with raw bytes (the DNS resolver's DNS-over-HTTPS
+    /// query: `content_type` application/dns-message, the answer a DNS message of at most
+    /// 64 KiB). The same signing (method, path, time, body), clock correction, route
+    /// handling and error decoding as every request here. Nothing in the path makes it
+    /// unique: the endpoint takes a fixed path and has no replay guard (identical queries
+    /// within a second are identical requests, as DoH intends).
+    pub fn post_bytes(&self, path: &str, body: &[u8], content_type: &str, timeout: Duration) -> Result<Vec<u8>, ApiError> {
+        const MAX_ANSWER: u64 = 64 * 1024;
+        let resp = self.send("POST", path, content_type, &[], body, timeout)?;
+        let mut bytes = Vec::new();
+        resp.into_reader()
+            .take(MAX_ANSWER + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| ApiError::Transport(format!("reading the answer of {path}: {e}")))?;
+        if bytes.len() as u64 > MAX_ANSWER {
+            return Err(ApiError::Transport(format!("the answer of {path} is larger than {MAX_ANSWER} bytes")));
+        }
+        Ok(bytes)
+    }
+
     /// A signed JSON POST answered with JSON (the tunnel's key registration): the same
     /// signing, clock correction, route handling and error decoding as every request here.
     pub fn post_json<B: Serialize, R: DeserializeOwned>(&self, path: &str, body: &B, timeout: Duration) -> Result<R, ApiError> {
@@ -635,7 +673,7 @@ impl Client {
 /// otherwise as ever (the system's DNS, pinning). The route can't change under a built
 /// agent, so its connections and its verifier always agree.
 fn agent_builder(
-    routes: &Routes,
+    routes: &Arc<Routes>,
     verifier: &Arc<PinningVerifier>,
     strict: &Arc<PinningVerifier>,
 ) -> (ureq::AgentBuilder, Route) {
@@ -648,12 +686,12 @@ fn agent_builder(
         .timeout_connect(connect_timeout)
         .user_agent(&format!("smp-agent/{AGENT_VERSION}"));
     if let Some(public_netloc) = routes.public_netloc() {
-        builder = builder.resolver(RouteResolver::new(public_netloc, lan));
+        builder = builder.resolver(RouteResolver::new(public_netloc, lan).with_memory(routes.clone()));
     }
     (builder, route)
 }
 
-fn new_http(routes: &Routes, verifier: &Arc<PinningVerifier>, strict: &Arc<PinningVerifier>) -> Pool {
+fn new_http(routes: &Arc<Routes>, verifier: &Arc<PinningVerifier>, strict: &Arc<PinningVerifier>) -> Pool {
     let (builder, route) = agent_builder(routes, verifier, strict);
     // Kept-open connections to the server, for reuse. Several requests run at once
     // (the heartbeat's long poll, and during remote control an input poll and

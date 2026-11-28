@@ -78,6 +78,7 @@ const hu: Dictionary = {
   'module.classroom': 'Monitorozás',
   'module.software': 'Programtelepítés',
   'module.tunnel': 'Gépalagút',
+  'module.agentdns': 'Ügynök DNS',
 
   'perm.core.users.read': 'Felhasználók megtekintése',
   'perm.core.users.write': 'Felhasználók létrehozása, szerkesztése, törlése és szerepkörök kiosztása',
@@ -580,8 +581,12 @@ const hu: Dictionary = {
   'policies.data': 'Beállítások (JSON – a modul ellenőrzi)',
   'policies.kind_help.tunnel':
     'Bekapcsolja a gépalagutat a célnál. Jelöld be a „Bekapcsolva” mezőt a bekapcsoláshoz, vagy töröld a jelölést, ha ki kell kapcsolni ott, ahol egy tágabb hozzárendelés bekapcsolta. Amelyik gépnek nincs alagút-hozzárendelése, annak nincs alagútja.',
+  'policies.kind_help.agentdns':
+    'A számítógépen futó ügynök az iskola sinkhole-ján keresztül oldja fel a neveket, így a weboldal-tiltás követi a gépet. Jelöld be a „Bekapcsolva” mezőt a bekapcsoláshoz, vagy töröld a jelölést, ha ki kell kapcsolni ott, ahol egy másik hozzárendelés bekapcsolta. Válaszd ki, mi történjen, ha a sinkhole-hoz egyik útvonal sem működik. Amelyik gépnek nincs Ügynök DNS-hozzárendelése, az a saját DNS-ét használja.',
   'policies.assign_help.tunnel':
     'Először a nagyobb prioritás nyer, és csak utána a konkrétabb cél (gép, terem, épület, iskola). Ezért egy nagyobb prioritású épület-hozzárendelés felülírja a gép szintűt: egy alagút-bevezetés hozzárendeléseinek adj azonos prioritást.',
+  'policies.assign_help.agentdns':
+    'Először a nagyobb prioritás nyer, és csak utána a konkrétabb cél (gép, terem, épület, iskola). Ezért egy nagyobb prioritású épület-hozzárendelés felülírja a gép szintűt: egy Ügynök DNS-bevezetés hozzárendeléseinek adj azonos prioritást.',
   'policies.invalid_json': 'A beállítások mező nem érvényes JSON.',
   'policies.data_form': 'Beállítások',
   'policies.edit_json': 'Szerkesztés JSON-ként',
@@ -614,6 +619,13 @@ const hu: Dictionary = {
   'policies.field.dns.sinkhole_ipv4.help': 'A tiltott nevek erre a címre oldódnak fel.',
   'policies.field.tunnel.enabled': 'Bekapcsolva',
   'policies.field.tunnel.enabled.help': 'A gépalagút be van kapcsolva azokon a gépeken, amelyekhez ezt a szabályzatot hozzárendelték. Kikapcsolva ott is kikapcsolja az alagutat, ahol egy tágabb hozzárendelés bekapcsolta.',
+  'policies.field.agentdns.enabled': 'Bekapcsolva',
+  'policies.field.agentdns.enabled.help':
+    'A gép az iskola sinkhole-ján keresztül oldja fel a neveket. Töröld a jelölést, ha ki kell kapcsolni ott, ahol egy másik hozzárendelés bekapcsolta.',
+  'policies.field.agentdns.failure_mode': 'Ha a sinkhole nem érhető el',
+  'policies.field.agentdns.failure_mode.help': 'Nyitva marad: a Windows megtart egy tartalék DNS-kiszolgálót a gépen, így az internet szűrés nélkül tovább működik. Zárva marad: nincs tartalék, ezért amíg a sinkhole-hoz nincs működő útvonal, nincs internet (vizsgákhoz).',
+  'policies.field.agentdns.failure_mode.fail_open': 'Nyitva marad: tartalék DNS-kiszolgáló megmarad',
+  'policies.field.agentdns.failure_mode.fail_closed': 'Zárva marad: nincs tartalék, nincs internet',
   'policies.edit_schedule': 'Időbeosztás szerkesztése',
   'policies.new_schedule_title': 'Új időbeosztás',
   'policies.schedule_name_placeholder': 'pl. Tanórák',
@@ -693,6 +705,16 @@ const hu: Dictionary = {
     'IPv4-cím, pl. 192.168.1.10. Az iskolai gépek először ezt próbálják, és ha nem érhető el, a nyilvános címre térnek át, így az iskolai forgalom az iskolában marad. Üresen: csak a nyilvános cím. A nyilvános gazdanévre szóló Let\'s Encrypt (az operációs rendszer által megbízhatónak tartott) tanúsítvány kell hozzá: az iskolai hálózaton a gépek csak ilyet fogadnak el, az önaláírtat soha, így nélküle sosem használják ezt a címet.',
   'settings.agent.lan_port': 'HTTPS-port az iskolai hálózaton',
   'settings.agent.lan_port.help': 'A szerver portja az iskolai hálózaton (általában 443). A fenti címmel együtt használatos; ugyanaz a tanúsítványkövetelmény érvényes.',
+  'settings.agentdns.lan_address': 'A sinkhole címe az iskola hálózatán (IPv4)',
+  'settings.agentdns.lan_address.help':
+    'Ezt a címet kérdezik közvetlenül az iskolában lévő gépek. Üresen: a szerver SMP_SINKHOLE_IP beállítása. Ha mindkettő üres, a gépeknek nincs útvonaluk az iskolai hálózaton, és az alagutat vagy a DNS over HTTPS-t használják.',
+  'settings.agentdns.lan_port': 'A sinkhole portja az iskola hálózatán',
+  'settings.agentdns.lan_port.help': '0: a szerver SMP_DNS_PORT beállítása.',
+  'settings.agentdns.block_ip': 'A tiltott nevek címe (IPv4)',
+  'settings.agentdns.block_ip.help':
+    'A tiltott nevek erre a címre oldódnak fel (itt szolgálja ki a rendszer a tiltóoldalt). Üresen: ugyanaz, mint a fenti iskolai hálózati cím.',
+  'settings.agentdns.upstream': 'A sinkhole a Docker-hálózaton belül (kiszolgáló:port)',
+  'settings.agentdns.upstream.help': 'Ide továbbítja a DNS over HTTPS-átjátszó a lekérdezéseket. Üresen: dns-sinkhole:1053.',
   'settings.tunnel.endpoint_lan': 'Az átjáró címe az iskolai hálózaton',
   'settings.tunnel.endpoint_lan.help':
     'Az SMP szerver gazdaneve vagy IP-címe az iskolai hálózaton, ahol az átjáró WireGuard-portja elérhető. Üresen: a gépek nem próbálják az iskolai hálózati útvonalat.',

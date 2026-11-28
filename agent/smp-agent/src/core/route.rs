@@ -73,6 +73,14 @@ pub enum Why {
     Periodic,
 }
 
+/// The addresses the public hostname last resolved to (see `Routes::remember_ips`).
+#[derive(Debug, Default)]
+struct Known {
+    ips: Vec<IpAddr>,
+    /// Changed since `take_dirty_ips` last said so (agent.json must be updated).
+    dirty: bool,
+}
+
 #[derive(Debug)]
 struct Inner {
     lan: Option<SocketAddr>,
@@ -109,6 +117,10 @@ pub struct Routes {
     /// an IP address (or unparsable): then there is nothing to route.
     public: Option<(String, u16)>,
     inner: Mutex<Inner>,
+    /// The last good addresses of the public name: used when the system can't resolve it
+    /// (once the DNS resolver of capabilities/dns is the PC's DNS server, the name is looked
+    /// up through the very resolver that needs the server to answer: a loop that these break).
+    known: Mutex<Known>,
 }
 
 impl Routes {
@@ -116,7 +128,51 @@ impl Routes {
         Arc::new(Self {
             public: public_host_port(server_url),
             inner: Mutex::new(Inner { lan: None, current: Route::Public, last_probe: None, blocked_until: None }),
+            known: Mutex::new(Known::default()),
         })
+    }
+
+    /// The public hostname (lowercase); None when the server is given by IP address.
+    pub fn public_host(&self) -> Option<String> {
+        self.public.as_ref().map(|(host, _)| host.clone())
+    }
+
+    /// The addresses the public name last resolved to (empty: never did).
+    pub fn known_ips(&self) -> Vec<IpAddr> {
+        self.known.lock().unwrap().ips.clone()
+    }
+
+    /// The same as socket addresses with the public port.
+    pub fn known_addrs(&self) -> Vec<SocketAddr> {
+        let Some((_, port)) = &self.public else { return Vec::new() };
+        self.known_ips().into_iter().map(|ip| SocketAddr::new(ip, *port)).collect()
+    }
+
+    /// Start from what agent.json remembered (not a change to save again).
+    pub fn set_known_ips(&self, ips: Vec<IpAddr>) {
+        let mut known = self.known.lock().unwrap();
+        known.ips = normalized(&ips);
+        known.dirty = false;
+    }
+
+    /// The system resolved the public name to `ips`: remember them (never 0.0.0.0/::, which a
+    /// blocking resolver answers). Marks them changed when they differ.
+    pub fn remember_ips(&self, ips: &[IpAddr]) {
+        let ips = normalized(ips);
+        if ips.is_empty() {
+            return;
+        }
+        let mut known = self.known.lock().unwrap();
+        if known.ips != ips {
+            known.ips = ips;
+            known.dirty = true;
+        }
+    }
+
+    /// The addresses to save to agent.json, if they changed since the last call.
+    pub fn take_dirty_ips(&self) -> Option<Vec<IpAddr>> {
+        let mut known = self.known.lock().unwrap();
+        std::mem::take(&mut known.dirty).then(|| known.ips.clone())
     }
 
     /// "host:port" of the public server as ureq asks the resolver for it.
@@ -190,6 +246,18 @@ impl Routes {
     }
 }
 
+/// At most this many addresses are remembered.
+const MAX_KNOWN_IPS: usize = 8;
+
+/// Sorted, without duplicates and unusable addresses, at most `MAX_KNOWN_IPS`.
+fn normalized(ips: &[IpAddr]) -> Vec<IpAddr> {
+    let mut ips: Vec<IpAddr> = ips.iter().copied().filter(|ip| !ip.is_unspecified() && !ip.is_multicast()).collect();
+    ips.sort();
+    ips.dedup();
+    ips.truncate(MAX_KNOWN_IPS);
+    ips
+}
+
 /// Can we open a TCP connection to `addr` quickly? (Only the route is tested: the
 /// certificate is checked by the first real request, strictly.)
 pub fn tcp_reachable(addr: SocketAddr) -> bool {
@@ -213,11 +281,19 @@ pub struct RouteResolver {
     public_netloc: String,
     /// Some: this client is for the LAN route.
     lan: Option<SocketAddr>,
+    /// Where the public name's last good addresses are kept.
+    memory: Option<Arc<Routes>>,
 }
 
 impl RouteResolver {
     pub fn new(public_netloc: String, lan: Option<SocketAddr>) -> Self {
-        Self { public_netloc, lan }
+        Self { public_netloc, lan, memory: None }
+    }
+
+    /// Remember what the public name resolves to, and fall back to that when the system
+    /// can't resolve it.
+    pub fn with_memory(self, routes: Arc<Routes>) -> Self {
+        Self { memory: Some(routes), ..self }
     }
 }
 
@@ -225,7 +301,31 @@ impl ureq::Resolver for RouteResolver {
     fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
         match lan_override(&self.public_netloc, self.lan, netloc) {
             Some(addrs) => Ok(addrs),
-            None => netloc.to_socket_addrs().map(Iterator::collect),
+            None => {
+                let system = netloc.to_socket_addrs().map(Iterator::collect);
+                match &self.memory {
+                    Some(routes) if netloc.eq_ignore_ascii_case(&self.public_netloc) => with_memory(routes, system),
+                    _ => system,
+                }
+            }
+        }
+    }
+}
+
+/// The system's answer for the public name, or (when it has none) the last good addresses.
+fn with_memory(routes: &Routes, system: io::Result<Vec<SocketAddr>>) -> io::Result<Vec<SocketAddr>> {
+    match system {
+        Ok(addrs) if !addrs.is_empty() => {
+            routes.remember_ips(&addrs.iter().map(SocketAddr::ip).collect::<Vec<_>>());
+            Ok(addrs)
+        }
+        failed => {
+            let known = routes.known_addrs();
+            if known.is_empty() {
+                return failed;
+            }
+            log::info!("the server's name doesn't resolve; using the addresses it had last time ({known:?})");
+            Ok(known)
         }
     }
 }
@@ -314,6 +414,50 @@ mod tests {
         assert_eq!(lan_client.resolve("127.0.0.1:4443").unwrap(), vec![other]);
         let public_client = RouteResolver::new("127.0.0.1:4443".into(), None);
         assert_eq!(public_client.resolve("127.0.0.1:4443").unwrap(), vec![other], "no LAN: the system answers");
+    }
+
+    #[test]
+    fn the_public_names_last_good_addresses_are_the_fallback() {
+        let routes = Routes::new("https://smp.school:8443");
+        assert!(routes.take_dirty_ips().is_none());
+        let a: SocketAddr = "203.0.113.7:8443".parse().unwrap();
+        let failure = || Err(io::Error::other("no such host"));
+
+        // nothing known yet: the failure stays one
+        assert!(with_memory(&routes, failure()).is_err());
+        // a good resolution is remembered (and flagged for agent.json once)
+        assert_eq!(with_memory(&routes, Ok(vec![a])).unwrap(), vec![a]);
+        assert_eq!(routes.take_dirty_ips(), Some(vec![a.ip()]));
+        assert_eq!(routes.take_dirty_ips(), None, "said once");
+        assert_eq!(with_memory(&routes, Ok(vec![a])).unwrap(), vec![a]);
+        assert_eq!(routes.take_dirty_ips(), None, "the same again is no change");
+        // a failed resolution (or an empty one) uses the remembered address, with the public port
+        assert_eq!(with_memory(&routes, failure()).unwrap(), vec![a]);
+        assert_eq!(with_memory(&routes, Ok(vec![])).unwrap(), vec![a]);
+        // a blocked answer (0.0.0.0) is never remembered
+        let unspecified: SocketAddr = "0.0.0.0:8443".parse().unwrap();
+        assert_eq!(with_memory(&routes, Ok(vec![unspecified])).unwrap(), vec![unspecified]);
+        assert_eq!(routes.known_ips(), vec![a.ip()]);
+        // seeded from agent.json: usable at once, not a change to save
+        let fresh = Routes::new("https://smp.school:8443");
+        fresh.set_known_ips(vec![a.ip(), a.ip()]);
+        assert_eq!(fresh.known_addrs(), vec![a]);
+        assert_eq!(fresh.take_dirty_ips(), None);
+        // a server given by IP address has no public name: nothing remembered or used
+        assert!(Routes::new("https://10.0.0.1").known_addrs().is_empty());
+        assert_eq!(routes.public_host().as_deref(), Some("smp.school"));
+    }
+
+    #[test]
+    fn the_resolver_falls_back_only_for_the_public_name() {
+        let routes = Routes::new("https://smp.invalid:9443");
+        routes.set_known_ips(vec!["203.0.113.7".parse().unwrap()]);
+        let resolver = RouteResolver::new("smp.invalid:9443".into(), None).with_memory(routes);
+        // ".invalid" never resolves, so the public name gets the remembered address...
+        assert_eq!(resolver.resolve("smp.invalid:9443").unwrap(), vec!["203.0.113.7:9443".parse().unwrap()]);
+        assert_eq!(resolver.resolve("SMP.invalid:9443").unwrap().len(), 1, "case-insensitive");
+        // ...and every other name still fails as it should
+        assert!(resolver.resolve("other.invalid:9443").is_err());
     }
 
     #[test]

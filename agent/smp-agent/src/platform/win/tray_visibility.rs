@@ -25,10 +25,10 @@ use std::time::Duration;
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteKeyValueW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW, HKEY,
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, REG_DWORD, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ,
 };
 
+use super::registry::{delete_value, get_dword, get_string, set_dword};
 use super::tray::TrayNotifier;
 use super::wts;
 
@@ -146,11 +146,8 @@ pub fn ensure_windows10_policy() {
 /// Uninstalling: take the policy back if we set it.
 pub fn remove_windows10_policy() {
     if get_dword(HKEY_LOCAL_MACHINE, OUR_KEY, OUR_MARK) == Some(1) {
-        // SAFETY: plain registry calls with valid strings.
-        unsafe {
-            let _ = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(EXPLORER_POLICY), &HSTRING::from(SHOW_ALL_ICONS));
-            let _ = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(OUR_KEY), &HSTRING::from(OUR_MARK));
-        }
+        delete_value(HKEY_LOCAL_MACHINE, EXPLORER_POLICY, SHOW_ALL_ICONS);
+        delete_value(HKEY_LOCAL_MACHINE, OUR_KEY, OUR_MARK);
     }
 }
 
@@ -177,37 +174,6 @@ fn subkeys(root: HKEY, path: &str) -> Result<Vec<String>, String> {
         let _ = RegCloseKey(key);
         Ok(names)
     }
-}
-
-fn get_string(root: HKEY, path: &str, name: &str) -> Option<String> {
-    let mut buf = [0u16; 1024];
-    let mut size = std::mem::size_of_val(&buf) as u32;
-    // SAFETY: buf and size describe our buffer.
-    let err = unsafe {
-        RegGetValueW(root, &HSTRING::from(path), &HSTRING::from(name), RRF_RT_REG_SZ, None,
-                     Some(buf.as_mut_ptr().cast()), Some(&mut size))
-    };
-    (err == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
-}
-
-fn get_dword(root: HKEY, path: &str, name: &str) -> Option<u32> {
-    let (mut value, mut size) = (0u32, 4u32);
-    // SAFETY: value is a u32 and size says so.
-    let err = unsafe {
-        RegGetValueW(root, &HSTRING::from(path), &HSTRING::from(name), RRF_RT_REG_DWORD, None,
-                     Some((&mut value as *mut u32).cast()), Some(&mut size))
-    };
-    (err == ERROR_SUCCESS).then_some(value)
-}
-
-/// Creates the key if it doesn't exist.
-fn set_dword(root: HKEY, path: &str, name: &str, value: u32) -> Result<(), String> {
-    // SAFETY: we pass a pointer to a u32 and its size.
-    let err = unsafe {
-        RegSetKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name), REG_DWORD.0,
-                        Some((&value as *const u32).cast()), 4)
-    };
-    if err == ERROR_SUCCESS { Ok(()) } else { Err(format!("writing {path}\\{name} ({})", err.0)) }
 }
 
 #[cfg(test)]

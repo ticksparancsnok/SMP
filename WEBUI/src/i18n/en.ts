@@ -81,6 +81,7 @@ const en = {
   'module.classroom': 'Monitoring',
   'module.software': 'Software deployment',
   'module.tunnel': 'Device tunnel',
+  'module.agentdns': 'Agent DNS',
 
   // permission descriptions, by code (API token form)
   'perm.core.users.read': 'View users',
@@ -588,8 +589,12 @@ const en = {
   'policies.data': 'Settings (JSON – checked by the module)',
   'policies.kind_help.tunnel':
     'Switches the device tunnel on for the target. Tick "Enabled" to switch it on, or clear it to switch the tunnel off where a broader assignment switched it on. A computer without any tunnel assignment has no tunnel.',
+  'policies.kind_help.agentdns':
+    "Makes the agent on the computer resolve DNS through the school's sinkhole, so site blocking follows the computer. Tick \"Enabled\" to switch it on, or clear it to switch it off where another assignment switched it on. Choose what happens when no route to the sinkhole works. A computer without any Agent DNS assignment keeps its own DNS.",
   'policies.assign_help.tunnel':
     'The highest priority wins first, and only then the most specific target (device, room, building, school). So a building assignment with a higher priority beats a device assignment: give the assignments of one tunnel rollout the same priority.',
+  'policies.assign_help.agentdns':
+    'The highest priority wins first, and only then the most specific target (device, room, building, school). So a building assignment with a higher priority beats a device assignment: give the assignments of one Agent DNS rollout the same priority.',
   'policies.invalid_json': 'The settings field is not valid JSON.',
   'policies.data_form': 'Settings',
   'policies.edit_json': 'Edit as JSON',
@@ -622,6 +627,13 @@ const en = {
   'policies.field.dns.sinkhole_ipv4.help': 'Blocked names resolve to this address.',
   'policies.field.tunnel.enabled': 'Enabled',
   'policies.field.tunnel.enabled.help': 'The tunnel is on for the computers this policy is assigned to. Switch it off to turn the tunnel off where a broader assignment turned it on.',
+  'policies.field.agentdns.enabled': 'Enabled',
+  'policies.field.agentdns.enabled.help':
+    "The computer resolves its DNS through the school's sinkhole. Clear it to switch this off where another assignment switched it on.",
+  'policies.field.agentdns.failure_mode': 'When the sinkhole cannot be reached',
+  'policies.field.agentdns.failure_mode.help': "Fail open: Windows keeps a fallback DNS server on the computer, so the internet still works unfiltered. Fail closed: no fallback, so there is no internet while no route to the sinkhole works (for exams).",
+  'policies.field.agentdns.failure_mode.fail_open': 'Fail open: keep a fallback DNS server',
+  'policies.field.agentdns.failure_mode.fail_closed': 'Fail closed: no fallback, no internet',
   'policies.edit_schedule': 'Edit schedule',
   'policies.new_schedule_title': 'New schedule',
   'policies.schedule_name_placeholder': 'e.g. Lessons',
@@ -702,6 +714,16 @@ const en = {
     'An IPv4 address such as 192.168.1.10. Computers in the school try it first and fall back to the public address, so school traffic stays in the school. Empty: public address only. Needs a Let\'s Encrypt (operating-system-trusted) certificate for the public host name: over the school network the computers accept only such a certificate, never the self-signed one, so without it they never use this address.',
   'settings.agent.lan_port': 'HTTPS port on the school network',
   'settings.agent.lan_port.help': 'Port of the server on the school network (usually 443). Used with the address above; the same certificate requirement applies.',
+  'settings.agentdns.lan_address': 'Sinkhole address on the school network (IPv4)',
+  'settings.agentdns.lan_address.help':
+    "The address computers in the school ask directly. Empty: the server's SMP_SINKHOLE_IP setting. If both are empty, computers have no school-network route and use the tunnel or DNS over HTTPS.",
+  'settings.agentdns.lan_port': 'Sinkhole port on the school network',
+  'settings.agentdns.lan_port.help': "0: the server's SMP_DNS_PORT setting.",
+  'settings.agentdns.block_ip': 'Address of blocked names (IPv4)',
+  'settings.agentdns.block_ip.help':
+    'Blocked names resolve to this address (where the block page is served). Empty: the same as the school-network address above.',
+  'settings.agentdns.upstream': 'Sinkhole inside the Docker network (host:port)',
+  'settings.agentdns.upstream.help': 'Where the DNS-over-HTTPS relay forwards queries. Empty: dns-sinkhole:1053.',
   'settings.tunnel.endpoint_lan': 'Gateway address on the school network',
   'settings.tunnel.endpoint_lan.help':
     'Host name or IP address of the SMP server on the school network, where the gateway\'s WireGuard port can be reached. Empty: computers don\'t try the school network route.',

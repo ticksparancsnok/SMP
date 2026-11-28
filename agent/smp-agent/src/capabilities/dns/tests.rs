@@ -1,0 +1,1623 @@
+// Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+// License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+// Attribution required in modified versions: see NOTICE
+
+//! The resolver end to end: the routing, caching and rewriting rules with fake upstreams
+//! (no network at all), the real UDP/TCP listeners on loopback, the real network upstream
+//! against small servers on loopback, and the whole capability (config -> sockets ->
+//! self-test -> adapters -> restore) against the fake backend.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use super::backend::fake::{Call, FakeBackend, ORIGINAL_SERVERS};
+use super::cache::Clock;
+use super::config::{self, DnsConfig, FailureMode, Rule};
+use super::packet::{self, Name, Parsed, FLAG_AA, FLAG_QR, FLAG_RA, FLAG_RD, FLAG_TC};
+use super::resolver::{self, PublicHost, Resolver, Transport};
+use super::server::{Limits, Listeners, Sockets};
+use super::upstream::{Connector, DohUpstream, NetUpstream, Poster, Route, Upstream, UpstreamError};
+use super::worker::{self, Parts, SharedStatus, State};
+use super::Dns;
+use crate::core::capability::{Capability, Registry};
+
+// ---- helpers ----------------------------------------------------------------------------
+
+fn eventually<T>(what: &str, within: Duration, mut f: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + within;
+    loop {
+        if let Some(found) = f() {
+            return found;
+        }
+        assert!(Instant::now() < end, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A port that is free for both UDP and TCP on 127.0.0.1.
+fn free_port() -> u16 {
+    loop {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+type Rec = (u16, u32, Vec<u8>);
+
+fn a(ip: [u8; 4], ttl: u32) -> Rec {
+    (packet::TYPE_A, ttl, ip.to_vec())
+}
+
+fn aaaa(ip: std::net::Ipv6Addr, ttl: u32) -> Rec {
+    (packet::TYPE_AAAA, ttl, ip.octets().to_vec())
+}
+
+fn soa(ttl: u32, minimum: u32) -> Rec {
+    let mut rdata = vec![0, 0];
+    for v in [1u32, 2, 3, 4, minimum] {
+        rdata.extend_from_slice(&v.to_be_bytes());
+    }
+    (packet::TYPE_SOA, ttl, rdata)
+}
+
+/// An answer to `query` as a server makes it: the same ID and question, then the records
+/// (owner = the question's name) and an OPT record like a server that speaks EDNS.
+fn answer_msg(query: &[u8], rcode: u8, flags: u16, answers: &[Rec], authority: &[Rec], opt: bool) -> Vec<u8> {
+    let q = packet::parse_message(query).unwrap();
+    let mut out = query[..2].to_vec();
+    out.extend_from_slice(&(FLAG_QR | FLAG_RD | FLAG_RA | flags | u16::from(rcode)).to_be_bytes());
+    for count in [1, answers.len() as u16, authority.len() as u16, u16::from(opt)] {
+        out.extend_from_slice(&count.to_be_bytes());
+    }
+    out.extend_from_slice(&query[12..q.qend]);
+    for (rtype, ttl, rdata) in answers.iter().chain(authority) {
+        out.extend_from_slice(&[0xC0, 0x0C]);
+        out.extend_from_slice(&rtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&ttl.to_be_bytes());
+        out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        out.extend_from_slice(rdata);
+    }
+    if opt {
+        out.extend_from_slice(&[0, 0, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 0]);
+    }
+    out
+}
+
+fn qtype_of(query: &[u8]) -> u16 {
+    packet::parse_query(query).map(|q| q.question.qtype).unwrap_or(0)
+}
+
+type Behave = Box<dyn FnMut(&[u8], bool) -> Result<Vec<u8>, UpstreamError> + Send>;
+
+/// An upstream that counts and records what it is asked and answers as told.
+struct Fake {
+    calls: AtomicUsize,
+    seen: Mutex<Vec<Vec<u8>>>,
+    behave: Mutex<Behave>,
+}
+
+impl Fake {
+    fn new(f: impl FnMut(&[u8], bool) -> Result<Vec<u8>, UpstreamError> + Send + 'static) -> Arc<Fake> {
+        Arc::new(Fake { calls: AtomicUsize::new(0), seen: Mutex::new(Vec::new()), behave: Mutex::new(Box::new(f)) })
+    }
+
+    /// Answers every A query with `ip` (TTL 300) and everything else with NODATA.
+    fn serving(ip: [u8; 4]) -> Arc<Fake> {
+        Fake::new(move |q, _| {
+            let answers = if qtype_of(q) == packet::TYPE_A { vec![a(ip, 300)] } else { vec![] };
+            Ok(answer_msg(q, 0, 0, &answers, &[], true))
+        })
+    }
+
+    fn dead() -> Arc<Fake> {
+        Fake::new(|_, _| Err(UpstreamError::Failed("down".into())))
+    }
+
+    fn timing_out() -> Arc<Fake> {
+        Fake::new(|_, _| Err(UpstreamError::Timeout))
+    }
+
+    fn set(&self, f: impl FnMut(&[u8], bool) -> Result<Vec<u8>, UpstreamError> + Send + 'static) {
+        *self.behave.lock().unwrap() = Box::new(f);
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn seen(&self) -> Vec<Vec<u8>> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Upstream for Fake {
+    fn query(&self, query: &[u8], tcp: bool, _timeout: Duration, _abort: &AtomicBool) -> Result<Vec<u8>, UpstreamError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen.lock().unwrap().push(query.to_vec());
+        (self.behave.lock().unwrap())(query, tcp)
+    }
+}
+
+const LAN: &str = "10.0.0.2:53";
+const TUNNEL: &str = "10.77.0.1:53";
+const ZONE_SERVER: &str = "10.77.0.2:53";
+
+fn addr(text: &str) -> SocketAddr {
+    text.parse().unwrap()
+}
+
+fn connector(by_addr: Vec<(&str, Arc<Fake>)>, doh: Arc<Fake>) -> Connector {
+    let map: HashMap<SocketAddr, Arc<Fake>> = by_addr.into_iter().map(|(a, f)| (addr(a), f)).collect();
+    Connector {
+        dns: Arc::new(move |a| map.get(&a).cloned().unwrap_or_else(Fake::dead) as Arc<dyn Upstream>),
+        doh: Arc::new(move |_| doh.clone() as Arc<dyn Upstream>),
+    }
+}
+
+#[derive(Clone)]
+struct TestClock {
+    base: Instant,
+    offset: Arc<Mutex<Duration>>,
+}
+
+impl TestClock {
+    fn new() -> Self {
+        Self { base: Instant::now(), offset: Arc::new(Mutex::new(Duration::ZERO)) }
+    }
+
+    fn clock(&self) -> Clock {
+        let (base, offset) = (self.base, self.offset.clone());
+        Arc::new(move || base + *offset.lock().unwrap())
+    }
+
+    fn advance(&self, by: Duration) {
+        *self.offset.lock().unwrap() += by;
+    }
+}
+
+struct FakePublic {
+    name: Option<Name>,
+    addrs: Mutex<Vec<IpAddr>>,
+}
+
+impl PublicHost for FakePublic {
+    fn name(&self) -> Option<Name> {
+        self.name.clone()
+    }
+
+    fn addrs(&self) -> Vec<IpAddr> {
+        self.addrs.lock().unwrap().clone()
+    }
+}
+
+fn no_public() -> Arc<FakePublic> {
+    Arc::new(FakePublic { name: None, addrs: Mutex::new(vec![]) })
+}
+
+fn base_config() -> DnsConfig {
+    DnsConfig {
+        failure_mode: FailureMode::FailOpen,
+        lan: Some(addr(LAN)),
+        tunnel: Some(addr(TUNNEL)),
+        doh_path: Some("/q".into()),
+        block_ip: Some("10.0.0.9".parse().unwrap()),
+        block_ttl: 60,
+        listen_port: 0,
+        rules: vec![],
+    }
+}
+
+/// A resolver over fake LAN, tunnel and DoH upstreams (and a rule zone's server) with a clock
+/// the test moves.
+struct Env {
+    lan: Arc<Fake>,
+    tunnel: Arc<Fake>,
+    doh: Arc<Fake>,
+    zone: Arc<Fake>,
+    clock: TestClock,
+    resolver: Resolver,
+    abort: AtomicBool,
+}
+
+impl Env {
+    fn new(lan: Arc<Fake>, tunnel: Arc<Fake>, doh: Arc<Fake>) -> Env {
+        Env::with(lan, tunnel, doh, base_config(), no_public())
+    }
+
+    fn with(lan: Arc<Fake>, tunnel: Arc<Fake>, doh: Arc<Fake>, config: DnsConfig, public: Arc<FakePublic>) -> Env {
+        let zone = Fake::dead();
+        let clock = TestClock::new();
+        let conn = connector(vec![(LAN, lan.clone()), (TUNNEL, tunnel.clone()), (ZONE_SERVER, zone.clone())], doh.clone());
+        let resolver = Resolver::new(&config, &conn, public, clock.clock(), resolver::Timing::default());
+        Env { lan, tunnel, doh, zone, clock, resolver, abort: AtomicBool::new(false) }
+    }
+
+    fn ask(&self, name: &str, qtype: u16) -> Reply {
+        self.ask_wire(&packet::simple_query(0x4242, name, qtype).unwrap(), Transport::Udp)
+    }
+
+    fn ask_wire(&self, wire: &[u8], transport: Transport) -> Reply {
+        let bytes = self.resolver.handle(wire, transport, &self.abort).expect("an answer");
+        let parsed = packet::parse_message(&bytes).expect("a parsable answer");
+        Reply { bytes, parsed }
+    }
+
+    fn advance(&self, secs: u64) {
+        self.clock.advance(Duration::from_secs(secs));
+    }
+}
+
+struct Reply {
+    bytes: Vec<u8>,
+    parsed: Parsed,
+}
+
+impl Reply {
+    fn rcode(&self) -> u8 {
+        self.parsed.header.rcode()
+    }
+
+    fn flags(&self) -> u16 {
+        self.parsed.header.flags
+    }
+
+    fn rdata(&self, rtype: u16) -> Vec<Vec<u8>> {
+        self.parsed
+            .rrs
+            .iter()
+            .filter(|r| r.rtype == rtype && r.section == packet::Section::Answer)
+            .map(|r| self.bytes[r.rd_off..r.rd_off + r.rd_len].to_vec())
+            .collect()
+    }
+
+    fn ttls(&self) -> Vec<u32> {
+        self.parsed.rrs.iter().filter(|r| r.rtype != packet::TYPE_OPT).map(|r| r.ttl).collect()
+    }
+
+    fn has_opt(&self) -> bool {
+        self.parsed.rrs.iter().any(|r| r.rtype == packet::TYPE_OPT)
+    }
+}
+
+const A: u16 = packet::TYPE_A;
+const AAAA: u16 = packet::TYPE_AAAA;
+
+// ---- routes and stickiness ----------------------------------------------------------------
+
+#[test]
+fn the_lan_answers_first_and_its_answer_is_returned_with_the_clients_id() {
+    let env = Env::new(Fake::serving([1, 2, 3, 4]), Fake::serving([5, 5, 5, 5]), Fake::serving([6, 6, 6, 6]));
+    let r = env.ask("www.example.org", A);
+    assert_eq!(r.parsed.header.id, 0x4242, "the client's ID, not the one used upstream");
+    assert_eq!(r.rdata(A), vec![vec![1, 2, 3, 4]]);
+    assert_ne!(r.flags() & FLAG_RA, 0);
+    assert_eq!((env.lan.calls(), env.tunnel.calls(), env.doh.calls()), (1, 0, 0));
+    assert_eq!(env.resolver.current_route(), Some(Route::Lan));
+}
+
+#[test]
+fn a_dead_lan_falls_through_to_the_tunnel_and_the_choice_sticks() {
+    let env = Env::new(Fake::timing_out(), Fake::serving([5, 5, 5, 5]), Fake::serving([6, 6, 6, 6]));
+    assert_eq!(env.ask("one.example.org", A).rdata(A), vec![vec![5, 5, 5, 5]]);
+    assert_eq!((env.lan.calls(), env.tunnel.calls(), env.doh.calls()), (1, 1, 0), "LAN timed out, then the tunnel");
+    assert_eq!(env.resolver.current_route(), Some(Route::Tunnel));
+
+    // the next name goes straight to the tunnel: the LAN isn't asked while it is "down", nor
+    // after that, because the sticky route goes first
+    env.ask("two.example.org", A);
+    assert_eq!((env.lan.calls(), env.tunnel.calls()), (1, 2));
+    env.advance(10);
+    env.ask("three.example.org", A);
+    assert_eq!((env.lan.calls(), env.tunnel.calls()), (1, 3), "sticky: the tunnel first, no LAN attempt");
+}
+
+#[test]
+fn doh_is_the_last_resort() {
+    let env = Env::new(Fake::timing_out(), Fake::dead(), Fake::serving([6, 6, 6, 6]));
+    assert_eq!(env.ask("x.example.org", A).rdata(A), vec![vec![6, 6, 6, 6]]);
+    assert_eq!((env.lan.calls(), env.tunnel.calls(), env.doh.calls()), (1, 1, 1));
+    assert_eq!(env.resolver.current_route(), Some(Route::Doh));
+}
+
+#[test]
+fn all_routes_dead_is_a_servfail_that_does_not_hang_and_is_remembered_for_a_moment() {
+    let env = Env::new(Fake::dead(), Fake::timing_out(), Fake::dead());
+    let r = env.ask("x.example.org", A);
+    assert_eq!((r.rcode(), r.parsed.header.id), (packet::RCODE_SERVFAIL, 0x4242));
+    assert_eq!((env.lan.calls(), env.tunnel.calls(), env.doh.calls()), (1, 1, 1));
+    // the same name again: from the short negative cache
+    env.ask("x.example.org", A);
+    // another name: every route is skipped while it is "down": no new attempts, SERVFAIL at once
+    let r = env.ask("y.example.org", A);
+    assert_eq!(r.rcode(), packet::RCODE_SERVFAIL);
+    assert_eq!((env.lan.calls(), env.tunnel.calls(), env.doh.calls()), (1, 1, 1));
+    // after the pause the routes are tried again (and now one works)
+    env.advance(6);
+    env.lan.set(|q, _| Ok(answer_msg(q, 0, 0, &[a([1, 1, 1, 1], 60)], &[], true)));
+    assert_eq!(env.ask("y.example.org", A).rcode(), packet::RCODE_NOERROR);
+    assert_eq!(env.resolver.current_route(), Some(Route::Lan));
+}
+
+#[test]
+fn the_better_routes_are_tried_again_after_a_failover_and_then_every_five_minutes() {
+    let env = Env::new(Fake::dead(), Fake::serving([5, 5, 5, 5]), Fake::serving([6, 6, 6, 6]));
+    env.ask("x.example.org", A);
+    assert_eq!(env.resolver.current_route(), Some(Route::Tunnel));
+    assert!(!env.resolver.probe_due(), "just failed over: not yet");
+    env.advance(31);
+    assert!(env.resolver.probe_due(), "30 s after a failover");
+    // the LAN is still dead: the probe fails and the next one is five minutes away
+    let before = env.lan.calls();
+    env.resolver.probe(&env.abort);
+    assert_eq!(env.lan.calls(), before + 1);
+    assert_eq!(env.resolver.current_route(), Some(Route::Tunnel));
+    env.advance(120);
+    assert!(!env.resolver.probe_due());
+    env.advance(200);
+    assert!(env.resolver.probe_due(), "five minutes after the last probe");
+    // the LAN is back: the probe returns to it, and the probe query is for a name that can't exist
+    env.lan.set(|q, _| Ok(answer_msg(q, packet::RCODE_NXDOMAIN, 0, &[], &[soa(60, 60)], true)));
+    env.resolver.probe(&env.abort);
+    assert_eq!(env.resolver.current_route(), Some(Route::Lan));
+    let probe = packet::parse_query(env.lan.seen().last().unwrap()).unwrap();
+    assert_eq!(probe.question.name.to_text(), "probe.smp-agent.test");
+    env.advance(1000);
+    assert!(!env.resolver.probe_due(), "on the best route: nothing to look for");
+}
+
+#[test]
+fn a_probe_that_gets_servfail_does_not_count_and_dead_routes_are_marked() {
+    let env = Env::new(Fake::new(|q, _| Ok(answer_msg(q, packet::RCODE_SERVFAIL, 0, &[], &[], false))), Fake::serving([5, 5, 5, 5]), Fake::dead());
+    env.ask("x.example.org", A);
+    assert_eq!(env.resolver.current_route(), Some(Route::Tunnel), "a SERVFAIL isn't an answer");
+    env.advance(31);
+    env.resolver.probe(&env.abort);
+    assert_eq!(env.resolver.current_route(), Some(Route::Tunnel));
+}
+
+#[test]
+fn a_network_change_forgets_the_route_and_the_cache() {
+    let env = Env::new(Fake::dead(), Fake::serving([5, 5, 5, 5]), Fake::dead());
+    env.ask("x.example.org", A);
+    env.ask("x.example.org", A);
+    assert_eq!(env.tunnel.calls(), 1, "cached");
+    env.resolver.network_changed();
+    assert_eq!(env.resolver.current_route(), None);
+    assert!(env.resolver.probe_due(), "look at the routes again at once");
+    env.ask("x.example.org", A);
+    assert_eq!(env.tunnel.calls(), 2, "the cache was cleared");
+    assert!(env.lan.calls() >= 2, "and the LAN was given another chance");
+}
+
+#[test]
+fn servfail_and_refused_from_a_route_move_on_and_are_the_answer_only_as_a_last_resort() {
+    let refused = Fake::new(|q, _| Ok(answer_msg(q, packet::RCODE_REFUSED, 0, &[], &[], false)));
+    let env = Env::new(refused, Fake::serving([5, 5, 5, 5]), Fake::dead());
+    assert_eq!(env.ask("x.example.org", A).rdata(A), vec![vec![5, 5, 5, 5]], "the tunnel answered what the LAN refused");
+
+    let env = Env::new(
+        Fake::new(|q, _| Ok(answer_msg(q, packet::RCODE_REFUSED, 0, &[], &[], false))),
+        Fake::new(|q, _| Ok(answer_msg(q, packet::RCODE_SERVFAIL, 0, &[], &[], false))),
+        Fake::dead(),
+    );
+    let r = env.ask("x.example.org", A);
+    assert_eq!(r.rcode(), packet::RCODE_REFUSED, "the first of the failures");
+    assert_eq!(env.resolver.current_route(), None, "a refusal doesn't make a route the sticky one");
+}
+
+#[test]
+fn bad_answers_count_as_a_failed_route() {
+    // wrong ID, an answer for another name, garbage, not an answer
+    let env = Env::new(
+        Fake::new(|q, _| {
+            let mut m = answer_msg(q, 0, 0, &[a([9, 9, 9, 9], 60)], &[], false);
+            m[0] ^= 0xFF;
+            Ok(m)
+        }),
+        Fake::new(|q, _| {
+            let other = packet::simple_query(0, "other.example.org", A).unwrap();
+            let mut m = answer_msg(&other, 0, 0, &[a([9, 9, 9, 9], 60)], &[], false);
+            m[..2].copy_from_slice(&q[..2]);
+            Ok(m)
+        }),
+        Fake::new(|_, _| Ok(vec![1, 2, 3])),
+    );
+    let r = env.ask("x.example.org", A);
+    assert_eq!(r.rcode(), packet::RCODE_SERVFAIL);
+    assert_eq!((env.lan.calls(), env.tunnel.calls(), env.doh.calls()), (1, 1, 1));
+    // a query (not an answer) as the answer
+    let env = Env::new(Fake::new(|q, _| Ok(q.to_vec())), Fake::serving([5, 5, 5, 5]), Fake::dead());
+    assert_eq!(env.ask("x.example.org", A).rdata(A), vec![vec![5, 5, 5, 5]]);
+}
+
+#[test]
+fn a_server_that_rejects_edns_is_asked_again_without_it() {
+    let lan = Fake::new(|q, _| {
+        let has_opt = packet::parse_message(q).unwrap().header.ar > 0;
+        Ok(if has_opt {
+            answer_msg(q, packet::RCODE_FORMERR, 0, &[], &[], false)
+        } else {
+            answer_msg(q, 0, 0, &[a([1, 2, 3, 4], 60)], &[], false)
+        })
+    });
+    let env = Env::new(lan, Fake::dead(), Fake::dead());
+    let r = env.ask("x.example.org", A);
+    assert_eq!(r.rdata(A), vec![vec![1, 2, 3, 4]]);
+    assert_eq!(env.lan.calls(), 2);
+    let seen = env.lan.seen();
+    assert_eq!(packet::parse_message(&seen[1]).unwrap().header.ar, 0, "the repeat has no OPT");
+    assert_eq!(&seen[0][..2], &seen[1][..2], "and the same ID");
+}
+
+// ---- what is sent upstream and what comes back -----------------------------------------------
+
+#[test]
+fn upstream_gets_a_clean_edns_query_and_a_client_without_edns_gets_no_opt() {
+    let env = Env::new(Fake::serving([1, 2, 3, 4]), Fake::dead(), Fake::dead());
+    // the client has no EDNS: the answer (which carries the server's OPT) is stripped of it
+    let r = env.ask("x.example.org", A);
+    assert!(!r.has_opt());
+    assert_eq!(r.parsed.header.ar, 0);
+    let sent = packet::parse_message(&env.lan.seen()[0]).unwrap();
+    assert_eq!(sent.rrs.len(), 1, "but we asked with EDNS");
+    assert_eq!((sent.rrs[0].class, sent.rrs[0].rd_len), (packet::EDNS_UDP_SIZE, 0));
+
+    // a client with EDNS and a client-subnet option: the option is not forwarded, DO is
+    let mut wire = packet::simple_query(7, "y.example.org", A).unwrap();
+    wire[11] = 1;
+    wire.extend_from_slice(&[0, 0, 41, 0x10, 0, 0, 0, 0x80, 0, 0, 8, 0, 8, 0, 4, 0, 1, 24, 0]);
+    let n = wire.len();
+    wire[n - 10..n - 8].copy_from_slice(&8u16.to_be_bytes());
+    let r = env.ask_wire(&wire, Transport::Udp);
+    assert!(r.has_opt(), "it asked for EDNS: it gets the OPT");
+    let sent = packet::parse_message(env.lan.seen().last().unwrap()).unwrap();
+    assert_eq!((sent.rrs.len(), sent.rrs[0].rd_len), (1, 0), "no client-subnet option upstream");
+    assert_eq!(sent.rrs[0].ttl & 0x8000, 0x8000, "the DO bit is the client's");
+}
+
+#[test]
+fn the_do_bit_is_part_of_the_cache_key() {
+    let env = Env::new(Fake::serving([1, 2, 3, 4]), Fake::dead(), Fake::dead());
+    let with_do = |name: &str| {
+        let mut wire = packet::simple_query(7, name, A).unwrap();
+        wire[11] = 1;
+        wire.extend_from_slice(&[0, 0, 41, 0x10, 0, 0, 0, 0x80, 0, 0, 0]);
+        wire
+    };
+    env.ask("x.example.org", A);
+    env.ask("x.example.org", A);
+    assert_eq!(env.lan.calls(), 1);
+    env.ask_wire(&with_do("x.example.org"), Transport::Udp);
+    assert_eq!(env.lan.calls(), 2, "another key");
+    env.ask_wire(&with_do("x.example.org"), Transport::Udp);
+    assert_eq!(env.lan.calls(), 2);
+    env.ask("X.Example.ORG", A);
+    assert_eq!(env.lan.calls(), 2, "names are case-insensitive");
+}
+
+#[test]
+fn big_answers_are_truncated_over_udp_and_whole_over_tcp() {
+    let many: Vec<Rec> = (0..60).map(|i| a([10, 0, 0, i], 300)).collect();
+    let big = Fake::new(move |q, _| Ok(answer_msg(q, 0, 0, &many, &[], true)));
+    let env = Env::new(big, Fake::dead(), Fake::dead());
+    let r = env.ask("big.example.org", A);
+    assert_ne!(r.flags() & FLAG_TC, 0, "more than 512 bytes for a client without EDNS");
+    assert_eq!((r.parsed.header.an, r.parsed.questions.len()), (0, 1));
+    assert!(r.bytes.len() <= 512);
+    // over TCP, and over UDP for a client that takes 4096 bytes, it is whole
+    let r = env.ask_wire(&packet::simple_query(1, "big.example.org", A).unwrap(), Transport::Tcp);
+    assert_eq!((r.flags() & FLAG_TC, r.parsed.header.an), (0, 60));
+    let mut edns = packet::simple_query(1, "big.example.org", A).unwrap();
+    edns[11] = 1;
+    edns.extend_from_slice(&[0, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 0]);
+    let r = env.ask_wire(&edns, Transport::Udp);
+    assert_eq!((r.flags() & FLAG_TC, r.parsed.header.an), (0, 60));
+    assert_eq!(env.lan.calls(), 1, "all from one cached answer (the TC was made here)");
+}
+
+#[test]
+fn a_truncated_upstream_answer_is_never_cached() {
+    let lan = Fake::new(|q, _| Ok(answer_msg(q, 0, FLAG_TC, &[a([1, 2, 3, 4], 300)], &[], false)));
+    let env = Env::new(lan, Fake::dead(), Fake::dead());
+    env.ask("x.example.org", A);
+    env.ask("x.example.org", A);
+    assert_eq!(env.lan.calls(), 2);
+}
+
+#[test]
+fn tcp_clients_are_forwarded_over_tcp() {
+    let seen_tcp = Arc::new(AtomicBool::new(false));
+    let flag = seen_tcp.clone();
+    let lan = Fake::new(move |q, tcp| {
+        flag.store(tcp, Ordering::SeqCst);
+        Ok(answer_msg(q, 0, 0, &[a([1, 2, 3, 4], 60)], &[], false))
+    });
+    let env = Env::new(lan, Fake::dead(), Fake::dead());
+    env.ask_wire(&packet::simple_query(1, "x.example.org", A).unwrap(), Transport::Tcp);
+    assert!(seen_tcp.load(Ordering::SeqCst));
+    env.ask("y.example.org", A);
+    assert!(!seen_tcp.load(Ordering::SeqCst), "and UDP clients over UDP");
+}
+
+// ---- the cache ----------------------------------------------------------------------------------
+
+#[test]
+fn cached_answers_count_their_ttls_down_and_expire() {
+    let env = Env::new(Fake::serving([1, 2, 3, 4]), Fake::dead(), Fake::dead());
+    assert_eq!(env.ask("x.example.org", A).ttls(), vec![300]);
+    env.advance(100);
+    let r = env.ask("x.example.org", A);
+    assert_eq!(r.ttls(), vec![200], "counted down");
+    assert_eq!(r.parsed.header.id, 0x4242);
+    assert_eq!(env.lan.calls(), 1);
+    env.advance(199);
+    assert_eq!(env.ask("x.example.org", A).ttls(), vec![1]);
+    assert_eq!(env.lan.calls(), 1);
+    env.advance(2);
+    env.ask("x.example.org", A);
+    assert_eq!(env.lan.calls(), 2, "expired: asked again");
+}
+
+#[test]
+fn short_ttls_are_floored_and_long_ones_capped() {
+    let lan = Fake::new(|q, _| {
+        let name = packet::parse_query(q).unwrap().question.name.to_text();
+        let ttl = if name.starts_with("short") { 1 } else { 86_400 };
+        Ok(answer_msg(q, 0, 0, &[a([1, 2, 3, 4], ttl)], &[], false))
+    });
+    let env = Env::new(lan, Fake::dead(), Fake::dead());
+    env.ask("short.example.org", A);
+    env.advance(4);
+    env.ask("short.example.org", A);
+    assert_eq!(env.lan.calls(), 1, "kept 5 s although its TTL was 1");
+    env.advance(2);
+    env.ask("short.example.org", A);
+    assert_eq!(env.lan.calls(), 2);
+
+    env.ask("long.example.org", A);
+    env.advance(3599);
+    assert_eq!(env.ask("long.example.org", A).ttls(), vec![1], "capped at an hour");
+    env.advance(2);
+    env.ask("long.example.org", A);
+    assert_eq!(env.lan.calls(), 4);
+}
+
+#[test]
+fn negative_answers_are_cached_by_the_soa() {
+    let lan = Fake::new(|q, _| Ok(answer_msg(q, packet::RCODE_NXDOMAIN, FLAG_AA, &[], &[soa(900, 60)], false)));
+    let env = Env::new(lan, Fake::dead(), Fake::dead());
+    assert_eq!(env.ask("nope.example.org", A).rcode(), packet::RCODE_NXDOMAIN);
+    env.advance(59);
+    let r = env.ask("nope.example.org", A);
+    assert_eq!((r.rcode(), env.lan.calls()), (packet::RCODE_NXDOMAIN, 1));
+    assert_eq!(r.ttls(), vec![1], "the SOA's TTL counts down too");
+    env.advance(2);
+    env.ask("nope.example.org", A);
+    assert_eq!(env.lan.calls(), 2, "min(SOA ttl, SOA minimum) = 60 s");
+}
+
+#[test]
+fn the_cache_is_bounded() {
+    let env = Env::new(Fake::serving([1, 2, 3, 4]), Fake::dead(), Fake::dead());
+    for i in 0..(super::cache::MAX_ENTRIES + 50) {
+        env.ask(&format!("n{i}.example.org"), A);
+    }
+    // the oldest are gone, the newest are still there
+    let calls = env.lan.calls();
+    env.ask("n0.example.org", A);
+    assert_eq!(env.lan.calls(), calls + 1);
+    env.ask(&format!("n{}.example.org", super::cache::MAX_ENTRIES + 49), A);
+    assert_eq!(env.lan.calls(), calls + 1);
+}
+
+// ---- blocked answers away from the LAN ------------------------------------------------------------
+
+fn sinkhole() -> Arc<Fake> {
+    // a blocked name: A = the block page, AAAA = ::1 (authoritative); HTTPS: an empty NOERROR
+    Fake::new(|q, _| {
+        let (answers, flags) = match qtype_of(q) {
+            packet::TYPE_A => (vec![a([10, 0, 0, 9], 60), a([93, 184, 216, 34], 60)], FLAG_AA),
+            packet::TYPE_AAAA => (vec![aaaa(std::net::Ipv6Addr::LOCALHOST, 60)], FLAG_AA),
+            _ => (vec![], FLAG_AA),
+        };
+        Ok(answer_msg(q, 0, flags, &answers, &[], false))
+    })
+}
+
+#[test]
+fn on_the_lan_blocked_answers_are_left_alone() {
+    let env = Env::new(sinkhole(), Fake::dead(), Fake::dead());
+    assert_eq!(env.ask("bad.example.org", A).rdata(A), vec![vec![10, 0, 0, 9], vec![93, 184, 216, 34]]);
+    assert_eq!(env.ask("bad.example.org", AAAA).rdata(AAAA), vec![std::net::Ipv6Addr::LOCALHOST.octets().to_vec()]);
+}
+
+#[test]
+fn off_the_lan_blocked_answers_become_unusable() {
+    for env in [
+        Env::new(Fake::dead(), sinkhole(), Fake::dead()),      // over the tunnel
+        Env::new(Fake::dead(), Fake::dead(), sinkhole()),      // over DoH
+    ] {
+        let r = env.ask("bad.example.org", A);
+        assert_eq!(r.rdata(A), vec![vec![0, 0, 0, 0], vec![93, 184, 216, 34]], "block_ip -> 0.0.0.0, another address untouched");
+        assert_eq!(r.rdata(A).len(), 2);
+        assert_eq!(r.ttls(), vec![60, 60]);
+        assert_eq!(env.ask("bad.example.org", AAAA).rdata(AAAA), vec![vec![0u8; 16]], "::1 -> ::");
+        let https = env.ask("bad.example.org", 65);
+        assert_eq!((https.rcode(), https.parsed.header.an), (packet::RCODE_NOERROR, 0), "HTTPS: the empty NOERROR as it is");
+        // the rewritten form is what the cache keeps
+        let calls = env.tunnel.calls() + env.doh.calls();
+        assert_eq!(env.ask("bad.example.org", A).rdata(A)[0], vec![0, 0, 0, 0]);
+        assert_eq!(env.tunnel.calls() + env.doh.calls(), calls, "from the cache");
+    }
+}
+
+#[test]
+fn the_block_ttl_caps_rewritten_answers_and_no_block_ip_means_no_rewrite() {
+    let mut config = base_config();
+    config.block_ttl = 20;
+    let env = Env::with(Fake::dead(), sinkhole(), Fake::dead(), config, no_public());
+    assert_eq!(env.ask("bad.example.org", A).ttls(), vec![20, 60], "only the rewritten record is capped");
+
+    let mut config = base_config();
+    config.block_ip = None;
+    let env = Env::with(Fake::dead(), sinkhole(), Fake::dead(), config, no_public());
+    assert_eq!(env.ask("bad.example.org", A).rdata(A)[0], vec![10, 0, 0, 9]);
+}
+
+#[test]
+fn a_non_authoritative_aaaa_loopback_is_a_real_answer() {
+    let tunnel = Fake::new(|q, _| Ok(answer_msg(q, 0, 0, &[aaaa(std::net::Ipv6Addr::LOCALHOST, 60)], &[], false)));
+    let env = Env::new(Fake::dead(), tunnel, Fake::dead());
+    assert_eq!(env.ask("localhost.example.org", AAAA).rdata(AAAA), vec![std::net::Ipv6Addr::LOCALHOST.octets().to_vec()]);
+}
+
+#[test]
+fn changing_between_the_lan_and_another_route_empties_the_cache() {
+    let env = Env::new(sinkhole(), sinkhole_via_tunnel(), Fake::dead());
+    // learned on the LAN: block_ip as it is
+    assert_eq!(env.ask("bad.example.org", A).rdata(A)[0], vec![10, 0, 0, 9]);
+    // the LAN dies; another name makes the resolver switch to the tunnel...
+    env.lan.set(|_, _| Err(UpstreamError::Timeout));
+    env.ask("other.example.org", A);
+    assert_eq!(env.resolver.current_route(), Some(Route::Tunnel));
+    // ...and the LAN-form answer is not served any more: the tunnel's rewritten one is
+    assert_eq!(env.ask("bad.example.org", A).rdata(A)[0], vec![0, 0, 0, 0]);
+}
+
+fn sinkhole_via_tunnel() -> Arc<Fake> {
+    sinkhole()
+}
+
+// ---- rule zones -------------------------------------------------------------------------------------
+
+fn zone_config() -> DnsConfig {
+    let mut config = base_config();
+    config.rules = vec![
+        Rule { zone: Name::from_text("ad.example.org").unwrap(), servers: vec![addr(ZONE_SERVER)] },
+        Rule { zone: Name::from_text("deep.ad.example.org").unwrap(), servers: vec![addr("10.77.0.3:53")] },
+    ];
+    config
+}
+
+#[test]
+fn names_in_a_rule_zone_go_to_its_servers_and_matching_is_label_aware() {
+    let env = Env::with(Fake::serving([1, 1, 1, 1]), Fake::dead(), Fake::dead(), zone_config(), no_public());
+    env.zone.set(|q, _| Ok(answer_msg(q, 0, 0, &[a([10, 77, 0, 5], 600)], &[], false)));
+
+    assert_eq!(env.ask("dc1.ad.example.org", A).rdata(A), vec![vec![10, 77, 0, 5]]);
+    assert_eq!(env.ask("ad.example.org", A).rdata(A), vec![vec![10, 77, 0, 5]], "the zone itself");
+    assert_eq!(env.zone.calls(), 2);
+    assert_eq!(env.lan.calls(), 0, "not the sinkhole");
+    // 'bad.example.org' is not in 'ad.example.org'; neither is a sibling
+    assert_eq!(env.ask("bad.example.org", A).rdata(A), vec![vec![1, 1, 1, 1]]);
+    assert_eq!(env.ask("notad.example.org", A).rdata(A), vec![vec![1, 1, 1, 1]]);
+    assert_eq!((env.zone.calls(), env.lan.calls()), (2, 2));
+    // the longest zone wins: this one's server (10.77.0.3) isn't wired, so it fails; it is not the first rule's server
+    let r = env.ask("x.deep.ad.example.org", A);
+    assert_eq!(r.rcode(), packet::RCODE_SERVFAIL);
+    assert_eq!(env.zone.calls(), 2);
+}
+
+#[test]
+fn a_rule_zone_fails_fast_while_its_server_is_unreachable_and_never_caches_a_failure() {
+    let env = Env::with(Fake::serving([1, 1, 1, 1]), Fake::dead(), Fake::dead(), zone_config(), no_public());
+    // the zone's server is down (the tunnel isn't up yet): SERVFAIL, the sinkhole isn't asked
+    assert_eq!(env.ask("dc1.ad.example.org", A).rcode(), packet::RCODE_SERVFAIL);
+    assert_eq!(env.zone.calls(), 1);
+    assert_eq!(env.ask("dc2.ad.example.org", A).rcode(), packet::RCODE_SERVFAIL);
+    assert_eq!(env.zone.calls(), 1, "skipped for a moment: instant failure");
+    assert_eq!(env.lan.calls(), 0);
+    // the tunnel comes up: the same name works right after the pause (the failure was not cached)
+    env.advance(3);
+    env.zone.set(|q, _| Ok(answer_msg(q, 0, 0, &[a([10, 77, 0, 5], 600)], &[], false)));
+    assert_eq!(env.ask("dc1.ad.example.org", A).rdata(A), vec![vec![10, 77, 0, 5]]);
+}
+
+#[test]
+fn rule_zone_answers_have_no_ttl_floor() {
+    let env = Env::with(Fake::dead(), Fake::dead(), Fake::dead(), zone_config(), no_public());
+    env.zone.set(|q, _| Ok(answer_msg(q, 0, 0, &[a([10, 77, 0, 5], 0)], &[], false)));
+    env.ask("dc1.ad.example.org", A);
+    env.ask("dc1.ad.example.org", A);
+    assert_eq!(env.zone.calls(), 2, "TTL 0 means not cached, unlike for other names");
+    env.zone.set(|q, _| Ok(answer_msg(q, 0, 0, &[a([10, 77, 0, 5], 2)], &[], false)));
+    env.ask("dc1.ad.example.org", A);
+    env.advance(1);
+    env.ask("dc1.ad.example.org", A);
+    assert_eq!(env.zone.calls(), 3, "TTL 2: kept for 2 s, not floored to 5");
+    env.advance(2);
+    env.ask("dc1.ad.example.org", A);
+    assert_eq!(env.zone.calls(), 4);
+}
+
+// ---- the SMP server's own name ---------------------------------------------------------------------
+
+#[test]
+fn the_servers_name_is_answered_from_its_last_addresses_when_no_route_works() {
+    let public = Arc::new(FakePublic {
+        name: Name::from_text("smp.example.org"),
+        addrs: Mutex::new(vec!["203.0.113.7".parse().unwrap(), "2001:db8::7".parse().unwrap()]),
+    });
+    let env = Env::with(Fake::dead(), Fake::timing_out(), Fake::serving([6, 6, 6, 6]), base_config(), public.clone());
+    let r = env.ask("SMP.example.org", A);
+    assert_eq!((r.rcode(), r.rdata(A)), (packet::RCODE_NOERROR, vec![vec![203, 0, 113, 7]]));
+    assert_eq!(r.ttls(), vec![60]);
+    assert_eq!(env.ask("smp.example.org", AAAA).rdata(AAAA).len(), 1);
+    let txt = env.ask("smp.example.org", 16);
+    assert_eq!((txt.rcode(), txt.parsed.header.an), (packet::RCODE_NOERROR, 0), "other types: empty, not a failure");
+    assert_eq!(env.doh.calls(), 0, "DoH needs this very name: never asked for it");
+    // any other name does use DoH
+    assert_eq!(env.ask("other.example.org", A).rdata(A), vec![vec![6, 6, 6, 6]]);
+    assert_eq!(env.doh.calls(), 1);
+    // a working route is preferred to the memory
+    env.lan.set(|q, _| Ok(answer_msg(q, 0, 0, &[a([192, 168, 1, 10], 300)], &[], false)));
+    env.advance(10);
+    env.resolver.network_changed();
+    assert_eq!(env.ask("smp.example.org", A).rdata(A), vec![vec![192, 168, 1, 10]]);
+    // without any remembered address it is an ordinary failure
+    public.addrs.lock().unwrap().clear();
+    let env = Env::with(Fake::dead(), Fake::dead(), Fake::dead(), base_config(), public);
+    assert_eq!(env.ask("smp.example.org", A).rcode(), packet::RCODE_SERVFAIL);
+}
+
+// ---- odds and ends -----------------------------------------------------------------------------------
+
+#[test]
+fn queries_that_cant_be_forwarded_are_answered_here() {
+    let env = Env::new(Fake::serving([1, 1, 1, 1]), Fake::dead(), Fake::dead());
+    assert_eq!(env.ask("selftest.smp-agent.invalid", A).rcode(), packet::RCODE_NXDOMAIN);
+    assert_eq!(env.ask("anything.INVALID", 1).rcode(), packet::RCODE_NXDOMAIN);
+    assert_eq!(env.ask("x.example.org", packet::TYPE_AXFR).rcode(), packet::RCODE_REFUSED);
+    assert_eq!(env.ask("x.example.org", packet::TYPE_IXFR).rcode(), packet::RCODE_REFUSED);
+    let mut chaos = packet::simple_query(1, "version.bind", 16).unwrap();
+    let n = chaos.len();
+    chaos[n - 2..].copy_from_slice(&3u16.to_be_bytes());
+    assert_eq!(env.ask_wire(&chaos, Transport::Udp).rcode(), packet::RCODE_REFUSED);
+    assert_eq!(env.lan.calls(), 0);
+}
+
+#[test]
+fn garbage_gets_an_error_or_nothing_and_never_a_panic() {
+    let env = Env::new(Fake::serving([1, 1, 1, 1]), Fake::dead(), Fake::dead());
+    let ask = |wire: &[u8]| env.resolver.handle(wire, Transport::Udp, &env.abort);
+    assert_eq!(ask(&[]), None);
+    assert_eq!(ask(&[1, 2, 3]), None);
+    let mut answer = packet::simple_query(1, "x.example.org", A).unwrap();
+    answer[2] |= 0x80;
+    assert_eq!(ask(&answer), None, "an answer isn't a query: no reflection loops");
+    let formerr = ask(&packet::simple_query(1, "x.example.org", A).unwrap()[..15]).unwrap();
+    assert_eq!(packet::parse_header(&formerr).unwrap().rcode(), packet::RCODE_FORMERR);
+    let mut opcode = packet::simple_query(1, "x.example.org", A).unwrap();
+    opcode[2] |= 4 << 3;
+    assert_eq!(packet::parse_header(&ask(&opcode).unwrap()).unwrap().rcode(), packet::RCODE_NOTIMP);
+    // every prefix and every single-byte change of a good query: any answer is fine, no panic
+    let good = packet::simple_query(1, "www.example.org", A).unwrap();
+    for cut in 0..good.len() {
+        let _ = ask(&good[..cut]);
+    }
+    for i in 0..good.len() {
+        for value in [0u8, 0x40, 0xC0, 0xFF] {
+            let mut bad = good.clone();
+            bad[i] = value;
+            let _ = ask(&bad);
+        }
+    }
+    assert!(env.lan.calls() <= 400);
+}
+
+#[test]
+fn doh_requests_carry_id_zero_and_the_answer_gets_the_queries_id_back() {
+    struct Echo(Mutex<Vec<(String, Vec<u8>)>>);
+    impl Poster for Echo {
+        fn post(&self, path: &str, body: &[u8], _timeout: Duration) -> Result<Vec<u8>, String> {
+            self.0.lock().unwrap().push((path.to_string(), body.to_vec()));
+            let mut answer = answer_msg(body, 0, 0, &[a([1, 2, 3, 4], 60)], &[], false);
+            answer[..2].copy_from_slice(&[0, 0]); // the server answers with ID 0, as it was asked
+            Ok(answer)
+        }
+    }
+    let poster = Arc::new(Echo(Mutex::new(vec![])));
+    let doh = DohUpstream { poster: poster.clone(), path: "/api/v1/agentdns/agent/query".into() };
+    let query = packet::simple_query(0xABCD, "x.example.org", A).unwrap();
+    let answer = doh.query(&query, false, Duration::from_secs(1), &AtomicBool::new(false)).unwrap();
+    assert_eq!(&answer[..2], &[0xAB, 0xCD]);
+    let sent = poster.0.lock().unwrap();
+    assert_eq!(sent[0].0, "/api/v1/agentdns/agent/query");
+    assert_eq!(&sent[0].1[..2], &[0, 0], "ID 0 in the body");
+    assert_eq!(&sent[0].1[2..], &query[2..]);
+
+    struct Broken(Result<Vec<u8>, String>);
+    impl Poster for Broken {
+        fn post(&self, _: &str, _: &[u8], _: Duration) -> Result<Vec<u8>, String> {
+            self.0.clone()
+        }
+    }
+    for result in [Err("server error 503".to_string()), Ok(vec![1, 2, 3]), Ok(query.clone())] {
+        let doh = DohUpstream { poster: Arc::new(Broken(result)), path: "/q".into() };
+        assert!(matches!(doh.query(&query, false, Duration::from_secs(1), &AtomicBool::new(false)), Err(UpstreamError::Failed(_))));
+    }
+    let stopped = AtomicBool::new(true);
+    assert_eq!(DohUpstream { poster: poster.clone(), path: "/q".into() }.query(&query, false, Duration::from_secs(1), &stopped), Err(UpstreamError::Aborted));
+}
+
+// ---- the real network upstream, on loopback ---------------------------------------------------------
+
+/// A little DNS server on `port` (UDP and TCP): `reply` makes the answer to a query; None
+/// = say nothing. Stops when dropped.
+struct MiniServer {
+    stop: Arc<AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    udp_queries: Arc<AtomicUsize>,
+    tcp_queries: Arc<AtomicUsize>,
+}
+
+impl MiniServer {
+    fn start(port: u16, reply: impl Fn(&[u8], bool) -> Option<Vec<u8>> + Send + Sync + 'static) -> MiniServer {
+        let reply = Arc::new(reply);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (udp_queries, tcp_queries) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let udp = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        udp.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let tcp = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let (r1, s1, c1) = (reply.clone(), stop.clone(), udp_queries.clone());
+        let t1 = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !s1.load(Ordering::SeqCst) {
+                if let Ok((n, peer)) = udp.recv_from(&mut buf) {
+                    c1.fetch_add(1, Ordering::SeqCst);
+                    if let Some(answer) = r1(&buf[..n], false) {
+                        let _ = udp.send_to(&answer, peer);
+                    }
+                }
+            }
+        });
+        let (s2, c2) = (stop.clone(), tcp_queries.clone());
+        let t2 = std::thread::spawn(move || {
+            while !s2.load(Ordering::SeqCst) {
+                match tcp.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                        let mut len = [0u8; 2];
+                        if stream.read_exact(&mut len).is_err() {
+                            continue;
+                        }
+                        let mut query = vec![0u8; u16::from_be_bytes(len) as usize];
+                        if stream.read_exact(&mut query).is_err() {
+                            continue;
+                        }
+                        c2.fetch_add(1, Ordering::SeqCst);
+                        if let Some(answer) = reply(&query, true) {
+                            let mut framed = (answer.len() as u16).to_be_bytes().to_vec();
+                            framed.extend_from_slice(&answer);
+                            let _ = stream.write_all(&framed);
+                        }
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        MiniServer { stop, threads: vec![t1, t2], udp_queries, tcp_queries }
+    }
+}
+
+impl Drop for MiniServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+#[test]
+fn the_network_upstream_speaks_udp_and_falls_back_to_tcp_for_truncated_answers() {
+    let port = free_port();
+    let many: Vec<Rec> = (0..60).map(|i| a([10, 0, 0, i], 300)).collect();
+    let server = MiniServer::start(port, move |q, tcp| {
+        Some(if tcp { answer_msg(q, 0, 0, &many, &[], false) } else { answer_msg(q, 0, FLAG_TC, &[], &[], false) })
+    });
+    let upstream = NetUpstream { addr: SocketAddr::from(([127, 0, 0, 1], port)) };
+    let abort = AtomicBool::new(false);
+    let query = packet::simple_query(0x1111, "big.example.org", A).unwrap();
+    let answer = upstream.query(&query, false, Duration::from_secs(2), &abort).unwrap();
+    assert_eq!(packet::parse_header(&answer).unwrap().an, 60, "the TCP answer, after the truncated UDP one");
+    assert_eq!((server.udp_queries.load(Ordering::SeqCst), server.tcp_queries.load(Ordering::SeqCst)), (1, 1));
+    // a TCP client is forwarded over TCP straight away
+    let answer = upstream.query(&query, true, Duration::from_secs(2), &abort).unwrap();
+    assert_eq!(packet::parse_header(&answer).unwrap().an, 60);
+    assert_eq!(server.udp_queries.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_network_upstream_times_out_ignores_wrong_ids_and_stops_when_told() {
+    let port = free_port();
+    let silent = MiniServer::start(port, |_, _| None);
+    let upstream = NetUpstream { addr: SocketAddr::from(([127, 0, 0, 1], port)) };
+    let abort = AtomicBool::new(false);
+    let query = packet::simple_query(0x1111, "x.example.org", A).unwrap();
+    let started = Instant::now();
+    assert_eq!(upstream.query(&query, false, Duration::from_millis(200), &abort), Err(UpstreamError::Timeout));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    // an answer with someone else's ID is not ours: waited out as a timeout
+    let port = free_port();
+    let _spoof = MiniServer::start(port, |q, _| {
+        let mut m = answer_msg(q, 0, 0, &[a([6, 6, 6, 6], 60)], &[], false);
+        m[0] ^= 0xFF;
+        Some(m)
+    });
+    let upstream2 = NetUpstream { addr: SocketAddr::from(([127, 0, 0, 1], port)) };
+    assert_eq!(upstream2.query(&query, false, Duration::from_millis(200), &abort), Err(UpstreamError::Timeout));
+    // stopping ends a wait at once
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        flag.store(true, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    assert_eq!(upstream.query(&query, false, Duration::from_secs(10), &stop), Err(UpstreamError::Aborted));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    drop(silent);
+    // nothing listens at all: refused quickly (UDP: ICMP) or timed out, never a hang
+    let gone = NetUpstream { addr: SocketAddr::from(([127, 0, 0, 1], free_port())) };
+    let started = Instant::now();
+    assert!(gone.query(&query, false, Duration::from_millis(300), &abort).is_err());
+    assert!(gone.query(&query, true, Duration::from_millis(300), &abort).is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+// ---- the real listeners --------------------------------------------------------------------------------
+
+fn shared(resolver: Resolver) -> Arc<RwLock<Arc<Resolver>>> {
+    Arc::new(RwLock::new(Arc::new(resolver)))
+}
+
+fn start_listeners(port: u16, resolver: Resolver, limits: Limits) -> Listeners {
+    let sockets = Sockets {
+        udp: vec![UdpSocket::bind(("127.0.0.1", port)).unwrap()],
+        tcp: vec![TcpListener::bind(("127.0.0.1", port)).unwrap()],
+    };
+    Listeners::start(sockets, shared(resolver), limits).unwrap()
+}
+
+fn udp_ask(port: u16, wire: &[u8]) -> Option<Vec<u8>> {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    socket.send_to(wire, ("127.0.0.1", port)).unwrap();
+    let mut buf = vec![0u8; 8192];
+    socket.recv(&mut buf).ok().map(|n| buf[..n].to_vec())
+}
+
+fn tcp_exchange(stream: &mut TcpStream, wire: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(wire);
+    stream.write_all(&framed)?;
+    let mut len = [0u8; 2];
+    stream.read_exact(&mut len)?;
+    let mut answer = vec![0u8; u16::from_be_bytes(len) as usize];
+    stream.read_exact(&mut answer)?;
+    Ok(answer)
+}
+
+fn big_env() -> Env {
+    let many: Vec<Rec> = (0..60).map(|i| a([10, 0, 0, i], 300)).collect();
+    let lan = Fake::new(move |q, _| {
+        let answers = if packet::parse_query(q).unwrap().question.name.to_text().starts_with("big") { many.clone() } else { vec![a([1, 2, 3, 4], 300)] };
+        Ok(answer_msg(q, 0, 0, &answers, &[], true))
+    });
+    Env::new(lan, Fake::dead(), Fake::dead())
+}
+
+fn clone_resolver(env: &Env) -> Resolver {
+    // a second resolver over the same fakes (the env keeps its own for the counters)
+    let conn = connector(vec![(LAN, env.lan.clone())], env.doh.clone());
+    Resolver::new(&base_config(), &conn, no_public(), TestClock::new().clock(), resolver::Timing::default())
+}
+
+#[test]
+fn udp_and_tcp_queries_are_answered_on_loopback() {
+    let env = big_env();
+    let port = free_port();
+    let mut listeners = start_listeners(port, clone_resolver(&env), Limits::default());
+
+    let small = packet::simple_query(0x0101, "x.example.org", A).unwrap();
+    let r = udp_ask(port, &small).expect("a UDP answer");
+    assert_eq!((packet::parse_header(&r).unwrap().id, packet::parse_header(&r).unwrap().an), (0x0101, 1));
+
+    // a big answer: truncated over UDP (a client without EDNS), whole over TCP
+    let big = packet::simple_query(0x0202, "big.example.org", A).unwrap();
+    let r = udp_ask(port, &big).unwrap();
+    assert_ne!(packet::parse_header(&r).unwrap().flags & FLAG_TC, 0);
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let r = tcp_exchange(&mut stream, &big).unwrap();
+    let header = packet::parse_header(&r).unwrap();
+    assert_eq!((header.id, header.an, header.flags & FLAG_TC), (0x0202, 60, 0));
+    // several queries on one connection
+    for id in 1..4u16 {
+        let r = tcp_exchange(&mut stream, &packet::simple_query(id, "x.example.org", A).unwrap()).unwrap();
+        assert_eq!(packet::parse_header(&r).unwrap().id, id);
+    }
+    // garbage on UDP: an error or nothing; the server goes on
+    let _ = udp_ask(port, &[1, 2, 3]);
+    assert!(udp_ask(port, &small).is_some());
+    drop(stream);
+
+    let started = Instant::now();
+    listeners.stop();
+    assert!(started.elapsed() < Duration::from_secs(1), "stop() took {:?}", started.elapsed());
+    // the ports are free again at once
+    UdpSocket::bind(("127.0.0.1", port)).unwrap();
+    TcpListener::bind(("127.0.0.1", port)).unwrap();
+}
+
+#[test]
+fn tcp_connections_are_capped_and_idle_ones_dropped() {
+    let env = big_env();
+    let port = free_port();
+    let limits = Limits { tcp_conns: 2, tcp_idle: Duration::from_millis(400), ..Limits::default() };
+    let mut listeners = start_listeners(port, clone_resolver(&env), limits);
+    let query = packet::simple_query(1, "x.example.org", A).unwrap();
+    let connect = || {
+        let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s
+    };
+    let (mut a1, mut a2) = (connect(), connect());
+    tcp_exchange(&mut a1, &query).unwrap();
+    tcp_exchange(&mut a2, &query).unwrap();
+    // a third is accepted by the OS but closed by us at once
+    let mut a3 = connect();
+    assert!(tcp_exchange(&mut a3, &query).is_err(), "over the limit");
+    // idle connections are dropped after tcp_idle, which makes room again
+    std::thread::sleep(Duration::from_millis(900));
+    let mut a4 = connect();
+    assert!(tcp_exchange(&mut a4, &query).is_ok());
+    // a message that starts and doesn't finish is dropped too
+    let mut slow = connect();
+    slow.write_all(&[0, 40, 1, 2]).unwrap();
+    let mut byte = [0u8; 1];
+    let end = Instant::now() + Duration::from_secs(8);
+    let closed = loop {
+        match slow.read(&mut byte) {
+            Ok(0) => break true,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break true,
+            Err(_) if Instant::now() < end => {}
+            _ => break false,
+        }
+    };
+    assert!(closed, "the half-sent message must not hold the connection forever");
+    listeners.stop();
+}
+
+#[test]
+fn a_flood_is_bounded_and_the_resolver_recovers() {
+    // slow upstream, few workers, a short queue: most datagrams are dropped, and nothing breaks
+    let lan = Fake::new(|q, _| {
+        std::thread::sleep(Duration::from_millis(150));
+        Ok(answer_msg(q, 0, 0, &[a([1, 2, 3, 4], 300)], &[], false))
+    });
+    let env = Env::new(lan, Fake::dead(), Fake::dead());
+    let port = free_port();
+    let limits = Limits { udp_workers: 2, udp_queue: 4, ..Limits::default() };
+    let mut listeners = start_listeners(port, clone_resolver(&env), limits);
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for i in 0..300u16 {
+        let q = packet::simple_query(i, &format!("n{i}.example.org"), A).unwrap();
+        socket.send_to(&q, ("127.0.0.1", port)).unwrap();
+    }
+    socket.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+    let mut answers = 0;
+    let mut buf = [0u8; 600];
+    while socket.recv(&mut buf).is_ok() {
+        answers += 1;
+        if answers >= 300 {
+            break;
+        }
+    }
+    assert!(answers < 300, "the excess was dropped instead of queued without bound ({answers} answered)");
+    // it still works afterwards
+    let r = eventually("an answer after the flood", Duration::from_secs(10), || udp_ask(port, &packet::simple_query(9, "after.example.org", A).unwrap()));
+    assert_eq!(packet::parse_header(&r).unwrap().id, 9);
+    let started = Instant::now();
+    listeners.stop();
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+// ---- the capability: config -> sockets -> self-test -> adapters -> restore ---------------------------------
+
+struct Rig {
+    dns: Dns,
+    fake: FakeBackend,
+    port: u16,
+    epoch: Arc<AtomicU64>,
+    kill: Arc<AtomicBool>,
+    lan: Arc<Fake>,
+    dir: tempfile::TempDir,
+    status: SharedStatus,
+}
+
+fn fast() -> worker::Timing {
+    worker::Timing {
+        tick: Duration::from_millis(20),
+        bind_retry: Duration::from_millis(250),
+        rebind_first: Duration::from_millis(100),
+        adapters_check: Duration::from_millis(150),
+        adapter_backoff_min: Duration::from_millis(40),
+        adapter_backoff_max: Duration::from_millis(200),
+        selftest_timeout: Duration::from_millis(800),
+        selftest_retry: Duration::from_millis(100),
+    }
+}
+
+fn section(port: u16, mode: &str) -> Value {
+    json!({
+        "enabled": true, "failure_mode": mode,
+        "lan": {"host": "10.0.0.2", "port": 53},
+        "block_ip": "10.0.0.9", "block_ttl": 60,
+        "listen": {"port": port},
+    })
+}
+
+impl Rig {
+    fn new() -> Rig {
+        Rig::in_dir(tempfile::tempdir().unwrap(), free_port(), |_| {})
+    }
+
+    fn in_dir(dir: tempfile::TempDir, port: u16, setup: impl FnOnce(&FakeBackend)) -> Rig {
+        let fake = FakeBackend::default();
+        fake.with(|s| s.probe_port = Some(port));
+        setup(&fake);
+        let lan = Fake::serving([1, 2, 3, 4]);
+        let (epoch, kill) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let epoch_for_parts = epoch.clone();
+        let parts = Parts {
+            backend: Box::new(fake.clone()),
+            connector: connector(vec![(LAN, lan.clone())], Fake::dead()),
+            public: no_public(),
+            clock: Arc::new(Instant::now),
+            epoch: Arc::new(move || epoch_for_parts.load(Ordering::SeqCst)),
+            resolver_timing: resolver::Timing::default(),
+            timing: fast(),
+            limits: Limits::default(),
+            kill_listeners: kill.clone(),
+        };
+        let dns = Dns::with_parts(parts, dir.path());
+        let status = dns.status();
+        Rig { dns, fake, port, epoch, kill, lan, dir, status }
+    }
+
+    fn state(&self) -> State {
+        self.status.lock().unwrap().state
+    }
+
+    fn wait_state(&self, state: State) {
+        eventually(&format!("state {state:?} (now {:?})", self.state()), Duration::from_secs(5), || (self.state() == state).then_some(()));
+    }
+
+    fn ask(&self, name: &str) -> Option<Vec<u8>> {
+        udp_ask(self.port, &packet::simple_query(0x77, name, A).unwrap())
+    }
+
+    fn points(&self) -> usize {
+        self.fake.calls().iter().filter(|c| matches!(c, Call::Point(..))).count()
+    }
+
+    fn restores(&self) -> usize {
+        self.fake.calls().iter().filter(|c| matches!(c, Call::Restore)).count()
+    }
+
+    fn saved(&self) -> bool {
+        self.dir.path().join(config::STORE_FILE).exists()
+    }
+}
+
+fn loopback_first(servers: &[IpAddr]) -> bool {
+    servers.first().is_some_and(|ip| ip.is_loopback())
+}
+
+#[test]
+fn the_adapters_are_set_only_after_the_resolver_listens_and_answers() {
+    let mut rig = Rig::new();
+    assert_eq!(rig.state(), State::Off);
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+
+    let calls = rig.fake.calls();
+    let first_point = calls.iter().position(|c| matches!(c, Call::Point(..))).expect("adapters were set");
+    let binds: Vec<usize> = calls.iter().enumerate().filter(|(_, c)| matches!(c, Call::BindUdp(_) | Call::BindTcp(_))).map(|(i, _)| i).collect();
+    assert!(binds.len() >= 2 && binds.iter().filter(|i| **i > first_point).count() == 0, "every bind before the first point: {calls:?}");
+    assert!(calls.iter().all(|c| match c {
+        Call::BindUdp(a) | Call::BindTcp(a) => a.ip().is_loopback() && a.port() == rig.port,
+        _ => true,
+    }), "only loopback addresses, never 0.0.0.0");
+    assert!(calls.contains(&Call::Browser(true)));
+    // fail_open: ours first, the old servers behind
+    let servers = rig.fake.servers();
+    assert!(loopback_first(&servers));
+    assert!(servers.contains(&ORIGINAL_SERVERS[0]), "the previous servers stay as a fallback: {servers:?}");
+    // it really answers (a forwarded query and the self-test's kind)
+    assert!(rig.ask("www.example.org").is_some());
+    assert!(rig.saved(), "dns.json is written");
+    assert!(rig.status.lock().unwrap().adapters_set);
+    rig.dns.stop();
+}
+
+#[test]
+fn fail_closed_leaves_no_fallback_server() {
+    let mut rig = Rig::new();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_closed")));
+    rig.wait_state(State::Active);
+    let servers = rig.fake.servers();
+    assert!(servers.iter().all(|ip| ip.is_loopback()), "{servers:?}");
+    assert!(matches!(rig.fake.calls().iter().find(|c| matches!(c, Call::Point(..))), Some(Call::Point(_, FailureMode::FailClosed))));
+    rig.dns.stop();
+}
+
+#[test]
+fn stopping_restores_the_adapters_first_and_then_closes_the_listeners_promptly() {
+    let mut rig = Rig::new();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    let started = Instant::now();
+    rig.dns.stop();
+    assert!(started.elapsed() < Duration::from_secs(1), "stop() took {:?}", started.elapsed());
+    assert_eq!(rig.fake.servers(), ORIGINAL_SERVERS.to_vec(), "the PC's DNS is back");
+    assert_eq!(rig.fake.with(|s| s.restore_saw_listener), Some(true), "the listeners were still up when the adapters were restored");
+    assert!(rig.fake.calls().contains(&Call::Browser(false)));
+    assert!(UdpSocket::bind(("127.0.0.1", rig.port)).is_ok(), "the socket is closed");
+    assert!(TcpListener::bind(("127.0.0.1", rig.port)).is_ok());
+    assert!(rig.saved(), "stopping the agent keeps dns.json for the next boot");
+    assert_eq!(rig.state(), State::Off);
+}
+
+#[test]
+fn dropping_the_capability_restores_too() {
+    let rig = Rig::new();
+    let (fake, port) = (rig.fake.clone(), rig.port);
+    let mut rig = rig;
+    rig.dns.apply_config(Some(&section(port, "fail_open")));
+    rig.wait_state(State::Active);
+    let Rig { dns, .. } = rig;
+    drop(dns);
+    assert_eq!(fake.servers(), ORIGINAL_SERVERS.to_vec());
+}
+
+#[test]
+fn a_bind_failure_leaves_the_adapters_alone_and_is_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let mut rig = Rig::in_dir(dir, port, |fake| fake.with(|s| s.busy_ports.push(port)));
+    rig.dns.apply_config(Some(&section(port, "fail_open")));
+    rig.wait_state(State::BindFailed);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(rig.status.lock().unwrap().last_error.as_deref().unwrap_or("").contains("can't listen"));
+    assert_eq!(rig.points(), 0, "nothing was pointed at a resolver that isn't there");
+    assert_eq!(rig.restores(), 0);
+    assert_eq!(rig.fake.servers(), ORIGINAL_SERVERS.to_vec());
+    assert!(!rig.fake.calls().contains(&Call::Browser(true)));
+    // the port frees up: the next attempt (every bind_retry) succeeds
+    rig.fake.with(|s| s.busy_ports.clear());
+    rig.wait_state(State::Active);
+    assert!(loopback_first(&rig.fake.servers()));
+    rig.dns.stop();
+}
+
+#[test]
+fn a_failing_point_is_retried_with_backoff_while_the_resolver_serves() {
+    let mut rig = Rig::new();
+    rig.fake.with(|s| s.fail_point = Some("access denied".into()));
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Degraded);
+    assert!(rig.ask("www.example.org").is_some(), "the resolver serves although the adapters aren't ours");
+    eventually("several attempts", Duration::from_secs(5), || (rig.points() >= 3).then_some(()));
+    assert_eq!(rig.status.lock().unwrap().last_error.as_deref(), Some("access denied"));
+    assert!(!rig.status.lock().unwrap().adapters_set);
+    rig.fake.with(|s| s.fail_point = None);
+    rig.wait_state(State::Active);
+    rig.dns.stop();
+}
+
+#[test]
+fn settings_changed_by_someone_else_are_applied_again() {
+    let mut rig = Rig::new();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    let before = rig.points();
+    rig.fake.drift(); // a DHCP renewal puts the old servers back
+    eventually("pointed again", Duration::from_secs(5), || (rig.points() > before).then_some(()));
+    rig.wait_state(State::Active);
+    assert!(loopback_first(&rig.fake.servers()));
+    rig.dns.stop();
+}
+
+#[test]
+fn switching_the_config_off_restores_and_forgets_it() {
+    let mut rig = Rig::new();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    assert!(rig.saved());
+    rig.dns.apply_config(None);
+    rig.wait_state(State::Off);
+    assert_eq!(rig.fake.servers(), ORIGINAL_SERVERS.to_vec());
+    assert!(!rig.saved(), "an authoritative 'no resolver' removes dns.json");
+    eventually("the socket is closed", Duration::from_secs(2), || UdpSocket::bind(("127.0.0.1", rig.port)).ok());
+    // disabled (not absent) is the same
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    let mut off = section(rig.port, "fail_open");
+    off["enabled"] = json!(false);
+    rig.dns.apply_config(Some(&off));
+    rig.wait_state(State::Off);
+    assert!(!rig.saved());
+    rig.dns.stop();
+}
+
+#[test]
+fn a_rejected_device_stops_the_resolver_but_keeps_what_it_would_start_from() {
+    let mut rig = Rig::new();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    rig.dns.suspend(); // the server says 401: it said nothing about DNS
+    rig.wait_state(State::Off);
+    assert_eq!(rig.fake.servers(), ORIGINAL_SERVERS.to_vec());
+    assert!(rig.saved(), "no answer from the server is not 'no resolver'");
+    // approved again: the same config starts it again
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    rig.dns.stop();
+}
+
+#[test]
+fn a_config_we_cannot_use_stops_the_resolver_and_keeps_the_last_good_file() {
+    let mut rig = Rig::new();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    let mut bad = section(rig.port, "fail_open");
+    bad["failure_mode"] = json!("fail_sometimes");
+    rig.dns.apply_config(Some(&bad));
+    rig.wait_state(State::Off);
+    assert_eq!(rig.fake.servers(), ORIGINAL_SERVERS.to_vec());
+    let (saved, _) = config::load_saved(rig.dir.path());
+    assert_eq!(saved, Some(section(rig.port, "fail_open")), "the last good section is untouched");
+    rig.dns.stop();
+}
+
+#[test]
+fn the_saved_config_starts_the_resolver_at_boot_before_any_config_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    config::save(dir.path(), &section(port, "fail_open")).unwrap();
+    let mut rig = Rig::in_dir(dir, port, |_| {});
+    rig.wait_state(State::Active); // no apply_config at all
+    assert!(rig.ask("www.example.org").is_some());
+    assert!(rig.saved(), "and nothing removes the file while no answer from the server came");
+    // the first config is the same: nothing changes, nothing restarts
+    let binds = |rig: &Rig| rig.fake.calls().iter().filter(|c| matches!(c, Call::BindUdp(_))).count();
+    let before = binds(&rig);
+    rig.dns.apply_config(Some(&section(port, "fail_open")));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(rig.state(), State::Active);
+    assert_eq!(binds(&rig), before);
+    rig.dns.stop();
+    assert!(rig.saved());
+}
+
+#[test]
+fn a_changed_config_is_applied_without_restarting_the_sockets_and_a_new_port_rebinds() {
+    let mut rig = Rig::new();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    let binds = |rig: &Rig| rig.fake.calls().iter().filter(|c| matches!(c, Call::BindUdp(_))).count();
+    let before = binds(&rig);
+    // the failure mode changed: same sockets, adapters pointed again
+    let points = rig.points();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_closed")));
+    eventually("re-pointed", Duration::from_secs(5), || (rig.points() > points).then_some(()));
+    assert_eq!(binds(&rig), before, "no rebind");
+    assert!(rig.fake.servers().iter().all(|ip| ip.is_loopback()), "fail_closed now: {:?}", rig.fake.servers());
+    // another port: restore, close, bind the new one
+    let new_port = free_port();
+    rig.fake.with(|s| s.probe_port = Some(rig.port));
+    rig.dns.apply_config(Some(&section(new_port, "fail_closed")));
+    eventually("the new port answers", Duration::from_secs(5), || udp_ask(new_port, &packet::simple_query(1, "x.example.org", A).unwrap()));
+    assert!(binds(&rig) > before);
+    assert!(UdpSocket::bind(("127.0.0.1", rig.port)).is_ok(), "the old port is closed");
+    rig.dns.stop();
+}
+
+#[test]
+fn if_the_listeners_die_fail_open_restores_at_once_and_it_comes_back() {
+    let mut rig = Rig::new();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    rig.kill.store(true, Ordering::SeqCst);
+    rig.wait_state(State::BindFailed);
+    assert_eq!(rig.fake.servers(), ORIGINAL_SERVERS.to_vec(), "the PC isn't left without DNS");
+    assert!(rig.restores() >= 1);
+    // it rebinds by itself and takes the adapters again
+    rig.wait_state(State::Active);
+    assert!(loopback_first(&rig.fake.servers()));
+    assert!(rig.ask("www.example.org").is_some());
+    rig.dns.stop();
+}
+
+#[test]
+fn if_the_listeners_die_fail_closed_leaves_the_adapters_as_they_are() {
+    let mut rig = Rig::new();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_closed")));
+    rig.wait_state(State::Active);
+    let restores = rig.restores();
+    rig.kill.store(true, Ordering::SeqCst);
+    rig.wait_state(State::BindFailed);
+    assert!(loopback_first(&rig.fake.servers()), "still ours: no DNS is the point of fail_closed");
+    assert_eq!(rig.restores(), restores);
+    rig.wait_state(State::Active);
+    rig.dns.stop();
+}
+
+#[test]
+fn a_leftover_from_a_crashed_run_is_restored_when_fail_open_cannot_bind() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    // the adapter already points at us (a run that crashed) and the port is taken now
+    let mut rig = Rig::in_dir(dir, port, |fake| {
+        fake.with(|s| s.busy_ports.push(port));
+    });
+    let mut fake = rig.fake.clone();
+    // make the fake "ours": snapshot taken, first server loopback
+    use super::backend::DnsBackend;
+    fake.point_adapters(&["127.0.0.1".parse().unwrap()], FailureMode::FailOpen).unwrap();
+    assert!(fake.adapters_ok());
+    rig.dns.apply_config(Some(&section(port, "fail_open")));
+    rig.wait_state(State::BindFailed);
+    eventually("restored", Duration::from_secs(2), || (rig.fake.servers() == ORIGINAL_SERVERS.to_vec()).then_some(()));
+    rig.dns.stop();
+}
+
+#[test]
+fn a_network_change_resets_the_resolvers_routes_and_rechecks_the_adapters() {
+    let mut rig = Rig::new();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    rig.ask("cached.example.org").unwrap();
+    rig.ask("cached.example.org").unwrap();
+    let calls = rig.lan.calls();
+    rig.epoch.fetch_add(1, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(150));
+    rig.ask("cached.example.org").unwrap();
+    assert!(rig.lan.calls() > calls, "the cache was cleared by the network change");
+    rig.dns.stop();
+}
+
+#[test]
+fn the_capability_reads_the_agentdns_section_and_suspend_reaches_it_through_the_registry() {
+    let rig = Rig::new();
+    let (fake, port, dir) = (rig.fake.clone(), rig.port, rig.dir.path().to_path_buf());
+    let status = rig.status.clone();
+    let mut registry = Registry::new(vec![Box::new(rig.dns)]);
+    assert_eq!(registry.names(), ["dns"]);
+    // a config where the resolver is called "dns" instead of "agentdns" is not for it
+    registry.apply(&json!({"dns": section(port, "fail_open")}));
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(status.lock().unwrap().state, State::Off);
+    registry.apply(&json!({"agentdns": section(port, "fail_open")}));
+    eventually("active", Duration::from_secs(5), || (status.lock().unwrap().state == State::Active).then_some(()));
+    // the rejected-device path keeps the saved file
+    registry.suspend();
+    eventually("off", Duration::from_secs(5), || (status.lock().unwrap().state == State::Off).then_some(()));
+    assert!(dir.join(config::STORE_FILE).exists());
+    // a real answer without the section removes it
+    registry.apply(&json!({"agent": {}}));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!dir.join(config::STORE_FILE).exists());
+    registry.stop();
+    assert_eq!(fake.servers(), ORIGINAL_SERVERS.to_vec());
+}
+
+#[test]
+fn stop_is_prompt_even_while_the_adapters_cannot_be_set() {
+    let mut rig = Rig::new();
+    rig.fake.with(|s| s.fail_point = Some("nope".into()));
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Degraded);
+    let started = Instant::now();
+    rig.dns.stop();
+    assert!(started.elapsed() < Duration::from_secs(1), "stop() took {:?}", started.elapsed());
+}
+
+// ---- Client::post_bytes against the TLS test server ---------------------------------------------------------
+
+#[test]
+fn post_bytes_signs_posts_and_returns_the_raw_answer() {
+    use crate::core::api::Client;
+    use crate::core::identity::Identity;
+    use crate::core::tls::testpki::{self, serve};
+    use crate::core::tls::PinningVerifier;
+
+    let server = serve(testpki::GOOD_CERT, testpki::GOOD_KEY, "an answer of bytes");
+    let verifier = PinningVerifier::with_roots(None, testpki::roots());
+    let client = Client::test_with_verifier(&format!("https://localhost:{}", server.addr.port()), Identity::generate(), verifier);
+    let body = packet::simple_query(0, "x.example.org", A).unwrap();
+    let answer = client.post_bytes("/api/v1/agentdns/agent/query", &body, "application/dns-message", Duration::from_secs(10)).unwrap();
+    assert_eq!(answer, b"an answer of bytes");
+    assert_eq!(server.answered(), 1);
+    // identical queries are identical requests: the same call twice just works
+    client.post_bytes("/api/v1/agentdns/agent/query", &body, "application/dns-message", Duration::from_secs(10)).unwrap();
+
+    // an answer over 64 KiB is refused
+    let huge: &'static str = Box::leak("x".repeat(70_000).into_boxed_str());
+    let server = serve(testpki::GOOD_CERT, testpki::GOOD_KEY, huge);
+    let verifier = PinningVerifier::with_roots(None, testpki::roots());
+    let client = Client::test_with_verifier(&format!("https://localhost:{}", server.addr.port()), Identity::generate(), verifier);
+    assert!(client.post_bytes("/q", &body, "application/dns-message", Duration::from_secs(10)).is_err());
+    // the epoch counts network and route changes
+    let before = client.net_epoch();
+    client.network_changed();
+    assert_eq!(client.net_epoch(), before + 1);
+}
+
+// ---- leftovers of a crashed run (step 2's restore hook) ---------------------------------------------------
+
+fn pointed_before_start(fake: &FakeBackend) {
+    use super::backend::DnsBackend;
+    let mut os = fake.clone();
+    os.point_adapters(&["127.0.0.1".parse().unwrap()], FailureMode::FailOpen).unwrap();
+    assert!(os.adapters_ok());
+}
+
+#[test]
+fn adapters_left_pointing_at_a_resolver_that_nothing_will_start_are_restored_at_construction() {
+    let rig = Rig::in_dir(tempfile::tempdir().unwrap(), free_port(), pointed_before_start);
+    eventually("restored at start", Duration::from_secs(5), || (rig.fake.servers() == ORIGINAL_SERVERS.to_vec()).then_some(()));
+    assert_eq!(rig.restores(), 1);
+    assert_eq!(rig.state(), State::Off);
+    // an agent without any leftovers touches nothing
+    let clean = Rig::new();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(clean.fake.calls().is_empty());
+}
+
+#[test]
+fn with_a_saved_config_the_resolver_starts_instead_and_nothing_is_restored_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    config::save(dir.path(), &section(port, "fail_open")).unwrap();
+    let mut rig = Rig::in_dir(dir, port, pointed_before_start);
+    rig.wait_state(State::Active);
+    assert_eq!(rig.restores(), 0, "{:?}", rig.fake.calls());
+    assert!(loopback_first(&rig.fake.servers()));
+    rig.dns.stop();
+}

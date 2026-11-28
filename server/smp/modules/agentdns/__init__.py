@@ -28,6 +28,13 @@ This module is the control plane for that:
   doh        POST /api/v1/agentdns/agent/query (api.py, proxy.py): a signed DNS query in,
              the sinkhole's answer out
 
+Security notes for the DoH endpoint (details in proxy.py): devices are cached in memory for up
+to 60 s, so a retired or switched-off PC can still resolve for up to 60 s (the events that
+change this clear the cache at once); and replays of a signed DNS query are accepted by
+design (the only effect is the same public DNS answer; the replay guard of the other agent
+endpoints is too heavy for a lookup per click). The signature and clock-skew checks stay.
+Query names are logged at DEBUG only and nothing is written to the database per query.
+
 Roadmap: D8, O3, section 9 Phase 5. The DNS lists themselves stay global (the `dns` module);
 this module only moves the PC's lookups to them.
 """

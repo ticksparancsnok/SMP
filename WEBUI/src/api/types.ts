@@ -80,6 +80,7 @@ export interface JsonSchema {
   title?: string
   description?: string
   default?: unknown
+  enum?: unknown[]
   minimum?: number
   maximum?: number
   items?: JsonSchema

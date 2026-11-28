@@ -20,6 +20,15 @@ limit_conn_zone $binary_remote_addr zone=smp_download_conn:10m;
 # Remote control: the one controlled PC sends ~5 pictures a second and fetches the
 # teacher's input as it comes (up to ~25 requests a second while the mouse moves).
 limit_req_zone $binary_remote_addr zone=smp_remote:10m rate=50r/s;
+# Agent DNS over HTTPS (/api/v1/agentdns/agent/query, see snippets/portal.conf): a request per
+# lookup. Keyed by the agent's key fingerprint (X-SMP-Key, 64 hex characters), else by address;
+# the second zone limits one address whatever it puts in the header (a school's PCs may share one).
+map $http_x_smp_key $smp_dns_key {
+    "~^[0-9a-f]{64}$"  $http_x_smp_key;
+    default            $binary_remote_addr;
+}
+limit_req_zone $smp_dns_key zone=smp_dns:10m rate=200r/s;
+limit_req_zone $binary_remote_addr zone=smp_dns_ip:10m rate=2000r/s;
 limit_req_status 429;
 limit_conn_status 429;
 

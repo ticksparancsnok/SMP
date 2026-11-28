@@ -93,23 +93,52 @@ Do not use `enablePrometheus` or the `webServer` block: v0.72.0 lists them as de
 
 ## 3. The link between `frpc` and `frps`: TLS and what it proves
 
-Since frp 0.50 `frpc` uses TLS by default. With no certificate configured on `frps`, it makes a random one and `frpc` **does not check it**: the link is encrypted, but `frpc` can't tell the real `frps` from someone who intercepted the connection. (Source: <https://gofrp.org/en/docs/features/common/network/network-tls/>.) Because SMP's traffic is TLS inside this link, an intercepting party still can't read or change it; what it could do is learn the token and cut the route. So:
+Since frp 0.50 `frpc` uses TLS by default. With no certificate configured on `frps`, it makes a random one, and `frpc` **does not check the certificate it is shown unless it is told to** (SMP's default, `SMP_FRP_TLS_VERIFY=false`): the link is encrypted, but `frpc` can't tell the real `frps` from someone who intercepted the connection. (Source: <https://gofrp.org/en/docs/features/common/network/network-tls/>.) Because SMP's traffic is TLS inside this link, an intercepting party still can't read or change it; what it could do is learn the token and cut the route. Two measures, which you can combine:
 
 - Treat the token as a secret and rotate it if it may have leaked (section "Rotating the token").
-- If you want `frpc` to check the VPS, give `frps` a certificate and `frpc` the CA that signed it. A private CA is enough:
+- Let `frpc` check `frps`'s certificate (`SMP_FRP_TLS_VERIFY=true`). Then only the real `frps` can receive the token and the route. Verification is off by default because it needs a certificate on `frps` first; switch it on after that.
 
-  ```sh
-  # anywhere safe, not necessarily on the VPS; keep ca.key off the VPS
-  openssl ecparam -name prime256v1 -genkey -noout -out ca.key
-  openssl req -x509 -new -key ca.key -sha256 -days 3650 -subj "/CN=SMP frp CA" -out ca.crt
-  openssl ecparam -name prime256v1 -genkey -noout -out server.key
-  openssl req -new -key server.key -subj "/CN=frps.iskola.hu" -out server.csr
-  printf 'subjectAltName=DNS:frps.iskola.hu\nextendedKeyUsage=serverAuth\n' > san.ext
-  openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 -sha256 -extfile san.ext -out server.crt
-  ```
+### Switching verification on
 
-  `server.crt` and `server.key` go to `/etc/frp/` (owner `frps`, `server.key` mode 600) and into the two `transport.tls.certFile/keyFile` lines above; `ca.crt` goes to `frpc` as `transport.tls.trustedCaFile` (`transport.tls.serverName` exists in `frpc` too). The name in the certificate must be the one `frpc` connects to (`SMP_FRP_SERVER_ADDR`); which of the two (`serverAddr` or `serverName`) `frpc` checks is **unverified**. `frpc` v0.72.0 also has `transport.tls.useSystemCa` (verify against the system's CA list, so a publicly trusted certificate on `frps` would do; **unverified** end to end).
-- **Whether SMP's `frpc` container takes a CA file** depends on the SMP version you run: the `.env` keys of the first release (`SMP_FRP_SERVER_ADDR`, `SMP_FRP_SERVER_PORT`, `SMP_FRP_TOKEN`) have no setting for one. If it has none, the link stays encrypted and token-authenticated, with the limit above. Check `docker-compose.yml` of your version before relying on it.
+1. **Give `frps` a certificate** that `frpc` can verify. Either a publicly trusted one for the VPS's name (then no CA is needed on the school's side, see "system CAs" below), or one signed by a private CA you make once:
+
+   ```sh
+   # anywhere safe, not necessarily on the VPS; keep ca.key off the VPS
+   openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+   openssl req -x509 -new -key ca.key -sha256 -days 3650 -subj "/CN=SMP frp CA" -out ca.crt
+   openssl ecparam -name prime256v1 -genkey -noout -out server.key
+   openssl req -new -key server.key -subj "/CN=frps.iskola.hu" -out server.csr
+   printf 'subjectAltName=DNS:frps.iskola.hu\nextendedKeyUsage=serverAuth\n' > san.ext
+   openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 -sha256 -extfile san.ext -out server.crt
+   ```
+
+   If `SMP_FRP_SERVER_ADDR` is an **IP address**, add it to the certificate: `subjectAltName=DNS:frps.iskola.hu,IP:203.0.113.10`. `server.crt` and `server.key` go to `/etc/frp/` (owner `frps`, `server.key` mode 600) and into the two `transport.tls.certFile/keyFile` lines of `frps.toml` above; restart `frps`. Server certificates are valid for 825 days here: put the renewal date in your notes, because after it expires a verifying `frpc` cannot connect (re-sign `server.csr` with the same CA, no change on the school's side).
+
+2. **Tell SMP**, in the school's `.env` (`install.sh` asks for these when you choose hybrid or online on a fresh install; a certificate you can name makes the answer "yes"):
+
+   ```
+   SMP_FRP_TLS_VERIFY=true
+   SMP_FRP_CA_B64=<base64 of ca.crt, one line>        # base64 -w0 ca.crt
+   SMP_FRP_TLS_SERVER_NAME=frps.iskola.hu             # optional
+   ```
+
+   - `SMP_FRP_CA_B64` is the CA **certificate** (public data; never the key). `frpc` then trusts only that CA. Left empty, `frpc` uses the **system's trusted CAs** in its image (for a certificate a public CA issued to `frps`).
+   - `SMP_FRP_TLS_SERVER_NAME` is the name in `frps`'s certificate. Left empty, `frpc` checks the certificate against `SMP_FRP_SERVER_ADDR`, so it works when that is the certificate's DNS name, or an IP address the certificate lists. Set it when the address is an IP and the certificate has only a DNS name.
+   - It needs `SMP_FRP_TLS=true` (the default).
+
+3. **Switch it on for an existing install:** edit `.env` as above, then `docker compose --profile frp up -d` (recreates `frpc`; the route is down for a few seconds). Then check `docker compose --profile frp logs frpc`: it must say `login to server success`, and the first line from the entrypoint says `frps certificate checked against ...`. To switch it off again set `SMP_FRP_TLS_VERIFY=false` (or remove the line) and run the same command.
+
+### What a failure looks like
+
+A certificate that does not verify **stops the connection**: `frpc` never falls back to an unchecked link. It retries every few seconds and never logs in, so the route stays down until you fix it. `docker compose --profile frp logs frpc` shows one of (as seen with v0.72.0):
+
+- `connect to server error: tls: failed to verify certificate: x509: certificate signed by unknown authority`: the CA in `SMP_FRP_CA_B64` did not sign `frps`'s certificate (or, with no CA, a public CA did not).
+- `connect to server error: tls: failed to verify certificate: x509: certificate is valid for frps.iskola.hu, not other.example`: the name does not match; fix `SMP_FRP_TLS_SERVER_NAME` or `SMP_FRP_SERVER_ADDR`, or the certificate's SAN.
+- `failed to parse CA certificate from file ...: no valid PEM certificates found`: `SMP_FRP_CA_B64` holds something that is not a certificate.
+- `smp-frpc: NOT STARTED: ...`: a setting is invalid (not base64, not a PEM certificate, `SMP_FRP_TLS_VERIFY=true` with `SMP_FRP_TLS=false`, a bad name); the message says which. `frpc` is not running then, and `docker compose ps` shows it unhealthy.
+
+If it is the school's side that is wrong, you can always set `SMP_FRP_TLS_VERIFY=false` to get the route back (encrypted, token-authenticated, certificate unchecked) while you fix it.
+
 
 ## 4. Run it as a non-root service
 
@@ -214,6 +243,10 @@ SMP_PUBLIC_HOSTNAME=smp.iskola.hu
 SMP_FRP_SERVER_ADDR=<VPS address or name>
 SMP_FRP_SERVER_PORT=7000
 SMP_FRP_TOKEN=<the contents of /etc/frp/token>
+# optional, after frps has a certificate (section 3):
+SMP_FRP_TLS_VERIFY=true
+SMP_FRP_CA_B64=<base64 -w0 ca.crt>   # empty: the system's CAs
+SMP_FRP_TLS_SERVER_NAME=             # empty: SMP_FRP_SERVER_ADDR
 ```
 
 The certificate for the public hostname is described in the readme (own certificate, or Let's Encrypt through Cloudflare DNS). The public route needs a certificate that browsers and the PC agents already trust; a self-signed one is not suitable for it.
@@ -252,11 +285,18 @@ Only after these pass, point the public hostname's DNS record (DNS only) at the 
 - **Logs:** `journalctl -u frps`. They contain client addresses; keep them as long as you need for incidents and no longer.
 - **Backups:** `/etc/frp` (token, certificates) is all the state there is. If the VPS is lost, rebuild it from this page, point DNS at the new address and restore the token.
 
+## Verified in a lab (frp v0.72.0, `frpc` through SMP's entrypoint, `frps` with a certificate from a throwaway CA)
+
+- `frpc` checks `frps`'s certificate against `transport.tls.serverName`, or against `serverAddr` when that is unset (also against an `IP:` SAN when `serverAddr` is an IP address).
+- `useSystemCa` reads the image's CA bundle (`/etc/ssl/certs/ca-certificates.crt`).
+- A wrong CA, a wrong name, a CA file with no valid certificate and (with system CAs) a certificate from a CA not in the bundle all make the connection fail with the log lines in section 3, repeatedly, without ever logging in; a right CA and name log in and start the proxy.
+- `frpc verify` (strict) accepts `trustedCaFile`, `serverName` and `useSystemCa` and rejects unknown `transport.tls` options.
+
 ## Not verified against the frp documentation
 
 - Whether `allowPorts` restricts `https` (vhost) proxies, and whether an empty `allowPorts` list means "no ports". The configuration avoids depending on either.
 - Whether `allowPorts` is enforced for `udp` proxies (the WireGuard route, "Later phases"), and the behavior of frp's UDP forwarding in practice.
-- Whether `frpc` checks the `frps` certificate against `serverAddr` or `serverName`; `transport.tls.useSystemCa` working with a public certificate.
+- `transport.tls.useSystemCa` against a real, publicly trusted certificate on `frps` (it was tested only with a lab CA added to the image's CA bundle).
 - The name of the checksum file on the release page; that `frps` is a static binary.
 - Behavior with an unregistered name or a name two clients claim; per-client tokens through `httpPlugins`.
 - The exact wording of `frpc`'s success lines in its log.

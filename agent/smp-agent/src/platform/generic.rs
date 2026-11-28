@@ -178,6 +178,12 @@ pub fn tun_backend() -> Box<dyn crate::capabilities::tunnel::tun::TunBackend> {
     Box::new(crate::capabilities::tunnel::tun::fake::FakeBackend::default())
 }
 
+/// No adapters or browser policies to change here: a fake that records what it was asked
+/// (the resolver itself runs for real, on the port the config names: 53 needs root).
+pub fn dns_backend(_state_dir: std::path::PathBuf) -> Box<dyn crate::capabilities::dns::backend::DnsBackend> {
+    Box::new(crate::capabilities::dns::backend::fake::FakeBackend::default())
+}
+
 /// The lock state the fake screen and the lock share (one per process).
 fn fake_lock() -> std::sync::Arc<std::sync::Mutex<Option<crate::capabilities::lock::LockScreen>>> {
     use std::sync::{Arc, Mutex, OnceLock};

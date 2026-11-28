@@ -3,7 +3,8 @@
 The program that runs on the school's computers. It asks the SMP server to manage
 the computer (an admin approves it), keeps a heartbeat, and runs **capabilities**:
 screen monitoring, the screen lock, software installation and (when the server turns it
-on) a WireGuard tunnel to the school's gateway.
+on) a WireGuard tunnel to the school's gateway and a local DNS resolver that sends every
+lookup to the school's sinkhole.
 
 One `smp-agent.exe` (about 4 MB, no runtime or DLLs to install) does everything; what
 it does depends on the command it's started with.
@@ -130,7 +131,10 @@ The agent retries every failed request (after 1, 2, 4, ... up to 30 s), gives up
 heartbeat that doesn't answer within 60 s instead of waiting for it, drops pooled
 connections after network errors (a restarted server leaves them dead), and looks up
 the server's name at most every 30 s while it doesn't resolve (often SMP itself is the
-school's DNS). On top of that, a watchdog restarts the agent if nothing reached the
+school's DNS), and falls back to the addresses that name had the last time it did resolve
+(`public_ips` in `agent.json`, updated after every successful lookup): once the agent's own
+DNS resolver (below) is the PC's DNS server, the name would otherwise be looked up through
+the very resolver that needs the server to answer. On top of that, a watchdog restarts the agent if nothing reached the
 server for 15 minutes (`SMP_AGENT_WATCHDOG_SECONDS` changes it, e.g. for tests); on
 Windows the service manager starts it again 5 s later.
 
@@ -245,6 +249,146 @@ the gateway running: `ipconfig` should show an adapter "SMP" with the tunnel add
 `route print` the routes (and no extra default route), `ping <gateway tunnel address>`
 should answer, and the gateway's `wg show` the PC's last handshake.
 
+## DNS resolver (site blocking everywhere)
+
+Off unless the server's config has an `agentdns` section with `"enabled": true`. Then the
+agent runs a forwarding DNS resolver on `127.0.0.1:53` and `[::1]:53` (UDP and TCP, only
+loopback, never `0.0.0.0`) that sends the PC's lookups to the school's sinkhole (the DNS
+server that answers blocked sites with the block page): the school LAN first, then through the
+device tunnel, then as DNS over HTTPS to the SMP server, with a cache (Phase 5 of
+`docs/plans/domain-tunnel-roadmap.md`, D8). The capability is called `dns` and is listed in
+the heartbeat's `capabilities`; its config section is `agentdns`.
+
+On Windows the agent also makes the PC use it (below); on Linux a fake backend only records what
+would be done, so no adapter is ever touched there.
+
+### What it changes on Windows, and how to undo it
+
+- **Adapters** (`platform/win/dns.rs`, decisions in `capabilities/dns/adapters.rs`). Only
+  *physical* adapters: up, Ethernet or Wi-Fi, a hardware interface (not Hyper-V, WSL, VPNs) and
+  not SMP's own tunnel adapter. Before the first change the agent writes `dns-restore.json` in the
+  state folder (readable by SYSTEM and administrators only): per adapter GUID the static IPv4 and
+  IPv6 name servers from the registry (`HKLM\SYSTEM\CurrentControlSet\Services\Tcpip{,6}\
+  Parameters\Interfaces\{GUID}\NameServer`; empty = DHCP) and the servers then in effect. An
+  entry of an adapter already changed is never overwritten, so applying again after a crash keeps
+  the originals. Then `SetInterfaceDnsSettings` (Windows 10 2004 or later; older Windows: logged,
+  the resolver just isn't used): IPv4 `127.0.0.1`, and for `fail_open` followed by the servers the
+  adapter had; IPv6 `::1` (+ the old ones for `fail_open`) when the resolver listens on `::1`, else
+  IPv6 is left alone. The resolver cache is flushed once. `adapters_ok` is true while every
+  physical adapter's first IPv4 DNS server is `127.0.0.1` (checked every 60 s; an adapter that
+  appears later, or one DHCP reset, is set again).
+- **Putting it back** uses only `dns-restore.json`: each adapter that still exists gets its
+  static strings back (empty = DHCP again), the file is deleted (entries that couldn't be restored
+  stay for the next try). It runs when the config switches DNS off, when the agent or the service
+  stops (also if the agent thread is stuck: `run_service` restores from the file), at
+  `smp-agent uninstall`, and at the agent's start when a `dns-restore.json` is there but there is
+  no `dns.json` to start a resolver from (a crashed run's leftovers; with a `dns.json` the resolver
+  starts and takes over). **Manual repair** (as administrator): `smp-agent dns-restore`.
+- **Browsers' own secure DNS** is switched off by machine policy, each value only if it does not
+  exist yet (an existing value is the school's group policy: never overwritten, only logged):
+  Chrome `HKLM\SOFTWARE\Policies\Google\Chrome\DnsOverHttpsMode` = `off` (REG_SZ), Edge
+  `HKLM\SOFTWARE\Policies\Microsoft\Edge\DnsOverHttpsMode` = `off` (REG_SZ), Firefox
+  `HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS` `Enabled` = 0 and `Locked` = 1
+  (REG_DWORD). What the agent wrote is recorded in `HKLM\SOFTWARE\SMP\AgentDnsPolicies`; turning
+  DNS off (or `dns-restore`, or uninstall) deletes only recorded values that still hold exactly
+  what was written.
+- **Sockets** are bound with `SO_EXCLUSIVEADDRUSE` (no other program can bind port 53 on the same
+  address). While another program owns port 53 the state is `bind_failed`, nothing is changed
+  (except that `fail_open` restores adapters a crashed run left pointing at us), and the bind is
+  retried every minute.
+
+```json
+"agentdns": {"enabled": true, "failure_mode": "fail_open",
+             "lan":    {"host": "192.168.1.10", "port": 53},
+             "tunnel": {"host": "10.77.0.1", "port": 53},
+             "doh":    {"path": "/api/v1/agentdns/agent/query"},
+             "block_ip": "192.168.1.10", "block_ttl": 60,
+             "listen": {"port": 53},
+             "rules": [{"zone": "ad.example.org", "servers": ["10.77.0.2"]}]}
+```
+
+- **Strict.** No section or `enabled` not `true` = nothing runs and `dns.json` is removed.
+  Anything doubtful (no/unknown `failure_mode`, none of `lan`/`tunnel`/`doh`, a loopback or
+  unusable server address, a bad port or path, a `block_ip` that isn't an IPv4 address or is
+  `0.0.0.0`, a root zone in `rules`...) is *invalid*: logged once, resolver stays off, `dns.json`
+  untouched. `tunnel` is there only while the tunnel is enabled for the PC; `block_ip` may be
+  `""`; `listen.port` is for tests; `rules` is optional (Phase 6 sends the AD zone). Unknown
+  keys are ignored.
+- **`dns.json`** (state folder, same permissions as `agent.json`): the last good section. The
+  resolver starts from it at boot, before the first heartbeat. Only a config the *server*
+  answered with can remove it (no or disabled section). A device the server rejects (401: removed
+  or identity reset) says nothing about DNS: `Registry::suspend` stops the resolver and puts the
+  DNS settings back, but keeps `dns.json` (a pending device that was never approved never gets
+  as far as a config, so it deletes nothing either).
+- **Routes** (`resolver.rs`): LAN, tunnel, DoH, each as the config offers them. LAN and tunnel
+  wait 1.5 s, DoH 3 s (its first connection includes a TLS handshake through the relay). The
+  route that answered last is tried first (sticky); when it fails the others are tried at once; a
+  failed route is skipped for 5 s (with all of them skipped a query fails at once). A SERVFAIL or
+  REFUSED answer isn't an answer: the next route is asked. Better routes are looked at again
+  (with a probe query for `probe.smp-agent.test`) every 5 minutes, 30 s after a failover, and
+  when the network or the route to the server changed (`Client::net_epoch`). The DoH query is
+  the DNS message with ID 0 as the body of a signed `POST` (`Client::post_bytes`, content type
+  `application/dns-message`) to the fixed `doh.path`; the answer is the raw message. All routes
+  failing = SERVFAIL (kept 5 s), never a hang.
+- **Blocked answers off the LAN.** The sinkhole answers a blocked name with `block_ip` (A) or
+  `::1` (AAAA) or an empty NOERROR (HTTPS/SVCB). Over the tunnel or DoH the block page isn't
+  reachable, so an A answer equal to `block_ip` becomes `0.0.0.0` and an authoritative AAAA
+  `::1` becomes `::` (browsers fail at once, no certificate warning; TTL at most `block_ttl`).
+  On the LAN nothing is rewritten. The cache keeps the rewritten form with the kind of route
+  (LAN or not) and serves an entry only to the same kind; it is cleared when the sticky route
+  changes kind and when the network changes.
+- **Cache**: key = name (lowercase), type, class, DO bit. Positive: shortest TTL, at least 5 s,
+  at most 1 h. Negative: `min(SOA TTL, SOA MINIMUM)` at most 5 min, 5 s without a SOA. SERVFAIL
+  and the like 5 s. Truncated answers never. TTLs count down on a hit. 4096 entries, oldest out.
+- **Rule zones** (`rules`): names at or below the zone (whole labels: `dc1.ad.x` yes, `bad.x`
+  no; the longest zone wins) go to the zone's servers instead, 1.5 s each, no TTL floor, failures
+  not cached, and a failed server is skipped for 2 s, so the zone fails fast until the tunnel is up.
+- **The server's own name** can't go over DoH (DoH needs it): it is tried on LAN and tunnel, and
+  when nothing answers, answered from the addresses the agent last connected to (TTL 60, not cached).
+- **What goes upstream**: a fresh query (random ID, RD, the client's CD and DO, a new OPT of 1232
+  bytes: the client's EDNS options such as client subnet are never forwarded); a server that answers
+  FORMERR gets it again without OPT. A client without EDNS gets no OPT back; a UDP answer larger
+  than the client's buffer (512 without EDNS) is replaced by a truncated one (`TC`) so it asks again
+  over TCP, which is forwarded over TCP. Queries are parsed defensively (`packet.rs`: compression
+  loops, bad pointers, 255-byte names, impossible counts: an error answer or nothing, never a panic).
+- **Limits**: UDP: 16 worker threads, a queue of 128 (the rest is dropped); TCP: one thread per
+  connection, at most 64, dropped after 10 s idle or 5 s for a half-sent message. Names under
+  `.invalid` are answered NXDOMAIN at once (that is also the start-up self-test).
+- **Lifecycle** (`worker.rs`): bind both loopback addresses (IPv4 is required, IPv6 optional; a
+  failure is `bind_failed` and retried every 60 s with the adapters untouched) -> start, send one
+  test query through the real socket (any answer counts) -> only then `point_adapters` (retried 5 s
+  ... 5 min while the resolver serves) and `browser_policies(true)` -> every 60 s (and after a
+  network change) `adapters_ok()`, else point them again. Switching off, stopping the agent or
+  dropping the capability puts the DNS settings back FIRST and then closes the sockets (under a
+  second). If the listeners die or can't be bound again, `fail_open` restores the settings at once,
+  `fail_closed` leaves them. `fail_open` also restores settings that a crashed earlier run left
+  pointing at a resolver that can't start now.
+- **Status**: `Dns::status()` (an `Arc<Mutex<Status>>`: state `off | starting | active | degraded |
+  bind_failed`, current route, `adapters_set`, last error) is for a later step (the heartbeat).
+  State changes are logged once each: lines starting with `dns:` in `agent.log`.
+- **Backend** (`capabilities/dns/backend.rs`, `DnsBackend`): `bind_udp`, `bind_tcp`,
+  `point_adapters(listen, mode)` (fail_open keeps the old servers behind ours, fail_closed doesn't;
+  snapshot first; idempotent), `adapters_ok`, `restore_adapters`, `browser_policies(on)`.
+  `platform::dns_backend()` makes it: the Windows stub, or on Linux `backend::fake::FakeBackend`.
+
+Testing: `cargo-docker test dns` runs everything on loopback (fake upstreams for the routing rules,
+real UDP/TCP sockets for the listeners and the network upstream, the capability's whole lifecycle
+against the fake backend). By hand on Linux: put the section in `dns.json` in the state folder
+(`SMP_AGENT_STATE_DIR`) with `"lan": {"host": "<this PC's own non-loopback address>", "port": 5399}`
+and `"listen": {"port": 15353}`, start any DNS server there (a few lines of Python will do), run
+`smp-agent run` (needs a state folder from `smp-agent join --no-wait`; it need not reach a server)
+and `dig @127.0.0.1 -p 15353 www.example.org`; `RUST_LOG=smp_agent=debug` shows the routes.
+
+Not tried on a real Windows PC yet (compile-checked only): everything in `platform/win/dns.rs` and
+`registry.rs`. The decisions behind it (`adapters.rs`, `policies.rs`) run in the Linux tests against
+in-memory fakes. To try it: on a test PC with the server's `agentdns` section on, `ipconfig /all`
+should show `127.0.0.1` first (then the old servers with `fail_open`) on the Ethernet/Wi-Fi adapter
+and nothing changed on the "SMP" or virtual adapters; `nslookup` works and a blocked site shows the
+block page; `smp-agent dns-restore` puts everything back (`ipconfig /all` as before). Unverified
+details to look at: that an empty server string really switches an adapter back to DHCP, the
+`HardwareInterface` bit, and the policy names (Edge's are from Microsoft's page; Chrome's and
+Firefox's from memory/summaries).
+
 ## Software
 
 The PC installs and removes the programs SMP assigns to it (**Software deployment** in
@@ -349,7 +493,8 @@ agent/
         identity.rs             the device's P-256 key, fingerprint, request signing
         state.rs                agent.json: server, wrapped key, certificate pin, device id
         tls.rs                  which server certificates are accepted (pinning; strict on the LAN)
-        route.rs                hybrid HTTPS: LAN address, probing, the resolver (LAN first)
+        route.rs                hybrid HTTPS: LAN address, probing, the resolver (LAN first),
+                                the server name's last good addresses
         api.rs                  signed requests to the server: JSON, screen frames,
                                 downloads (updates, the lock logo, installers; resumable)
         runner.rs               join -> wait for approval -> heartbeat loop
@@ -369,6 +514,11 @@ agent/
         software/               software deployment: the worker (mod.rs), config,
                                 decisions + exit codes (plan.rs), software.json (local.rs),
                                 reports (report.rs), a fake installer for Linux (fake.rs)
+        dns/                    DNS resolver: config + dns.json (config.rs), wire format
+                                (packet.rs), cache (cache.rs), routes/rules/rewrite (resolver.rs),
+                                transports (upstream.rs), listeners (server.rs), control thread
+                                (worker.rs), OS hooks + a fake (backend.rs), adapter and browser
+                                policy decisions (adapters.rs, policies.rs), tests (tests.rs)
         tunnel/                 device tunnel: config (config.rs), WireGuard key (keys.rs),
                                 registration (register.rs), LAN/public endpoint choice
                                 (endpoint.rs), the adapter trait + a fake (tun.rs), the
@@ -384,6 +534,8 @@ agent/
                                 input block, input injection (remote control),
                                 software (msiexec, registry, shutdown.exe),
                                 the tunnel's Wintun adapter (tunnel.rs),
+                                the DNS resolver's sockets, adapters and browser policies (dns.rs),
+                                registry helpers (registry.rs),
                                 DPAPI, ACLs (mod.rs explains how they fit together)
 ```
 

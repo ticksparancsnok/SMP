@@ -5195,6 +5195,31 @@
      }
     }
    }
+  },
+  "/api/v1/agentdns/status": {
+   "get": {
+    "tags": [
+     "agentdns"
+    ],
+    "summary": "Dns Status",
+    "operationId": "dns_status_api_v1_agentdns_status_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "$ref": "#/components/schemas/DeviceDns"
+         },
+         "type": "array",
+         "title": "Response Dns Status Api V1 Agentdns Status Get"
+        }
+       }
+      }
+     }
+    }
+   }
   }
  },
  "components": {
@@ -5748,6 +5773,36 @@
      "hostname"
     ],
     "title": "DeviceCreate"
+   },
+   "DeviceDns": {
+    "properties": {
+     "device_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Device Id"
+     },
+     "enabled": {
+      "type": "boolean",
+      "title": "Enabled"
+     },
+     "failure_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Failure Mode"
+     }
+    },
+    "type": "object",
+    "required": [
+     "device_id",
+     "enabled"
+    ],
+    "title": "DeviceDns"
    },
    "DeviceOut": {
     "properties": {
