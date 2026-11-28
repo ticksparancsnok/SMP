@@ -46,6 +46,11 @@ Python packages (server/pyproject.toml), npm packages (WEBUI/package.json), Rust
 crates (agent/Cargo.lock) and Go modules (Site-blocker/school-dns-demo/go.mod),
 including CoreDNS (Apache-2.0).
 
+The Windows agent's device tunnel uses boringtun (BSD-3-Clause), compiled in, and
+carries Wintun's prebuilt wintun.dll (under its own "Prebuilt Binaries License": unmodified,
+used only through the wintun.h API, not part of this repository). THIRD-PARTY.md has their
+notices and the conditions SMP meets.
+
 The Windows agent (smp-agent.exe) includes the jpeg-encoder crate, which is based
 on the libjpeg code. As its license asks: this software is based in part on the work
 of the Independent JPEG Group.

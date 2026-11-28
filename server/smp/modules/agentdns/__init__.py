@@ -1,0 +1,258 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+"""Agent DNS everywhere (Phase 5, server side): the sinkhole's filtering follows the PC.
+
+The agent runs a small resolver on 127.0.0.1 and sends the PC's lookups to the sinkhole
+(the school's DNS server, CoreDNS in `dns-sinkhole`) by the first route that works:
+
+  lan     the sinkhole's address on the school network, plain DNS over UDP/TCP
+  tunnel  the gateway's address in the tunnel network (only for PCs whose tunnel is on)
+  doh     DNS over HTTPS to this server (api.py), for PCs outside the school and on
+          networks that block UDP. Same signed requests as every agent endpoint.
+
+This module is the control plane for that:
+
+  settings   admin-only: the sinkhole's LAN address and port, the address blocked names
+             resolve to, and the sinkhole's DNS address inside the docker network (where
+             the DoH endpoint forwards to). Each empty/0 = the deployment's environment
+             (SMP_SINKHOLE_IP, SMP_DNS_PORT, SMP_DNS_UPSTREAM; core/config.py)
+  policy     kind "agentdns": the resolver is on for an org, building, room or device, and
+             what the PC does when no route works (fail_open: keep an unfiltered fallback
+             DNS server; fail_closed: none, for exams). No assignment = off.
+             Policy resolution (core/policy.py) lets the highest priority win first and the
+             most specific target only break ties, so an assignment to a room does NOT beat
+             an org assignment of a higher priority (same as the tunnel).
+  agent      the "agentdns" section of the PC's config, only while the policy is on for it
+  doh        POST /api/v1/agentdns/agent/query (api.py, proxy.py): a signed DNS query in,
+             the sinkhole's answer out
+
+Roadmap: D8, O3, section 9 Phase 5. The DNS lists themselves stay global (the `dns` module);
+this module only moves the PC's lookups to them.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import logging
+import re
+from typing import Any, Literal
+
+from fastapi import APIRouter
+from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic_core import PydanticCustomError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from smp.core.config import get_settings
+from smp.core.models import Device, DeviceStatus, ModuleSetting
+from smp.core.module import Module
+from smp.core.policy import effective_policies
+
+log = logging.getLogger(__name__)
+
+KIND = "agentdns"
+DOH_PATH = "/api/v1/agentdns/agent/query"
+BLOCK_TTL = 60  # seconds: the TTL the sinkhole gives blocked names (Site-blocker's Corefile); the agent caches them as long
+DEFAULT_DNS_PORT = 53
+
+_HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9_-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9_-]{0,61}[a-z0-9])?)*$")
+
+
+def _invalid(setting: str, reason: str) -> PydanticCustomError:
+    # PydanticCustomError, not ValueError: the settings endpoint puts pydantic's error list in
+    # a JSON response, and a ValueError inside it can't be serialised (a 500).
+    return PydanticCustomError("agentdns_setting", "{reason}", {"reason": reason, "setting": setting})
+
+
+def parse_ipv4(value: str, *, allow_unspecified: bool = False) -> str:
+    """An IPv4 literal as a normalised string, or ValueError saying what is wrong."""
+    try:
+        addr = ipaddress.IPv4Address(value.strip())
+    except ValueError:
+        raise ValueError("expected an IPv4 address such as 192.168.1.10 (not a host name or a port)") from None
+    if addr.is_multicast or addr == ipaddress.IPv4Address("255.255.255.255"):
+        raise ValueError("not a usable address")
+    if addr.is_unspecified and not allow_unspecified:
+        raise ValueError("not a usable address")
+    return str(addr)
+
+
+def parse_host_port(value: str) -> tuple[str, int]:
+    """"host:port" (a host name or IPv4 address, a port 1-65535) as a tuple, or ValueError."""
+    host, sep, port = value.strip().lower().rpartition(":")
+    if not sep or not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535:
+        raise ValueError("expected host:port, e.g. dns-sinkhole:1053")
+    if re.fullmatch(r"[0-9.]+", host):  # looks like an address: it must be a valid one
+        return parse_ipv4(host), int(port)
+    if not _HOSTNAME_RE.match(host):
+        raise ValueError("expected a host name or an IPv4 address before the port")
+    return host, int(port)
+
+
+class AgentDnsSettings(BaseModel):
+    lan_address: str = Field(
+        "", description="The DNS server's (sinkhole's) address on the school network, an IPv4 address, which computers "
+        "in the school ask directly. Empty: the server's SMP_SINKHOLE_IP setting. If both are empty, computers have "
+        "no school-network route and use the tunnel or DNS over HTTPS",
+    )
+    lan_port: int = Field(
+        0, ge=0, le=65535, description="Its port on the school network. 0: the server's SMP_DNS_PORT setting (53)",
+    )
+    block_ip: str = Field(
+        "", description="The address blocked names resolve to (where the block page is served), an IPv4 address. "
+        "Empty: the school-network address above",
+    )
+    upstream: str = Field(
+        "", description="host:port of the sinkhole's DNS inside the docker network, where DNS over HTTPS queries are "
+        "forwarded. Empty: the server's SMP_DNS_UPSTREAM setting (dns-sinkhole:1053)",
+    )
+
+    @field_validator("lan_address")
+    @classmethod
+    def _v_lan_address(cls, v: str) -> str:
+        if not v.strip():
+            return ""
+        try:
+            addr = parse_ipv4(v)
+        except ValueError as e:
+            raise _invalid("lan_address", str(e)) from None
+        if ipaddress.IPv4Address(addr).is_loopback or ipaddress.IPv4Address(addr).is_link_local:
+            raise _invalid("lan_address", "not a usable address for computers on the school network")
+        return addr
+
+    @field_validator("block_ip")
+    @classmethod
+    def _v_block_ip(cls, v: str) -> str:
+        if not v.strip():
+            return ""
+        try:
+            return parse_ipv4(v, allow_unspecified=True)  # 0.0.0.0 is a fine "blocked" answer
+        except ValueError as e:
+            raise _invalid("block_ip", str(e)) from None
+
+    @field_validator("upstream")
+    @classmethod
+    def _v_upstream(cls, v: str) -> str:
+        if not v.strip():
+            return ""
+        try:
+            host, port = parse_host_port(v)
+        except ValueError as e:
+            raise _invalid("upstream", str(e)) from None
+        return f"{host}:{port}"
+
+
+class AgentDnsPolicy(BaseModel):
+    """Per org / building / room / device. `enabled: false` switches the resolver off where a
+    broader assignment of the same or a lower priority switched it on."""
+
+    enabled: bool = Field(True, description="The agent resolves this computer's DNS through the school's sinkhole")
+    failure_mode: Literal["fail_open", "fail_closed"] = Field(
+        "fail_open",
+        description="When no route to the sinkhole works: fail_open keeps an unfiltered fallback DNS server on the "
+        "computer so the internet still works; fail_closed removes it (no internet until a route works), for exams",
+    )
+
+
+async def load_settings(db: AsyncSession, org_id) -> AgentDnsSettings:
+    row = await db.get(ModuleSetting, (org_id, KIND))
+    return AgentDnsSettings.model_validate(row.data if row else {})
+
+
+async def effective_policy(db: AsyncSession, device: Device) -> AgentDnsPolicy | None:
+    """The agentdns policy that applies to this device, or None (no assignment, or invalid data = off)."""
+    effective = await effective_policies(db, device.org_id, device=device, kinds={KIND})
+    if (ep := effective.get(KIND)) is None:
+        return None
+    try:
+        return AgentDnsPolicy.model_validate(ep.policy.data)
+    except ValidationError:
+        log.warning("agentdns: policy %s has invalid data; treated as off", ep.policy.id)
+        return None
+
+
+async def agentdns_enabled(db: AsyncSession, device: Device) -> AgentDnsPolicy | None:
+    """The policy if the resolver is on for this device, else None."""
+    policy = await effective_policy(db, device)
+    return policy if policy is not None and policy.enabled else None
+
+
+def lan_route(settings: AgentDnsSettings) -> tuple[str, int] | None:
+    """The sinkhole's address on the school network: the setting, else the environment, else none."""
+    env = get_settings()
+    host = settings.lan_address
+    if not host:
+        try:
+            host = parse_ipv4(env.sinkhole_ip) if env.sinkhole_ip.strip() else ""
+        except ValueError:
+            log.warning("agentdns: SMP_SINKHOLE_IP %r is not a usable IPv4 address; ignored", env.sinkhole_ip)
+            host = ""
+    if not host:
+        return None
+    return host, settings.lan_port or env.dns_port or DEFAULT_DNS_PORT
+
+
+def upstream_of(settings: AgentDnsSettings) -> tuple[str, int]:
+    """Where the DoH endpoint forwards queries: the setting, else the environment."""
+    return parse_host_port(settings.upstream or get_settings().dns_upstream)
+
+
+async def _tunnel_gateway(db: AsyncSession, device: Device) -> str | None:
+    """The gateway's address in the tunnel network if the tunnel is on for this device. The tunnel
+    module's own helpers decide; a build or an install without the module simply has no such route."""
+    enabled = get_settings().enabled_module_names()
+    if enabled is not None and "tunnel" not in enabled:
+        return None
+    try:
+        from smp.modules.tunnel import allocator, tunnel_enabled
+        from smp.modules.tunnel import load_settings as tunnel_settings
+    except ImportError:
+        return None
+    if not await tunnel_enabled(db, device):
+        return None
+    net = allocator.parse_subnet((await tunnel_settings(db, device.org_id)).subnet)
+    return str(allocator.gateway_address(net))
+
+
+class AgentDnsModule(Module):
+    name = KIND
+    title = "Agent DNS"
+    description = "Site blocking that follows the computer: the agent's DNS resolver, its routes to the sinkhole"
+    # No permissions of its own: the status list follows who may see devices (core.devices.read,
+    # scoped like the devices list); the settings are admin-only (core.settings.read / write).
+    settings_model = AgentDnsSettings
+    policy_model = AgentDnsPolicy
+
+    def __init__(self) -> None:
+        from smp.modules.agentdns.proxy import DohProxy
+
+        self.proxy = DohProxy()
+
+    def router(self) -> APIRouter:
+        from smp.modules.agentdns.api import router
+
+        return router
+
+    def subscribe(self, bus) -> None:
+        # Whatever can change a PC's right to resolve (the proxy remembers it for a minute).
+        # The same events wake the agents' config (AgentModule.WAKE_ON).
+        for subject in ("core.policy.changed", "core.settings.changed", "core.device.*", "core.room.*", "core.building.*"):
+            bus.subscribe(subject, self.proxy.on_event)
+
+    async def agent_config(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:
+        """The "agentdns" section: absent unless the policy switches the resolver on for this PC.
+        The same state gives the same section (the agent module hashes the config)."""
+        if device.status != DeviceStatus.ACTIVE or (policy := await agentdns_enabled(db, device)) is None:
+            return None
+        settings = await load_settings(db, device.org_id)
+        section: dict[str, Any] = {"enabled": True, "failure_mode": policy.failure_mode}
+        lan = lan_route(settings)
+        if lan is not None:
+            section["lan"] = {"host": lan[0], "port": lan[1]}
+        if (gateway := await _tunnel_gateway(db, device)) is not None:
+            section["tunnel"] = {"host": gateway, "port": DEFAULT_DNS_PORT}
+        section["doh"] = {"path": DOH_PATH}
+        section["block_ip"] = settings.block_ip or (lan[0] if lan is not None else "")
+        section["block_ttl"] = BLOCK_TTL
+        return section

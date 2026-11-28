@@ -132,6 +132,7 @@ watch(roomId, async (id, old) => {
   }
   enlarged.value = null
   editing.value = false
+  skipped.value = 0
   await loadRoom()
   tick()
 })
@@ -185,6 +186,11 @@ function isOnline(d: ScreenDevice): boolean {
   return (live.value[d.id] ?? d).online
 }
 
+/** A staff member is logged in (Phase S): no lock, picture or remote control for this PC. Wins over "locked". */
+function isStaff(d: ScreenDevice): boolean {
+  return (live.value[d.id] ?? d).staff_session && isOnline(d)
+}
+
 function isStale(f: FrameInfo): boolean {
   // age_s comes from the server: a wrong clock on this computer doesn't matter
   return f.age_s > Math.max(3 * (status.value?.interval_s ?? 5), 15)
@@ -210,9 +216,13 @@ const lockBusy = ref(false)
 function isLocked(d: ScreenDevice): boolean {
   return (live.value[d.id] ?? d).locked
 }
-const lockedCount = computed(() => devices.value.filter(isLocked).length)
+// A stored lock on a staff PC has no effect while the staff member is there: not counted.
+const lockedCount = computed(() => devices.value.filter((d) => isLocked(d) && !isStaff(d)).length)
+const anyLocked = computed(() => devices.value.some(isLocked)) // for "Unlock all", staff PCs included
+const skipped = ref(0) // PCs the last lock left alone because staff is logged in there
 
 function openLock(device: ScreenDevice | null) {
+  skipped.value = 0
   lockMessage.value = view.value?.lock_message ?? '' // the school's suggestion (settings)
   lockError.value = ''
   lockTarget.value = { device }
@@ -229,10 +239,12 @@ async function lock() {
   const device = lockTarget.value.device
   lockBusy.value = true
   try {
-    showLocked(await api.post<LockOut>(`/classroom/rooms/${roomId.value}/lock`, {
+    const out = await api.post<LockOut>(`/classroom/rooms/${roomId.value}/lock`, {
       message: lockMessage.value,
       device_ids: device ? [device.id] : null,
-    }))
+    })
+    showLocked(out)
+    skipped.value = out.skipped
     lockTarget.value = null
   } catch (e) {
     lockError.value = errorText(e)
@@ -242,6 +254,7 @@ async function lock() {
 }
 
 async function unlock(device: ScreenDevice | null) {
+  skipped.value = 0
   try {
     showLocked(await api.post<LockOut>(`/classroom/rooms/${roomId.value}/unlock`, {
       device_ids: device ? [device.id] : null,
@@ -263,9 +276,9 @@ function controlledBy(d: ScreenDevice): string | null {
   return (live.value[d.id] ?? d).controlled_by ?? null
 }
 
-/** Offered for PCs that are on, not locked, and whose agent can do it. */
+/** Offered for PCs that are on, not locked, without staff logged in, and whose agent can do it. */
 function canControl(d: ScreenDevice): boolean {
-  return !!view.value?.can_control && (live.value[d.id] ?? d).can_remote && isOnline(d) && !isLocked(d)
+  return !!view.value?.can_control && (live.value[d.id] ?? d).can_remote && isOnline(d) && !isLocked(d) && !isStaff(d)
 }
 
 function startControl(d: ScreenDevice) {
@@ -375,7 +388,7 @@ async function setMode(mode: 'auto' | 'grid') {
       <span class="grow"></span>
       <template v-if="!editing && view.can_lock && devices.length">
         <button class="small" @click="openLock(null)">{{ t('classroom.lock_all') }}</button>
-        <button v-if="lockedCount" class="ghost small" @click="unlock(null)">{{ t('classroom.unlock_all') }}</button>
+        <button v-if="anyLocked" class="ghost small" @click="unlock(null)">{{ t('classroom.unlock_all') }}</button>
       </template>
       <template v-if="!editing">
         <div class="segmented">
@@ -401,6 +414,10 @@ async function setMode(mode: 'auto' | 'grid') {
       </template>
     </div>
     <div v-if="editError" class="alert err">{{ editError }}</div>
+    <div v-if="skipped" class="alert warn spread" role="status">
+      <span>{{ t('classroom.lock_skipped', { count: skipped }) }}</span>
+      <button class="ghost small" :aria-label="t('common.close')" @click="skipped = 0">✕</button>
+    </div>
     <p v-if="editing" class="muted small">{{ t('classroom.edit_hint') }}</p>
     <p v-if="!devices.length" class="empty">{{ t('classroom.no_devices') }}</p>
 
@@ -416,13 +433,17 @@ async function setMode(mode: 'auto' | 'grid') {
                     :draggable="editing" @dragstart="dragging = cellDevice(r - 1, c - 1)!.id"
                     @click="enlarge(cellDevice(r - 1, c - 1)!)">
               <div class="shot" :style="{ aspectRatio: aspect(live[cellDevice(r - 1, c - 1)!.id]?.thumb) }">
-                <img v-if="live[cellDevice(r - 1, c - 1)!.id]?.thumb" draggable="false"
+                <span v-if="isStaff(cellDevice(r - 1, c - 1)!)" class="placeholder staff"
+                      :title="t('classroom.staff_session_hint')">🧑‍🏫 {{ t('classroom.staff_session') }}</span>
+                <img v-else-if="live[cellDevice(r - 1, c - 1)!.id]?.thumb" draggable="false"
                      :src="frameUrl(cellDevice(r - 1, c - 1)!.id, 'thumb', live[cellDevice(r - 1, c - 1)!.id]!.thumb!)"
                      :class="{ stale: isStale(live[cellDevice(r - 1, c - 1)!.id]!.thumb!) }" alt="" />
                 <span v-else class="placeholder">{{ isOnline(cellDevice(r - 1, c - 1)!) ? '…' : t('classroom.offline') }}</span>
+                <template v-if="!isStaff(cellDevice(r - 1, c - 1)!)">
                 <span v-if="isLocked(cellDevice(r - 1, c - 1)!)" class="lock-badge" :title="t('classroom.locked')">🔒</span>
                 <span v-else-if="controlledBy(cellDevice(r - 1, c - 1)!)" class="lock-badge"
                       :title="t('classroom.controlled_by', { name: controlledBy(cellDevice(r - 1, c - 1)!)! })">🖱</span>
+                </template>
               </div>
               <figcaption>
                 <strong class="mono">{{ cellDevice(r - 1, c - 1)!.hostname }}</strong>
@@ -451,11 +472,14 @@ async function setMode(mode: 'auto' | 'grid') {
         <figure v-for="d in layout.mode === 'auto' ? devices : unplaced" :key="d.id" class="screen"
                 :class="{ offline: !isOnline(d) }" :draggable="editing" @dragstart="dragging = d.id" @click="enlarge(d)">
           <div class="shot" :style="{ aspectRatio: aspect(live[d.id]?.thumb) }">
-            <img v-if="live[d.id]?.thumb" draggable="false" :src="frameUrl(d.id, 'thumb', live[d.id]!.thumb!)"
+            <span v-if="isStaff(d)" class="placeholder staff" :title="t('classroom.staff_session_hint')">🧑‍🏫 {{ t('classroom.staff_session') }}</span>
+            <img v-else-if="live[d.id]?.thumb" draggable="false" :src="frameUrl(d.id, 'thumb', live[d.id]!.thumb!)"
                  :class="{ stale: isStale(live[d.id]!.thumb!) }" alt="" />
             <span v-else class="placeholder">{{ isOnline(d) ? '…' : t('classroom.offline') }}</span>
-            <span v-if="isLocked(d)" class="lock-badge" :title="t('classroom.locked')">🔒</span>
-            <span v-else-if="controlledBy(d)" class="lock-badge" :title="t('classroom.controlled_by', { name: controlledBy(d)! })">🖱</span>
+            <template v-if="!isStaff(d)">
+              <span v-if="isLocked(d)" class="lock-badge" :title="t('classroom.locked')">🔒</span>
+              <span v-else-if="controlledBy(d)" class="lock-badge" :title="t('classroom.controlled_by', { name: controlledBy(d)! })">🖱</span>
+            </template>
           </div>
           <figcaption>
             <strong class="mono">{{ d.hostname }}</strong>
@@ -473,7 +497,8 @@ async function setMode(mode: 'auto' | 'grid') {
 
   <Modal v-if="enlarged" :title="enlarged.hostname" wide @close="closeEnlarged">
     <div class="shot big" :style="{ aspectRatio: aspect(live[enlarged.id]?.detail ?? live[enlarged.id]?.thumb) }">
-      <img v-if="live[enlarged.id]?.detail" :src="frameUrl(enlarged.id, 'detail', live[enlarged.id]!.detail!)" alt="" />
+      <span v-if="isStaff(enlarged)" class="placeholder staff">🧑‍🏫 {{ t('classroom.staff_session') }}</span>
+      <img v-else-if="live[enlarged.id]?.detail" :src="frameUrl(enlarged.id, 'detail', live[enlarged.id]!.detail!)" alt="" />
       <img v-else-if="live[enlarged.id]?.thumb" :src="frameUrl(enlarged.id, 'thumb', live[enlarged.id]!.thumb!)" alt="" />
       <span v-else class="placeholder">…</span>
     </div>
@@ -481,7 +506,8 @@ async function setMode(mode: 'auto' | 'grid') {
       <p class="muted small" style="margin: 0">
         👤 {{ userOf(enlarged) ?? t('classroom.nobody') }}
         <template v-if="live[enlarged.id]?.detail"> · {{ fmtRelative(new Date(Date.now() - live[enlarged.id]!.detail!.age_s * 1000).toISOString()) }}</template>
-        <template v-if="isLocked(enlarged)"> · 🔒 {{ t('classroom.locked') }}</template>
+        <template v-if="isStaff(enlarged)"> · 🧑‍🏫 {{ t('classroom.staff_session') }}</template>
+        <template v-else-if="isLocked(enlarged)"> · 🔒 {{ t('classroom.locked') }}</template>
       </p>
       <div class="actions">
         <button v-if="canControl(enlarged)" class="ghost small" @click="startControl(enlarged)">
@@ -607,6 +633,15 @@ async function setMode(mode: 'auto' | 'grid') {
 .placeholder {
   color: var(--muted);
   font-size: 13px;
+}
+.placeholder.staff {
+  color: var(--warn);
+  padding: 8px;
+  text-align: center;
+}
+.alert.warn {
+  border: 1px solid var(--warn);
+  background: #f0b42924;
 }
 figcaption {
   display: flex;

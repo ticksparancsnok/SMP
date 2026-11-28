@@ -49,6 +49,8 @@ npm-debug.log*
 # built programs: hand them out as release files, never commit them
 /agent/**/*.exe
 /agent/**/*.pdb
+# the prebuilt Wintun DLL (not ours, never committed): tools/fetch-wintun.sh, THIRD-PARTY.md
+/agent/smp-agent/vendor/
 # an agent's state file holds that PC's private key (e.g. `smp-agent --state ./agent.json`)
 agent.json
 agent.json.tmp

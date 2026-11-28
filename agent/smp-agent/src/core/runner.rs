@@ -32,6 +32,7 @@ use crate::core::capability::Registry;
 use crate::core::identity::Identity;
 use crate::core::state::{normalize_building, State};
 use crate::core::presence::{Presence, PresenceProbe};
+use crate::core::route;
 use crate::core::sysinfo::SysInfo;
 use crate::core::update;
 use crate::core::watchdog::Contact;
@@ -81,6 +82,9 @@ impl Agent {
         };
         let client = Arc::new(Client::new(&state.server, state.identity()?, state.server_cert_sha256.clone()));
         client.set_building(state.building.clone());
+        // Hybrid HTTPS: the LAN address the server named last time, tried before the first
+        // config arrives (it is replaced or cleared by every config, see `apply_routes`).
+        client.set_lan_route(state.lan());
         Ok(Self { client, state, state_path: state_path.to_path_buf(), contact: Contact::new() })
     }
 
@@ -98,6 +102,18 @@ impl Agent {
             self.client.pin_certificate(seen);
             if let Err(e) = self.state.save(&self.state_path) {
                 log::warn!("couldn't save the certificate pin: {e:#}");
+            }
+        }
+    }
+
+    /// Hybrid HTTPS: take the server's LAN address from a config (`agent.routes.lan`).
+    /// A config that names none (or an unusable one) means "no hybrid": the LAN address
+    /// is forgotten, also the copy in agent.json. Cheap when nothing changed.
+    fn apply_routes(&mut self, config: &serde_json::Value) {
+        let lan = self.client.set_lan_route(route::lan_from_config(config));
+        if self.state.set_lan(lan) {
+            if let Err(e) = self.state.save(&self.state_path) {
+                log::warn!("couldn't save the server's LAN address: {e:#}");
             }
         }
     }
@@ -187,11 +203,12 @@ impl Agent {
                 Err(e) => {
                     log::warn!("{e}");
                     if matches!(e, ApiError::Transport(_)) {
-                        self.client.reset_connections();
+                        self.client.transport_failed();
                     }
                     delay = (delay * 2).min(MAX_RETRY_DELAY_S);
                 }
             }
+            self.client.route_tick(); // (the next request uses the route it finds)
             sleep_unless(stop, delay);
         }
         Ok(false)
@@ -204,7 +221,7 @@ impl Agent {
         let mut approved = false; // checked with the server since this run started
         let mut delay = 1; // retry delay after errors, doubles up to MAX_RETRY_DELAY_S
         let mut confirmed = false; // a pending update to this version is confirmed once per run
-        let mut probe = PresenceProbe::new(&self.state.server);
+        let mut probe = PresenceProbe::with_routes(&self.state.server, self.client.routes());
         // Heartbeats run on their own threads and send (number, answer) back here.
         let (answers_tx, answers) = mpsc::channel::<(u64, Result<HeartbeatOut, ApiError>)>();
         let mut sent = 0u64;
@@ -232,6 +249,8 @@ impl Agent {
                 platform: PLATFORM,
                 address: presence.address.map(|a| a.to_string()),
                 capabilities: registry.names(),
+                user_sid: presence.sid.clone(),
+                route: self.client.route_label(),
             };
             sent += 1;
             let (client, answers_tx, number) = (self.client.clone(), answers_tx.clone(), sent);
@@ -246,6 +265,7 @@ impl Agent {
                     self.contact.touch();
                     self.remember_certificate();
                     self.save_device_id(&resp.device_id);
+                    self.apply_routes(&resp.config);
                     if !confirmed {
                         update::confirm(&self.state_dir()); // we got through: an update to us worked
                         confirmed = true;
@@ -266,8 +286,9 @@ impl Agent {
                 Err(e) => {
                     log::warn!("{e}; retrying in {delay} s");
                     if matches!(e, ApiError::Transport(_)) {
-                        // pooled connections may be dead (server restarted, network changed)
-                        self.client.reset_connections();
+                        // pooled connections may be dead (server restarted, network changed);
+                        // and the LAN may be worth another try (only quickly probed)
+                        self.client.transport_failed();
                     }
                     // ...or as soon as the network comes back with a (new) address
                     sleep_until_change(&self.client, stop, delay, &mut probe, &presence);
@@ -311,8 +332,12 @@ fn wait_for_answer(
                 if now != *presence {
                     log::info!("{}; reporting it now", now.describe_change(presence));
                     if now.address != presence.address {
-                        client.reset_connections(); // the old connections went with the old address
+                        client.network_changed(); // the old connections went with the old address
                     }
+                    return None;
+                }
+                if client.route_tick() {
+                    log::info!("the route changed; reporting it now");
                     return None;
                 }
             }
@@ -330,8 +355,11 @@ fn sleep_until_change(client: &Client, stop: &AtomicBool, seconds: u64, probe: &
         let now = probe.sample();
         if now != *presence {
             if now.address != presence.address {
-                client.reset_connections();
+                client.network_changed();
             }
+            return;
+        }
+        if client.route_tick() {
             return;
         }
     }
@@ -344,5 +372,65 @@ pub fn sleep_unless(stop: &AtomicBool, seconds: u64) {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::route::Route;
+    use serde_json::json;
+
+    fn open(dir: &Path) -> Agent {
+        Agent::open(&dir.join("agent.json"), Some("https://smp.example")).unwrap()
+    }
+
+    #[test]
+    fn the_certificate_seen_on_the_lan_route_is_not_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = open(dir.path());
+        agent.client.test_set_last_seen("abc");
+        agent.client.routes().set_lan(Some("192.168.1.10:443".parse().unwrap()));
+
+        agent.client.test_set_route(Route::Lan);
+        agent.remember_certificate();
+        assert_eq!(agent.state.server_cert_sha256, None, "LAN route: nothing is pinned");
+        assert_eq!(State::load(&dir.path().join("agent.json")).unwrap().unwrap().server_cert_sha256, None);
+
+        agent.client.test_set_route(Route::Public);
+        agent.remember_certificate();
+        assert_eq!(agent.state.server_cert_sha256.as_deref(), Some("abc"), "the public route pins as before");
+    }
+
+    #[test]
+    fn the_lan_address_follows_the_config_and_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.json");
+        let mut agent = open(dir.path());
+        // somewhere to probe (loopback, answers at once)
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        agent.apply_routes(&json!({"agent": {"routes": {"lan": {"host": "127.0.0.1", "port": port}}}}));
+        assert_eq!(agent.client.route_label(), Some("lan"));
+        let saved = State::load(&path).unwrap().unwrap();
+        assert_eq!((saved.lan_host.as_deref(), saved.lan_port), (Some("127.0.0.1"), Some(port)));
+
+        // an agent that starts again tries the remembered address before any config arrives
+        let again = open(dir.path());
+        assert_eq!(again.client.route_label(), Some("lan"));
+
+        // malformed config = absent: no hybrid, and the remembered copy is cleared
+        agent.apply_routes(&json!({"agent": {"routes": {"lan": {"host": "not an address", "port": port}}}}));
+        assert_eq!(agent.client.route_label(), None);
+        assert!(State::load(&path).unwrap().unwrap().lan_host.is_none());
+
+        agent.apply_routes(&json!({"agent": {"routes": {"lan": {"host": "127.0.0.1", "port": port}}}}));
+        assert_eq!(agent.client.route_label(), Some("lan"));
+        agent.apply_routes(&json!({"agent": {}}));
+        assert_eq!(agent.client.route_label(), None, "no routes in the config: public only");
+        let saved = State::load(&path).unwrap().unwrap();
+        assert_eq!((saved.lan_host, saved.lan_port), (None, None));
+        assert_eq!(open(dir.path()).client.route_label(), None);
     }
 }

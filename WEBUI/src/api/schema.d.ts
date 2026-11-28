@@ -1316,7 +1316,8 @@ export interface paths {
          * @description Lock the room's computers (or `device_ids`): they show `message` with the school's
          *     logo and block keyboard and mouse until unlocked. Locking a locked one again changes
          *     its message. Stays until someone unlocks it (also across server restarts), while
-         *     the computer is in this room.
+         *     the computer is in this room. Computers with a staff member logged in are skipped
+         *     (counted in `skipped`, and in the audit entry): their lock isn't stored either.
          */
         post: operations["lock_screens_api_v1_classroom_rooms__room_id__lock_post"];
         delete?: never;
@@ -1537,6 +1538,40 @@ export interface paths {
          * @description One computer: the packages assigned to it or that it reported about.
          */
         get: operations["device_packages_api_v1_software_devices__device_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tunnel/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Tunnel Status */
+        get: operations["tunnel_status_api_v1_tunnel_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tunnel/gateway": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Gateway */
+        get: operations["gateway_api_v1_tunnel_gateway_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1790,6 +1825,13 @@ export interface components {
             room_mode: string;
             /** Logged In User */
             logged_in_user: string | null;
+            /**
+             * Staff Session
+             * @default false
+             */
+            staff_session: boolean;
+            /** Route */
+            route?: string | null;
             /** Notes */
             notes: string;
         };
@@ -1798,6 +1840,24 @@ export interface components {
          * @enum {string}
          */
         DeviceStatus: "pending" | "active" | "retired";
+        /** DeviceTunnel */
+        DeviceTunnel: {
+            /**
+             * Device Id
+             * Format: uuid
+             */
+            device_id: string;
+            /** Enabled */
+            enabled: boolean;
+            /** Registered */
+            registered: boolean;
+            /** Address */
+            address?: string | null;
+            /** Last Handshake At */
+            last_handshake_at?: string | null;
+            /** Route */
+            route?: string | null;
+        };
         /** DeviceUpdate */
         DeviceUpdate: {
             /** Display Name */
@@ -1897,6 +1957,17 @@ export interface components {
             screen_width: number;
             /** Screen Height */
             screen_height: number;
+        };
+        /** GatewayOut */
+        GatewayOut: {
+            /** Gateway Public Key */
+            gateway_public_key: string | null;
+            /** Peers Total */
+            peers_total: number;
+            /** Peers With Handshake */
+            peers_with_handshake: number;
+            /** Shared Dir Present */
+            shared_dir_present: boolean;
         };
         /** GroupIn */
         GroupIn: {
@@ -2245,6 +2316,11 @@ export interface components {
         LockOut: {
             /** Locked */
             locked: string[];
+            /**
+             * Skipped
+             * @default 0
+             */
+            skipped: number;
         };
         /** LoginIn */
         LoginIn: {
@@ -2694,6 +2770,11 @@ export interface components {
             can_remote: boolean;
             /** Controlled By */
             controlled_by?: string | null;
+            /**
+             * Staff Session
+             * @default false
+             */
+            staff_session: boolean;
         };
         /** SoftwareAssignmentIn */
         SoftwareAssignmentIn: {
@@ -3236,6 +3317,11 @@ export interface components {
             can_remote: boolean;
             /** Controlled By */
             controlled_by?: string | null;
+            /**
+             * Staff Session
+             * @default false
+             */
+            staff_session: boolean;
             thumb: components["schemas"]["FrameInfo"] | null;
             detail: components["schemas"]["FrameInfo"] | null;
         };
@@ -6770,6 +6856,46 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    tunnel_status_api_v1_tunnel_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceTunnel"][];
+                };
+            };
+        };
+    };
+    gateway_api_v1_tunnel_gateway_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayOut"];
                 };
             };
         };

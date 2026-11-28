@@ -32,6 +32,14 @@
 //! teacher can't control it then either), it lets the student's input through again,
 //! and blocks again once SMP answers, if the session is still on.
 //!
+//! Session guard (core/session_guard.rs): the section may also say which user the
+//! decision was made for, `"session_user": "anna"`. While somebody else is logged in, a
+//! running session is ended on this side (no more pictures, no input replayed, the
+//! tray icon back to normal, keys let go) and stays ended until a new config starts one:
+//! a teacher who logs on to a PC a colleague controls isn't controlled in the second or
+//! two before the server's new config arrives. No `session_user`: as always. Who is
+//! logged in is looked at about once a second.
+//!
 //! Not (yet) possible: Windows' secure screens (UAC prompts, Ctrl+Alt+Del, the lock
 //! screen) can't be captured or controlled from the user's desktop; the teacher then
 //! sees the last picture.
@@ -50,6 +58,7 @@ use serde_json::Value;
 use crate::capabilities::screen::encode::Picture;
 use crate::core::api::{ApiError, Client, FrameUpload};
 use crate::core::capability::Capability;
+use crate::core::session_guard::{self, SessionGuard};
 use input::{InputEvent, Pressed};
 
 /// Even an unchanged screen is confirmed this often (the teacher sees it's still live).
@@ -58,6 +67,9 @@ const UNCHANGED_NOTE_EVERY: Duration = Duration::from_secs(2);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the student's input stays blocked without contact to SMP.
 const BLOCK_GRACE: Duration = Duration::from_secs(30);
+/// How old the answer to "who is logged in?" may be when the session guard asks (the
+/// frame and input threads check at every picture and every batch of input).
+const GUARD_MAX_AGE: Duration = Duration::from_secs(1);
 
 /// The screen, as remote control needs it.
 pub trait RemoteScreen: Send {
@@ -88,6 +100,10 @@ pub struct RemoteConfig {
     pub block_local: bool,
     pub frame_path: String,
     pub input_path: String,
+    /// The user the server's decision was made for (the session guard); None: any user.
+    /// Not part of "remote": the section's own `session_user`, set by `from_section`.
+    #[serde(skip)]
+    pub session_user: Option<String>,
 }
 
 fn default_interval() -> u64 {
@@ -113,6 +129,7 @@ impl RemoteConfig {
         c.interval_ms = c.interval_ms.clamp(50, 5000);
         c.width = c.width.clamp(640, 3840);
         c.quality = c.quality.clamp(20, 95);
+        c.session_user = session_guard::session_user_of(section);
         Some(c)
     }
 }
@@ -130,13 +147,13 @@ impl Remote {
         let for_frames = client.clone();
         let frames = std::thread::Builder::new()
             .name("remote-frames".into())
-            .spawn(move || FrameWorker::new(for_frames, screen).run(frames_inbox))
+            .spawn(move || FrameWorker::new(for_frames, screen, SessionGuard::real(GUARD_MAX_AGE)).run(frames_inbox))
             .expect("starting the remote frames thread");
         // The input thread may sit in a long poll for up to 30 s, so it isn't joined at
         // shutdown (the frames thread is); it ends with the process.
         std::thread::Builder::new()
             .name("remote-input".into())
-            .spawn(move || input_loop(&client, sink, &input_inbox))
+            .spawn(move || input_loop(&client, sink, &input_inbox, SessionGuard::real(GUARD_MAX_AGE)))
             .expect("starting the remote input thread");
         Self { to_frames, to_input, frames: Some(frames) }
     }
@@ -185,13 +202,14 @@ struct FrameWorker {
     last_contact: Instant,
     /// What the platform was told: (controlled, student's input blocked).
     applied: (bool, bool),
+    guard: SessionGuard,
 }
 
 impl FrameWorker {
-    fn new(client: Arc<Client>, screen: Box<dyn RemoteScreen>) -> Self {
+    fn new(client: Arc<Client>, screen: Box<dyn RemoteScreen>, guard: SessionGuard) -> Self {
         let now = Instant::now();
         Self { client, screen, config: None, next: now, sent_hash: None, last_upload: now, last_error: None,
-               last_contact: now, applied: (false, false) }
+               last_contact: now, applied: (false, false), guard }
     }
 
     /// Tell the platform what should be in effect now, if that changed.
@@ -215,14 +233,33 @@ impl FrameWorker {
                 None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match message {
-                Ok(config) => self.reconfigure(config),
-                Err(RecvTimeoutError::Timeout) => self.send_picture(),
+                Ok(config) => {
+                    let config = config.filter(|c| !self.held_off(c));
+                    self.reconfigure(config);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    // (the tray icon goes back to normal in apply() below)
+                    if self.config.clone().is_some_and(|c| self.held_off(&c)) {
+                        self.reconfigure(None);
+                    } else {
+                        self.send_picture();
+                    }
+                }
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             self.apply();
         }
         self.reconfigure(None);
         self.apply();
+    }
+
+    /// The session guard: is somebody else logged in than the user `config` was decided for?
+    fn held_off(&mut self, config: &RemoteConfig) -> bool {
+        let held = self.guard.holds_off(config.session_user.as_deref());
+        if held {
+            log::info!("another user logged on than remote control was meant for ({:?}): not controlling", config.session_user);
+        }
+        held
     }
 
     fn reconfigure(&mut self, config: Option<RemoteConfig>) {
@@ -298,7 +335,7 @@ struct InputBatch {
 }
 
 /// Fetch the teacher's input and replay it, while a session is on.
-fn input_loop(client: &Client, mut sink: Box<dyn InputSink>, inbox: &Receiver<Option<RemoteConfig>>) {
+fn input_loop(client: &Client, mut sink: Box<dyn InputSink>, inbox: &Receiver<Option<RemoteConfig>>, mut guard: SessionGuard) {
     let mut current: Option<RemoteConfig> = None;
     let mut pressed = Pressed::default();
     let mut last_error: Option<String> = None;
@@ -318,11 +355,20 @@ fn input_loop(client: &Client, mut sink: Box<dyn InputSink>, inbox: &Receiver<Op
             current = config;
         }
         let Some(c) = &current else { continue };
+        if guard.holds_off(c.session_user.as_deref()) {
+            // Somebody else is logged in: the session is over here (see the top of this file).
+            log::info!("another user logged on than remote control was meant for ({:?}): ending it", c.session_user);
+            let_go(&mut *sink, &mut pressed);
+            current = None;
+            continue;
+        }
         let path = client.unique(&format!("{}?session={}", c.input_path, c.session));
         match client.get_json::<InputBatch>(&path, INPUT_TIMEOUT) {
             Ok(batch) => {
                 let events = input::from_server(&batch.events);
-                if !events.is_empty() {
+                // The user may have changed while we waited for the answer: don't replay it.
+                let held = guard.holds_off(c.session_user.as_deref());
+                if !events.is_empty() && !held {
                     pressed.track(&events);
                     sink.inject(&events);
                 }
@@ -412,6 +458,90 @@ mod tests {
     }
 
     #[test]
+    fn the_session_user_is_read_from_the_section() {
+        let remote = json!({"session": "9f3cab", "frame_path": "/api/f", "input_path": "/api/i"});
+        let user = |section: Value| RemoteConfig::from_section(Some(&section)).unwrap().session_user;
+        assert_eq!(user(json!({"active": false, "remote": remote})), None, "an older server");
+        assert_eq!(user(json!({"session_user": null, "remote": remote})), None);
+        assert_eq!(user(json!({"session_user": "anna", "remote": remote})), Some("anna".to_string()));
+        assert_eq!(user(json!({"session_user": 7, "remote": remote})), None, "wrong type: no guard, still controlled");
+        // inside "remote" doesn't count: it is a sibling of active/lock/remote
+        let mut inside = remote.clone();
+        inside["session_user"] = json!("anna");
+        assert_eq!(user(json!({"remote": inside})), None);
+        // no remote key: nothing to control, whatever the guard says
+        assert_eq!(RemoteConfig::from_section(Some(&json!({"session_user": "anna"}))), None);
+    }
+
+    fn config_for(session_user: Option<&str>) -> RemoteConfig {
+        RemoteConfig {
+            session: "s1".into(), interval_ms: 200, width: 1600, quality: 60, block_local: true,
+            frame_path: "/api/f".into(), input_path: "/api/i".into(), session_user: session_user.map(str::to_string),
+        }
+    }
+
+    fn console_guard(who: &Arc<std::sync::Mutex<Option<String>>>) -> SessionGuard {
+        let who = who.clone();
+        SessionGuard::new(Box::new(move || who.lock().unwrap().clone()), Duration::ZERO)
+    }
+
+    #[test]
+    fn a_running_session_ends_when_somebody_else_logs_on() {
+        let told = Arc::new(std::sync::Mutex::new(vec![]));
+        let console = Arc::new(std::sync::Mutex::new(Some("anna".to_string())));
+        let client = Arc::new(Client::new("https://smp.example", crate::core::identity::Identity::generate(), None));
+        let mut w = FrameWorker::new(client, Box::new(Indicator(told.clone())), console_guard(&console));
+        let (tx, rx) = mpsc::channel();
+        tx.send(Some(config_for(Some("anna")))).unwrap();
+        // The session starts for anna; before the first picture anna is replaced by bela.
+        let config = rx.recv().unwrap().filter(|c| !w.held_off(c));
+        w.reconfigure(config);
+        w.apply();
+        assert!(w.config.is_some());
+        *console.lock().unwrap() = Some("bela".into());
+        // what run() does at the next picture's time:
+        assert!(w.config.clone().is_some_and(|c| w.held_off(&c)));
+        w.reconfigure(None);
+        w.apply();
+        assert_eq!(*told.lock().unwrap(), [(true, true), (false, false)], "the tray icon is released");
+        // a config for anna arriving while bela is logged in doesn't start anything
+        let config = Some(config_for(Some("anna"))).filter(|c| !w.held_off(c));
+        assert!(config.is_none());
+        // ...and one without session_user (an older server) is controlled as before
+        let config = Some(config_for(None)).filter(|c| !w.held_off(c));
+        assert!(config.is_some());
+    }
+
+    #[test]
+    fn the_frame_thread_ends_the_session_by_itself() {
+        let told = Arc::new(std::sync::Mutex::new(vec![]));
+        let console = Arc::new(std::sync::Mutex::new(Some("anna".to_string())));
+        let client = Arc::new(Client::new("https://smp.example", crate::core::identity::Identity::generate(), None));
+        let w = FrameWorker::new(client, Box::new(Indicator(told.clone())), console_guard(&console));
+        let (tx, rx) = mpsc::channel();
+        // bela is logged in, the session was decided for anna: it never starts, no picture is taken
+        // (Indicator::capture would fail, and a failed upload would try to reach the server).
+        *console.lock().unwrap() = Some("bela".into());
+        tx.send(Some(config_for(Some("anna")))).unwrap();
+        drop(tx);
+        w.run(rx);
+        assert_eq!(*told.lock().unwrap(), Vec::<(bool, bool)>::new(), "the platform never heard of a session");
+    }
+
+    #[test]
+    fn no_input_is_replayed_for_another_user() {
+        let log = Log::default();
+        let console = Arc::new(std::sync::Mutex::new(Some("bela".to_string())));
+        let client = Client::new("https://smp.example", crate::core::identity::Identity::generate(), None);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Some(config_for(Some("anna")))).unwrap(); // decided for anna, bela is logged in
+        drop(tx);
+        // No request goes out (the guard comes first), so this ends when the channel is closed.
+        input_loop(&client, Box::new(log.clone()), &rx, console_guard(&console));
+        assert!(log.0.lock().unwrap().is_empty(), "nothing injected: {:?}", log.0.lock().unwrap());
+    }
+
+    #[test]
     fn config_from_the_server() {
         assert_eq!(RemoteConfig::from_section(None), None);
         assert_eq!(RemoteConfig::from_section(Some(&json!({"active": false}))), None);
@@ -457,10 +587,10 @@ mod tests {
     fn the_students_input_comes_back_without_contact() {
         let told = Arc::new(std::sync::Mutex::new(vec![]));
         let client = Arc::new(Client::new("https://smp.example", crate::core::identity::Identity::generate(), None));
-        let mut w = FrameWorker::new(client, Box::new(Indicator(told.clone())));
+        let mut w = FrameWorker::new(client, Box::new(Indicator(told.clone())), SessionGuard::new(Box::new(|| None), Duration::ZERO));
         let config = |block_local| RemoteConfig {
             session: "s1".into(), interval_ms: 200, width: 1600, quality: 60, block_local,
-            frame_path: "/api/f".into(), input_path: "/api/i".into(),
+            frame_path: "/api/f".into(), input_path: "/api/i".into(), session_user: None,
         };
         w.reconfigure(Some(config(false)));
         w.apply();

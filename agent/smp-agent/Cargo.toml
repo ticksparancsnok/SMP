@@ -29,6 +29,11 @@ mac_address = "1"
 jpeg-encoder = "0.7"
 # The school's logo on the lock screen (SMP stores it as PNG): pure-Rust decoder
 png = "0.18"
+# Device tunnel (capabilities/tunnel): userspace WireGuard, library API only (`noise::Tunn`;
+# no `device` module, no cli, no tokio). Pinned exactly: its README warns that the master
+# branch is being restructured. Brings x25519-dalek (re-exported as `boringtun::x25519`)
+# and `ring`, which rustls already uses. BSD-3-Clause, see THIRD-PARTY.md.
+boringtun = { version = "=0.7.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
@@ -41,6 +46,9 @@ windows = { version = "0.62", features = [
     "Win32_System_ApplicationInstallationAndServicing", # Windows Installer (software: .msi product codes)
     "Win32_Globalization",                    # system UI language (tray tooltip HU/EN)
     "Win32_Graphics_Gdi",                     # screen capture (BitBlt)
+    "Win32_NetworkManagement_IpHelper",       # tunnel adapter: address, routes, MTU
+    "Win32_NetworkManagement_Ndis",           # (the adapter's LUID)
+    "Win32_Networking_WinSock",               # (addresses in those calls)
     "Win32_Security",                         # tokens, file ACLs
     "Win32_Security_Authorization",           # ACLs written as SDDL strings
     "Win32_Security_Cryptography",            # DPAPI (key wrapping)

@@ -10,8 +10,11 @@ Module.agent_config(); this module delivers it and wakes long-polling agents whe
 something they depend on changes. Protocol details: crypto.py and api.py.
 """
 
+import ipaddress
+
 from fastapi import APIRouter
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from pydantic_core import PydanticCustomError
 
 from smp.core.module import EventSubject, Module
 from smp.modules.agent.crypto import MAX_SKEW_SECONDS
@@ -27,6 +30,36 @@ class AgentSettings(BaseModel):
         description="Seconds: each computer waits a random time up to this long before downloading an update, "
         "so a whole school doesn't download at once",
     )
+    lan_address: str = Field(
+        "", description="Hybrid HTTPS: this server's address on the school network, an IPv4 address (e.g. 192.168.1.10). "
+        "Computers then try it first and fall back to the public address, so in-school traffic stays in the school. "
+        "Empty: public address only. Needs a Let's Encrypt (OS-trusted) certificate valid for the public host name: "
+        "over the school network a computer accepts only a certificate its operating system trusts for that name, "
+        "never the self-signed one, so without it the computers never use this address",
+    )
+    lan_port: int = Field(
+        443, ge=1, le=65535,
+        description="HTTPS port of the server on the school network (used with the address above; "
+        "the same certificate requirement applies)",
+    )
+
+    # PydanticCustomError, not ValueError: the settings endpoint puts pydantic's error list
+    # in a JSON response, and a ValueError inside it can't be serialised (a 500).
+    @field_validator("lan_address")
+    @classmethod
+    def _v_lan_address(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            return ""
+        try:
+            addr = ipaddress.IPv4Address(v)
+        except ValueError:
+            raise PydanticCustomError(
+                "agent_lan_address", "expected an IPv4 address such as 192.168.1.10 (not a host name or a port)"
+            ) from None
+        if addr.is_unspecified or addr.is_loopback or addr.is_multicast or addr.is_link_local or addr == ipaddress.IPv4Address("255.255.255.255"):
+            raise PydanticCustomError("agent_lan_address", "not a usable address for computers on the school network")
+        return str(addr)
 
 
 class AgentModule(Module):

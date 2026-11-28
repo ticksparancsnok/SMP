@@ -21,6 +21,7 @@
 //!   wts.rs       Windows sessions: which one is active, who is logged in, starting
 //!                a process in it.
 //!   security.rs  DPAPI for the key file, and file permissions (SYSTEM + admins only).
+//!   tunnel.rs    the device tunnel's network adapter (Wintun, loaded at run time).
 //!   software.rs  installing software for capabilities/software: msiexec, detection
 //!                rules (Windows Installer, registry), restarts (shutdown.exe).
 
@@ -35,6 +36,7 @@ mod software;
 pub mod service;
 mod tray;
 mod tray_visibility;
+mod tunnel;
 pub mod update;
 mod wts;
 
@@ -133,6 +135,28 @@ pub fn console_user() -> Option<String> {
     wts::interactive_session().and_then(wts::session_user)
 }
 
+/// The user at the computer and their SID, for the heartbeat. The main loop asks every
+/// second, so the SID (a token lookup) is remembered per (session, user name) and only
+/// looked up again when one of them changes. A failed lookup isn't remembered: the token
+/// may not be ready yet during a logon, and asking again is cheap.
+pub fn console_account() -> (Option<String>, Option<String>) {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(u32, String, String)>> = Mutex::new(None);
+
+    let session = wts::interactive_session();
+    let user = session.and_then(wts::session_user);
+    let (Some(session), Some(name)) = (session, user.as_deref()) else { return (user, None) };
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((s, u, sid)) = cache.as_ref() {
+        if *s == session && u == name {
+            return (user, Some(sid.clone()));
+        }
+    }
+    let sid = wts::session_user_sid(session);
+    *cache = sid.clone().map(|sid| (session, name.to_string(), sid));
+    (user, sid)
+}
+
 /// Screen pictures come from the session helper (started here, once). Starting it
 /// also puts the tray icon on the screen, whether or not anyone ever watches.
 pub fn screen_source() -> Box<dyn ScreenSource> {
@@ -158,6 +182,11 @@ pub fn remote_screen() -> Box<dyn crate::capabilities::remote::RemoteScreen> {
 
 pub fn input_sink() -> Box<dyn crate::capabilities::remote::InputSink> {
     Box::new(session::start())
+}
+
+/// The device tunnel's network adapter (capabilities/tunnel): Wintun, from the service.
+pub fn tun_backend() -> Box<dyn crate::capabilities::tunnel::tun::TunBackend> {
+    Box::new(tunnel::WintunBackend::new(state_dir()))
 }
 
 /// Is Windows' display language Hungarian? (The tray tooltip is Hungarian or English;

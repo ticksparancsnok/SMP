@@ -8,6 +8,7 @@
 //! the key encrypted with DPAPI for this Windows installation (platform/win/security.rs).
 //! Elsewhere (development): a 0600 file.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -16,6 +17,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 use crate::core::identity::Identity;
+use crate::core::route;
 use crate::platform;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +39,13 @@ pub struct State {
     /// agent reading a newer state file ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub building: Option<String>,
+    /// The server's LAN address (hybrid HTTPS, core/route.rs), as the server's config
+    /// last named it: the agent tries it at startup, before the first config arrives.
+    /// Cleared when the config stops naming one. Optional like `building`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_port: Option<u16>,
 }
 
 /// The longest building hint accepted (an id is 36 characters; names are short).
@@ -61,7 +70,22 @@ impl State {
             server_cert_sha256: None,
             device_id: None,
             building: None,
+            lan_host: None,
+            lan_port: None,
         })
+    }
+
+    /// The remembered LAN address (None: none, or not valid).
+    pub fn lan(&self) -> Option<SocketAddr> {
+        route::lan_addr(self.lan_host.as_deref()?, self.lan_port?)
+    }
+
+    /// Remember (or forget) the LAN address; true when that changed the state.
+    pub fn set_lan(&mut self, lan: Option<SocketAddr>) -> bool {
+        let (host, port) = (lan.map(|a| a.ip().to_string()), lan.map(|a| a.port()));
+        let changed = self.lan_host != host || self.lan_port != port;
+        (self.lan_host, self.lan_port) = (host, port);
+        changed
     }
 
     pub fn identity(&self) -> Result<Identity> {
@@ -137,6 +161,37 @@ mod tests {
         let state: State = serde_json::from_str(old).unwrap();
         assert_eq!(state.building, None);
         assert_eq!(state.device_id.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn the_lan_address_round_trips_and_is_left_out_when_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.json");
+        let mut state = State::new("https://smp.example", &Identity::generate()).unwrap();
+        state.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("lan_"), "no LAN address: nothing written: {text}");
+        assert_eq!(State::load(&path).unwrap().unwrap().lan(), None);
+
+        let lan: SocketAddr = "192.168.1.10:443".parse().unwrap();
+        assert!(state.set_lan(Some(lan)));
+        assert!(!state.set_lan(Some(lan)), "the same address: no change");
+        state.save(&path).unwrap();
+        let loaded = State::load(&path).unwrap().unwrap();
+        assert_eq!((loaded.lan_host.as_deref(), loaded.lan_port), (Some("192.168.1.10"), Some(443)));
+        assert_eq!(loaded.lan(), Some(lan));
+
+        // cleared when the config stops naming one: gone from the file too
+        assert!(state.set_lan(None));
+        state.save(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("lan_"));
+        assert_eq!(State::load(&path).unwrap().unwrap().lan(), None);
+
+        // a damaged or hand-edited copy is not used
+        let mut bad = state.clone();
+        bad.lan_host = Some("not-an-ip".into());
+        bad.lan_port = Some(443);
+        assert_eq!(bad.lan(), None);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, errorText } from '../api/client'
-import type { AgentDownload, ApproveIn, Building, Device, DeviceStatus, InstallCommand, JoinRequest, Page, Room } from '../api/types'
+import type { AgentDownload, ApproveIn, Building, Device, DeviceStatus, DeviceTunnel, InstallCommand, JoinRequest, Page, Room } from '../api/types'
 import { copyText } from '../clipboard'
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
@@ -15,7 +15,7 @@ import RemotePicker from '../components/RemotePicker.vue'
 import { DEVICE_STATUSES, deviceStatusClass, deviceStatusLabel, fmtFingerprint, fmtRelative, isOnline } from '../format'
 import { t } from '../i18n'
 import { usePage, usePageSize } from '../paging'
-import { can, canAnywhere } from '../session'
+import { can, canAnywhere, hasModule } from '../session'
 
 const limit = usePageSize('devices')
 
@@ -56,6 +56,59 @@ async function load() {
   } catch (e) {
     error.value = errorText(e)
   }
+  loadTunnel()
+}
+
+// ---------------------------------------------------------------- device tunnel (optional extra)
+// Extra info on the same refresh as the list: if the module is absent or the request fails,
+// the page just shows no tunnel info.
+const tunnels = shallowRef<Map<string, DeviceTunnel>>(new Map())
+async function loadTunnel() {
+  if (!hasModule('tunnel')) return
+  try {
+    tunnels.value = new Map((await api.get<DeviceTunnel[]>('/tunnel/status')).map((s) => [s.device_id, s]))
+  } catch {
+    tunnels.value = new Map()
+  }
+}
+
+/** How the PC connects (LAN / public), only while it is online and reports one. */
+function routeOf(d: Device): { label: string; title: string } | null {
+  if (!isOnline(d.last_seen_at)) return null
+  if (d.route === 'lan') return { label: t('devices.route_lan'), title: t('devices.route_lan_title') }
+  if (d.route === 'public') return { label: t('devices.route_public'), title: t('devices.route_public_title') }
+  return null
+}
+
+// A handshake is repeated about every 2 minutes while the tunnel carries traffic, and the
+// keep-alive makes the PC send something every 25 s.
+const HANDSHAKE_FRESH_MS = 3 * 60 * 1000
+type TunnelState = 'unregistered' | 'registered' | 'connected' | 'stale'
+/** The tunnel as the Devices page shows it; null = the tunnel is not on for this PC. */
+function tunnelOf(d: Device): { state: TunnelState; info: DeviceTunnel } | null {
+  const info = tunnels.value.get(d.id)
+  if (!info?.enabled) return null
+  if (!info.registered) return { state: 'unregistered', info }
+  if (!info.last_handshake_at) return { state: 'registered', info }
+  const fresh = Date.now() - new Date(info.last_handshake_at).getTime() < HANDSHAKE_FRESH_MS
+  return { state: fresh ? 'connected' : 'stale', info }
+}
+const TUNNEL_BADGE: Record<TunnelState, string> = { unregistered: 'warning', registered: 'info', connected: 'ok', stale: 'warning' }
+function tunnelText(d: Device): string {
+  const tu = tunnelOf(d)
+  if (!tu) return ''
+  const since = fmtRelative(tu.info.last_handshake_at)
+  if (tu.state === 'unregistered') return t('devices.tunnel_unregistered')
+  if (tu.state === 'registered') return t('devices.tunnel_registered')
+  return t(tu.state === 'connected' ? 'devices.tunnel_connected' : 'devices.tunnel_stale', { since })
+}
+/** Compact form for the table row (the full sentence is the tooltip). */
+function tunnelShort(d: Device): string {
+  const state = tunnelOf(d)?.state
+  if (state === 'connected') return t('devices.tunnel_short_connected')
+  if (state === 'stale') return t('devices.tunnel_short_stale')
+  if (state === 'registered') return t('devices.tunnel_short_registered')
+  return t('devices.tunnel_short_unregistered')
 }
 
 /** Back to the first page after a filter change; the [limit, offset] watcher loads it. */
@@ -464,6 +517,7 @@ async function showPolicies(d: Device) {
             <br v-if="d.display_name" /><span class="muted small">{{ d.display_name }}</span>
             <template v-if="d.logged_in_user && isOnline(d.last_seen_at)">
               <br /><span class="muted small">👤 {{ d.logged_in_user }}</span>
+              <span v-if="d.staff_session" class="badge info" :title="t('classroom.staff_session_hint')">{{ t('classroom.staff_session') }}</span>
             </template>
           </td>
           <td>
@@ -474,6 +528,7 @@ async function showPolicies(d: Device) {
           </td>
           <td class="mono">
             {{ d.mac ?? '–' }}<br /><span class="muted">{{ d.last_ip ?? '' }}</span>
+            <span v-if="routeOf(d)" class="badge info" :title="routeOf(d)!.title">{{ routeOf(d)!.label }}</span>
             <template v-if="d.observed_ip && d.observed_ip !== d.last_ip">
               <br /><span class="muted small" :title="t('devices.via_title')">{{ t('devices.via', { ip: d.observed_ip }) }}</span>
             </template>
@@ -481,7 +536,12 @@ async function showPolicies(d: Device) {
           <td>
             <span class="badge" :class="deviceStatusClass(d.status)">{{ deviceStatusLabel(d.status) }}</span>
           </td>
-          <td><span class="dot" :class="{ on: isOnline(d.last_seen_at) }"></span>{{ fmtRelative(d.last_seen_at) }}</td>
+          <td>
+            <span class="dot" :class="{ on: isOnline(d.last_seen_at) }"></span>{{ fmtRelative(d.last_seen_at) }}
+            <template v-if="tunnelOf(d)">
+              <br /><span class="badge" :class="TUNNEL_BADGE[tunnelOf(d)!.state]" :title="tunnelText(d)">{{ tunnelShort(d) }}</span>
+            </template>
+          </td>
           <td class="muted small">
             {{ [d.os_name, d.os_version].filter(Boolean).join(' ') || '–' }}
             <template v-if="d.agent_version">
@@ -550,9 +610,17 @@ async function showPolicies(d: Device) {
           <span v-if="updatingTo(edit)" class="badge info" :title="t('devices.agent_updating_title', { version: updatingTo(edit) ?? '' })">
             {{ t('devices.agent_updating', { version: updatingTo(edit) ?? '' }) }}
           </span>
-          <template v-if="edit.logged_in_user && isOnline(edit.last_seen_at)"> · 👤 {{ edit.logged_in_user }}</template>
+          <template v-if="edit.logged_in_user && isOnline(edit.last_seen_at)"> · 👤 {{ edit.logged_in_user }}
+            <span v-if="edit.staff_session" class="badge info" :title="t('classroom.staff_session_hint')">{{ t('classroom.staff_session') }}</span></template>
         </span>
         <div><button type="button" class="ghost small" @click="resetIdentity(edit)">{{ t('devices.reset_identity') }}</button></div>
+      </div>
+      <div v-if="edit && tunnelOf(edit)" class="field">
+        <label>{{ t('devices.tunnel') }}</label>
+        <span class="small">
+          <span class="badge" :class="TUNNEL_BADGE[tunnelOf(edit)!.state]">{{ tunnelText(edit) }}</span>
+          <template v-if="tunnelOf(edit)!.info.address"> · <span class="mono">{{ tunnelOf(edit)!.info.address }}</span></template>
+        </span>
       </div>
       <div v-if="edit" class="field">
         <label>{{ t('common.status') }}</label>

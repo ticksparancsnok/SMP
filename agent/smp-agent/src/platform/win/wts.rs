@@ -13,14 +13,16 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use windows::core::{HSTRING, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
-    DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TokenPrimary, TokenSessionId, TOKEN_ALL_ACCESS,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    DuplicateTokenEx, GetTokenInformation, SecurityIdentification, SetTokenInformation, TokenPrimary, TokenSessionId,
+    TokenUser, TOKEN_ALL_ACCESS, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
-    WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
+    WTSQuerySessionInformationW, WTSQueryUserToken, WTSUserName, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
 };
 use windows::Win32::System::Threading::{
     CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, CREATE_NO_WINDOW, PROCESS_INFORMATION,
@@ -68,6 +70,28 @@ pub fn session_user(session: u32) -> Option<String> {
         let name = buf.to_string().ok();
         WTSFreeMemory(buf.0.cast());
         name.filter(|n| !n.is_empty())
+    }
+}
+
+/// "S-1-5-21-..." of the user logged in to `session` (needs SYSTEM). None: nobody is
+/// logged in there, or we may not ask.
+pub fn session_user_sid(session: u32) -> Option<String> {
+    // SAFETY: the token is closed below; the buffer is big enough (we ask for the size first).
+    unsafe {
+        let mut token = HANDLE::default();
+        WTSQueryUserToken(session, &mut token).ok()?;
+        let mut size = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut size);
+        let mut buf = vec![0u8; size as usize];
+        let got = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), size, &mut size);
+        let _ = CloseHandle(token);
+        got.ok()?;
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut text).ok()?;
+        let sid = text.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        sid
     }
 }
 

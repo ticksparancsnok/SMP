@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     # Device agents: how long a heartbeat may wait for a config change (long-poll).
     # Below nginx's proxy_read_timeout; agents call again right away.
     agent_longpoll_seconds: float = 25.0
+    # The school's public host name (e.g. smp.school.hu), the one in the certificate. When
+    # set, the install command enrols agents with https://<this name>, which hybrid routing
+    # (Device agents: LAN address first, then the public route) needs. Empty = the address
+    # the browser used. install.sh writes it (SMP_PUBLIC_HOSTNAME).
+    public_hostname: str = ""
     # Folder with the Windows agent (smp-agent.exe + smp-agent.version) offered at
     # /downloads/smp-agent.exe. The Docker image builds it and sets this.
     agent_download_dir: str | None = None
@@ -125,6 +130,13 @@ class Settings(BaseSettings):
     # Go CoreDNS service after the database transaction has committed.
     dns_sinkhole_url: str = "http://127.0.0.1:8080"
     dns_sync_token: str = ""
+    # Where the sinkhole answers the school's computers: its LAN address and port (the
+    # same SMP_SINKHOLE_IP / SMP_DNS_PORT the compose file publishes it on), and its DNS
+    # address inside the docker network, which the agent-DNS module (DNS over HTTPS)
+    # forwards queries to. Defaults for the agentdns module's settings.
+    sinkhole_ip: str = ""
+    dns_port: int = 53
+    dns_upstream: str = "dns-sinkhole:1053"
 
     def enabled_module_names(self) -> set[str] | None:
         names = {n.strip() for n in self.enabled_modules.split(",") if n.strip()}

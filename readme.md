@@ -8,6 +8,7 @@ One platform for managing school computers: DNS-based site blocking with automat
 - `docs/architecture.md`: design decisions, domain model, policy resolution, permissions
 - `docs/writing-a-module.md`: how to add a service module (backend + UI page)
 - `docs/security.md`: operator checklist (secret key, reverse proxy, rate limits) and security review decisions
+- `docs/frps-vps.md`: setting up the VPS for the optional public route (hybrid / online access)
 
 Quick start (needs Docker with the compose plugin, and curl or wget):
 
@@ -26,6 +27,12 @@ and the administrator's username. It ends by printing the administrator's **one-
 password**: sign in at https://localhost (or the LAN address it lists) with it, and
 SMP asks you to choose your own. Keep a backup of `.env`; without it the database can't
 be opened.
+
+**SMP 1.1.0 can't be installed over 1.0.x.** It adds a Windows domain (Samba Active
+Directory) that owns the users' passwords and changes how computers connect, and there is
+no migration between the two. Set 1.1.0 up as a new installation, then move the computers
+(re-enrol their agents) and the users over by hand. Within 1.1.x, `./upgrade.sh` works as
+below.
 
 **Updating:** `./upgrade.sh` in the same folder. It downloads the newest version and, if
 it's newer than the installed one (`[release]` in `Version.toml`), shows what changes,
@@ -62,6 +69,17 @@ All web traffic goes through **nginx** (ports 80 and 443; change them with
 HTTPS starts with a self-signed certificate (browsers warn once). For a real one, put
 `fullchain.pem` and `privkey.pem` into `nginx/certs/` and run
 `docker compose restart nginx`; SMP never overwrites a certificate you provide.
+
+**Access modes** (`SMP_ACCESS_MODE` in `.env`; `./install.sh` asks on a fresh install, existing installs stay `local`):
+
+- `local` (default): SMP is reachable on the school network only. Nothing else is started or opened; this is how SMP has always run.
+- `hybrid` and `online`: SMP is also reachable from the internet through a small public server (a VPS) that runs `frps`, frp's server. `frpc`, a container of the compose profile `frp`, connects out from the school to it, so the school opens no inbound port, and the traffic arrives at a separate internal HTTPS listener of nginx (`SMP_PROXY_PORT`, default 8443, never published) that is used only by `frpc`; SMP then sees the real client addresses. The LAN listener on 443 is unchanged. TLS ends in the school's own nginx, so the VPS can't read or change the traffic. In this release both modes set up the same route; PCs choosing between the LAN and the public address by themselves comes later. Features that work outside the school need this route; without it everything keeps working inside the school only.
+- Settings: `SMP_PUBLIC_HOSTNAME` (the public name, e.g. `smp.iskola.hu`, with a DNS record, "DNS only", pointing at the VPS), `SMP_FRP_SERVER_ADDR`, `SMP_FRP_SERVER_PORT` (default 7000) and `SMP_FRP_TOKEN` (the shared secret configured in `frps`). Setting up the VPS: [docs/frps-vps.md](docs/frps-vps.md).
+
+The public name needs a certificate that browsers and the PCs already trust (a self-signed one is refused there); `SMP_CERT_MODE` picks how you get it:
+
+- `manual` (default): `fullchain.pem` and `privkey.pem` in `nginx/certs/`, as above, and you renew them.
+- `letsencrypt-cloudflare`: the compose profile `acme` gets a Let's Encrypt certificate by DNS validation through Cloudflare (the domain's DNS must be at Cloudflare) and writes it to `nginx/certs/fullchain.pem` and `privkey.pem`; its working files stay in `nginx/certs/` too. It needs `SMP_ACME_EMAIL` and `CLOUDFLARE_API_TOKEN`, a token that may edit DNS records of that one zone and nothing else (`.env`, mode 600). Certificates last 90 days; the `acme` container renews them before they expire, and with `SMP_CERT_RELOAD=1` (set by the installer) nginx notices the new file within a minute and reloads without a restart. `SMP_ACME_STAGING=1` uses Let's Encrypt's test service and is for a lab only: its certificates aren't trusted.
 
 The stack also runs the Go DNS sinkhole on **port 53 (UDP/TCP) of this server's LAN
 address** (`SMP_SINKHOLE_IP`): give that address to the school's computers as their

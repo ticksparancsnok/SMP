@@ -23,14 +23,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use windows::core::{HSTRING, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
-use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
+use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteKeyValueW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW, HKEY,
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, REG_DWORD, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
-use windows::Win32::System::RemoteDesktop::WTSQueryUserToken;
 
 use super::tray::TrayNotifier;
 use super::wts;
@@ -78,7 +75,7 @@ struct UserHive {
 
 impl UserHive {
     fn of_this_session() -> Self {
-        match session_user_sid(wts::current_session()) {
+        match wts::session_user_sid(wts::current_session()) {
             Some(sid) => Self { root: HKEY_USERS, prefix: format!("{sid}\\") },
             // `smp-agent run` by hand: the helper runs as the user, HKCU is right
             None => Self { root: HKEY_CURRENT_USER, prefix: String::new() },
@@ -118,27 +115,6 @@ fn same_program(registered: &str, exe: &Path) -> bool {
     match tail(exe) {
         Some(ours) => registered.to_lowercase().replace('/', "\\").ends_with(&format!("\\{ours}")),
         None => false,
-    }
-}
-
-/// "S-1-5-21-..." of the user logged in to `session` (needs SYSTEM).
-fn session_user_sid(session: u32) -> Option<String> {
-    // SAFETY: the token is closed below; the buffer is big enough (we ask for the size first).
-    unsafe {
-        let mut token = HANDLE::default();
-        WTSQueryUserToken(session, &mut token).ok()?;
-        let mut size = 0u32;
-        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut size);
-        let mut buf = vec![0u8; size as usize];
-        let got = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), size, &mut size);
-        let _ = CloseHandle(token);
-        got.ok()?;
-        let user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let mut text = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut text).ok()?;
-        let sid = text.to_string().ok();
-        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
-        sid
     }
 }
 

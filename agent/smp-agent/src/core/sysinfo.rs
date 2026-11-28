@@ -27,3 +27,10 @@ impl SysInfo {
 pub fn console_user() -> Option<String> {
     platform::console_user()
 }
+
+/// The console user and their Windows SID ("S-1-5-21-..."), looked up together (the SID
+/// is cached by the platform). The SID is None when unknown, and always when nobody is
+/// logged in.
+pub fn console_account() -> (Option<String>, Option<String>) {
+    platform::console_account()
+}

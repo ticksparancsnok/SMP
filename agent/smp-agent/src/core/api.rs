@@ -9,6 +9,7 @@
 
 use std::fmt;
 use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -20,6 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::core::identity::{hex, Identity};
 use crate::core::presence::PresenceProbe;
+use crate::core::route::{self, Route, RouteResolver, Routes, Why};
 use crate::core::sysinfo::SysInfo;
 use crate::core::tls::{client_config, PinningVerifier};
 
@@ -129,6 +131,14 @@ pub struct HeartbeatIn {
     /// What this agent can do (its capabilities' names): SMP offers features, such as
     /// remote control, only to computers whose agent has them.
     pub capabilities: Vec<&'static str>,
+    /// The Windows SID of the logged-in user (core/presence.rs). Left out when unknown
+    /// (and by an agent without it): older servers don't know the field and ignore it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_sid: Option<String>,
+    /// Which route this agent reaches the server over: "lan" or "public" ([`Route::label`]).
+    /// Left out when there is no hybrid (the server named no LAN address): unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<&'static str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,13 +148,27 @@ pub struct HeartbeatOut {
     pub config_version: String,
 }
 
+/// An HTTP client (ureq agent, with its connection pool) built for one route: its
+/// resolver and its certificate verifier both follow `route` (see core/route.rs).
+#[derive(Clone)]
+struct Pool {
+    agent: ureq::Agent,
+    route: Route,
+}
+
 pub struct Client {
     /// ureq keeps finished connections open for reuse. After a network change they're
-    /// dead (bound to the old address), so `reset_connections` swaps in a fresh pool.
-    http: RwLock<ureq::Agent>,
+    /// dead (bound to the old address), and after a route change they go to the wrong
+    /// place, so `reset_connections` swaps in a fresh pool for the current route.
+    http: RwLock<Pool>,
     server: String,
+    /// Which route (LAN or public) requests take (core/route.rs).
+    routes: Arc<Routes>,
     identity: Identity,
+    /// The public route's verifier: pinning, as before (tls.rs).
     verifier: Arc<PinningVerifier>,
+    /// The LAN route's verifier: only an OS-trusted certificate for the public name.
+    strict: Arc<PinningVerifier>,
     /// server clock minus our clock, seconds (signatures must be within 5 minutes)
     clock_offset: AtomicI64,
     /// Counts requests made with `unique` (see there).
@@ -156,12 +180,20 @@ pub struct Client {
 
 impl Client {
     pub fn new(server: &str, identity: Identity, pinned_cert: Option<String>) -> Self {
-        let verifier = PinningVerifier::new(pinned_cert);
+        Self::with_verifier(server, identity, PinningVerifier::new(pinned_cert))
+    }
+
+    fn with_verifier(server: &str, identity: Identity, verifier: Arc<PinningVerifier>) -> Self {
+        let server = server.trim_end_matches('/').to_string();
+        let routes = Routes::new(&server);
+        let strict = verifier.strict_view();
         Self {
-            http: RwLock::new(new_http(&verifier)),
-            server: server.trim_end_matches('/').to_string(),
+            http: RwLock::new(new_http(&routes, &verifier, &strict)),
+            server,
+            routes,
             identity,
             verifier,
+            strict,
             clock_offset: AtomicI64::new(0),
             request_counter: AtomicU64::new(0),
             building: RwLock::new(None),
@@ -175,15 +207,95 @@ impl Client {
     /// Forget pooled connections (call after the network address changed). Requests
     /// already running on an old connection still finish or time out on their own.
     pub fn reset_connections(&self) {
-        *self.http.write().unwrap() = new_http(&self.verifier);
+        *self.http.write().unwrap() = new_http(&self.routes, &self.verifier, &self.strict);
+    }
+
+    /// The route decision, shared with the presence probe (core/presence.rs).
+    pub fn routes(&self) -> Arc<Routes> {
+        self.routes.clone()
+    }
+
+    /// What the heartbeat reports: the route in use, or None when there is no hybrid.
+    pub fn route_label(&self) -> Option<&'static str> {
+        self.routes.lan().map(|_| self.routes.current().label())
+    }
+
+    /// The server's LAN address, from the config or agent.json (None: no hybrid).
+    /// Returns the address now in effect (None for a server given by IP address). A new
+    /// address is probed right away (at most `PROBE_TIMEOUT` of waiting).
+    pub fn set_lan_route(&self, lan: Option<SocketAddr>) -> Option<SocketAddr> {
+        let (lan, changed) = self.routes.set_lan(lan);
+        if changed {
+            match lan {
+                Some(addr) => log::info!("the server names a LAN address ({addr}); trying it"),
+                None => log::info!("the server no longer names a LAN address; using the public route only"),
+            }
+            self.reset_connections(); // the old pool was built for the old route
+            self.reevaluate_route(Why::LanKnown);
+        }
+        lan
+    }
+
+    /// The network address changed: the connections are dead, and the LAN may (not) be
+    /// reachable from the new network.
+    pub fn network_changed(&self) {
+        self.reset_connections();
+        self.reevaluate_route(Why::NetworkChange);
+    }
+
+    /// A request didn't get through (and the caller drops the pooled connections).
+    pub fn transport_failed(&self) {
+        self.reset_connections();
+        self.reevaluate_route(Why::TransportError);
+    }
+
+    /// The regular re-check of the LAN while on the public route; cheap when nothing
+    /// is due. True when the route changed (the caller reports it with a new heartbeat).
+    pub fn route_tick(&self) -> bool {
+        self.reevaluate_route(Why::Periodic)
+    }
+
+    fn reevaluate_route(&self, why: Why) -> bool {
+        let before = self.routes.current();
+        let Some(now) = self.routes.evaluate(why, Instant::now(), &route::tcp_reachable) else {
+            return false;
+        };
+        log::info!("route: {} -> {} ({why:?})", before.label(), now.label());
+        self.reset_connections();
+        true
+    }
+
+    /// A request on the LAN route failed: use the public route (and leave the LAN alone
+    /// for a while, see route.rs).
+    fn lan_failed(&self, why: &str) {
+        if self.routes.lan_failed(Instant::now()) {
+            log::warn!("the LAN route failed ({why}); using the public route");
+            self.reset_connections();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_route(&self, route: Route) {
+        self.routes.force_current(route);
+        self.reset_connections();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_last_seen(&self, fingerprint: &str) {
+        self.verifier.set_last_seen(fingerprint);
     }
 
     pub fn identity(&self) -> &Identity {
         &self.identity
     }
 
-    /// SHA-256 of the certificate the server presented last (to pin it).
+    /// SHA-256 of the certificate the server presented last (to pin it). None on the LAN
+    /// route: nothing seen there may be pinned (the LAN route trusts only certificates
+    /// the OS trusts; tls.rs).
     pub fn certificate_seen(&self) -> Option<String> {
+        if self.routes.current() == Route::Lan {
+            return None;
+        }
         self.verifier.last_seen()
     }
 
@@ -199,7 +311,7 @@ impl Client {
             os_name: &info.os_name,
             os_version: &info.os_version,
             agent_version: AGENT_VERSION,
-            address: PresenceProbe::new(&self.server).local_address().map(|a| a.to_string()),
+            address: PresenceProbe::with_routes(&self.server, self.routes.clone()).local_address().map(|a| a.to_string()),
             building: self.building.read().unwrap().clone(),
         };
         self.post("/api/v1/agent/join", &body, Duration::from_secs(30))
@@ -239,11 +351,24 @@ impl Client {
     /// what the server announced. Plain GET (the file is public), over the same pinned TLS.
     pub fn download(&self, path: &str, dest: &Path, max_bytes: u64) -> anyhow::Result<(u64, String)> {
         use anyhow::{bail, Context};
-        let http = self.http.read().unwrap().clone();
-        let resp = match http.get(&format!("{}{}", self.server, path)).timeout(Duration::from_secs(600)).call() {
-            Ok(resp) => resp,
-            Err(ureq::Error::Status(status, resp)) => bail!("the server answered {status} {} for {path}", resp.status_text()),
-            Err(ureq::Error::Transport(t)) => bail!("can't reach the server: {t}"),
+        let resp = loop {
+            let pool = self.pool();
+            let attempt = pool.agent.get(&format!("{}{}", self.server, path)).timeout(Duration::from_secs(600)).call();
+            match attempt {
+                Ok(resp) => break resp,
+                Err(ureq::Error::Status(status, resp)) => bail!("the server answered {status} {} for {path}", resp.status_text()),
+                Err(ureq::Error::Transport(t)) => {
+                    // On the LAN route, a failed connection is tried once more on the public route.
+                    if pool.route == Route::Lan {
+                        let retry = self.lan_error_before_sending(&t);
+                        self.lan_failed(&t.to_string());
+                        if retry && self.routes.current() == Route::Public {
+                            continue;
+                        }
+                    }
+                    bail!("can't reach the server: {t}")
+                }
+            }
         };
         let mut file = std::fs::File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
         let mut reader = resp.into_reader().take(max_bytes + 1);
@@ -345,15 +470,25 @@ impl Client {
         stall: Duration,
     ) -> Result<ureq::Response, ApiError> {
         // ureq's per-request timeout covers the whole body; a separate agent with a
-        // read timeout (same TLS settings and pin) only limits the pauses.
-        let http = ureq::AgentBuilder::new()
-            .tls_config(client_config(self.verifier.clone()))
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(stall)
-            .timeout_write(stall)
-            .user_agent(&format!("smp-agent/{AGENT_VERSION}"))
-            .build();
-        self.send_on(&http, method, path, "application/octet-stream", headers, &[], None)
+        // read timeout (same route, TLS settings and pin) only limits the pauses.
+        let stalling_pool = || {
+            let (builder, route) = agent_builder(&self.routes, &self.verifier, &self.strict);
+            Pool { agent: builder.timeout_read(stall).timeout_write(stall).build(), route }
+        };
+        self.send_on(&stalling_pool, method, path, "application/octet-stream", headers, &[], None)
+    }
+
+    /// The pool of the current route (a cheap handle).
+    fn pool(&self) -> Pool {
+        self.http.read().unwrap().clone()
+    }
+
+    /// A transport error on the LAN route: did it happen before anything was sent (the
+    /// connection or the certificate was refused)? Then the request can safely go to
+    /// the public route at once instead of failing.
+    fn lan_error_before_sending(&self, error: &ureq::Transport) -> bool {
+        let refused_certificate = self.strict.take_rejection();
+        refused_certificate || matches!(error.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns)
     }
 
     /// `path` made unique with a request number (`?n=17` or `&n=17`), for requests that
@@ -384,6 +519,12 @@ impl Client {
         Ok(())
     }
 
+    /// A signed JSON POST answered with JSON (the tunnel's key registration): the same
+    /// signing, clock correction, route handling and error decoding as every request here.
+    pub fn post_json<B: Serialize, R: DeserializeOwned>(&self, path: &str, body: &B, timeout: Duration) -> Result<R, ApiError> {
+        self.post(path, body, timeout)
+    }
+
     fn post<B: Serialize, R: DeserializeOwned>(&self, path: &str, body: &B, timeout: Duration) -> Result<R, ApiError> {
         let raw = serde_json::to_vec(body).map_err(|e| ApiError::Transport(e.to_string()))?;
         let resp = self.send("POST", path, "application/json", &[], &raw, timeout)?;
@@ -400,16 +541,16 @@ impl Client {
         body: &[u8],
         timeout: Duration,
     ) -> Result<ureq::Response, ApiError> {
-        let http = self.http.read().unwrap().clone(); // a cheap handle to the pool
-        self.send_on(&http, method, path, content_type, headers, body, Some(timeout))
+        self.send_on(&|| self.pool(), method, path, content_type, headers, body, Some(timeout))
     }
 
-    /// `send` with a given ureq agent; `timeout`: for the whole request (None: the
-    /// agent's own read/write timeouts only).
+    /// `send` with the ureq agent `pool_for_attempt` gives (asked again for every
+    /// attempt: after a route change the pool is a new one); `timeout`: for the whole
+    /// request (None: the agent's own read/write timeouts only).
     #[allow(clippy::too_many_arguments)]
     fn send_on(
         &self,
-        http: &ureq::Agent,
+        pool_for_attempt: &dyn Fn() -> Pool,
         method: &str,
         path: &str,
         content_type: &str,
@@ -417,11 +558,15 @@ impl Client {
         body: &[u8],
         timeout: Option<Duration>,
     ) -> Result<ureq::Response, ApiError> {
-        for attempt in 0..2 {
+        let mut clock_retried = false;
+        let mut route_retried = false;
+        loop {
+            let pool = pool_for_attempt();
             let offset_used = self.clock_offset.load(Ordering::Relaxed);
             let ts = unix_now() + offset_used;
             let started = Instant::now();
-            let mut request = http
+            let mut request = pool
+                .agent
                 .request(method, &format!("{}{}", self.server, path))
                 .set("content-type", content_type)
                 .set("x-smp-key", &self.identity.fingerprint())
@@ -444,7 +589,8 @@ impl Client {
                     // Maybe only our clock is wrong: learn the server's time and retry once.
                     self.learn_clock(resp.header("date"), started.elapsed());
                     let corrected = (self.clock_offset.load(Ordering::Relaxed) - offset_used).abs() > 60;
-                    if attempt == 0 && corrected {
+                    if !clock_retried && corrected {
+                        clock_retried = true;
                         log::warn!("this computer's clock is off by {} s; retrying with the server's time",
                                    self.clock_offset.load(Ordering::Relaxed));
                         continue;
@@ -460,10 +606,21 @@ impl Client {
                     let message = field("detail").unwrap_or_else(|| text.chars().take(300).collect());
                     return Err(ApiError::Http { status, code: field("code"), message, retry_after });
                 }
-                Err(ureq::Error::Transport(t)) => return Err(ApiError::Transport(t.to_string())),
+                Err(ureq::Error::Transport(t)) => {
+                    // The LAN route is only a shortcut: when it fails, use the public
+                    // route (and, if nothing was sent yet, for this request too).
+                    if pool.route == Route::Lan {
+                        let retry = self.lan_error_before_sending(&t);
+                        self.lan_failed(&t.to_string());
+                        if retry && !route_retried {
+                            route_retried = true;
+                            continue;
+                        }
+                    }
+                    return Err(ApiError::Transport(t.to_string()));
+                }
             }
         }
-        Err(ApiError::Unauthorized)
     }
 
     fn learn_clock(&self, date_header: Option<&str>, took: Duration) {
@@ -473,17 +630,36 @@ impl Client {
     }
 }
 
-fn new_http(verifier: &Arc<PinningVerifier>) -> ureq::Agent {
-    ureq::AgentBuilder::new()
+/// A ureq agent for the route that's chosen now (and that route): on the LAN route the
+/// public name resolves to the LAN address and certificates are checked strictly;
+/// otherwise as ever (the system's DNS, pinning). The route can't change under a built
+/// agent, so its connections and its verifier always agree.
+fn agent_builder(
+    routes: &Routes,
+    verifier: &Arc<PinningVerifier>,
+    strict: &Arc<PinningVerifier>,
+) -> (ureq::AgentBuilder, Route) {
+    let lan = if routes.current() == Route::Lan { routes.lan() } else { None };
+    let route = if lan.is_some() { Route::Lan } else { Route::Public };
+    let verifier = if lan.is_some() { strict } else { verifier };
+    let connect_timeout = if lan.is_some() { route::LAN_CONNECT_TIMEOUT } else { Duration::from_secs(10) };
+    let mut builder = ureq::AgentBuilder::new()
         .tls_config(client_config(verifier.clone()))
-        .timeout_connect(Duration::from_secs(10))
-        // Kept-open connections to the server, for reuse. Several requests run at once
-        // (the heartbeat's long poll, and during remote control an input poll and
-        // several pictures a second); with ureq's default of one, each picture would
-        // need a new TLS handshake.
-        .max_idle_connections_per_host(4)
-        .user_agent(&format!("smp-agent/{AGENT_VERSION}"))
-        .build()
+        .timeout_connect(connect_timeout)
+        .user_agent(&format!("smp-agent/{AGENT_VERSION}"));
+    if let Some(public_netloc) = routes.public_netloc() {
+        builder = builder.resolver(RouteResolver::new(public_netloc, lan));
+    }
+    (builder, route)
+}
+
+fn new_http(routes: &Routes, verifier: &Arc<PinningVerifier>, strict: &Arc<PinningVerifier>) -> Pool {
+    let (builder, route) = agent_builder(routes, verifier, strict);
+    // Kept-open connections to the server, for reuse. Several requests run at once
+    // (the heartbeat's long poll, and during remote control an input poll and
+    // several pictures a second); with ureq's default of one, each picture would
+    // need a new TLS handshake.
+    Pool { agent: builder.max_idle_connections_per_host(4).build(), route }
 }
 
 /// The server's clock minus ours (seconds), from an answer's Date header, or None when
@@ -535,6 +711,159 @@ mod tests {
         body.building = Some("Main building".into());
         let json = serde_json::to_value(&body).unwrap();
         assert_eq!(json["building"], "Main building");
+    }
+
+    fn heartbeat(user_sid: Option<&str>) -> HeartbeatIn {
+        HeartbeatIn {
+            hostname: "pc-1".into(),
+            agent_version: "1.0.0".into(),
+            os_name: "Windows".into(),
+            os_version: "11".into(),
+            user: Some("anna".into()),
+            config_version: None,
+            wait: false,
+            platform: PLATFORM,
+            address: None,
+            capabilities: vec!["screen"],
+            user_sid: user_sid.map(str::to_string),
+            route: None,
+        }
+    }
+
+    #[test]
+    fn the_heartbeat_carries_the_users_sid_only_when_known() {
+        let json = serde_json::to_value(heartbeat(None)).unwrap();
+        assert!(json.get("user_sid").is_none(), "unknown: the field is omitted, not null");
+        assert_eq!(json["user"], "anna", "the rest is as before");
+        assert!(json.get("address").is_some_and(|a| a.is_null()), "(address keeps being sent as null)");
+
+        let json = serde_json::to_value(heartbeat(Some("S-1-5-21-1-2-3-1001"))).unwrap();
+        assert_eq!(json["user_sid"], "S-1-5-21-1-2-3-1001");
+    }
+
+    #[test]
+    fn the_heartbeat_carries_the_route_only_when_known() {
+        let json = serde_json::to_value(heartbeat(None)).unwrap();
+        assert!(json.get("route").is_none(), "no hybrid: the field is omitted, not null");
+
+        let mut body = heartbeat(None);
+        body.route = Some(Route::Lan.label());
+        assert_eq!(serde_json::to_value(&body).unwrap()["route"], "lan");
+        body.route = Some(Route::Public.label());
+        assert_eq!(serde_json::to_value(&body).unwrap()["route"], "public");
+    }
+
+    // ---- hybrid HTTPS, with real TLS on loopback (the public name is "localhost") ----
+
+    use crate::core::tls::testpki::{self, serve, TestServer};
+
+    /// A client for "https://localhost:<public port>" that trusts the tests' CA.
+    fn hybrid_client(public: &TestServer) -> Client {
+        let verifier = PinningVerifier::with_roots(None, testpki::roots());
+        Client::with_verifier(&format!("https://localhost:{}", public.addr.port()), Identity::generate(), verifier)
+    }
+
+    fn who(client: &Client) -> String {
+        let answer: serde_json::Value = client.get_json("/who", Duration::from_secs(10)).unwrap();
+        answer["route"].as_str().unwrap().to_string()
+    }
+
+    fn fingerprint(cert_b64: &str) -> String {
+        hex(&Sha256::digest(testpki::der(cert_b64)))
+    }
+
+    #[test]
+    fn the_lan_route_presents_the_public_name_and_is_used_when_it_answers() {
+        // the public server has the wrong name for "localhost" (pinning/first use applies to it)
+        let public = serve(testpki::OTHER_CERT, testpki::OTHER_KEY, r#"{"route":"public"}"#);
+        // the LAN server has a certificate the OS trusts for "localhost": the public name
+        let lan = serve(testpki::GOOD_CERT, testpki::GOOD_KEY, r#"{"route":"lan"}"#);
+        let client = hybrid_client(&public);
+
+        assert_eq!(client.route_label(), None, "no LAN address: no route to report");
+        assert_eq!(who(&client), "public");
+        assert_eq!(client.certificate_seen(), Some(fingerprint(testpki::OTHER_CERT)));
+
+        assert_eq!(client.set_lan_route(Some(lan.addr)), Some(lan.addr));
+        assert_eq!(client.route_label(), Some("lan"), "the probe connected");
+        assert_eq!(who(&client), "lan", "the LAN server answered, under the public name's certificate");
+        assert_eq!(public.answered(), 1);
+        assert_eq!(client.certificate_seen(), None, "nothing seen on the LAN route is offered for pinning");
+
+        // the server stops naming the LAN address: public again, the stale "seen" is gone
+        assert_eq!(client.set_lan_route(None), None);
+        assert_eq!(client.route_label(), None);
+        assert_eq!(who(&client), "public");
+    }
+
+    #[test]
+    fn a_lan_certificate_that_isnt_trusted_means_the_public_route_and_is_never_pinned() {
+        for (cert, key) in [
+            (testpki::SELF_CERT, testpki::SELF_KEY),   // self-signed (an impostor, or the not-yet-certified server)
+            (testpki::OTHER_CERT, testpki::OTHER_KEY), // trusted CA, but another name
+        ] {
+            let public = serve(testpki::OTHER_CERT, testpki::OTHER_KEY, r#"{"route":"public"}"#);
+            let lan = serve(cert, key, r#"{"route":"lan"}"#);
+            let client = hybrid_client(&public);
+            assert_eq!(who(&client), "public");
+            let pinned_before = client.certificate_seen();
+
+            client.set_lan_route(Some(lan.addr));
+            assert_eq!(client.route_label(), Some("lan"), "the port answers, so the probe passes");
+            // the request is not an error for the caller: the strict check fails, and
+            // the same request is made on the public route
+            assert_eq!(who(&client), "public");
+            assert_eq!(client.route_label(), Some("public"));
+            assert_eq!(lan.answered(), 0, "the LAN server never got a request");
+            assert_eq!(client.certificate_seen(), pinned_before, "the LAN certificate wasn't taken as seen");
+            if cert == testpki::SELF_CERT {
+                assert_ne!(client.certificate_seen(), Some(fingerprint(cert)));
+            }
+
+            // and the LAN isn't tried again at once
+            assert_eq!(who(&client), "public");
+            assert!(!client.route_tick(), "blocked for a while after a failure");
+            assert_eq!(client.route_label(), Some("public"));
+        }
+    }
+
+    #[test]
+    fn a_lan_that_stops_answering_doesnt_strand_the_client() {
+        let public = serve(testpki::OTHER_CERT, testpki::OTHER_KEY, r#"{"route":"public"}"#);
+        let client = hybrid_client(&public);
+        // the LAN address of a server that is gone: nothing listens there
+        let gone = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        client.routes().set_lan(Some(gone));
+        client.test_set_route(Route::Lan); // it was reachable when it was probed
+        assert_eq!(who(&client), "public", "the connection is refused: the request goes to the public route");
+        assert_eq!(client.route_label(), Some("public"));
+        assert_eq!(who(&client), "public");
+    }
+
+    #[test]
+    fn a_lan_address_is_not_used_when_the_server_is_given_by_ip() {
+        let lan = serve(testpki::GOOD_CERT, testpki::GOOD_KEY, r#"{"route":"lan"}"#);
+        let public = serve(testpki::SELF_CERT, testpki::SELF_KEY, r#"{"route":"public"}"#);
+        let verifier = PinningVerifier::with_roots(None, testpki::roots());
+        let url = format!("https://127.0.0.1:{}", public.addr.port());
+        let client = Client::with_verifier(&url, Identity::generate(), verifier);
+        assert_eq!(client.set_lan_route(Some(lan.addr)), None);
+        assert_eq!(client.route_label(), None);
+        assert_eq!(who(&client), "public");
+    }
+
+    #[test]
+    fn post_json_signs_posts_and_reads_the_answer() {
+        use crate::capabilities::tunnel::register::{Registrar, ServerRegistrar};
+        let server = serve(testpki::GOOD_CERT, testpki::GOOD_KEY, r#"{"address":"10.77.0.20"}"#);
+        let client = Arc::new(hybrid_client(&server));
+        assert_eq!(ServerRegistrar(client.clone()).register("AAAA").unwrap(), "10.77.0.20".parse::<std::net::Ipv4Addr>().unwrap());
+        assert_eq!(server.answered(), 1);
+        let raw: serde_json::Value = client.post_json("/x", &serde_json::json!({}), Duration::from_secs(10)).unwrap();
+        assert_eq!(raw["address"], "10.77.0.20");
     }
 
     #[test]

@@ -19,6 +19,16 @@ services:
       # anything else is a blocked site and gets the block page. ./install.sh fills it.
       SMP_SERVER_NAMES: ${SMP_SERVER_NAMES:-localhost,127.0.0.1}
       SMP_HTTPS_PORT: ${SMP_HTTPS_PORT:-443}
+      # Public access (see .env.example): local | hybrid | online. Only hybrid/online add
+      # a second, PROXY-protocol HTTPS listener for the frpc service (SMP_PROXY_PORT).
+      # It is reachable inside the docker network only and is never published below.
+      SMP_ACCESS_MODE: ${SMP_ACCESS_MODE:-local}
+      SMP_PROXY_PORT: ${SMP_PROXY_PORT:-8443}
+      # Where the PROXY protocol header is trusted from (frpc runs in this network).
+      SMP_DOCKER_SUBNET: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}
+      SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
+      # 1: reload nginx when nginx/certs/fullchain.pem changes (a renewed certificate).
+      SMP_CERT_RELOAD: ${SMP_CERT_RELOAD:-0}
     ports:
       - "${SMP_HTTP_PORT:-80}:80"
       - "${SMP_HTTPS_PORT:-443}:443"
@@ -66,14 +76,25 @@ services:
       SMP_FORWARDED_ALLOW_IPS: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}
       # Encrypts one-time passwords at rest. Required; see .env.example.
       SMP_SECRET_KEY: ${SMP_SECRET_KEY:?set SMP_SECRET_KEY in .env (see .env.example)}
+      # The public host name: the install command enrols agents with it (hybrid routing).
+      SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
       SMP_DNS_SINKHOLE_URL: ${SMP_DNS_SINKHOLE_URL:-http://dns-sinkhole:8080}
+      # The sinkhole's LAN address and port, which agents are told (agentdns module:
+      # "agent DNS everywhere"). The sinkhole's address inside the docker network is
+      # SMP_DNS_UPSTREAM (default dns-sinkhole:1053, set in code).
+      SMP_SINKHOLE_IP: ${SMP_SINKHOLE_IP:-}
+      SMP_DNS_PORT: ${SMP_DNS_PORT:-53}
       SMP_DNS_SYNC_TOKEN: ${SMP_DNS_SYNC_TOKEN:?set SMP_DNS_SYNC_TOKEN in .env (see .env.example)}
       # Software deployment: uploaded installers live on their own volume (not in the
       # database, so database backups stay small; upgrade.sh doesn't back them up).
       SMP_SOFTWARE_DIR: /app/data/software
       SMP_SOFTWARE_MAX_UPLOAD_BYTES: ${SMP_SOFTWARE_MAX_UPLOAD_BYTES:-8589934592}
+      # Device tunnel (compose profile "tunnel"): the server hands the `wg` gateway its peer
+      # list through this shared volume (peers.json) and reads its status (status.json).
+      SMP_WG_SHARED_DIR: /wg-shared
     volumes:
       - softwaredata:/app/data/software
+      - wgshared:/wg-shared
     expose:
       - "8000"  # nginx only; not published on the host
     depends_on:
@@ -113,6 +134,136 @@ services:
       - "${SMP_SINKHOLE_IP:?set SMP_SINKHOLE_IP in .env}:${SMP_DNS_PORT:-53}:1053/tcp"
     restart: unless-stopped
 
+  # ---- opt-in services: nothing below starts with a plain `docker compose up -d`.
+  # Enable with `docker compose --profile frp up -d`, `--profile acme up -d` and/or
+  # `--profile tunnel up -d` (or COMPOSE_PROFILES=frp,acme,tunnel in .env). Settings:
+  # .env.example.
+
+  # Public route through a VPS running frps: forwards the VPS's HTTPS port to nginx's
+  # PROXY-protocol listener, selected by the TLS name (SNI). TLS stays end to end between
+  # the PC and nginx; the VPS only sees encrypted bytes. The config is rendered from
+  # .env into a tmpfs at start (frpc/entrypoint.sh): the token is never in the image.
+  # No admin/dashboard port. (No fixed IP: the address would have to be derived from
+  # SMP_DOCKER_SUBNET; nginx trusts the whole subnet instead.)
+  frpc:
+    profiles: ["frp"]
+    image: fatedier/frpc:v0.72.0
+    entrypoint: ["/bin/sh", "/smp/entrypoint.sh"]
+    environment:
+      SMP_FRP_SERVER_ADDR: ${SMP_FRP_SERVER_ADDR:-}
+      SMP_FRP_SERVER_PORT: ${SMP_FRP_SERVER_PORT:-7000}
+      SMP_FRP_TOKEN: ${SMP_FRP_TOKEN:-}
+      SMP_FRP_TLS: ${SMP_FRP_TLS:-true}
+      # Check frps's certificate (default false: encrypted but not authenticated). true: against
+      # the CA in SMP_FRP_CA_B64 (base64 of a PEM CA certificate, one line), or the system's CAs
+      # when it is empty. SMP_FRP_TLS_SERVER_NAME: the name in frps's certificate (default: the address).
+      SMP_FRP_TLS_VERIFY: ${SMP_FRP_TLS_VERIFY:-false}
+      SMP_FRP_CA_B64: ${SMP_FRP_CA_B64:-}
+      SMP_FRP_TLS_SERVER_NAME: ${SMP_FRP_TLS_SERVER_NAME:-}
+      SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
+      SMP_PROXY_PORT: ${SMP_PROXY_PORT:-8443}
+      # Empty: only the HTTPS route. A port: also forward that UDP port of the VPS to the
+      # `wg` gateway (profile "tunnel"), so PCs outside the school can reach the tunnel.
+      SMP_WG_PUBLIC_UDP_PORT: ${SMP_WG_PUBLIC_UDP_PORT:-}
+    volumes:
+      - ./frpc/entrypoint.sh:/smp/entrypoint.sh:ro
+    tmpfs:
+      - /run/frpc:mode=0700
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      nginx:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "pidof", "frpc"]  # fails while the entrypoint reports a configuration error
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+    restart: unless-stopped
+
+  # Let's Encrypt certificate for SMP_PUBLIC_HOSTNAME through Cloudflare DNS-01 (needs no
+  # inbound port), issued on first start and renewed automatically (lego, checked twice a
+  # day). Writes nginx/certs/fullchain.pem + privkey.pem and keeps all ACME state in
+  # nginx/certs/acme/ (never touched by upgrade.sh / release). Only acts when
+  # SMP_CERT_MODE=letsencrypt-cloudflare. See acme/entrypoint.sh.
+  acme:
+    profiles: ["acme"]
+    image: goacme/lego:v4.35.2
+    entrypoint: ["/bin/sh", "/smp/entrypoint.sh"]
+    environment:
+      SMP_CERT_MODE: ${SMP_CERT_MODE:-manual}
+      SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
+      SMP_ACME_EMAIL: ${SMP_ACME_EMAIL:-}
+      SMP_ACME_STAGING: ${SMP_ACME_STAGING:-0}
+      # lego's name for the Cloudflare API token
+      CF_DNS_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+    volumes:
+      - ./acme/entrypoint.sh:/smp/entrypoint.sh:ro
+      - ./nginx/certs:/etc/nginx/certs
+    tmpfs:
+      - /run/acme:mode=0700
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "test", "-f", "/run/acme/ok"]  # the last issue/renew check succeeded
+      interval: 5m
+      timeout: 5s
+      start_period: 10m
+    restart: unless-stopped
+
+  # Device tunnel gateway: ends the WireGuard tunnel (kernel WireGuard, interface wg0) of
+  # approved PCs and firewalls it (nftables): PCs reach only what the server's `allow` list
+  # says, never each other. No NAT. The peer list and the allow list come from the server
+  # through the wgshared volume (peers.json); the gateway reports back in status.json.
+  # The private key lives only in the wgdata volume. See wg/entrypoint.sh and
+  # docs/tunnel-gateway.md. The Docker host needs the `wireguard` kernel module.
+  wg:
+    profiles: ["tunnel"]
+    build: ./wg
+    entrypoint: ["/bin/sh", "/smp/entrypoint.sh"]
+    environment:
+      SMP_WG_PORT: ${SMP_WG_PORT:-51820}
+      # only the gateway's address until the server's peers.json arrives; then the file wins
+      SMP_WG_SUBNET: ${SMP_WG_SUBNET:-10.77.0.0/16}
+      # DNS for the tunnel PCs: their queries to the gateway's address (UDP/TCP 53) go to this
+      # host:port (the sinkhole). Set but EMPTY in .env switches it off (hence "-", not ":-").
+      SMP_WG_DNS_UPSTREAM: ${SMP_WG_DNS_UPSTREAM-dns-sinkhole:1053}
+    ports:
+      - "${SMP_WG_PORT:-51820}:51820/udp"
+    volumes:
+      - ./wg:/smp:ro
+      - wgdata:/data
+      - wgshared:/shared
+    tmpfs:
+      - /run/wg:mode=0700
+    sysctls:
+      # route between wg0 and the docker network (the nftables forward chain decides what passes)
+      net.ipv4.ip_forward: 1
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      # NET_ADMIN: create wg0, set its address and peers, load the nftables rules. That is
+      # all it is for: no privileged mode, no host network.
+      - NET_ADMIN
+      # DAC_OVERRIDE: root in the container (which has no other capability) must still write
+      # status.json into, and read peers.json from, the wgshared volume, which the server
+      # (uid 10001) owns. Only the three mounted volumes are writable (read_only otherwise).
+      - DAC_OVERRIDE
+    healthcheck:
+      # wg0 exists and the gateway wrote status.json within the last 40 seconds
+      test: ["CMD-SHELL", "test -d /sys/class/net/wg0 && test $$(( $$(date +%s) - $$(stat -c %Y /shared/status.json) )) -lt 40"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+    restart: unless-stopped
+
 networks:
   default:
     ipam:
@@ -125,3 +276,6 @@ volumes:
   pgdata:
   dnsdata:
   softwaredata:
+  # device tunnel (profile "tunnel"): the gateway's private key / the server-gateway files
+  wgdata:
+  wgshared:

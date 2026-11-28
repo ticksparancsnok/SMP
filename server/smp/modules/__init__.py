@@ -12,6 +12,7 @@ from smp.modules.classroom import ClassroomModule
 from smp.modules.dns import DnsModule
 from smp.modules.shortlinks import ShortlinksModule
 from smp.modules.software import SoftwareModule
+from smp.modules.tunnel import TunnelModule
 
 
 def all_modules() -> list[Module]:
@@ -22,6 +23,7 @@ def all_modules() -> list[Module]:
         AgentModule(),
         ClassroomModule(),
         SoftwareModule(),
+        TunnelModule(),
         # IdentityModule(),
     ]
 

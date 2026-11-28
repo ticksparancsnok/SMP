@@ -2,7 +2,8 @@
 
 The program that runs on the school's computers. It asks the SMP server to manage
 the computer (an admin approves it), keeps a heartbeat, and runs **capabilities**:
-screen monitoring, the screen lock and software installation.
+screen monitoring, the screen lock, software installation and (when the server turns it
+on) a WireGuard tunnel to the school's gateway.
 
 One `smp-agent.exe` (about 4 MB, no runtime or DLLs to install) does everything; what
 it does depends on the command it's started with.
@@ -133,6 +134,117 @@ school's DNS). On top of that, a watchdog restarts the agent if nothing reached 
 server for 15 minutes (`SMP_AGENT_WATCHDOG_SECONDS` changes it, e.g. for tests); on
 Windows the service manager starts it again 5 s later.
 
+## Hybrid HTTPS (LAN first, public fallback)
+
+The agent always talks to the server's public hostname (the one in `agent.json`'s
+`server`). When the server's config names its LAN address (`agent.routes.lan`:
+`{"host": "192.168.1.10", "port": 443}`, an IP address) the agent tries the LAN first:
+it connects to that address but still presents the public hostname to TLS (SNI and
+the certificate's name check), so one certificate serves both routes and no split DNS
+is needed. Without `routes` in the config (local or online installs), or when `server`
+is an IP address, nothing changes: the public route only.
+
+- **Needs an OS-trusted certificate** (Let's Encrypt, see D6 in the roadmap). On the
+  LAN route the agent accepts only a certificate the operating system trusts *for the
+  public hostname*: never the pinned (self-signed) certificate and never trust on first
+  use, so whatever answers at a private address has to prove it is the server. A
+  server with only a self-signed certificate is simply never used over the LAN.
+- **Choosing:** a TCP connect to the LAN address (1.5 s at most) decides; the choice is
+  cached. It is re-checked when the LAN address becomes known (config, or the copy in
+  `agent.json`: `lan_host`/`lan_port`, tried at startup before the first config), when
+  the network address changes, after a transport error, and every 5 minutes while on
+  the public route. Requests never wait for a check.
+- **Falling back:** a LAN request that fails (connection refused or timed out, or the
+  certificate not trusted) switches to the public route at once (the failed request is
+  repeated there when nothing had been sent yet) and the LAN isn't tried again for 5
+  minutes, or until the network changes or the server names another LAN address. A
+  config without `routes` clears the remembered address.
+- **Reported:** every heartbeat carries `route` (`"lan"` or `"public"`; left out when the
+  server named no LAN address). The `address` it reports follows the route: on the LAN
+  route it is the local address used to reach the LAN address. A certificate seen on
+  the LAN route is never pinned.
+
+## Device tunnel (WireGuard)
+
+Off unless the server's config has a `tunnel` section with `"enabled": true` (the
+server decides per room/building/device; the gateway is `docs/tunnel-gateway.md`). Then
+the PC, once approved, keeps a WireGuard tunnel to the school's `wg` gateway, from inside
+the school or from anywhere, and reaches only what the gateway's `allow` list says
+(the domain controller, DNS and the block page in the later phases). The capability is
+called `tunnel` and is listed in the heartbeat's `capabilities`.
+
+```json
+"tunnel": {"enabled": true, "gateway_public_key": "<base64, 32 bytes>",
+           "endpoints": [{"kind": "lan", "host": "192.168.1.10", "port": 51820},
+                         {"kind": "public", "host": "smp.example.org", "port": 51820}],
+           "address": "10.77.0.20",
+           "allowed_ips": ["10.77.0.1/32", "172.31.255.10/32"], "keepalive": 25}
+```
+
+- **Off by default and strict.** No section, `enabled` not `true`, or anything doubtful
+  (a key that isn't 32 bytes of base64, an endpoint without a usable host or port, no
+  IPv4 network in `allowed_ips`, a `/0` route) means: tunnel stopped, adapter removed,
+  nothing running but a thread that waits for a config. Unknown keys are ignored; one of
+  the two endpoints may be missing; IPv6 entries in `allowed_ips` are skipped (IPv4
+  only). `address` is absent until this PC registered its key.
+- **Its own key.** An X25519 key made at the first enable (never derived from the
+  device's P-256 identity key), kept in `tunnel.json` in the state folder, wrapped with
+  DPAPI on Windows exactly like the identity key and readable only by SYSTEM and
+  administrators. The file names the device identity it belongs to: a copied state
+  folder or a reset identity gets a new key.
+- **Registration.** When the server doesn't know the key yet (new or replaced), or the
+  config has no `address`, the agent sends a signed `POST /api/v1/tunnel/agent/register`
+  with `{"public_key": "<base64>"}` and gets `{"address": "10.77.0.20"}` (idempotent; a new
+  key rotates and keeps the address). It uses the answer at once; the config carries the
+  address from the next version on. Errors: `tunnel.not_enabled` (403, waits for the
+  config and asks again every 5 minutes), `tunnel.pool_exhausted` (409, every 5 minutes,
+  an admin has to act), `tunnel.key_in_use` (409, makes a new key and retries),
+  `tunnel.busy` (409, retries with a growing pause), `tunnel.bad_key` (422); anything
+  else (network, server errors) is retried after 5 s, 10 s, ... up to 5 minutes.
+- **The tunnel** (`capabilities/tunnel/session.rs`): boringtun's `noise::Tunn` (library
+  API only) with a UDP socket of our own. One thread reads IP packets from the adapter,
+  encrypts them and sends them to the gateway; one receives, decrypts and writes to the
+  adapter; the control thread runs Tunn's timers every 250 ms (handshake retries,
+  keep-alive) and re-keys an idle tunnel after 2 minutes. Like WireGuard's cryptokey
+  routing, a packet to or from an address outside `allowed_ips` is dropped.
+- **Which endpoint** (`endpoint.rs`): it follows the HTTPS route of the hybrid logic
+  above: on the LAN route the `lan` endpoint, on the public route the `public` one; with
+  no route information the `lan` endpoint first. No handshake within 10 s: the other
+  endpoint, then back again with the wait doubling each round (10 s, 20 s, 40 s, at most
+  60 s); a working tunnel stays where it is. A route change switches at once. Host names
+  are resolved with the system's resolver (IPv4 first); a name that doesn't resolve, or
+  an address inside `allowed_ips` (which would loop into the tunnel itself), makes the
+  agent use the other endpoint.
+- **The adapter, on Windows** (`platform/win/tunnel.rs`): created from the SYSTEM service
+  (so before anyone logs on) with Wintun, named "SMP", with this PC's address as a /32,
+  the MTU 1420, and **one on-link route per `allowed_ips` entry**: a split tunnel, never a
+  default route, and no DNS or other adapter is touched. It is removed (with its routes)
+  whenever the tunnel stops. Linux uses a fake adapter, `capabilities/tunnel/tun.rs`
+  (`fake`): the handshake and keep-alives with the gateway work, and no packet reaches an
+  operating system.
+- **Failing safely.** Every error is logged and retried with a growing pause, never a
+  panic, and never touches the heartbeat. `stop()` ends the threads, removes the adapter
+  and returns within about a quarter of a second (a registration still waiting for the
+  server finishes on its own).
+- **`wintun.dll`.** The prebuilt DLL from wintun.net is not in the repository (its
+  licence: `THIRD-PARTY.md`). `tools/fetch-wintun.sh` downloads the pinned release
+  (0.14.1), checks its SHA-256 and puts the DLL in `agent/smp-agent/vendor/wintun/`
+  (git-ignored); `build.rs` then embeds it. At the first use the agent writes it
+  unmodified to the state folder (`wintun.dll`; again whenever its SHA-256 differs, so
+  the single-exe auto-update brings the right one) and loads it from there. A build
+  without it looks for a `wintun.dll` next to the exe; with neither, the agent logs
+  "wintun.dll isn't part of this agent build ..." once and the tunnel stays off. The
+  server image's build runs the script itself and goes on without the tunnel if the
+  download fails.
+- **Logs:** lines starting with `tunnel:` (and `wintun:` for the driver's own messages) in
+  `agent.log`; `RUST_LOG=smp_agent=debug` adds the packet-level details.
+
+Not tested on a real Windows PC yet: the adapter, address, routes and MTU setup
+(`platform/win/tunnel.rs`) is compile-checked only. Try it on a Windows 10/11 test PC with
+the gateway running: `ipconfig` should show an adapter "SMP" with the tunnel address,
+`route print` the routes (and no extra default route), `ping <gateway tunnel address>`
+should answer, and the gateway's `wg show` the PC's last handshake.
+
 ## Software
 
 The PC installs and removes the programs SMP assigns to it (**Software deployment** in
@@ -166,7 +278,7 @@ SMP; admins upload the installers there). Everything runs as SYSTEM, without a w
  ┌───────────────────────────── session 0 ─────────────────────────────┐
  │ service (SYSTEM): join -> heartbeat (long poll) -> capabilities:     │
  │   screen (uploads JPEGs), lock, remote, software (installers),       │
- │   updates                                                            │
+ │   tunnel (WireGuard to the gateway), updates                         │
  └──────────────┬──────────────────┬────────────────────────────────────┘
                 │ private named pipes (SYSTEM/admins only, checked process id):
                 │ requests/answers │ remote control input (one way)
@@ -228,6 +340,7 @@ agent/
   Dockerfile.build              Rust + MinGW: builds the Linux binary and the Windows .exe
   .cargo/config.toml            Windows cross-compiling settings
   tools/make_tray_icons.py      the tray icons and the lock screen's SMP logo
+  (../tools/fetch-wintun.sh     downloads the prebuilt wintun.dll, see "Device tunnel")
   smp-agent/
     assets/                     tray icons (grey/colour, 16-32 px), lock-logo.png
     src/
@@ -235,7 +348,8 @@ agent/
       core/                     platform-independent, unit-tested on Linux
         identity.rs             the device's P-256 key, fingerprint, request signing
         state.rs                agent.json: server, wrapped key, certificate pin, device id
-        tls.rs                  which server certificates are accepted (pinning)
+        tls.rs                  which server certificates are accepted (pinning; strict on the LAN)
+        route.rs                hybrid HTTPS: LAN address, probing, the resolver (LAN first)
         api.rs                  signed requests to the server: JSON, screen frames,
                                 downloads (updates, the lock logo, installers; resumable)
         runner.rs               join -> wait for approval -> heartbeat loop
@@ -255,6 +369,11 @@ agent/
         software/               software deployment: the worker (mod.rs), config,
                                 decisions + exit codes (plan.rs), software.json (local.rs),
                                 reports (report.rs), a fake installer for Linux (fake.rs)
+        tunnel/                 device tunnel: config (config.rs), WireGuard key (keys.rs),
+                                registration (register.rs), LAN/public endpoint choice
+                                (endpoint.rs), the adapter trait + a fake (tun.rs), the
+                                tunnel itself (session.rs), the control thread (worker.rs),
+                                embedded wintun.dll on disk (wintun_file.rs), tests (tests.rs)
         update.rs               automatic updates
       platform/                 OS-specific bits behind one interface
         generic.rs              Linux (development, tests, demo PCs with a fake screen)
@@ -264,6 +383,7 @@ agent/
         win/                    Windows: service, session helper, capture, tray, lock window,
                                 input block, input injection (remote control),
                                 software (msiexec, registry, shutdown.exe),
+                                the tunnel's Wintun adapter (tunnel.rs),
                                 DPAPI, ACLs (mod.rs explains how they fit together)
 ```
 
@@ -306,13 +426,18 @@ docker run --rm -v smp-cargo:/cargo smp-agent-build chown $(id -u):$(id -g) /car
 # The repository root is mounted (not just agent/): build.rs reads ../Version.toml
 alias cargo-docker='docker run --rm --user $(id -u):$(id -g) -e CARGO_HOME=/cargo -v smp-cargo:/cargo -v "$PWD/..":/src -w /src/agent smp-agent-build cargo'
 
+../tools/fetch-wintun.sh                                        # once: the tunnel's wintun.dll (optional)
 cargo-docker test                                               # unit tests (Linux)
 cargo-docker clippy --all-targets                               # lints, Linux
 cargo-docker clippy --target x86_64-pc-windows-gnu              # lints, Windows code
 cargo-docker build --release --target x86_64-pc-windows-gnu     # the Windows .exe
 ```
 
-The exe is `target/x86_64-pc-windows-gnu/release/smp-agent.exe`.
+The exe is `target/x86_64-pc-windows-gnu/release/smp-agent.exe`. `fetch-wintun.sh` needs
+`curl`, `unzip` and `sha256sum` on the host; without its DLL (`vendor/wintun/`) the exe
+builds fine, with a build warning, and just has no tunnel adapter. `--network host` may be
+needed in the `docker run` line when new crates have to be downloaded and containers have
+no DNS.
 
 **Version:** the agent has no version in `Cargo.toml`. It is `[agent]` in
 `../Version.toml` (the one file holding all SMP versions), compiled in by
@@ -330,13 +455,20 @@ target/debug/smp-agent status
 ```
 
 `SMP_AGENT_STATE_DIR` changes where the identity is kept (default
-`~/.local/state/smp-agent`), `SMP_AGENT_USER` the reported user, `RUST_LOG=debug`
+`~/.local/state/smp-agent`), `SMP_AGENT_USER` the reported user, `SMP_AGENT_SID` that
+user's reported SID (none by default; the heartbeat leaves the field out), `RUST_LOG=debug`
 shows every picture sent ("thumb: 8049 bytes" / "thumb: unchanged"). There is no real
 lock on Linux: a locked fake screen shows the lock picture (background and logo, no
 text) and the log says "LOCKED", so locking can be tried on the Monitoring page too.
 Remote control works too: the fake screen shows a black square where the teacher's
 pointer is, and `RUST_LOG=debug` logs every input event. Several fake PCs
 can run as containers with `--hostname LAB-PC02` and their own state directory.
+The tunnel runs with a fake adapter on Linux: with the `wg` gateway up and the tunnel
+switched on for the test PC in SMP, the PC registers its key, gets its address and holds
+a real WireGuard handshake with the gateway (the Devices page and `wg show` show it);
+only the packets of a real adapter are missing. `RUST_LOG=smp_agent=debug` shows the
+details. The unit tests, `cargo-docker test tunnel`, run the whole tunnel on loopback
+against a mock gateway.
 `SMP_AGENT_FAKE_SOFTWARE=1` pretends to install software (nothing runs; the log says what
 would, and SMP shows the results), `SMP_AGENT_FAKE_SOFTWARE_EXIT=1603` makes every
 installation fail with that exit code.
@@ -346,4 +478,6 @@ installation fail with that exit code.
 AGPL-3.0-or-later, like the rest of SMP: see [LICENSE](../LICENSE) and
 [NOTICE](../NOTICE) in the repository root (`smp-agent --help` shows the notice too).
 The exe includes the jpeg-encoder crate: this software is based in part on the work
-of the Independent JPEG Group.
+of the Independent JPEG Group, and boringtun (BSD-3-Clause) for the tunnel; it carries
+Wintun's prebuilt `wintun.dll` under its own licence. Their notices and conditions:
+[THIRD-PARTY.md](../THIRD-PARTY.md).

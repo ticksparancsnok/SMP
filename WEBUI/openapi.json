@@ -7,7 +7,7 @@
    "name": "AGPL-3.0-or-later",
    "identifier": "AGPL-3.0-or-later"
   },
-  "version": "1.0.4 B"
+  "version": "1.0.5 A"
  },
  "paths": {
   "/api/v1/auth/login": {
@@ -4444,7 +4444,7 @@
      "classroom"
     ],
     "summary": "Lock Screens",
-    "description": "Lock the room's computers (or `device_ids`): they show `message` with the school's\nlogo and block keyboard and mouse until unlocked. Locking a locked one again changes\nits message. Stays until someone unlocks it (also across server restarts), while\nthe computer is in this room.",
+    "description": "Lock the room's computers (or `device_ids`): they show `message` with the school's\nlogo and block keyboard and mouse until unlocked. Locking a locked one again changes\nits message. Stays until someone unlocks it (also across server restarts), while\nthe computer is in this room. Computers with a staff member logged in are skipped\n(counted in `skipped`, and in the audit entry): their lock isn't stored either.",
     "operationId": "lock_screens_api_v1_classroom_rooms__room_id__lock_post",
     "parameters": [
      {
@@ -5149,6 +5149,52 @@
      }
     }
    }
+  },
+  "/api/v1/tunnel/status": {
+   "get": {
+    "tags": [
+     "tunnel"
+    ],
+    "summary": "Tunnel Status",
+    "operationId": "tunnel_status_api_v1_tunnel_status_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "$ref": "#/components/schemas/DeviceTunnel"
+         },
+         "type": "array",
+         "title": "Response Tunnel Status Api V1 Tunnel Status Get"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/tunnel/gateway": {
+   "get": {
+    "tags": [
+     "tunnel"
+    ],
+    "summary": "Gateway",
+    "operationId": "gateway_api_v1_tunnel_gateway_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/GatewayOut"
+        }
+       }
+      }
+     }
+    }
+   }
   }
  },
  "components": {
@@ -5838,6 +5884,22 @@
       ],
       "title": "Logged In User"
      },
+     "staff_session": {
+      "type": "boolean",
+      "title": "Staff Session",
+      "default": false
+     },
+     "route": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Route"
+     },
      "notes": {
       "type": "string",
       "title": "Notes"
@@ -5871,6 +5933,64 @@
      "retired"
     ],
     "title": "DeviceStatus"
+   },
+   "DeviceTunnel": {
+    "properties": {
+     "device_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Device Id"
+     },
+     "enabled": {
+      "type": "boolean",
+      "title": "Enabled"
+     },
+     "registered": {
+      "type": "boolean",
+      "title": "Registered"
+     },
+     "address": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Address"
+     },
+     "last_handshake_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Last Handshake At"
+     },
+     "route": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Route"
+     }
+    },
+    "type": "object",
+    "required": [
+     "device_id",
+     "enabled",
+     "registered"
+    ],
+    "title": "DeviceTunnel"
    },
    "DeviceUpdate": {
     "properties": {
@@ -6166,6 +6286,41 @@
      "screen_height"
     ],
     "title": "FrameInfo"
+   },
+   "GatewayOut": {
+    "properties": {
+     "gateway_public_key": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Gateway Public Key"
+     },
+     "peers_total": {
+      "type": "integer",
+      "title": "Peers Total"
+     },
+     "peers_with_handshake": {
+      "type": "integer",
+      "title": "Peers With Handshake"
+     },
+     "shared_dir_present": {
+      "type": "boolean",
+      "title": "Shared Dir Present"
+     }
+    },
+    "type": "object",
+    "required": [
+     "gateway_public_key",
+     "peers_total",
+     "peers_with_handshake",
+     "shared_dir_present"
+    ],
+    "title": "GatewayOut"
    },
    "GroupIn": {
     "properties": {
@@ -7102,6 +7257,11 @@
       },
       "type": "array",
       "title": "Locked"
+     },
+     "skipped": {
+      "type": "integer",
+      "title": "Skipped",
+      "default": 0
      }
     },
     "type": "object",
@@ -8232,6 +8392,11 @@
        }
       ],
       "title": "Controlled By"
+     },
+     "staff_session": {
+      "type": "boolean",
+      "title": "Staff Session",
+      "default": false
      }
     },
     "type": "object",
@@ -9731,6 +9896,11 @@
        }
       ],
       "title": "Controlled By"
+     },
+     "staff_session": {
+      "type": "boolean",
+      "title": "Staff Session",
+      "default": false
      },
      "thumb": {
       "anyOf": [

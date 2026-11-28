@@ -23,6 +23,11 @@ Remote control: a teacher sees one PC's screen live and uses its mouse and keybo
 through a WebSocket between browser and server; the PC sends frames and fetches the
 input with signed HTTP requests (remote.py, api.py). Sessions live in memory and end
 with the WebSocket. A locked PC can't be controlled, and locking ends control.
+
+Staff sessions (Phase S, staff_session.py): with the setting `staff_exemption` on, a PC
+where a staff member is logged in (`device.staff_session`, set from the heartbeat) gets
+no lock, no monitoring and no remote control; room locks skip it and stay stored for
+its other users. Off by default; the staff decision itself is not built yet (step 1).
 """
 
 from __future__ import annotations
@@ -51,6 +56,11 @@ class ClassroomSettings(BaseModel):
         "", max_length=500,
         description="Suggested text for locked screens (teachers can change it each time). "
         "Empty: a built-in sentence in the block page's language (DNS settings)",
+    )
+    staff_exemption: bool = Field(
+        False,
+        description="While a staff member is logged in at a computer, its screen lock, monitoring and remote control "
+        "are off. Switch on only when staff accounts can be recognised (not possible before the school domain exists)",
     )
 
 
@@ -92,6 +102,14 @@ async def lock_default_text(db: AsyncSession, org_id) -> str:
     row = await db.get(ModuleSetting, (org_id, "classroom"))
     suggested = ClassroomSettings.model_validate(row.data if row else {}).lock_message.strip()
     return suggested or LOCK_DEFAULT_TEXT[await lock_language(db, org_id)]
+
+
+async def staff_exemption_enabled(db: AsyncSession, org_id) -> bool:
+    """The school's switch for staff sessions (setting `staff_exemption`, off by default)."""
+    from smp.core.models import ModuleSetting
+
+    row = await db.get(ModuleSetting, (org_id, "classroom"))
+    return ClassroomSettings.model_validate(row.data if row else {}).staff_exemption
 
 
 async def lock_config(db: AsyncSession, device) -> dict[str, Any] | None:
@@ -146,6 +164,10 @@ class ClassroomModule(Module):
                    room_scoped=True),
         Permission("classroom.screens.control", "Control a room's computers remotely (screen, mouse, keyboard)",
                    ("teacher",), room_scoped=True),
+        # Not a power to use but a property of who is logged in at a PC: while such a user is
+        # (staff_session.decide), the PC is exempt from lock, monitoring and remote control.
+        Permission("classroom.staff_session", "Be exempt from screen locks, monitoring and remote control "
+                   "while logged in at a shared computer", ("teacher",), org_wide=True),
     )
     ui_routes = (UiRoute("/classroom", "Monitoring", "🖥️", "classroom.screens.view", "services"),)
     events = (
@@ -169,12 +191,39 @@ class ClassroomModule(Module):
         return router
 
     async def agent_config(self, db: AsyncSession, device) -> dict[str, Any] | None:
-        section = await self._screen_config(db, device)
-        if (lock := await lock_config(db, device)) is not None:
-            section["lock"] = lock  # unlocked PCs get no "lock" key at all (older agents: same config as before)
-        if (remote := await self._remote_config(db, device)) is not None:
-            section["remote"] = remote  # likewise: only the one PC being controlled
+        from smp.modules.classroom.staff_session import is_staff
+
+        exemption = await staff_exemption_enabled(db, device.org_id)
+        if is_staff(device, exemption):
+            section: dict[str, Any] = {"active": False}  # a staff member's screen is nobody's to watch, lock or control
+        else:
+            section = await self._screen_config(db, device)
+            if (lock := await lock_config(db, device)) is not None:
+                section["lock"] = lock  # unlocked PCs get no "lock" key at all (older agents: same config as before)
+            if (remote := await self._remote_config(db, device)) is not None:
+                section["remote"] = remote  # likewise: only the one PC being controlled
+        if exemption and device.logged_in_user:
+            section["session_user"] = device.logged_in_user  # whom this config was made for (the agent's session guard)
         return section
+
+    async def update_staff_session(self, db: AsyncSession, registry, device, user_name: str | None,
+                                   user_sid: str | None) -> bool:
+        """Called from the heartbeat after the presence was stored on `device`: decide whether
+        the logged-in user is staff and store it. Returns True when the flag changed (the
+        caller commits and then wakes the waiting agents). A PC that turns staff loses its
+        remote session and pictures at once."""
+        from smp.modules.classroom.staff_session import decide
+
+        staff = False
+        if user_name and await staff_exemption_enabled(db, device.org_id):
+            staff = await decide(db, registry, device, user_name, user_sid)
+        if staff == device.staff_session:
+            return False
+        device.staff_session = staff
+        if staff:
+            self.remote.end_devices({device.id}, "staff session")
+            self.frames.drop_device(device.id)
+        return True
 
     async def _remote_config(self, db: AsyncSession, device) -> dict[str, Any] | None:
         """The "remote" entry while a teacher controls this PC (see remote.py and

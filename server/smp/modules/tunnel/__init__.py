@@ -1,0 +1,217 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+"""Device tunnel (Phase 4): a WireGuard tunnel from each approved PC to the school's gateway.
+
+The gateway is a separate container; this module is the control plane:
+
+  settings   admin-only: where the gateway can be reached (school LAN and public route),
+             the tunnel network, and what tunnel PCs may reach beyond the gateway
+  policy     kind "tunnel": whether the tunnel is on for an org, building, room or device
+             (the usual most-specific-wins resolution; no assignment = off)
+  agent      a PC whose tunnel is on gets the gateway's key and endpoints in its config,
+             generates its own WireGuard key and registers it (api.py: POST /agent/register,
+             a signed request) to be given its address in the tunnel network (allocator.py)
+  gateway    peers.json, rendered from the database (service.py, wg.py), is how the gateway
+             learns who may connect; status.json is how SMP learns the gateway's key and
+             who connected. Files on a shared volume, /wg-shared in the server container.
+
+There is no revoke step: peers.json is always rendered from the current state, listing only
+peers whose device is approved (active, with an identity) and has the tunnel switched on.
+Removing a device, resetting its identity, un-approving it or switching the policy off drops
+the peer at the next render (which every relevant event triggers). Roadmap: D4, §9 Phase 4.
+
+Off by default: nothing happens without a "tunnel" policy assignment, endpoints in the
+settings and a gateway that has written its key to status.json.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import logging
+import re
+from typing import Any
+
+from fastapi import APIRouter
+from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic_core import PydanticCustomError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from smp.core.models import Device, DeviceStatus, ModuleSetting
+from smp.core.module import Module
+from smp.core.policy import effective_policies
+from smp.modules.tunnel import allocator, destinations, wg
+
+log = logging.getLogger(__name__)
+
+_HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
+
+
+def _invalid(e: ValueError) -> PydanticCustomError:
+    return PydanticCustomError("tunnel_setting", "{reason}", {"reason": str(e)})
+
+
+def _host(value: str) -> str:
+    """A host name or IP address (no scheme, port or path), or "" for "not set"."""
+    value = value.strip().lower()
+    if not value:
+        return ""
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        if not _HOSTNAME_RE.match(value):
+            raise ValueError("expected a host name or an IP address, without http:// or a port") from None
+        return value
+    if addr.is_unspecified or addr.is_multicast:
+        raise ValueError("not a usable address")
+    return str(addr)
+
+
+class TunnelSettings(BaseModel):
+    endpoint_lan: str = Field(
+        "", description="Address of the SMP server on the school network (host name or IP) where the gateway's "
+        "WireGuard port is reachable. Empty: PCs don't try the school network route",
+    )
+    endpoint_public: str = Field(
+        "", description="Public host name of the school (the WireGuard UDP port is forwarded to it, see the frp "
+        "setup). Empty: no public route, so the tunnel works inside the school only",
+    )
+    port: int = Field(51820, ge=1, le=65535, description="WireGuard UDP port of the gateway on the school network")
+    public_port: int | None = Field(
+        None, ge=1, le=65535, description="UDP port on the public route. Empty: the same as the port above",
+    )
+    subnet: str = Field(
+        "10.77.0.0/16", description="The tunnel network. The gateway is its first address (10.77.0.1); computers "
+        "get addresses from .16 up (.2-.15 are kept for the domain controller, DNS and the block page). "
+        "Changing it makes every computer register again",
+    )
+    keepalive: int = Field(25, ge=5, le=600, description="Seconds between keep-alive packets (keeps NAT routers open)")
+    allowed_destinations: list[str] = Field(
+        [], max_length=256,
+        description="What tunnel computers may reach besides the gateway, one per line: 'address' or 'network', "
+        "or 'address,protocol,port' (e.g. 10.77.0.2,udp,53). Empty: the gateway only",
+    )
+
+    # The validators raise PydanticCustomError, not ValueError: the settings endpoint puts
+    # pydantic's error list in a JSON response, and a ValueError inside it can't be serialised.
+    @field_validator("endpoint_lan", "endpoint_public")
+    @classmethod
+    def _v_host(cls, v: str) -> str:
+        try:
+            return _host(v)
+        except ValueError as e:
+            raise _invalid(e) from None
+
+    @field_validator("subnet")
+    @classmethod
+    def _v_subnet(cls, v: str) -> str:
+        try:
+            return str(allocator.parse_subnet(v))
+        except ValueError as e:
+            raise _invalid(e) from None
+
+    @field_validator("allowed_destinations")
+    @classmethod
+    def _v_destinations(cls, v: list[str]) -> list[str]:
+        try:
+            destinations.parse_all(v)  # the first bad entry raises
+        except ValueError as e:
+            raise _invalid(e) from None
+        return [e.strip().lower() for e in v]
+
+
+class TunnelPolicy(BaseModel):
+    """Per org / building / room / device. `enabled: false` switches the tunnel off where a
+    broader assignment switched it on (the most specific one wins)."""
+
+    enabled: bool = Field(True, description="The tunnel is on for the computers this policy is assigned to")
+
+
+async def load_settings(db: AsyncSession, org_id) -> TunnelSettings:
+    row = await db.get(ModuleSetting, (org_id, "tunnel"))
+    return TunnelSettings.model_validate(row.data if row else {})
+
+
+async def tunnel_enabled(db: AsyncSession, device: Device) -> bool:
+    """Is the tunnel on for this device by policy? No matching assignment = off."""
+    effective = await effective_policies(db, device.org_id, device=device, kinds={"tunnel"})
+    if (ep := effective.get("tunnel")) is None:
+        return False
+    try:
+        return TunnelPolicy.model_validate(ep.policy.data).enabled
+    except ValidationError:
+        log.warning("tunnel: policy %s has invalid data; treated as off", ep.policy.id)
+        return False
+
+
+class TunnelModule(Module):
+    name = "tunnel"
+    title = "Device tunnel"
+    description = "WireGuard tunnel from approved computers to the school's gateway"
+    # No permissions of its own: the status list follows who may see devices
+    # (core.devices.read, scoped like the devices list); the gateway summary and the
+    # settings are admin-only (core.settings.read / write).
+    settings_model = TunnelSettings
+    policy_model = TunnelPolicy
+
+    def __init__(self) -> None:
+        from smp.modules.tunnel.service import TunnelService
+
+        self.service = TunnelService()
+
+    def router(self) -> APIRouter:
+        from smp.modules.tunnel.api import router
+
+        return router
+
+    def subscribe(self, bus) -> None:
+        self.service.bus = bus
+        # Everything that can change who may connect or how. Handlers never raise.
+        for subject in ("core.device.*", "core.policy.changed"):
+            bus.subscribe(subject, self.service.on_event)
+        bus.subscribe("core.settings.changed", self.service.on_settings_changed)
+
+    async def startup(self) -> None:
+        await self.service.start()
+
+    async def shutdown(self) -> None:
+        await self.service.stop()
+
+    async def agent_config(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:
+        """The "tunnel" section: absent unless the tunnel is on for this PC, the settings
+        name an endpoint and the gateway's key is known (it writes it to status.json).
+        "address" appears once the PC has registered its key."""
+        if device.status != DeviceStatus.ACTIVE or not await tunnel_enabled(db, device):
+            return None
+        settings = await load_settings(db, device.org_id)
+        endpoints = [
+            {"kind": kind, "host": host, "port": port}
+            for kind, host, port in (
+                ("lan", settings.endpoint_lan, settings.port),
+                ("public", settings.endpoint_public, settings.public_port or settings.port),
+            )
+            if host
+        ]
+        gateway_key = wg.read_status().public_key
+        if not endpoints or gateway_key is None:
+            return None
+        net = allocator.parse_subnet(settings.subnet)
+        section: dict[str, Any] = {
+            "enabled": True,
+            "gateway_public_key": gateway_key,
+            "endpoints": endpoints,
+            "allowed_ips": list(dict.fromkeys([f"{allocator.gateway_address(net)}/32",
+                                               *destinations.routes(settings.allowed_destinations)])),
+            "keepalive": settings.keepalive,
+        }
+        from smp.modules.tunnel.models import TunnelPeer
+
+        address = (await db.execute(select(TunnelPeer.address).where(TunnelPeer.device_id == device.id))).scalar_one_or_none()
+        if address is not None and allocator.in_pool(net, address):  # not one left over from an older subnet
+            section["address"] = address
+        return section
+
+
+from smp.modules.tunnel import models  # noqa: E402, F401  (so Alembic sees the tables)

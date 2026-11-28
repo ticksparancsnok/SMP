@@ -1,0 +1,264 @@
+# The VPS side of SMP's public route (`frps`)
+
+This page is for the person who sets up the small public server (the VPS) that makes an SMP server reachable from the internet. You need it only for the **hybrid** and **online** access modes (see "Access modes" in the [readme](../readme.md)); a school that runs SMP in **local** mode needs nothing here.
+
+SMP's `frpc` container (compose profile `frp`) connects out from the school to a program called `frps` on the VPS. People and PCs on the internet connect to the VPS, and `frps` hands each connection through to the school. The VPS has a public address and nothing else of yours on it.
+
+Everything on this page was written against **frp v0.72.0** (released 2026-11-04; <https://github.com/fatedier/frp/releases/tag/v0.72.0>). Option names come from that project's `frps_full_example.toml` / `frpc_full_example.toml` and its documentation (<https://gofrp.org>). Statements that could not be checked against them are marked **unverified**; they are collected at the end.
+
+## Security model
+
+- **TLS ends on the SMP server, never on the VPS.** `frpc` forwards each HTTPS connection to SMP's own nginx without opening it. The VPS only sees encrypted bytes, the server name the browser asked for (SNI), the client's address and the amount of traffic. It has no certificate or key for your site and cannot read or change a request, a password or a session cookie. Someone who takes over the VPS can stop the route (and see who connects when), not read or alter the traffic.
+- **Nothing in this route is proxied by a third party.** In particular, do not put the hostname behind Cloudflare's proxy ("orange cloud"): that would end TLS at Cloudflare. The record for the public hostname is **DNS only**, pointing at the VPS.
+- **Who may use the VPS:** `frps` accepts only a `frpc` that knows the shared token (`auth.token`). The link between the two is TLS-encrypted by default (see below for what that does and does not prove).
+- **What the VPS must not run:** the dashboard, the other transports (KCP, QUIC), plain HTTP vhosts, anything else listening. Its firewall allows three ports and nothing more.
+- **Real client addresses** reach SMP in a PROXY protocol header that `frpc` adds, so SMP's login throttle and audit log see the real address and not the VPS's. SMP trusts that header only on its separate internal listener (see [security.md](security.md)).
+
+## What you need
+
+- A VPS with a fixed public IPv4 address and a Linux distribution that gets security updates. A small one is enough: it carries encrypted web traffic, not the school's file serving. Check the provider's **internet bandwidth for the shape you pick**, not only the CPU: it is the limit for every online PC (monitoring, software installs, remote control all go through it).
+- A DNS name for the school's SMP (e.g. `smp.iskola.hu`) in a zone you control, which SMP's Let's Encrypt option (see the readme) can edit through the Cloudflare API. The record points at the VPS IP, **DNS only**.
+- SSH access to the VPS for you, ideally from a fixed address.
+
+## 1. Install `frps` (pinned version)
+
+Download only from the official release page. Pin the version in your notes and update it on purpose, after reading the release notes.
+
+```sh
+# on the VPS, as root
+VER=0.72.0
+cd "$(mktemp -d)"
+curl -fsSLO "https://github.com/fatedier/frp/releases/download/v${VER}/frp_${VER}_linux_amd64.tar.gz"   # arm64: ..._linux_arm64.tar.gz
+sha256sum "frp_${VER}_linux_amd64.tar.gz"      # compare with the checksum on the release page (its file name: unverified)
+tar xzf "frp_${VER}_linux_amd64.tar.gz"
+install -m 0755 "frp_${VER}_linux_amd64/frps" /usr/local/bin/frps
+/usr/local/bin/frps --version                  # must print 0.72.0
+
+useradd --system --no-create-home --shell /usr/sbin/nologin frps
+install -d -m 0750 -o root -g frps /etc/frp
+```
+
+Delete the unpacked folder afterwards; `frpc` and the example files are not needed on the VPS.
+
+## 2. The token and the configuration
+
+One long random token, stored in a file only `frps` can read (`auth.tokenSource` exists since frp v0.64.0). Put the same value into SMP's `.env` as `SMP_FRP_TOKEN`.
+
+```sh
+openssl rand -hex 32 > /etc/frp/token
+chown frps:frps /etc/frp/token && chmod 600 /etc/frp/token
+cat /etc/frp/token          # copy into SMP_FRP_TOKEN on the school's server
+```
+
+`/etc/frp/frps.toml` (TOML):
+
+```toml
+# frps for SMP's public route. Leave out what is not listed here
+# (no dashboard, no kcp/quic, no vhostHTTPPort).
+bindAddr = "0.0.0.0"
+bindPort = 7000                # frpc connects here
+
+# One public HTTPS port, shared by name (SNI). TLS is passed through untouched.
+vhostHTTPSPort = 443
+
+# Only accept TLS from frpc (on by default in frpc; this refuses plain clients).
+transport.tls.force = true
+# For a server certificate frpc can verify, add (section 3):
+# transport.tls.certFile = "/etc/frp/server.crt"
+# transport.tls.keyFile  = "/etc/frp/server.key"
+
+auth.method = "token"
+auth.tokenSource.type = "file"
+auth.tokenSource.file.path = "/etc/frp/token"
+
+# Remote TCP/UDP ports a client may open. The HTTPS route needs none, so only a
+# port the firewall does not open is listed (whether an empty list would mean
+# "none" is unverified). For the WireGuard phase, see "Later phases".
+allowPorts = [
+  { single = 7001 },
+]
+
+detailedErrorsToClient = false # don't send debug detail to whoever connects
+log.to = "console"             # systemd keeps it (journalctl -u frps)
+log.level = "info"
+
+# NOT set on purpose, so they stay off:
+#   webServer.*          (the dashboard; it is available only if webServer.port is set)
+#   metricsServer.port   (0 = off, the default)
+#   kcpBindPort, quicBindPort, vhostHTTPPort, tcpmuxHTTPConnectPort,
+#   sshTunnelGateway.*, httpPlugins, subDomainHost
+```
+
+Do not use `enablePrometheus` or the `webServer` block: v0.72.0 lists them as deprecated, and the dashboard is exactly what must stay off.
+
+## 3. The link between `frpc` and `frps`: TLS and what it proves
+
+Since frp 0.50 `frpc` uses TLS by default. With no certificate configured on `frps`, it makes a random one and `frpc` **does not check it**: the link is encrypted, but `frpc` can't tell the real `frps` from someone who intercepted the connection. (Source: <https://gofrp.org/en/docs/features/common/network/network-tls/>.) Because SMP's traffic is TLS inside this link, an intercepting party still can't read or change it; what it could do is learn the token and cut the route. So:
+
+- Treat the token as a secret and rotate it if it may have leaked (section "Rotating the token").
+- If you want `frpc` to check the VPS, give `frps` a certificate and `frpc` the CA that signed it. A private CA is enough:
+
+  ```sh
+  # anywhere safe, not necessarily on the VPS; keep ca.key off the VPS
+  openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+  openssl req -x509 -new -key ca.key -sha256 -days 3650 -subj "/CN=SMP frp CA" -out ca.crt
+  openssl ecparam -name prime256v1 -genkey -noout -out server.key
+  openssl req -new -key server.key -subj "/CN=frps.iskola.hu" -out server.csr
+  printf 'subjectAltName=DNS:frps.iskola.hu\nextendedKeyUsage=serverAuth\n' > san.ext
+  openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 -sha256 -extfile san.ext -out server.crt
+  ```
+
+  `server.crt` and `server.key` go to `/etc/frp/` (owner `frps`, `server.key` mode 600) and into the two `transport.tls.certFile/keyFile` lines above; `ca.crt` goes to `frpc` as `transport.tls.trustedCaFile` (`transport.tls.serverName` exists in `frpc` too). The name in the certificate must be the one `frpc` connects to (`SMP_FRP_SERVER_ADDR`); which of the two (`serverAddr` or `serverName`) `frpc` checks is **unverified**. `frpc` v0.72.0 also has `transport.tls.useSystemCa` (verify against the system's CA list, so a publicly trusted certificate on `frps` would do; **unverified** end to end).
+- **Whether SMP's `frpc` container takes a CA file** depends on the SMP version you run: the `.env` keys of the first release (`SMP_FRP_SERVER_ADDR`, `SMP_FRP_SERVER_PORT`, `SMP_FRP_TOKEN`) have no setting for one. If it has none, the link stays encrypted and token-authenticated, with the limit above. Check `docker-compose.yml` of your version before relying on it.
+
+## 4. Run it as a non-root service
+
+`/etc/systemd/system/frps.service`:
+
+```ini
+[Unit]
+Description=frp server (SMP public route)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=frps
+Group=frps
+ExecStart=/usr/local/bin/frps -c /etc/frp/frps.toml
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65535
+
+# Port 443 is below 1024: allow exactly that one capability, nothing else.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+systemctl daemon-reload && systemctl enable --now frps
+systemctl status frps          # active (running)
+ss -tlnp | grep frps           # only :7000 and :443 (nothing on :7500)
+systemd-analyze security frps  # optional: shows what is still open
+```
+
+Run `frps` with the `-c` flag as shown (documented in the frp README). If the service doesn't start after you add or remove a hardening line, `journalctl -u frps` says why; the systemd lines are generic hardening, not tested against every frp version.
+
+**Docker instead of systemd** also works, but only with a minimal image: build one `FROM scratch` that holds just the checked `frps` binary, run it as a numeric non-root user, read-only, with `--cap-drop ALL --security-opt no-new-privileges`, and mount `/etc/frp` read-only. Whether the release's `frps` is a fully static binary (needed for `scratch`) is **unverified**; check with `file frps`. A published Docker port bypasses `ufw` and similar host firewalls (Docker writes its own rules), so with Docker the allow-list below must be enforced in the provider's firewall (security list / NSG) or in Docker's `DOCKER-USER` chain. Because of that, systemd is the recommended way.
+
+## 5. Firewall: three ports and nothing else
+
+| Port | From | For |
+|---|---|---|
+| 22/tcp | your admin address only | SSH |
+| 7000/tcp | anywhere (or only the school's fixed public IP, if it has one) | `frpc` |
+| 443/tcp | anywhere | the public HTTPS route |
+
+Port 80 is **not** needed (certificates are issued by DNS validation on the SMP server, not on the VPS). Allow nothing else, in both layers, the provider's and the instance's. With `ufw`, as an example (adjust to your tools):
+
+```sh
+ufw default deny incoming
+ufw default allow outgoing
+ufw allow from 198.51.100.7 to any port 22 proto tcp   # your admin address
+ufw allow 7000/tcp
+ufw allow 443/tcp
+ufw enable
+```
+
+Also: SSH with keys only (`PasswordAuthentication no`), automatic security updates, and nothing else installed that listens.
+
+## Oracle Cloud notes
+
+- **Two firewalls must both allow the ports.** The cloud one (the VCN's security list, or a network security group (NSG) on the instance) and the firewall inside the instance. Opening only the first is the usual reason a port "doesn't work". Oracle's Ubuntu images are commonly reported to ship `iptables` rules that allow little besides SSH (**unverified** here): check with `iptables -L INPUT -n --line-numbers` and make the instance's rules match the table above (and persist them, e.g. with `netfilter-persistent`).
+- **Reserve the public IP,** so it survives re-creating the instance (whether it is part of Always Free: **unverified**). The DNS record points at it.
+- **Idle reclaim.** Oracle's Always Free page (read 2026-11-28) says idle Always Free compute instances may be reclaimed: idle means, over 7 days, 95th-percentile CPU below 20%, network utilization below 20%, and (A1 shapes only) memory below 20%. A relay for one school will often look like that. The page does not say whether a reclaimed instance is stopped or deleted. Check Oracle's current policy before relying on a free instance for a school: when it goes, **online PCs lose SMP** (PCs on the school LAN keep working in hybrid mode). Whether a paid-up (pay-as-you-go) account is exempt: **unverified**.
+- **Bandwidth.** The same page lists "up to 50 Mbps" over the internet for `VM.Standard.E2.1.Micro` (the 480 Mbps it names applies to private addresses and traffic inside the same region), and 10 TB per month of outbound data. Check the shape you actually use; do not plan around 0.48 Gbit/s without confirming it.
+
+## Several schools on one VPS
+
+`vhostHTTPSPort = 443` makes one port serve every school: each school's `frpc` registers its own hostname (an `https` proxy with `customDomains`), and `frps` picks the school by the server name in the browser's TLS hello, passing the bytes through. `frps` owns port 443 on that VPS; don't run a web server on it. What it does with a name nobody registered, or with two clients claiming the same name, is **unverified**; SMP's nginx also refuses connections for names it doesn't serve.
+
+`auth.token` is **one value for the whole `frps`**. Every school that holds it could register another school's hostname while that school is offline (it still could not read the traffic or present a valid certificate, but it could break the route). Per-school tokens would need a server plugin (`httpPlugins` in `frps_full_example.toml`; details **unverified**). Share one VPS only between deployments run by the same people, and give each school its own hostname.
+
+## Later phases (not needed now)
+
+Phase 4 of the domain/tunnel plan (the device tunnel, WireGuard; see `docs/tunnel-gateway.md`) needs one public **UDP** port per school, and only for PCs outside the school's network. It is optional: leave it out and the tunnel works inside the school only. To offer it:
+
+- Pick one UDP port per school (for example 7002 for the first, 7003 for the second; any free port you allow) and put it into that school's `.env` as `SMP_WG_PUBLIC_UDP_PORT=7002`. With the compose profiles `frp` and `tunnel` enabled, `frpc` then registers a second proxy (`type = "udp"`, `remotePort` = that value) that forwards the VPS's UDP port to the `wg` gateway. Empty (the default) registers nothing.
+- On the VPS add exactly that port to `allowPorts` (`{ single = 7002 }`, or a small `{ start = 7002, end = 7019 }` range reserved for schools), restart `frps`, and allow it **as UDP** in both firewalls (the provider's and the instance's), e.g. `ufw allow 7002/udp`. Nothing else changes: do not open a wider range than you use.
+- The agents' tunnel endpoint is then `<SMP_PUBLIC_HOSTNAME or the VPS address>:7002` (set by SMP; see the gateway page).
+
+What is **unverified** here: that `frps` v0.72.0 enforces `allowPorts` for `udp` proxies the same way as for `tcp` (frp's README documents `allowPorts` as protection against port abuse and shows a `udp` proxy with `remotePort`, but does not say that it applies to UDP or what an empty list means), and how the frp UDP path behaves under load: frp carries the datagrams inside its TCP/TLS control link, so a lossy or slow link to the VPS adds latency to the tunnel, and what source address and port the gateway sees for each PC (the `frpc` container's, not the PC's) was not checked. Test the tunnel from a machine outside the school before relying on it.
+
+## SMP's side
+
+On the school's server (`.env`, mode `600`), with the compose profile `frp` enabled:
+
+```
+SMP_ACCESS_MODE=online              # or hybrid
+SMP_PUBLIC_HOSTNAME=smp.iskola.hu
+SMP_FRP_SERVER_ADDR=<VPS address or name>
+SMP_FRP_SERVER_PORT=7000
+SMP_FRP_TOKEN=<the contents of /etc/frp/token>
+```
+
+The certificate for the public hostname is described in the readme (own certificate, or Let's Encrypt through Cloudflare DNS). The public route needs a certificate that browsers and the PC agents already trust; a self-signed one is not suitable for it.
+
+## Verify it end to end
+
+Do this from a machine **outside the school and not the VPS**, before you change the DNS record of a name people already use.
+
+1. **On the VPS:** `ss -tlnp` shows `frps` on 7000 and 443 and nothing on 7500. From outside, a port scan of the VPS shows 7000 and 443 (and 22 only from your admin address).
+2. **`frpc` is connected:** on the school's server, `docker compose --profile frp logs frpc` shows a successful login and that the HTTPS proxy started (the wording differs between frp versions). A wrong token is refused: this is how to test it.
+3. **The real hostname against the VPS address,** without touching DNS:
+
+   ```sh
+   curl -sS --resolve smp.iskola.hu:443:203.0.113.10 https://smp.iskola.hu/healthz
+   # {"status":"ok","version":"..."}
+   ```
+
+   `curl` verifies the certificate; it must work **without** `-k`. If it complains about the certificate, the SMP server isn't serving the right one for that name.
+4. **The certificate** is the one SMP's nginx serves, issued to the hostname and not expired:
+
+   ```sh
+   echo | openssl s_client -connect 203.0.113.10:443 -servername smp.iskola.hu 2>/dev/null \
+     | openssl x509 -noout -issuer -subject -dates
+   ```
+
+   For Let's Encrypt the issuer is Let's Encrypt (a staging certificate, `SMP_ACME_STAGING=1`, will not verify; that setting is for a lab only). The VPS has no certificate of its own for this name.
+5. **The real client address reaches SMP.** From that outside machine, make one failed sign-in on the portal (`--resolve` as above, or the browser). In SMP, open the audit log as an administrator and find the `core.auth.login_failed` entry: its address (the `ip` of the entry) must be the outside machine's public address, not the VPS's and not a `172.x` docker address. If you see the VPS or docker address, the PROXY-protocol path is not working: don't switch real users.
+6. **From inside the school** the same sign-in appears with the PC's LAN address (the LAN listener on 443 is separate and never trusts a PROXY header).
+
+Only after these pass, point the public hostname's DNS record (DNS only) at the VPS. Moving an existing deployment that already uses a Cloudflare tunnel is a separate procedure, planned for later in the roadmap (`docs/plans/domain-tunnel-roadmap.md`, section 10); don't do it from this page, and never serve a self-signed certificate on a hostname that PC agents already pinned.
+
+## Operating it
+
+- **Rotating the token:** write a new value into `/etc/frp/token`, `systemctl restart frps`, then update `SMP_FRP_TOKEN` in the school's `.env` and restart `frpc` (`docker compose --profile frp up -d frpc`). The route is down between the two steps; do it outside lessons.
+- **Updating `frps`:** read the release notes, repeat section 1 with the new version, `systemctl restart frps`. A restart drops the tunnels for a few seconds; `frpc` reconnects by itself (`loginFailExit` concerns only the first login).
+- **Logs:** `journalctl -u frps`. They contain client addresses; keep them as long as you need for incidents and no longer.
+- **Backups:** `/etc/frp` (token, certificates) is all the state there is. If the VPS is lost, rebuild it from this page, point DNS at the new address and restore the token.
+
+## Not verified against the frp documentation
+
+- Whether `allowPorts` restricts `https` (vhost) proxies, and whether an empty `allowPorts` list means "no ports". The configuration avoids depending on either.
+- Whether `allowPorts` is enforced for `udp` proxies (the WireGuard route, "Later phases"), and the behavior of frp's UDP forwarding in practice.
+- Whether `frpc` checks the `frps` certificate against `serverAddr` or `serverName`; `transport.tls.useSystemCa` working with a public certificate.
+- The name of the checksum file on the release page; that `frps` is a static binary.
+- Behavior with an unregistered name or a name two clients claim; per-client tokens through `httpPlugins`.
+- The exact wording of `frpc`'s success lines in its log.
+- Oracle: instance-level firewall defaults, reserved IP in Always Free, the effect of a paid account on idle reclaim, A1 internet bandwidth.
+- The systemd hardening lines are standard systemd options, not tested against every frp release.

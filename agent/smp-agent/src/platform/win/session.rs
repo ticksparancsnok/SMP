@@ -16,6 +16,14 @@
 //! pipe holds one mutex (`Inner`), so requests never mix on it, and a new helper gets
 //! the latest state before anyone else can send it something.
 //!
+//! The session guard (core/session_guard.rs): the lock the capability stored here was
+//! decided for a user (the config's `session_user`). A new helper, in whatever session
+//! is in front of the screen now, only gets that lock when the session's user is not
+//! somebody else. Otherwise the lock would be replayed to a new user right after logon,
+//! before the server's config for them arrives. The lock capability checks the same
+//! rule every second for a helper that keeps running (e.g. across a logon at the login
+//! screen), and takes the lock away from this store when it holds off.
+//!
 //! Remote control's input has a second pipe of its own, one way: a capture can take
 //! a tenth of a second, and a click shouldn't wait behind it.
 //!
@@ -48,6 +56,7 @@ use crate::capabilities::remote::input::InputEvent;
 use crate::capabilities::remote::{InputSink, RemoteScreen};
 use crate::capabilities::screen::encode::Picture;
 use crate::capabilities::screen::source::ScreenSource;
+use crate::core::session_guard;
 use crate::platform::helper_protocol::{self as protocol, Request};
 
 /// Only SYSTEM (SY) and administrators (BA) may open the pipe.
@@ -87,11 +96,16 @@ impl Connection {
         protocol::read_ok(&mut self.reader)
     }
 
-    /// Bring a new helper up to date.
-    fn send_state(&mut self, inner: &Inner) -> std::io::Result<()> {
+    /// Bring a new helper up to date. `user` is who is logged in to its session: the
+    /// stored lock is withheld when it was decided for somebody else (see the top of this file).
+    fn send_state(&mut self, inner: &Inner, user: Option<&str>) -> std::io::Result<()> {
         self.set_indicator(inner.monitoring)?;
         self.set_controlled(inner.controlled, inner.block_local)?;
-        self.set_lock(inner.lock.as_ref())
+        let applies = session_guard::applies(inner.session_user.as_deref(), user);
+        if inner.lock.is_some() && !applies {
+            log::info!("not locking the screen of {user:?}: the lock was meant for {:?}", inner.session_user);
+        }
+        self.set_lock(inner.lock.as_ref().filter(|_| applies))
     }
 }
 
@@ -103,6 +117,8 @@ struct Inner {
     /// Remote control: the student's own keyboard and mouse blocked.
     block_local: bool,
     lock: Option<LockScreen>,
+    /// The user `lock` was decided for (the config's `session_user`; None: any user).
+    session_user: Option<String>,
 }
 
 /// State shared by the manager thread and the capabilities.
@@ -131,7 +147,7 @@ pub fn start() -> HelperLink {
     static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
     let shared = SHARED.get_or_init(|| {
         let shared = Arc::new(Shared {
-            inner: Mutex::new(Inner { connection: None, monitoring: false, controlled: false, block_local: false, lock: None }),
+            inner: Mutex::new(Inner { connection: None, monitoring: false, controlled: false, block_local: false, lock: None, session_user: None }),
             input: Mutex::new(None),
         });
         let for_thread = shared.clone();
@@ -230,6 +246,10 @@ impl LockTarget for HelperLink {
         }
         // No helper right now (login screen): the manager sends the lock when it starts one.
     }
+
+    fn set_session_user(&mut self, user: Option<&str>) {
+        self.shared.inner().session_user = user.map(str::to_string);
+    }
 }
 
 /// A helper process we started.
@@ -271,7 +291,7 @@ fn manage(shared: &Shared) {
                     // Under the lock: nobody changes the state while the new helper
                     // learns it, so it can't miss a change.
                     let mut inner = shared.inner();
-                    if connection.send_state(&inner).is_ok() {
+                    if connection.send_state(&inner, wts::session_user(session).as_deref()).is_ok() {
                         log::info!("session helper running in session {session}");
                         inner.connection = Some(connection);
                         *shared.input.lock().unwrap() = Some(input);
