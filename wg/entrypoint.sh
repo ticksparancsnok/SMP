@@ -30,6 +30,15 @@
 #    per change). It does not depend on peers.json. SMP_WG_DNS_UPSTREAM set but EMPTY
 #    switches the feature off: no nat rules at all. Every other destination container
 #    needs a route to the tunnel subnet via this container (docs/tunnel-gateway.md).
+#  - Domain controller route (Phase 6): when SMP_DC_IP is set, the PCs reach the Samba DC at
+#    that ONE address. The gateway keeps a host route `SMP_DC_IP/32 via <address of the
+#    SMP_WG_DC_HOST container>` (default samba-dc, resolved by docker's DNS at start and on
+#    every poll, like the DNS upstream). SMP_DC_IP is the DC's address INSIDE the tunnel
+#    subnet below the PC pool (default 10.77.0.2) or a LAN address of the Docker host. The
+#    /32 beats wg0's connected route, so the packets leave through eth0. While the name does
+#    not resolve the route is removed and the gateway runs on (logged once per change).
+#    Re-checked against the subnet whenever peers.json changes it. Empty SMP_DC_IP = off.
+#    No NAT; whether a PC may reach it is the `allow` list's business (nft-ruleset.sh).
 #  - Tests: SMP_WG_DRY_RUN=1 makes a configuration error exit 1 instead of waiting;
 #    SMP_WG_SHARED / SMP_WG_DATA / SMP_WG_RUN override the three directories.
 set -eu
@@ -69,6 +78,28 @@ subnet=${SMP_WG_SUBNET:-10.77.0.0/16}
 [ -n "$port" ] || port=51820
 [ -n "$subnet" ] || subnet=10.77.0.0/16
 
+# host_check HOST: a DNS name (letters, digits, dots, hyphens, underscores) or an IPv4
+# address; fails with host_err set
+host_check() {
+    host_err=''
+    case $1 in
+        '' | *[!A-Za-z0-9._-]* | .* | *. | *..* | -*) host_err="the host is neither a DNS name nor an IPv4 address"; return 1 ;;
+    esac
+    case $1 in
+        *[!0-9.]*) ;;
+        *) v4 "$1" || { host_err="the host is not a valid IPv4 address"; return 1; } ;;
+    esac
+}
+
+# resolve_v4 HOST: prints HOST's first IPv4 address (docker's DNS), nothing if it does not resolve
+resolve_v4() {
+    if v4 "$1"; then
+        echo "$1"
+    else
+        timeout 4 getent ahostsv4 "$1" 2> /dev/null | awk 'NR == 1 { print $1 }'
+    fi
+}
+
 # DNS upstream: unset = the default; set but empty = the DNS feature is off.
 dns_up=${SMP_WG_DNS_UPSTREAM-dns-sinkhole:1053}
 dns_host=''
@@ -79,14 +110,16 @@ if [ -n "$dns_up" ]; then
     dns_port=${dns_up##*:}
     case $dns_port in '' | *[!0-9]* | 0*) misconfigured "SMP_WG_DNS_UPSTREAM '$dns_up': the port is not a port number" ;; esac
     [ "${#dns_port}" -le 5 ] && [ "$dns_port" -le 65535 ] || misconfigured "SMP_WG_DNS_UPSTREAM '$dns_up': the port is out of range (1-65535)"
-    # a DNS name (letters, digits, dots, hyphens, underscores) or an IPv4 address
-    case $dns_host in
-        '' | *[!A-Za-z0-9._-]* | .* | *. | *..* | -*) misconfigured "SMP_WG_DNS_UPSTREAM '$dns_up': the host is neither a DNS name nor an IPv4 address" ;;
-    esac
-    case $dns_host in
-        *[!0-9.]*) ;;
-        *) v4 "$dns_host" || misconfigured "SMP_WG_DNS_UPSTREAM '$dns_up': the host is not a valid IPv4 address" ;;
-    esac
+    host_check "$dns_host" || misconfigured "SMP_WG_DNS_UPSTREAM '$dns_up': $host_err"
+fi
+
+# Domain controller (Phase 6): SMP_DC_IP set = the DC's single address for the PCs; empty or
+# unset = the feature is off. SMP_WG_DC_HOST is the DC container's name (default samba-dc).
+dc_ip=${SMP_DC_IP:-}
+dc_host=${SMP_WG_DC_HOST:-samba-dc}
+if [ -n "$dc_ip" ]; then
+    v4 "$dc_ip" || misconfigured "SMP_DC_IP '$dc_ip' is not an IPv4 address"
+    host_check "$dc_host" || misconfigured "SMP_WG_DC_HOST '$dc_host': $host_err"
 fi
 
 case $port in '' | *[!0-9]* | 0*) misconfigured "SMP_WG_PORT '$port' is not a port number" ;; esac
@@ -119,6 +152,42 @@ net_clash() {
     done
 }
 
+# dc_check: is SMP_DC_IP usable with the current tunnel subnet ($cur_subnet, $cur_len,
+# $cur_gw)? Fails with dc_err set. Inside the subnet it must be a host address below the PC
+# pool (offset 0-15 from the network address; the server hands PCs offset 16 and up) that is
+# neither the gateway's nor a PC's. Outside it, it must not lie in a network this container
+# is attached to (the DC would then be on-link and need no route).
+dc_check() {
+    dc_err=''
+    dc_n=$(ip2int "$dc_ip")
+    if [ $((dc_n >> 24)) -eq 0 ] || [ $((dc_n >> 24)) -eq 127 ] || [ $((dc_n >> 24)) -ge 224 ]; then
+        dc_err="'$dc_ip' is a loopback, multicast, reserved or unspecified address"
+        return 1
+    fi
+    dc_m=$(prefix_mask "$cur_len")
+    dc_gw=$(ip2int "$cur_gw")
+    dc_net=$((dc_gw & dc_m))
+    if [ $((dc_n & dc_m)) -eq "$dc_net" ]; then
+        if [ "$dc_n" -eq "$dc_gw" ]; then
+            dc_err="'$dc_ip' is the gateway's own tunnel address"
+        elif [ "$dc_n" -eq "$dc_net" ] || [ "$dc_n" -eq $((dc_net | (0xFFFFFFFF ^ dc_m))) ]; then
+            dc_err="'$dc_ip' is the network or broadcast address of the tunnel subnet $cur_subnet"
+        elif [ $((dc_n - dc_net)) -ge 16 ]; then
+            dc_err="'$dc_ip' is inside the PC address pool of the tunnel subnet $cur_subnet (host offset 16 and up): use an address below .16, like $(int2ip $((dc_net + 2)))"
+        elif grep -qx "$dc_ip" "$run/peers.addr" 2> /dev/null; then
+            dc_err="'$dc_ip' is already a PC's tunnel address"
+        fi
+        [ -z "$dc_err" ]
+    else
+        # net_clash reads net_int/net_len (every other user runs net_check right before it)
+        net_int=$dc_n
+        net_len=32
+        dc_clash=$(net_clash)
+        [ -z "$dc_clash" ] || dc_err="'$dc_ip' lies in the network $dc_clash that this container is attached to: use an address of the tunnel subnet below the PC pool, or a LAN address outside every Docker network"
+        [ -z "$dc_err" ]
+    fi
+}
+
 net_check "$subnet" || misconfigured "SMP_WG_SUBNET $net_err"
 clash=$(net_clash)
 [ -z "$clash" ] || misconfigured "SMP_WG_SUBNET $subnet overlaps the network $clash that this container is attached to: choose another tunnel subnet (and keep it different from SMP_DOCKER_SUBNET and the school's LAN)"
@@ -126,6 +195,7 @@ cur_subnet=$subnet
 cur_len=$net_len
 # the gateway's address until peers.json says otherwise: the first host address
 cur_gw=$(int2ip $((net_int + 1)))
+[ -z "$dc_ip" ] || dc_check || misconfigured "SMP_DC_IP $dc_err"
 
 # ---- directories and key -----------------------------------------------------------
 
@@ -192,14 +262,17 @@ trap cleanup TERM INT
 # ---- status.json -------------------------------------------------------------------
 
 applied_version=0
+dc_route=''       # the address SMP_DC_IP/32 is routed via now (poll_dc); empty = no route
 
-# write_status: {"gateway_public_key", "updated", "peers_version", "peers": {key: {last_handshake, rx, tx}}}
-# peers_version is an addition to the contract: the version of the last peers.json applied.
+# write_status: {"gateway_public_key", "updated", "peers_version", "dc_route", "peers": {key: {last_handshake, rx, tx}}}
+# peers_version and dc_route are additions to the contract: the version of the last peers.json
+# applied, and the address of the DC container the DC's /32 route points to (null: none).
 write_status() {
     dump=$(wg show "$dev" dump 2> /dev/null) || return 0
     tmp=$shared/.status.json.tmp
+    if [ -n "$dc_route" ]; then dc_json="\"$dc_route\""; else dc_json=null; fi
     {
-        printf '{"gateway_public_key":"%s","updated":%s,"peers_version":%s,"peers":{' "$pubkey" "$(date +%s)" "$applied_version"
+        printf '{"gateway_public_key":"%s","updated":%s,"peers_version":%s,"dc_route":%s,"peers":{' "$pubkey" "$(date +%s)" "$applied_version" "$dc_json"
         # dump: first line is the interface; then per peer: key, psk, endpoint, allowed-ips,
         # latest-handshake, rx, tx, keepalive (tab separated)
         printf '%s\n' "$dump" | awk -F'\t' 'NR > 1 { printf "%s\"%s\":{\"last_handshake\":%.0f,\"rx\":%.0f,\"tx\":%.0f}", (n++ ? "," : ""), $1, $5, $6, $7 }'
@@ -331,11 +404,7 @@ dns_seen='-'      # the last outcome that was logged
 dns_failed='-'    # the target whose rules nft refused (do not retry it every tick)
 poll_dns() {
     [ -n "$dns_host" ] || return 0
-    if v4 "$dns_host"; then
-        ip=$dns_host
-    else
-        ip=$(timeout 4 getent ahostsv4 "$dns_host" 2> /dev/null | awk 'NR == 1 { print $1 }')
-    fi
+    ip=$(resolve_v4 "$dns_host")
     want=''
     outcome=unresolved
     if [ -n "$ip" ] && v4 "$ip"; then
@@ -374,6 +443,68 @@ poll_dns() {
     fi
 }
 
+# ---- domain controller route -------------------------------------------------------
+
+# poll_dc: keep `SMP_DC_IP/32 via <address of SMP_WG_DC_HOST>` in step with reality: resolve
+# the name, re-check SMP_DC_IP against the current tunnel subnet, compare with the route
+# that is installed and replace or remove it. Runs after poll_peers, so a subnet change is
+# seen at once. The /32 is more specific than wg0's connected route (and lives on eth0, so
+# re-addressing wg0 does not touch it). A failure is logged once per change and never stops
+# the gateway. Sets $dc_route to the address the route points to now (empty: none).
+dc_seen='-'      # the last outcome that was logged
+dc_failed='-'    # the target whose route the kernel refused (do not retry it every tick)
+poll_dc() {
+    [ -n "$dc_ip" ] || return 0
+    dc_want=''
+    dc_via=''
+    if dc_check; then
+        dc_via=$(resolve_v4 "$dc_host")
+        dc_out=unresolved
+        if [ -n "$dc_via" ] && v4 "$dc_via"; then
+            dc_n=$(ip2int "$dc_via")
+            dc_m=$(prefix_mask "$cur_len")
+            if [ $((dc_n & dc_m)) -eq $(($(ip2int "$cur_gw") & dc_m)) ] || [ $((dc_n >> 24)) -eq 0 ] || [ $((dc_n >> 24)) -eq 127 ] || [ $((dc_n >> 24)) -ge 224 ] || [ "$dc_via" = "$dc_ip" ]; then
+                dc_out="bad:$dc_via"
+            else
+                dc_want=$dc_via
+                dc_out="ok:$dc_via"
+            fi
+        fi
+    else
+        dc_out="invalid:$dc_err"
+    fi
+    if [ "$dc_out" != "$dc_seen" ]; then
+        case $dc_out in
+            ok:*) ;;   # said when the route is installed
+            invalid:*) warn "SMP_DC_IP ${dc_out#invalid:}: no route to the DC (the gateway keeps running)" ;;
+            bad:*) warn "DC host $dc_host is $dc_via, which cannot be used (tunnel subnet $cur_subnet, loopback, multicast or SMP_DC_IP itself): no route to the DC" ;;
+            *) warn "DC host $dc_host does not resolve (yet): no route to the DC until it does" ;;
+        esac
+        dc_seen=$dc_out
+    fi
+    dc_have=$(ip -4 route show exact "$dc_ip/32" 2> /dev/null | awk '$2 == "via" { print $3; exit }')
+    dc_route=$dc_have
+    [ "$dc_want" != "$dc_have" ] || return 0
+    [ "$dc_want" != "$dc_failed" ] || return 0
+    if [ -n "$dc_want" ]; then
+        dc_e=$(ip route replace "$dc_ip/32" via "$dc_want" 2>&1) && dc_ok=1 || dc_ok=0
+    else
+        dc_e=$(ip route del "$dc_ip/32" 2>&1) && dc_ok=1 || dc_ok=0
+    fi
+    if [ "$dc_ok" = 1 ]; then
+        dc_route=$dc_want
+        dc_failed='-'
+        if [ -n "$dc_want" ]; then
+            say "DC: $dc_ip is routed via $dc_want ($dc_host)"
+        else
+            say "DC: route to $dc_ip removed"
+        fi
+    else
+        warn "DC: could not ${dc_want:+route $dc_ip via $dc_want}${dc_want:-remove the route to $dc_ip}: $dc_e"
+        dc_failed=$dc_want
+    fi
+}
+
 # ---- main loop ---------------------------------------------------------------------
 
 say "gateway up: $dev $cur_gw/$cur_len, UDP $listen_port (published as $port), public key $pubkey"
@@ -384,12 +515,19 @@ write_status
 set +e
 tick=0
 poll_dns
+poll_dc
+write_status
 while :; do
     sleep "$poll_seconds" &
     wait $! || true
     tick=$((tick + 1))
     poll_dns
-    if poll_peers; then
+    changed=0
+    poll_peers && changed=1
+    dc_before=$dc_route
+    poll_dc
+    [ "$dc_route" = "$dc_before" ] || changed=1
+    if [ "$changed" = 1 ]; then
         write_status
         tick=0
     elif [ "$tick" -ge "$status_every" ]; then

@@ -18,6 +18,10 @@
 #    SMP's addresses (for nginx and its certificate) and the DNS sinkhole address.
 #    A new .env also asks how SMP is reached: school network only (local, the default),
 #    or also over the internet through a VPS running frps (hybrid / online)
+#    It also offers (default no) a Samba AD domain controller for Windows logon: the domain
+#    name, who may reach it, and its address; the Administrator password is generated
+#    into .env. The DC creates the domain by itself on its first start; the installer
+#    waits until it is healthy
 # 2. builds and starts the containers (nginx in front, HTTPS with a self-signed
 #    certificate unless nginx/certs/ holds a real one) and waits until all is up.
 #    The server image also compiles the Windows agent, offered at
@@ -233,6 +237,193 @@ access_existing_env() {
     fi
 }
 
+# ------------------------------------------------------------------ Windows domain controller
+# An optional Samba AD domain controller (compose service samba-dc, profile "domain"). Asked once,
+# on a FRESH .env only, like the access mode; an existing .env's DC keys are never asked or changed.
+# The container provisions the domain by itself on its first start, from the keys written here.
+is_ad_domain() {  # a DNS name of at least 2 labels (each 1-63 of a-z 0-9 -), at most 253 characters, no trailing dot, not .local
+    local d=$1 l
+    [ ${#d} -le 253 ] && [[ $d == *.* ]] && [[ $d != *. ]] || return 1
+    [[ $d != *.local ]] || return 1  # .local is mDNS's: it breaks Kerberos and DNS on Windows and Linux
+    local IFS=.
+    # shellcheck disable=SC2086  # (splitting on the dots is the point)
+    for l in $d; do
+        [[ $l =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || return 1
+    done
+    [[ ${d##*.} =~ ^[0-9]+$ ]] && return 1  # an address, not a name
+    return 0
+}
+is_netbios() { [[ $1 =~ ^[A-Z0-9]([A-Z0-9-]{0,13}[A-Z0-9])?$ ]] && [[ ! $1 =~ ^[0-9]+$ ]]; }  # 1-15, upper case, not all digits
+netbios_from() {  # netbios_from AD_DOMAIN -> a NetBIOS name from its first useful label (ad.smp.iskola.hu -> ISKOLA)
+    local l n labels=() i=0
+    IFS=. read -ra labels <<<"$1"
+    l=${labels[0]}
+    # "ad" and "smp" are only the usual prefixes; the school's own name follows (the last label, the TLD, never counts)
+    while [ $i -lt $((${#labels[@]} - 2)) ] && { [ "$l" = ad ] || [ "$l" = smp ]; }; do i=$((i + 1)); l=${labels[$i]}; done
+    n=$(printf '%s' "${l^^}" | tr -cd 'A-Z0-9-')
+    n=${n:0:15}
+    n=${n#"${n%%[!-]*}"}; n=${n%"${n##*[!-]}"}  # no hyphen at either end
+    if [ -z "$n" ] || [[ $n =~ ^[0-9]+$ ]]; then n=SCHOOL${n:0:9}; fi
+    printf '%s' "$n"
+}
+gen_ad_password() {  # 24 random letters and digits, with at least one upper case, lower case and digit (AD complexity)
+    local p
+    while :; do
+        # (the whole stream is read first: cutting a pipe short would fail under pipefail)
+        p=$(head -c 512 /dev/urandom | tr -dc 'A-Za-z0-9')
+        p=${p:0:24}
+        if [ ${#p} = 24 ] && [[ $p =~ [A-Z] ]] && [[ $p =~ [a-z] ]] && [[ $p =~ [0-9] ]]; then printf '%s' "$p"; return 0; fi
+    done
+}
+ip_to_int() {  # ip_to_int A.B.C.D -> the address as a number; fails for a bad address
+    local a b c d
+    is_ipv4 "$1" || return 1
+    IFS=. read -r a b c d <<<"$1"
+    [ $((10#$a)) -le 255 ] && [ $((10#$b)) -le 255 ] && [ $((10#$c)) -le 255 ] && [ $((10#$d)) -le 255 ] || return 1
+    printf '%s' $(((10#$a << 24) + (10#$b << 16) + (10#$c << 8) + 10#$d))
+}
+is_cidr() { [[ $1 =~ ^[0-9.]+/[0-9]{1,2}$ ]] && ip_to_int "${1%/*}" >/dev/null && [ "${1#*/}" -le 32 ]; }
+ip_in_cidr() {  # ip_in_cidr IP CIDR
+    local ip net bits mask
+    ip=$(ip_to_int "$1") && net=$(ip_to_int "${2%/*}") || return 1
+    bits=${2#*/}
+    mask=$(((0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF))
+    [ $((ip & mask)) = $((net & mask)) ]
+}
+dc_ip_default() {  # dc_ip_default CIDR -> the second address after the network's own: 10.77.0.0/16 -> 10.77.0.2 (the gateway has .1)
+    local net bits mask n
+    is_cidr "$1" || return 1
+    bits=${1#*/}
+    [ "$bits" -le 29 ] || return 1
+    net=$(ip_to_int "${1%/*}")
+    mask=$(((0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF))
+    n=$(((net & mask) + 2))
+    printf '%d.%d.%d.%d' $((n >> 24 & 255)) $((n >> 16 & 255)) $((n >> 8 & 255)) $((n & 255))
+}
+is_ip_list() {  # comma separated IPv4 addresses / CIDRs, at least one
+    local x any=no
+    [[ $1 != ,* && $1 != *, && $1 != *,,* ]] || return 1
+    for x in ${1//,/ }; do
+        if [[ $x == */* ]]; then is_cidr "$x" || return 1; else ip_to_int "$x" >/dev/null || return 1; fi
+        any=yes
+    done
+    [ $any = yes ]
+}
+dc_env_or() {  # dc_env_or KEY DEFAULT: the .env value, or DEFAULT (a fresh .env doesn't exist yet: its values are the defaults)
+    local v=""
+    [ ! -f .env ] || v=$(env_get "$1")
+    printf '%s' "${v:-$2}"
+}
+# dc_ask_ip EXCLUDE: asks for the DC's extra LAN address (answer in DC_IP); not EXCLUDE (this server's own address
+# or the sinkhole's: both would be on port 53), and not inside the docker network
+dc_ask_ip() {
+    local exclude=$1 addrs
+    while :; do
+        ask DC_IP "The domain controller's own LAN IPv4 address (an extra address of this server)"
+        if ! ip_to_int "$DC_IP" >/dev/null; then warn "not an IPv4 address: $DC_IP"; continue; fi
+        if [ "$DC_IP" = "$exclude" ]; then warn "$DC_IP is this server's own address (DNS sinkhole): the DC needs a different one"; continue; fi
+        if ip_in_cidr "$DC_IP" "$(dc_env_or SMP_DOCKER_SUBNET 172.31.255.0/24)"; then warn "$DC_IP is inside SMP's docker network (SMP_DOCKER_SUBNET)"; continue; fi
+        break
+    done
+    if command -v ip >/dev/null 2>&1; then
+        addrs=$(ip -4 -o addr show 2>/dev/null || true)
+        if ! grep -qE "inet ${DC_IP//./\\.}/" <<<"$addrs"; then
+            warn "$DC_IP is not an address of this server yet (ip -4 addr doesn't show it). Add it to the network interface"
+            warn "permanently (e.g. in /etc/network/interfaces or netplan), or the DC can't start; SMP_DC_IP in .env."
+        fi
+    fi
+}
+
+# dc_ask: the questions, answers in DC_* (nothing is written yet). Needs ACC_MODE / ACC_HOST from access_ask.
+dc_ask() {
+    DC_ON=no DC_DOMAIN="" DC_NETBIOS="" DC_IP="" DC_LAN=off DC_ALLOW=""
+    local def="" subnet d
+    say ""
+    say "SMP can run a Windows domain controller (Samba AD) for the school's PCs: domain accounts and logon."
+    yesno "Set up the Windows domain controller (Samba AD)?" n || return 0
+    DC_ON=yes
+    say ""
+    say "The domain name must be a subdomain of a name the school owns (e.g. ad.iskola.hu), never .local,"
+    say "and different from the name people use to open SMP (the PCs send the whole domain to the DC)."
+    [ -z "${ACC_HOST:-}" ] || def=ad.$ACC_HOST
+    while :; do
+        ask DC_DOMAIN "AD domain name" "$def"
+        DC_DOMAIN=$(trim "${DC_DOMAIN,,}")
+        if ! is_ad_domain "$DC_DOMAIN"; then
+            warn "not a valid domain name: $DC_DOMAIN (2 or more labels of letters, digits and -, e.g. ad.iskola.hu; not .local)"
+            continue
+        fi
+        if [ "$DC_DOMAIN" = "${ACC_HOST:-}" ] || [ "$DC_DOMAIN" = "${host_fqdn:-}" ]; then
+            warn "that is the name of SMP / this server itself: the domain needs its own, e.g. ad.$DC_DOMAIN"
+            continue
+        fi
+        break
+    done
+    def=$(netbios_from "$DC_DOMAIN")
+    while :; do
+        ask DC_NETBIOS "NetBIOS (short) domain name, up to 15 letters/digits/-" "$def"
+        DC_NETBIOS=$(trim "${DC_NETBIOS^^}")
+        is_netbios "$DC_NETBIOS" && break
+        warn "not valid: $DC_NETBIOS (1-15 characters A-Z 0-9 -, not only digits)"
+    done
+
+    say ""
+    say "Who on the school network may reach the DC? (PCs outside it always use the tunnel.)"
+    say "  off        only through the tunnel; nothing on the LAN can reach it (the default with a public route)"
+    say "  allowlist  also the addresses you list (printers, Linux machines, admin tests), never a student or guest network"
+    say "  on         everything on the school network (the default for a school-network-only install: the LAN must be trusted)"
+    def=off
+    [ "$ACC_MODE" != local ] || def=on
+    while :; do
+        ask DC_LAN "LAN access to the DC (off, allowlist or on)" "$def"
+        DC_LAN=${DC_LAN,,}
+        case $DC_LAN in off | allowlist | on) break ;; esac
+        warn "type off, allowlist or on"
+    done
+    if [ "$DC_LAN" = allowlist ]; then
+        while :; do
+            ask DC_ALLOW "Addresses allowed to reach the DC (IPv4 addresses or CIDR ranges, comma separated)"
+            DC_ALLOW=$(trim "${DC_ALLOW// /}")
+            is_ip_list "$DC_ALLOW" && break
+            warn "not a list of IPv4 addresses / ranges like 192.168.1.50,192.168.2.0/24: $DC_ALLOW"
+        done
+    fi
+    if [ "$DC_LAN" = off ]; then
+        # Inside the tunnel's network (the gateway has the first address); read from .env so a customised subnet is respected.
+        subnet=$(dc_env_or SMP_WG_SUBNET 10.77.0.0/16)
+        DC_IP=$(dc_ip_default "$subnet") || die "SMP_WG_SUBNET ($subnet) is not a usable IPv4 range (e.g. 10.77.0.0/16)"
+        d=$(dc_env_or SMP_DOCKER_SUBNET 172.31.255.0/24)
+        ! ip_in_cidr "$DC_IP" "$d" || die "the DC's tunnel address $DC_IP is inside SMP_DOCKER_SUBNET ($d): change SMP_WG_SUBNET or SMP_DOCKER_SUBNET"
+    else
+        say ""
+        say "On the LAN the DC needs an address of its own: an EXTRA IPv4 address of this server (not ${lan:-its main one}, which"
+        say "the DNS sinkhole uses). Add it to the server's network interface permanently (e.g. in /etc/network/interfaces or netplan)."
+        dc_ask_ip "${lan:-}"
+    fi
+}
+
+# dc_save: writes the answers of dc_ask into .env (after access_save: COMPOSE_PROFILES keeps its profiles).
+dc_save() {
+    [ "$DC_ON" = yes ] || return 0
+    local profiles
+    env_nl
+    env_set SMP_AD_DOMAIN "$DC_DOMAIN"
+    env_set SMP_AD_NETBIOS "$DC_NETBIOS"
+    env_set SMP_AD_ADMIN_PASSWORD "$(gen_ad_password)"  # generated, never asked: only the DC's first provisioning uses it
+    env_set SMP_DC_IP "$DC_IP"
+    env_set SMP_DC_LAN_ACCESS "$DC_LAN"
+    [ "$DC_LAN" != allowlist ] || env_set SMP_DC_LAN_ALLOW "$DC_ALLOW"
+    profiles=$(add_name "$(env_get COMPOSE_PROFILES)" domain)
+    # Off: the DC is only reachable through the tunnel, so the gateway must run. On / allowlist: the DC gets its LAN
+    # address from the extra compose file (compose reads COMPOSE_FILE from .env: every docker compose call runs in this folder).
+    if [ "$DC_LAN" = off ]; then
+        profiles=$(add_name "$profiles" tunnel)
+    else
+        env_set COMPOSE_FILE docker-compose.yml:docker-compose.dc-lan.yml
+    fi
+    env_set COMPOSE_PROFILES "$profiles"
+}
+
 # Sourced (the tests do that): only the helpers above are wanted, not an installation.
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 
@@ -424,6 +615,7 @@ if [ ! -f .env ]; then
     fi
     # Asked before .env exists: if this is interrupted, the next run asks again.
     access_ask
+    dc_ask
     cp .env.example .env
     chmod 600 .env  # holds the secrets (and the frp / Cloudflare tokens): readable by its owner only
     env_set SMP_DB_PASSWORD "$(secret)"
@@ -432,6 +624,7 @@ if [ ! -f .env ]; then
     env_set SMP_BACKUP_KEY "$(secret)"
     env_set SMP_DNS_SINKHOLE_URL "http://dns-sinkhole:8080"
     access_save
+    dc_save
     say "created .env with new random secrets (keep a copy away from this server: without it the database and its backups can't be opened)"
 else
     say "using the existing .env"
@@ -505,6 +698,12 @@ if [ -z "$sinkhole" ]; then
         warn "not an IPv4 address: $sinkhole"
     done
     env_set SMP_SINKHOLE_IP "$sinkhole"
+    # A new DC's LAN address must not be the sinkhole's (both answer on port 53); the sinkhole is only known now.
+    if [ "${DC_ON:-no}" = yes ] && [ "$DC_LAN" != off ] && [ "$DC_IP" = "$sinkhole" ]; then
+        warn "The DC's address $DC_IP is the DNS sinkhole's address: the DC needs a different one."
+        dc_ask_ip "$sinkhole"
+        env_set SMP_DC_IP "$DC_IP"
+    fi
 else
     say "DNS / block page address (SMP_SINKHOLE_IP in .env): $sinkhole"
 fi
@@ -623,6 +822,33 @@ else
     warn "couldn't send the DNS lists to the sinkhole yet; they go out with the next blocklist change ($sync)"
 fi
 
+# ------------------------------------------------------------------ domain controller
+# Waited for last: its first start creates the domain (a minute or two) while the questions above are answered.
+# Not a reason to stop here: SMP itself is up, and the first-time admin password is shown below only once.
+dc_on=no dc_ok=yes
+services=$(dc config --services 2>/dev/null || true)
+if grep -qx samba-dc <<<"$services"; then
+    dc_on=yes dc_ok=no
+    step "Waiting for the domain controller (the first start creates the domain: allow a few minutes)"
+    for _ in $(seq 1 150); do
+        cid=$(dc ps -q samba-dc 2>/dev/null || true)
+        state=""
+        [ -z "$cid" ] || state=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" 2>/dev/null </dev/null || true)
+        case $state in
+            "running healthy" | "running none") dc_ok=yes; break ;;
+            exited* | dead*) break ;;  # (a restarting one is waited for until the end)
+        esac
+        sleep 2
+    done
+    if [ $dc_ok = yes ]; then
+        say "${G}domain controller is up${N}"
+    else
+        warn "The domain controller did not become healthy (state: ${state:-not created}). The rest of SMP is up."
+        dc logs --no-log-prefix --tail 30 samba-dc 2>/dev/null || true
+        warn "See: docker compose logs samba-dc   (fix the cause, then run ./install.sh again)"
+    fi
+fi
+
 # ------------------------------------------------------------------ summary
 https_port=$(env_get SMP_HTTPS_PORT)
 https_port=${https_port:-443}
@@ -670,6 +896,19 @@ if [ "$access_mode" = hybrid ] || [ "$access_mode" = online ]; then
         say "             the certificate for $public_host: put a trusted one (not self-signed) into nginx/certs/"
     fi
 fi
+if [ $dc_on = yes ]; then
+    dc_ip=$(env_get SMP_DC_IP)
+    wg_port=$(env_get SMP_WG_PORT)
+    say ""
+    say "Domain:      $(env_get SMP_AD_DOMAIN) (NetBIOS $(env_get SMP_AD_NETBIOS)), domain controller at $dc_ip"
+    say "             Administrator password: SMP_AD_ADMIN_PASSWORD in .env (the domain's Administrator: a break-glass"
+    say "             account for emergencies, not for daily use; keep a copy away from this server)"
+    case $(env_get SMP_DC_LAN_ACCESS) in
+        on) say "             PCs on the school network reach it directly at $dc_ip; PCs elsewhere through the tunnel" ;;
+        allowlist) say "             only through the tunnel, and from the LAN addresses in SMP_DC_LAN_ALLOW: $(env_get SMP_DC_LAN_ALLOW)" ;;
+        *) say "             PCs reach it only through the tunnel (WireGuard gateway, UDP port ${wg_port:-51820}); nothing on the LAN can" ;;
+    esac
+fi
 if [ "$cert_mode" != letsencrypt-cloudflare ] && grep -qs "SMP self-signed" <(dc exec -T nginx openssl x509 -in /etc/nginx/certs/fullchain.pem -noout -subject 2>/dev/null); then
     say ""
     warn "The certificate is self-signed: browsers warn once per device; accept it to continue."
@@ -683,3 +922,4 @@ if [ $created = yes ]; then
     say "Sign in with these; SMP then asks you to choose your own password."
     say "The one-time password is shown only here (and in Users -> Export -> Login details until it's used)."
 fi
+[ $dc_ok = yes ] || exit 1  # the summary is out; a DC that did not start is still a failed install (upgrade.sh goes back)

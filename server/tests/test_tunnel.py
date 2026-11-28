@@ -18,9 +18,10 @@ import pytest
 from sqlalchemy import select
 
 from smp.core import db
+from smp.core.config import get_settings
 from smp.core.models import AuditLog, Device
 from smp.modules.agent.api import agent_config
-from smp.modules.tunnel import allocator, destinations, service, wg
+from smp.modules.tunnel import TunnelSettings, allocator, allowed_destinations, destinations, service, wg
 from smp.modules.tunnel.models import TunnelPeer
 from tests.conftest import login_scoped, make_building, make_client
 from tests.test_agent import FakeAgent, approve
@@ -191,6 +192,17 @@ def test_pool_arithmetic():
     assert allocator.first_free(tiny, full) is None and allocator.first_free(tiny, full[:-1]) == "10.0.0.30"
     assert destinations.rules(["10.0.0.5", "10.0.0.5,any,any", "10.1.0.0/24,TCP,0443"]) == ["10.0.0.5,any,any", "10.1.0.0/24,tcp,443"]
     assert destinations.routes(["10.0.0.5", "10.0.0.5,udp,53", "10.1.0.0/24"]) == ["10.0.0.5/32", "10.1.0.0/24"]
+
+
+def test_the_domain_controller_is_always_a_destination(monkeypatch):
+    assert destinations.with_domain_controller(["10.0.0.5"], "") == ["10.0.0.5"]
+    assert destinations.with_domain_controller(["10.0.0.5"], " 10.77.0.2 ") == ["10.0.0.5", "10.77.0.2"]
+    for bad in ("10.77.0.0/24", "dc.example", "fd00::2", "10.77.0.2,tcp,389"):
+        assert destinations.with_domain_controller([], bad) == []
+    monkeypatch.setattr(get_settings(), "dc_ip", "10.77.0.2")  # SMP_DC_IP: in the gateway's allow list and the PCs' routes
+    s = TunnelSettings(allowed_destinations=["10.77.0.2,udp,53"])
+    assert destinations.rules(allowed_destinations(s)) == ["10.77.0.2,any,any", "10.77.0.2,udp,53"]
+    assert destinations.routes(allowed_destinations(s)) == ["10.77.0.2/32"]
 
 
 # --------------------------------------------------------------------------- the switch (policy)

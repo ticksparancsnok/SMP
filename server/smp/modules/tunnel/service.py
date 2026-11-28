@@ -29,7 +29,7 @@ from smp.core import db
 from smp.core.config import get_settings
 from smp.core.events import Event
 from smp.core.models import AuditLog, Device, DeviceStatus, Organization, Room
-from smp.modules.tunnel import allocator, destinations, load_settings, tunnel_enabled, wg
+from smp.modules.tunnel import allocator, allowed_destinations, destinations, load_settings, tunnel_enabled, wg
 from smp.modules.tunnel.models import TunnelPeer
 
 log = logging.getLogger(__name__)
@@ -88,7 +88,7 @@ async def make_plan(s, org_id: uuid.UUID) -> Plan:
         "gateway_address": str(allocator.gateway_address(net)),
         "port": settings.port,
         "peers": [{"public_key": p.public_key, "address": p.address} for p in peers],
-        "allow": destinations.rules(settings.allowed_destinations),
+        "allow": destinations.rules(allowed_destinations(settings)),
     }
     return Plan(doc, peers, skipped)
 

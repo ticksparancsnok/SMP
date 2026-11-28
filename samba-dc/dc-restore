@@ -1,0 +1,85 @@
+#!/bin/sh
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+# Replaces the domain in the volume with the one in a backup made by dc-backup. Reads the
+# backup on STDIN. The domain controller must NOT be running:
+#   docker compose stop samba-dc
+#   docker compose run --rm --no-deps -T --entrypoint /smp/dc-restore samba-dc < dc.tar.bz2
+# The next normal start runs the restored domain: same domain SID, same controller name,
+# same keys. (samba-tool domain backup restore is not used: it insists on a NEW controller
+# name and removes the old one. An offline backup is a copy of the files, so putting the
+# files back is the whole restore.)
+#
+# Order: (1) read the stream into a temporary file, (2) verify every checksum and unpack
+# into a staging directory inside the volume, (3) check the database opens, (4) swap:
+# old files aside, new files in, rebuild SYSVOL's ACLs, (5) delete the old files. Any
+# failure up to the end of (3) leaves the volume as it was; a failure in (4) puts the old
+# files back.
+set -eu
+
+data=/var/lib/samba
+stage=$data/.restore-stage
+old=$data/.restore-old
+
+say() { echo "smp-dc: $*" >&2; }
+die() { echo "smp-dc: restore failed: $*" >&2; exit 1; }
+
+[ -d "$data" ] && [ -w "$data" ] || die "$data is not the mounted sambadata volume"
+[ ! -e "$old" ] || die "$old exists: an earlier restore stopped half way. The previous domain is in it; move its contents back into $data (or delete it) and try again"
+[ -t 0 ] && die "no backup on stdin (use: ... < dc.tar.bz2)"
+
+tmp=$(mktemp -d /tmp/dc-restore.XXXXXX)
+trap 'rm -rf "$tmp" "$stage"' EXIT
+
+say "reading the backup ..."
+cat > "$tmp/in" || die "could not read stdin"
+[ -s "$tmp/in" ] || die "the backup on stdin is empty"
+
+rm -rf "$stage"
+python3 -I /smp/backup-tool.py unpack "$tmp/in" "$stage" >&2 || die "the input is not a valid domain backup; the volume was not changed"
+rm -f "$tmp/in"
+# the database must open and say whose it is
+ldbsearch -H "$stage/private/sam.ldb" -s base -b "" > /dev/null 2>&1 \
+    || die "the backup's sam.ldb cannot be opened; the volume was not changed"
+mkdir -p "$stage/etc"
+[ -s "$stage/etc/smb.conf" ] || die "the backup has no smb.conf; the volume was not changed"
+testparm -s "$stage/etc/smb.conf" > /dev/null 2>&1 || die "the backup's smb.conf is not valid; the volume was not changed"
+realm=$(testparm -s --parameter-name=realm "$stage/etc/smb.conf" 2> /dev/null || true)
+[ -n "$realm" ] || die "the backup's smb.conf names no realm; the volume was not changed"
+say "backup of domain $realm verified"
+
+# swap
+mkdir "$old"
+swap_back() {
+    say "putting the previous domain back"
+    for f in "$data"/* "$data"/.[!.]*; do
+        [ -e "$f" ] || continue
+        case $f in "$old" | "$stage") continue ;; esac
+        rm -rf "$f"
+    done
+    for f in "$old"/* "$old"/.[!.]*; do
+        [ -e "$f" ] || continue
+        mv "$f" "$data/"
+    done
+    rmdir "$old" 2> /dev/null || true
+}
+for f in "$data"/* "$data"/.[!.]*; do
+    [ -e "$f" ] || continue
+    case $f in "$old" | "$stage") continue ;; esac
+    mv "$f" "$old/" || { swap_back; die "could not move the old files aside; the volume was put back"; }
+done
+for f in "$stage"/* "$stage"/.[!.]*; do
+    [ -e "$f" ] || continue
+    mv "$f" "$data/" || { swap_back; die "could not move the restored files in; the volume was put back"; }
+done
+mkdir -p "$data/etc"
+# SYSVOL's Windows ACLs are rebuilt from the restored database
+if ! samba-tool ntacl sysvolreset > "$tmp/sysvol.log" 2>&1; then
+    cat "$tmp/sysvol.log" >&2
+    swap_back
+    die "could not rebuild SYSVOL's permissions (see above); the volume was put back"
+fi
+rm -rf "$old"
+say "restored domain $realm: start the controller with: docker compose --profile domain up -d samba-dc"

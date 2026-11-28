@@ -3,8 +3,9 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-# Encrypted backups of SMP's database; sourced (bash) by upgrade.sh, run from the
-# install folder (docker compose finds the stack there).
+# Encrypted backups of SMP's database and of the Samba domain controller; sourced (bash) by
+# upgrade.sh, run from the install folder (docker compose finds the stack there, and reads
+# COMPOSE_FILE / COMPOSE_PROFILES from its .env).
 #
 #   smp_db_backup FILE    pg_dump of the running database, encrypted -> FILE (chmod 600),
 #                         then checked by smp_db_verify; FILE appears only if all went well
@@ -15,6 +16,15 @@
 #   smp_db_revision       the database's migration revision (Alembic), e.g. to tell whether
 #                         a failed upgrade had already changed the database's layout
 #
+#   smp_dc_enabled        is the samba-dc service part of the configured stack? (0 yes, 1 no,
+#                         2 the compose configuration can't be read)
+#   smp_dc_backup FILE    the DC's backup (/smp/dc-backup in the running container: a tar stream),
+#                         encrypted -> FILE (chmod 600), then checked by smp_dc_verify
+#   smp_dc_verify FILE    decrypts FILE completely and checks that it is a readable tar
+#   smp_dc_restore FILE   replaces the DC's state (the sambadata volume) with FILE, in a one-off
+#                         container (/smp/dc-restore). The DC must be stopped. Unlike the database,
+#                         the replaced state is NOT kept.
+#
 # Encryption is `smp backup` (server/smp/core/backup.py: streamed AES-256-GCM) with
 # SMP_BACKUP_KEY from .env, in a one-off server container: the key reaches only that
 # container (not the running server, not a command line), and the host needs nothing
@@ -23,6 +33,7 @@
 # TODO(scheduled-backups, issue #13): backups are only made by upgrade.sh, before an
 # upgrade. smp_db_backup is meant to be reused for regular (e.g. nightly) backups, with
 # their own retention (upgrade.sh keeps only its newest backup) and a copy off the server.
+# The same goes for smp_dc_backup (it needs the DC running, and says so when it isn't).
 
 # The server image's `smp backup`; works whether or not the server is running. Compose's
 # own progress lines are shown only when it fails (they'd bury the messages that matter).
@@ -88,4 +99,46 @@ smp_db_restore() {
         -c 'ALTER DATABASE smp RENAME TO smp_before_restore' \
         -c 'ALTER DATABASE smp_restore RENAME TO smp' </dev/null \
         || { echo "couldn't switch to the restored database (is the server still connected?)" >&2; return 1; }
+}
+
+smp_dc_enabled() {
+    local services
+    services=$(docker compose config --services </dev/null 2>/dev/null) || { echo "can't read the docker compose configuration" >&2; return 2; }
+    grep -qx samba-dc <<<"$services"
+}
+
+smp_dc_backup() {
+    local out=$1
+    [ -n "$(docker compose ps -q --status running samba-dc </dev/null 2>/dev/null)" ] \
+        || { echo "the domain controller isn't running (docker compose logs samba-dc)" >&2; return 1; }
+    (
+        set -o pipefail
+        umask 077
+        docker compose exec -T samba-dc /smp/dc-backup </dev/null | _smp_backup_cmd encrypt >"$out.part"
+    ) || { rm -f "$out.part"; echo "the domain controller backup failed" >&2; return 1; }
+    smp_dc_verify "$out.part" >/dev/null || { rm -f "$out.part"; echo "the new domain controller backup doesn't read back; not kept" >&2; return 1; }
+    chmod 600 "$out.part"
+    mv -f "$out.part" "$out"
+}
+
+smp_dc_verify() {
+    local file=$1 members
+    [ -s "$file" ] || { echo "no backup at $file" >&2; return 1; }
+    # The whole file is decrypted (a damaged or cut-off one fails) and must be a tar with files in
+    # it; `cat` takes what tar leaves unread (its end padding) so decrypting never stops early.
+    (
+        set -o pipefail
+        _smp_backup_cmd decrypt <"$file" | { members=$(tar -t) && [ -n "$members" ] && cat >/dev/null; }
+    ) || { echo "the backup $file can't be read (wrong SMP_BACKUP_KEY in .env, or a damaged file)" >&2; return 1; }
+}
+
+smp_dc_restore() {
+    local file=$1
+    smp_dc_verify "$file" || return 1  # never touch the volume for a backup that doesn't open
+    [ -z "$(docker compose ps -q --status running samba-dc </dev/null 2>/dev/null)" ] \
+        || { echo "the domain controller is running: stop it first (docker compose stop samba-dc)" >&2; return 1; }
+    (
+        set -o pipefail
+        _smp_backup_cmd decrypt <"$file" | docker compose run --rm --no-deps -T --entrypoint /smp/dc-restore samba-dc
+    ) || { echo "restoring the domain controller failed (see above)" >&2; return 1; }
 }

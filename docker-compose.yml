@@ -92,6 +92,10 @@ services:
       # Device tunnel (compose profile "tunnel"): the server hands the `wg` gateway its peer
       # list through this shared volume (peers.json) and reads its status (status.json).
       SMP_WG_SHARED_DIR: /wg-shared
+      # Windows domain (compose profile "domain"): the AD domain's DNS name and the one
+      # address PCs use for the domain controller. Empty = no domain.
+      SMP_AD_DOMAIN: ${SMP_AD_DOMAIN:-}
+      SMP_DC_IP: ${SMP_DC_IP:-}
     volumes:
       - softwaredata:/app/data/software
       - wgshared:/wg-shared
@@ -135,9 +139,9 @@ services:
     restart: unless-stopped
 
   # ---- opt-in services: nothing below starts with a plain `docker compose up -d`.
-  # Enable with `docker compose --profile frp up -d`, `--profile acme up -d` and/or
-  # `--profile tunnel up -d` (or COMPOSE_PROFILES=frp,acme,tunnel in .env). Settings:
-  # .env.example.
+  # Enable with `docker compose --profile frp up -d`, `--profile acme up -d`,
+  # `--profile tunnel up -d` and/or `--profile domain up -d` (or
+  # COMPOSE_PROFILES=frp,acme,tunnel,domain in .env). Settings: .env.example.
 
   # Public route through a VPS running frps: forwards the VPS's HTTPS port to nginx's
   # PROXY-protocol listener, selected by the TLS name (SNI). TLS stays end to end between
@@ -232,6 +236,11 @@ services:
       # DNS for the tunnel PCs: their queries to the gateway's address (UDP/TCP 53) go to this
       # host:port (the sinkhole). Set but EMPTY in .env switches it off (hence "-", not ":-").
       SMP_WG_DNS_UPSTREAM: ${SMP_WG_DNS_UPSTREAM-dns-sinkhole:1053}
+      # The domain controller (profile "domain"): the gateway routes SMP_DC_IP/32 to the
+      # `samba-dc` container, found by this name through docker's DNS. Empty SMP_DC_IP = no
+      # route (no domain).
+      SMP_DC_IP: ${SMP_DC_IP:-}
+      SMP_WG_DC_HOST: ${SMP_WG_DC_HOST:-samba-dc}
     ports:
       - "${SMP_WG_PORT:-51820}:51820/udp"
     volumes:
@@ -264,6 +273,66 @@ services:
       start_period: 20s
     restart: unless-stopped
 
+  # Samba Active Directory domain controller for the school's Windows domain: Kerberos, LDAP
+  # (LDAPS for SMP), SMB (SYSVOL), DNS for the AD zone and a time service (chrony) for the
+  # PCs. The first start provisions the domain from SMP_AD_DOMAIN / SMP_AD_NETBIOS /
+  # SMP_AD_ADMIN_PASSWORD (.env, written by install.sh); later starts never do, and refuse
+  # a changed domain name. The whole DC (databases, SYSVOL, smb.conf, TLS certificate) is
+  # the sambadata volume. See samba-dc/entrypoint.sh and docs/domain-controller.md.
+  # Addressing, no NAT: the PCs reach SMP_DC_IP, an extra address the entrypoint puts on
+  # this container (needs NET_ADMIN); the route back to the tunnel subnet goes through the
+  # `wg` gateway, which holds the reverse route. No port is published here: for the LAN see
+  # docker-compose.dc-lan.yml (SMP_DC_LAN_ACCESS=on|allowlist). Its own nftables firewall
+  # drops everything but the docker network, the tunnel subnet and what the LAN setting lets in.
+  samba-dc:
+    profiles: ["domain"]
+    build: ./samba-dc
+    hostname: dc   # the controller is dc.<SMP_AD_DOMAIN>
+    init: true
+    environment:
+      SMP_AD_DOMAIN: ${SMP_AD_DOMAIN:-}
+      SMP_AD_NETBIOS: ${SMP_AD_NETBIOS:-}
+      # only read at the first start (creates the domain's Administrator)
+      SMP_AD_ADMIN_PASSWORD: ${SMP_AD_ADMIN_PASSWORD:-}
+      SMP_DC_IP: ${SMP_DC_IP:-10.77.0.2}
+      SMP_DC_LAN_ACCESS: ${SMP_DC_LAN_ACCESS:-off}
+      SMP_DC_LAN_ALLOW: ${SMP_DC_LAN_ALLOW:-}
+      SMP_DOCKER_SUBNET: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}
+      SMP_WG_SUBNET: ${SMP_WG_SUBNET:-10.77.0.0/16}
+    # Docker's DNS stays the resolver (it finds `wg`); names it does not know are asked of
+    # Samba's own DNS on loopback, so the container sees its zone (samba_dnsupdate needs it).
+    dns:
+      - 127.0.0.1
+    volumes:
+      - sambadata:/var/lib/samba
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      # NET_ADMIN: the extra address and the tunnel route, and the nftables firewall.
+      - NET_ADMIN
+      # CHOWN, DAC_OVERRIDE, FOWNER: Samba (root) sets owners and Windows ACLs on SYSVOL and
+      # the databases, and reads files that belong to other (mapped) users. SETUID, SETGID:
+      # Samba switches users for file access, and chrony drops to its own user.
+      # NET_BIND_SERVICE: chrony keeps it to bind UDP 123 (it refuses to start without).
+      # Tested: with none of them provisioning panics, and chrony fails with
+      # "cap_set_proc() failed" without NET_BIND_SERVICE; FSETID is not needed. No
+      # SYS_ADMIN: SYSVOL's ACLs use user.* attributes (acl_xattr:security_acl_name).
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - NET_BIND_SERVICE
+    healthcheck:
+      test: ["CMD", "/smp/healthcheck"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 180s   # the first start provisions the domain
+    restart: unless-stopped
+
 networks:
   default:
     ipam:
@@ -279,3 +348,5 @@ volumes:
   # device tunnel (profile "tunnel"): the gateway's private key / the server-gateway files
   wgdata:
   wgshared:
+  # Windows domain (profile "domain"): the whole domain controller (see samba-dc/)
+  sambadata:

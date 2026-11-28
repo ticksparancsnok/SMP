@@ -262,4 +262,23 @@ class AgentDnsModule(Module):
         section["doh"] = {"path": DOH_PATH}
         section["block_ip"] = settings.block_ip or (lan[0] if lan is not None else "")
         section["block_ttl"] = BLOCK_TTL
+        if (rule := ad_rule()) is not None:
+            section["rules"] = [rule]
         return section
+
+
+def ad_rule() -> dict[str, Any] | None:
+    """Names under the AD domain go to the domain controller (Phase 6), never to the sinkhole.
+    Off unless SMP_AD_DOMAIN and SMP_DC_IP are both valid."""
+    env = get_settings()
+    domain, dc_ip = env.ad_domain.strip().lower().rstrip("."), env.dc_ip.strip()
+    if not domain or not dc_ip:
+        return None
+    try:
+        dc_ip = parse_ipv4(dc_ip)
+    except ValueError:
+        dc_ip = ""
+    if "." not in domain or not _HOSTNAME_RE.match(domain) or not dc_ip or ipaddress.IPv4Address(dc_ip).is_loopback:
+        log.warning("agentdns: SMP_AD_DOMAIN %r / SMP_DC_IP %r are not usable; no rule for the domain", env.ad_domain, env.dc_ip)
+        return None
+    return {"zone": domain, "servers": [dc_ip]}

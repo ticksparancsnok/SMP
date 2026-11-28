@@ -39,6 +39,7 @@ from pydantic_core import PydanticCustomError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from smp.core.config import get_settings
 from smp.core.models import Device, DeviceStatus, ModuleSetting
 from smp.core.module import Module
 from smp.core.policy import effective_policies
@@ -134,6 +135,11 @@ async def load_settings(db: AsyncSession, org_id) -> TunnelSettings:
     return TunnelSettings.model_validate(row.data if row else {})
 
 
+def allowed_destinations(settings: TunnelSettings) -> list[str]:
+    """What tunnel PCs may reach: the admin's list plus the domain controller, when there is one."""
+    return destinations.with_domain_controller(settings.allowed_destinations, get_settings().dc_ip)
+
+
 async def tunnel_enabled(db: AsyncSession, device: Device) -> bool:
     """Is the tunnel on for this device by policy? No matching assignment = off."""
     effective = await effective_policies(db, device.org_id, device=device, kinds={"tunnel"})
@@ -203,7 +209,7 @@ class TunnelModule(Module):
             "gateway_public_key": gateway_key,
             "endpoints": endpoints,
             "allowed_ips": list(dict.fromkeys([f"{allocator.gateway_address(net)}/32",
-                                               *destinations.routes(settings.allowed_destinations)])),
+                                               *destinations.routes(allowed_destinations(settings))])),
             "keepalive": settings.keepalive,
         }
         from smp.modules.tunnel.models import TunnelPeer

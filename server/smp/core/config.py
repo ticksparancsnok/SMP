@@ -137,6 +137,11 @@ class Settings(BaseSettings):
     sinkhole_ip: str = ""
     dns_port: int = 53
     dns_upstream: str = "dns-sinkhole:1053"
+    # The Windows domain (Samba AD DC, compose profile "domain"; docs/domain-controller.md):
+    # its DNS name and the one address PCs reach the DC at. Both set = agents send the AD
+    # zone to the DC, and tunnel PCs may reach it. install.sh writes them.
+    ad_domain: str = ""
+    dc_ip: str = ""
 
     def enabled_module_names(self) -> set[str] | None:
         names = {n.strip() for n in self.enabled_modules.split(",") if n.strip()}

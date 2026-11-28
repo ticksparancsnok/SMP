@@ -11,7 +11,10 @@ a number or any (icmp has no port). The gateway's firewall gets the long form
 from __future__ import annotations
 
 import ipaddress
+import logging
 from dataclasses import dataclass
+
+log = logging.getLogger(__name__)
 
 PROTOCOLS = ("any", "tcp", "udp", "icmp")
 
@@ -79,3 +82,18 @@ def routes(entries: list[str]) -> list[str]:
         if cidr not in out:
             out.append(cidr)
     return out
+
+
+def with_domain_controller(entries: list[str], dc_ip: str) -> list[str]:
+    """`entries` plus the domain controller's address (SMP_DC_IP, Phase 6): tunnel PCs always
+    reach it when it is set, and the DC's own firewall decides which ports answer. A value that
+    isn't one IPv4 address is left out (fewer rights, never more)."""
+    dc = dc_ip.strip()
+    if not dc:
+        return entries
+    try:
+        ipaddress.IPv4Address(dc)
+    except ValueError:
+        log.warning("tunnel: SMP_DC_IP %r is not one IPv4 address; the domain controller is left out", dc)
+        return entries
+    return [*entries, dc]

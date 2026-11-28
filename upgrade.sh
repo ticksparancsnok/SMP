@@ -21,6 +21,8 @@
 # 4. backs up, into backups/<time>-from-<version>/:
 #      database.smpbackup  the whole database, encrypted with SMP_BACKUP_KEY from .env
 #                          (tools/db-backup.sh); checked by reading it back
+#      domain.smpbackup    the Samba domain controller's state, the same way, only when the
+#                          domain controller is set up (compose service samba-dc)
 #      the files it replaces or removes, and lists of what it adds/changes/removes
 # 5. replaces the files. Never touched: .env, nginx/certs/ (the PC agents trust exactly
 #    that certificate), the Docker volumes (database, DNS lists), backups/
@@ -33,6 +35,8 @@
 #    If this fails, it goes back by itself: the old files, the old version built and
 #    started again, and the database imported back from the backup if the new version
 #    had already changed its layout (otherwise the database is kept: nothing is lost).
+#    The domain controller, if it has a backup, is always imported back (its state isn't
+#    kept: the domain goes back to the moment of the backup).
 #    If replacing the files fails, only the files are put back (nothing else had changed).
 # 7. summarizes: versions before -> after, files changed, where the backup is, and removes
 #    the older upgrade backups: only the newest one is kept
@@ -40,7 +44,8 @@
 # --rollback [backups/<dir>] undoes an upgrade later: puts the backed-up files back, builds
 # the old version, then (server stopped) imports the database from the backup, so
 # everything done in SMP since that upgrade is lost. The database it replaces is kept as
-# smp_before_restore until the next restore.
+# smp_before_restore until the next restore. The domain controller's state is imported back
+# the same way (stopped meanwhile); what it replaces is not kept.
 #
 # PCs update their agent by themselves to the one the new version offers (within a few
 # minutes, see agent/README.md "Updates"; Settings -> Device agents can switch it off).
@@ -105,8 +110,9 @@ certificate and all data are kept.
                        development build (1.0.3 B -> 1.0.3 C) of the same release
   --no-network-check   skip checking that the build can reach the package registries
                        (PyPI, npm, Rust crates, Go modules) before changing anything
-  --no-db-backup       skip the database backup (e.g. you make your own); a rollback
-                       can then only put the files back
+  --no-db-backup       skip the database backup, and the domain controller's if there is
+                       one (e.g. you make your own); a rollback can then only put the
+                       files back
   --rollback [DIR]     go back to before an upgrade: its files and its database backup
                        (default: the newest backup not rolled back yet). Everything done
                        in SMP since that upgrade is lost
@@ -237,7 +243,7 @@ main() {
         say "The PC agent changes ($agent_old -> $agent_new): the PCs install it by themselves within a"
         say "few minutes after the upgrade (unless Settings -> Device agents switched that off)."
     fi
-    [ $db_backup = yes ] || warn "--no-db-backup: no database backup; a rollback could only put the files back."
+    [ $db_backup = yes ] || warn "--no-db-backup: no database backup (and none of the domain controller, if there is one); a rollback could only put the files back."
     if [ $net_check = yes ] && [ -f "$new/tools/preflight.sh" ]; then  # (older downloads don't have it)
         # The rebuild downloads what changed (Python, npm, Rust, Go packages). Without
         # internet access it would fail halfway and roll back: find out now instead.
@@ -257,7 +263,7 @@ main() {
     fi
 
     # ---------------------------------------------------------------- 4. backup
-    local backup cert_before cert_after db_size=""
+    local backup cert_before cert_after db_size="" dc_size="" dc_state=0
     backup=backups/$(date +%Y%m%d-%H%M%S)-from-${installed// /}
     mkdir -p -m 700 backups
     mkdir -p "$backup"
@@ -269,6 +275,14 @@ main() {
         smp_db_backup "$backup/database.smpbackup" || { rm -rf -- "$backup"; die "no backup, so nothing was changed (see above; --no-db-backup skips it)"; }
         db_size=$(du -h "$backup/database.smpbackup" | cut -f1)
         say "$backup/database.smpbackup ($db_size), read back and checked"
+        smp_dc_enabled || dc_state=$?
+        [ $dc_state != 2 ] || { rm -rf -- "$backup"; die "no backup, so nothing was changed (see above; --no-db-backup skips it)"; }
+        if [ $dc_state = 0 ]; then
+            step "Backing up the domain controller (encrypted with SMP_BACKUP_KEY)"
+            smp_dc_backup "$backup/domain.smpbackup" || { rm -rf -- "$backup"; die "no backup, so nothing was changed (see above; --no-db-backup skips it)"; }
+            dc_size=$(du -h "$backup/domain.smpbackup" | cut -f1)
+            say "$backup/domain.smpbackup ($dc_size), read back and checked"
+        fi
     fi
 
     # ---------------------------------------------------------------- 5. files
@@ -302,7 +316,7 @@ main() {
     versions_table "$work/installed-Version.toml" Version.toml
     say ""
     say "files:    $(wc -l <"$work/plan/added") new, $(wc -l <"$work/plan/changed") changed, $(wc -l <"$work/plan/removed") removed"
-    say "backup:   $backup/ (${db_size:+database $db_size, }the previous files; ./upgrade.sh --rollback goes back)"
+    say "backup:   $backup/ (${db_size:+database $db_size, }${dc_size:+domain $dc_size, }the previous files; ./upgrade.sh --rollback goes back)"
     prune_backups "$backup"
     check_certificate "$cert_before" "$cert_after"
 }
@@ -353,7 +367,8 @@ rollback_to() {
     target_version=$(cat "$dir/installed-version" 2>/dev/null || sh tools/version.sh release "$dir/Version.toml" 2>/dev/null || sh tools/version.sh release)
     have_db=no
     [ -f "$dir/database.smpbackup" ] && have_db=yes
-    local keep_db=no
+    local have_dc=no keep_db=no
+    [ -f "$dir/domain.smpbackup" ] && have_dc=yes
     if [ "$mode" = auto ] && [ -s "$dir/db-revision" ] && [ "$(smp_db_revision 2>/dev/null)" = "$(cat "$dir/db-revision")" ]; then
         keep_db=yes  # no migration ran: the database is still SMP $target_version's
         have_db=no
@@ -371,6 +386,12 @@ rollback_to() {
         warn "This backup has no database (--no-db-backup): only the files go back, the database stays as"
         warn "it is now. If the newer version changed its layout, SMP $target_version may not start."
     fi
+    if [ $have_dc = yes ]; then
+        say "domain:    the domain controller goes back to the backup of $(date -r "$dir/domain.smpbackup" '+%Y-%m-%d %H:%M')"
+        warn "Domain changes since then are lost (accounts, passwords, joined PCs), and the current domain state is NOT kept."
+    elif smp_dc_enabled 2>/dev/null; then
+        say "domain:    this backup has no domain controller backup: the domain controller is left as it is"
+    fi
     if [ "$assume_yes" = no ]; then
         yesno "Go back to SMP $target_version?" n || die "stopped; nothing was changed"
     fi
@@ -379,6 +400,11 @@ rollback_to() {
         step "Checking the database backup"
         smp_db_verify "$dir/database.smpbackup" || die "nothing was changed"
         say "it opens with this SMP_BACKUP_KEY and holds a complete dump"
+    fi
+    if [ $have_dc = yes ]; then
+        step "Checking the domain controller backup"
+        smp_dc_verify "$dir/domain.smpbackup" || die "nothing was changed"
+        say "it opens with this SMP_BACKUP_KEY and is a readable archive"
     fi
 
     step "Putting the files back"
@@ -391,13 +417,21 @@ rollback_to() {
     step "Building SMP $target_version (the current one keeps running meanwhile)"
     docker compose build </dev/null || die "building failed (see above); fix it and run ./upgrade.sh --rollback $dir again"
 
+    if [ $have_db = yes ] || [ $have_dc = yes ]; then
+        # shellcheck source=tools/db-backup.sh
+        source tools/db-backup.sh  # the old version's copy, now in place
+    fi
     if [ $have_db = yes ]; then
         step "Restoring the database (SMP is offline until it's back up)"
         docker compose stop server </dev/null
-        # shellcheck source=tools/db-backup.sh
-        source tools/db-backup.sh  # the old version's copy, now in place
         smp_db_restore "$dir/database.smpbackup" || die "restoring failed (see above); the server is stopped. Fix it and run ./upgrade.sh --rollback $dir again"
         say "database restored"
+    fi
+    if [ $have_dc = yes ]; then
+        step "Restoring the domain controller (it is offline until it's back up)"
+        docker compose stop samba-dc </dev/null
+        smp_dc_restore "$dir/domain.smpbackup" || die "restoring failed (see above); the domain controller is stopped. Fix it and run ./upgrade.sh --rollback $dir again"
+        say "domain controller restored"
     fi
 
     step "Starting SMP $target_version"

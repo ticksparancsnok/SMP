@@ -1,6 +1,6 @@
 # The device tunnel gateway (`wg`)
 
-Phases 4 and 5 (gateway side) of `docs/plans/domain-tunnel-roadmap.md`. Opt-in: nothing here runs unless the compose profile `tunnel` is enabled.
+Phases 4, 5 and 6 (gateway side) of `docs/plans/domain-tunnel-roadmap.md`. Opt-in: nothing here runs unless the compose profile `tunnel` is enabled.
 
 ## What it is
 
@@ -49,11 +49,12 @@ Two files in the `wgshared` Docker volume (`/wg-shared` in the `server` containe
   "gateway_public_key": "<base64>",
   "updated": 1795872915,
   "peers_version": 12,
+  "dc_route": "172.31.255.7",
   "peers": {"<public_key>": {"last_handshake": 1795872910, "rx": 2948, "tx": 1612}}
 }
 ```
 
-`last_handshake` is a Unix time (0 = never); `rx`/`tx` are bytes received from / sent to that peer. `peers_version` is the `version` of the last `peers.json` the gateway applied (0 before the first). The container's health check requires `wg0` to exist and `status.json` to be less than 40 seconds old.
+`last_handshake` is a Unix time (0 = never); `rx`/`tx` are bytes received from / sent to that peer. `peers_version` is the `version` of the last `peers.json` the gateway applied (0 before the first). `dc_route` is the address of the domain controller container that the DC route currently points to (see below), or `null` when there is none or the DC feature is off. Both fields are additions: a reader that does not know them ignores them. The container's health check requires `wg0` to exist and `status.json` to be less than 40 seconds old.
 
 ## The firewall model
 
@@ -81,7 +82,36 @@ The feature does not depend on `peers.json`; with no peers nobody can use it, be
 
 **`SMP_WG_DNS_UPSTREAM`** (`.env`, default `dns-sinkhole:1053`): `host:port`, the host a DNS name or an IPv4 address, the port 1 to 65535. A **set but empty** value switches the feature off: no NAT rules at all, the ruleset is exactly as without Phase 5. An invalid value stops the gateway with `NOT STARTED: SMP_WG_DNS_UPSTREAM ...`. A name is resolved with Docker's embedded DNS at start and on **every 5-second poll**; when the address changes (the sinkhole container was recreated) the ruleset is reloaded atomically (`nft -c` first, previous ruleset kept if nft refuses). While the name does not resolve, the DNS rules stay out and the gateway keeps running (logged once per change); they return when it resolves again. An address inside the tunnel subnet, loopback or multicast is refused (it would loop).
 
-Consequence for the destinations (the DC and DNS containers of the later phases, or any host you put in `allow`): they must have a **route to the tunnel subnet via the gateway container**, otherwise their replies go to their default gateway and the connection never completes. Phases 5 and 6 add that route to the containers they introduce. For a test: `ip route add 10.77.0.0/16 via <gateway container address>` in the destination (it needs `NET_ADMIN` to do that).
+Consequence for the destinations (the DC container, or any host you put in `allow`): they must have a **route to the tunnel subnet via the gateway container**, otherwise their replies go to their default gateway and the connection never completes. The DC container (Phase 6) gets that route from its own entrypoint. For a test: `ip route add 10.77.0.0/16 via <gateway container address>` in the destination (it needs `NET_ADMIN` to do that).
+
+## The domain controller route (Phase 6)
+
+The Samba domain controller runs in its own container (`samba-dc`) on the same Docker network. PCs reach it at **one address**, `SMP_DC_IP`. The server puts an `allow` entry for it (`<SMP_DC_IP>,any,any`) into `peers.json` by itself; the gateway's job is the **route**, so that a packet for that address leaves through `eth0` toward the DC container instead of going into `wg0`.
+
+**`SMP_DC_IP`** (`.env`, default `10.77.0.2`; empty or unset switches the feature off: no route, nothing changes compared with before Phase 6). Two shapes are valid:
+
+- **Inside the tunnel subnet** (the default, "tunnel mode"): an address with a host offset **below 16** from the network address (`.2` to `.15` of `10.77.0.0/16`). The server's allocator hands PCs only offset 16 and up, so this can never collide with a PC. The address must not be the gateway's own address, the network or broadcast address, or an address that is already a PC's.
+- **A LAN address of the Docker host** ("LAN mode"): any address that is outside the tunnel subnet and outside every network the gateway container is attached to (not in `SMP_DOCKER_SUBNET`).
+
+Loopback, multicast, reserved (`0.x`, 224 and up) and unspecified addresses are refused in both. An invalid value stops the gateway with `NOT STARTED: SMP_DC_IP ...` and the reason. When `peers.json` later changes the subnet or the gateway address, `SMP_DC_IP` is checked again against the new values: if it has become invalid the route is removed and logged, and the gateway keeps running (it does not stop).
+
+**`SMP_WG_DC_HOST`** (`.env`, default `samba-dc`): the DC container's name (a DNS name or an IPv4 address, validated like the host of `SMP_WG_DNS_UPSTREAM`). It is resolved with Docker's embedded DNS **at start and on every 5-second poll**, exactly like the DNS upstream. The gateway keeps one host route:
+
+```
+SMP_DC_IP/32 via <address of the DC container>     (ip route replace)
+```
+
+- When the DC container is recreated and gets another address, the route is replaced within one poll.
+- While the name does not resolve (the DC is not running, or the domain profile is off) the route is **removed** and the gateway keeps running; this is logged once per change, not on every poll. The route returns when the name resolves again. An address that cannot be used (inside the tunnel subnet, loopback, multicast, or `SMP_DC_IP` itself) is treated the same way.
+- The route that is really installed is compared on every poll, so a route that went missing is put back.
+- `status.json` reports the address the route points to as `dc_route` (`null`: no route).
+
+How it fits the rest:
+
+- **Tunnel mode.** `wg0` has the connected route for the whole tunnel subnet; the `/32` is more specific and wins, so the packet leaves through `eth0`. The `/32` lives on `eth0`, so re-addressing `wg0` (a subnet change in `peers.json`) does not remove it.
+- **Firewall.** Nothing special is added. A packet from a PC to `SMP_DC_IP` is forwarded only if an `allow` entry matches (matched on every packet; remove the entry and a running connection ends). The `wg0` to `wg0` drop does not touch it, because the packet's output interface is `eth0`, and the anti-spoofing rule is about the source (a peer's own address). The DC's replies arrive on `eth0` and go out through `wg0` as replies of established connections. **No NAT**: the DC sees the PC's tunnel address as the source. A connection started by the DC toward a PC is dropped (only replies pass toward `wg0`).
+- **Reverse-path filtering.** The DC's reply arrives on `eth0` with a source address inside the tunnel subnet, whose connected route is `wg0`. With strict `rp_filter` that would look spoofed, but the `/32` route via `eth0` makes the reverse-path lookup succeed, so nothing needs to be changed. Tested with `rp_filter = 1` on every interface of the container (which is what a Docker host with strict defaults gives the container; the default here is whatever the host's `net.ipv4.conf.default.rp_filter` is).
+- The DC container has to hold `SMP_DC_IP` as an extra `/32` on its own `eth0` (in LAN mode as well) and route the tunnel subnet back via the gateway container; that is its entrypoint's job, not the gateway's.
 
 ## Testing DNS with dig
 
@@ -118,9 +148,10 @@ docker compose --profile tunnel exec wg cat /shared/peers.json /shared/status.js
 - **The tunnel works but a destination does not answer**: see the route requirement above, and check that an `allow` entry matches (protocol and port).
 - **DNS: no answer from the gateway address.** Check in this order: the tunnel itself (`ping` the gateway address); `docker compose --profile tunnel logs wg | grep DNS` (`does not resolve (yet)`: the `dns-sinkhole` container is down or not in the same Docker network; `cannot be used`: the name points into the tunnel subnet; `could not load the rules`: the host kernel lacks NAT in the `inet` table, Linux 5.2+ is needed, and the rest of the gateway keeps working); `SMP_WG_DNS_UPSTREAM` is not set empty by accident (`docker compose --profile tunnel exec wg env | grep DNS`); the sinkhole itself answers on its port 1053 (`docker compose ps dns-sinkhole`). The PC's source address must be in `peers.json`.
 - **A recreated sinkhole is not picked up**: wait one poll (5 seconds); `docker compose --profile tunnel logs wg` shows `DNS upstream ... is <new address>`.
+- **The DC does not answer (domain profile on).** In this order: `docker compose --profile tunnel logs wg | grep -E "DC|SMP_DC_IP"` (`DC: <ip> is routed via <addr>` is the good case; `does not resolve (yet)`: the `samba-dc` container is down, the domain profile is off, or it is not in the same Docker network as `wg`; `SMP_DC_IP ... no route to the DC`: the address became invalid for the current subnet; `could not route`: the kernel refused the route); `docker compose --profile tunnel exec wg ip route show exact <SMP_DC_IP>/32` must show `via <DC container address> dev eth0` (and `dc_route` in `status.json` the same address); an `allow` entry `<SMP_DC_IP>,any,any` must be in `peers.json`; and the DC container must hold `SMP_DC_IP` and route the tunnel subnet back via the gateway (see the route requirement above). `NOT STARTED: SMP_DC_IP ...` means the value is invalid: the message says why.
 - **PC to PC does not work**: by design.
 - The gateway re-creates `wg0` and its firewall on every container start. If `peers.json` is missing at that moment it starts with no peers; it never keeps peers from before.
 
 ## Not covered here
 
-The agent side (key registration, endpoint choice), server-side allocation of addresses, the agent-side DNS resolver (Phase 5) and the domain controller (Phase 6) are separate phases.
+The agent side (key registration, endpoint choice), server-side allocation of addresses and of the DC's `allow` entry, the agent-side DNS resolver (Phase 5) and the domain controller container itself (Phase 6: its `/32`, its return route, Samba) are separate parts. This document covers only what the gateway does for them: the DNS exception and the DC route.
