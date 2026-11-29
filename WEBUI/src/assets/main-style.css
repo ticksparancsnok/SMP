@@ -360,6 +360,11 @@ tbody tr:hover {
     background: #16332a
 }
 
+.alert.warn {
+    border: 1px solid var(--warn);
+    background: #3a2f12
+}
+
 .html-content>:first-child {
     margin-top: 0
 }

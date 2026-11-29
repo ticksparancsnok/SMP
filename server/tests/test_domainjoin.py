@@ -1,0 +1,784 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+"""Offline domain join (Phase 9, server side): the policy, the NetBIOS name check, the file queue to the
+domain controller (a fake DC task reads requests/ and writes results/ in a temporary directory), the blob
+encrypted at rest, the agent's config section and signed endpoints, report transitions with their audit
+entries, expiry, the status list's scoping and the manager's retry."""
+
+import asyncio
+import base64
+import json
+import os
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import select
+
+from smp.core import db
+from smp.core.events import Event
+from smp.core.models import AuditLog, Device, DeviceStatus
+from smp.core.security import decrypt_secret
+from smp.modules.agent.api import agent_config
+from smp.modules.directory import ldapconn
+from smp.modules.directory.ldapconn import DirInfo, Readiness
+from smp.modules.domainjoin import NAME_HELP, dcqueue, service, valid_netbios_name
+from smp.modules.domainjoin.models import DomainJoin
+from tests.conftest import login_scoped, make_building
+from tests.test_agent import FakeAgent, approve
+
+# The module's timer must not tick in the middle of a test (the app lives for the whole run).
+service.TICK_S = 3600.0
+
+BLOB = "/api/v1/domainjoin/agent/blob"
+REPORT = "/api/v1/domainjoin/agent/report"
+STATUS = "/api/v1/domainjoin/status"
+OU = "OU=Lab,OU=Computers,OU=SMP,DC=ad,DC=test"
+INFO = DirInfo(domain="ad.test", base_dn="DC=ad,DC=test", netbios="AD", sync_user="smp-sync", smp_ou="OU=SMP,DC=ad,DC=test",
+               ldap_url="ldaps://dc:636", ca_file="/x/ca.pem", password_file="/x/pw")
+
+
+class FakeDC:
+    """The DC's provisioning helper: takes requests/<id>.json, writes results/<id>.json. mode: ok, fail, silent."""
+
+    def __init__(self, jobs: Path) -> None:
+        self.jobs, self.mode = jobs, "ok"
+        self.seen: list[dict] = []
+        self.task: asyncio.Task | None = None
+        (jobs / "requests").mkdir(parents=True)
+        (jobs / "results").mkdir()
+
+    def blob_of(self, name: str) -> str:
+        return base64.b64encode(f"OFFLINE-JOIN-BLOB-{name}".encode()).decode()
+
+    async def run(self) -> None:
+        while True:
+            await asyncio.sleep(0.02)
+            if self.mode == "silent":
+                continue
+            for f in sorted((self.jobs / "requests").glob("*.json")):  # a dot-file is a half-written request
+                req = json.loads(f.read_text())
+                f.unlink()
+                self.seen.append(req)
+                if self.mode == "ok":
+                    name = req["machine_name"]
+                    result = {"ok": True, "machine_name": name, "dn": f"CN={name},{req['ou_dn']}", "sid": "S-1-5-21-1-2-3-1105",
+                              "savefile_b64": self.blob_of(name)}
+                else:
+                    result = {"ok": False, "error": "machine account already exists"}
+                tmp = self.jobs / "results" / f".{f.stem}.tmp"
+                tmp.write_text(json.dumps(result))
+                tmp.replace(self.jobs / "results" / f.name)
+
+
+@pytest_asyncio.fixture(loop_scope="session", autouse=True)
+async def dc(tmp_path, monkeypatch, app):
+    """A fake DC, the jobs directory, a ready directory and a stub for the directory module's OU lookup."""
+    jobs = tmp_path / "dc-jobs"
+    fake = FakeDC(jobs)
+    monkeypatch.setenv("SMP_AD_JOBS_DIR", str(jobs))
+    monkeypatch.setattr(ldapconn, "readiness", lambda: Readiness("ok", INFO))
+    monkeypatch.setattr(dcqueue, "POLL_S", 0.02)
+    monkeypatch.setattr(dcqueue, "TIMEOUT_S", 5.0)
+    fake.ou_calls = []
+
+    async def computer_ou(s, device):
+        fake.ou_calls.append(device.hostname)
+        return OU
+
+    monkeypatch.setattr(service, "computer_ou", computer_ou)
+    svc(app)._queued = False
+    fake.task = asyncio.create_task(fake.run())
+    yield fake
+    monkeypatch.setattr(dcqueue, "TIMEOUT_S", 0.05)  # whatever is still waiting for the (stopped) fake gives up fast
+    fake.task.cancel()
+    await asyncio.gather(fake.task, return_exceptions=True)
+    await settle(app)
+
+
+def svc(app) -> service.DomainJoinService:
+    return app.state.registry.get("domainjoin").service
+
+
+async def settle(app) -> None:
+    """Wait for the handlers of events published so far, then do a pass of our own."""
+    await app.state.bus.drain()
+    await svc(app).idle()
+    await svc(app).kick()
+
+
+async def switch(admin, target_type: str, target_id: str | None = None, enabled: bool = True, priority: int = 0, **data) -> str:
+    pol = await admin.post("/api/v1/policies", json={"kind": "domainjoin", "name": f"dj-{uuid.uuid4().hex[:8]}",
+                                                     "data": {"enabled": enabled, **data}})
+    assert pol.status_code == 201, pol.text
+    body = {"policy_id": pol.json()["id"], "target_type": target_type, "priority": priority}
+    if target_id:
+        body["target_id"] = target_id
+    r = await admin.post("/api/v1/policy-assignments", json=body)
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+_n = iter(range(1, 10_000))
+
+
+async def pc(app, admin, room_id: str | None = None, hostname: str | None = None) -> tuple[FakeAgent, str]:
+    n = next(_n)
+    agent = FakeAgent(app, hostname=hostname or f"DJ-PC{n:03}", mac=f"aa:bb:cc:0e:{n >> 8:02x}:{n & 255:02x}", ip=f"10.21.0.{n % 250 + 1}")
+    await agent.join()
+    device_id = await approve(admin, agent, room_mode="fixed", **({"room_id": room_id} if room_id else {}))
+    assert (await agent.heartbeat(capabilities=["domain"])).status_code == 200  # an agent that can join
+    return agent, device_id
+
+
+async def section(app, agent: FakeAgent) -> dict | None:
+    async with db.sessionmaker()() as s:
+        device = (await s.execute(select(Device).where(Device.agent_id == agent.fingerprint))).scalar_one()
+        return (await agent_config(app.state.registry, s, device))[0].get("domainjoin")
+
+
+async def row_of(device_id: str) -> DomainJoin | None:
+    async with db.sessionmaker()() as s:
+        return (await s.execute(select(DomainJoin).where(DomainJoin.device_id == uuid.UUID(device_id)))).scalar_one_or_none()
+
+
+async def status_of(client) -> dict[str, dict]:
+    r = await client.get(STATUS)
+    assert r.status_code == 200, r.text
+    return {e["device_id"]: e for e in r.json()}
+
+
+async def audits(action: str) -> list[AuditLog]:
+    async with db.sessionmaker()() as s:
+        return list((await s.execute(select(AuditLog).where(AuditLog.action == action).order_by(AuditLog.id))).scalars())
+
+
+async def joined_pc(app, admin, room_id: str | None = None, hostname: str | None = None) -> tuple[FakeAgent, str]:
+    """An approved PC under an org-wide policy whose blob is ready."""
+    agent, device_id = await pc(app, admin, room_id, hostname)
+    await settle(app)
+    assert (await row_of(device_id)).state == "ready"
+    return agent, device_id
+
+
+# --------------------------------------------------------------------------- pure functions
+
+
+def test_netbios_names():
+    for good in ("A", "PC-01", "LAB1-PC01", "a1", "123abc", "abc123", "ABCDEFGHIJKLMNO", "a-b-c"):
+        assert valid_netbios_name(good), good
+    for bad in ("", "1", "12345", "ABCDEFGHIJKLMNOP", "-pc", "pc-", "-", "pc_1", "pc.lab", "pc 1", "árvíz", "pc\n", "a" * 64):
+        assert not valid_netbios_name(bad), bad
+
+
+def test_backoff_steps():
+    assert [service.backoff_s(n) for n in (1, 2, 3, 4, 5, 50)] == [60, 300, 1800, 3600, 3600, 3600]
+
+
+# --------------------------------------------------------------------------- the policy
+
+
+async def test_policy_resolution_and_validation(app, admin):
+    room = (await admin.post("/api/v1/rooms", json={"name": "Lab J"})).json()
+    _, in_room = await pc(app, admin, room["id"])
+    _, outside = await pc(app, admin)
+    assert {e["enabled"] for e in (await status_of(admin)).values()} == {False}  # no assignment = off
+
+    await switch(admin, "room", room["id"], enabled=False)  # off for one room (first: a pass starts at the next assignment)
+    await switch(admin, "org")
+    await settle(app)
+    st = await status_of(admin)
+    assert st[in_room]["enabled"] is False and st[in_room]["state"] is None and st[in_room]["blob_waiting"] is False
+    assert st[outside]["enabled"] is True and st[outside]["state"] == "ready"
+    assert await row_of(in_room) is None  # nothing was asked for the PC in the room
+
+    await switch(admin, "device", in_room, enabled=True)  # ... but this one is on again
+    await settle(app)
+    assert (await status_of(admin))[in_room]["state"] == "ready"
+
+    for bad in ({"enabled": "maybe"}, {"nightly_reboot": "25:00"}, {"nightly_reboot": "2:00"}, {"nightly_reboot": "02:60"},
+                {"nightly_reboot": "noon"}):
+        r = await admin.post("/api/v1/policies", json={"kind": "domainjoin", "name": "bad", "data": bad})
+        assert r.status_code == 422, (bad, r.text)
+    r = await admin.post("/api/v1/policies", json={"kind": "domainjoin", "name": "fine", "data": {"nightly_reboot": "23:45"}})
+    assert r.status_code == 201 and r.json()["data"] == {"enabled": True, "nightly_reboot": "23:45"}
+
+
+async def test_nothing_without_a_policy_a_dc_or_a_ready_directory(app, admin, dc, monkeypatch):
+    agent, device_id = await pc(app, admin)
+    await settle(app)
+    assert await row_of(device_id) is None and dc.seen == [] and await section(app, agent) is None  # no policy
+
+    await switch(admin, "org")
+    monkeypatch.setattr(ldapconn, "readiness", lambda: Readiness("not_configured", detail="SMP_AD_DOMAIN is not set"))
+    await settle(app)
+    assert await row_of(device_id) is None and dc.seen == [] and await section(app, agent) is None  # no domain
+
+    monkeypatch.setattr(ldapconn, "readiness", lambda: Readiness("ok", INFO))
+    monkeypatch.setenv("SMP_AD_JOBS_DIR", str(dc.jobs / "missing"))
+    await settle(app)
+    assert await row_of(device_id) is None and dc.seen == []  # no DC queue on this install
+    assert (await section(app, agent))["state"] == "requested"  # the PC is told what to expect anyway
+
+    monkeypatch.setenv("SMP_AD_JOBS_DIR", str(dc.jobs))
+    await settle(app)
+    assert (await row_of(device_id)).state == "ready"
+
+
+async def test_unapproved_pcs_are_not_joined(app, admin, dc):
+    await switch(admin, "org")
+    agent = FakeAgent(app, hostname="DJ-PENDING", mac="aa:bb:cc:0e:ff:01", ip="10.21.9.9")
+    await agent.join()
+    await settle(app)
+    assert dc.seen == []
+
+
+async def test_agents_without_the_join_capability_are_not_joined(app, admin, dc):
+    await switch(admin, "org")
+    n = next(_n)
+    agent = FakeAgent(app, hostname=f"DJ-OLD{n:03}", mac=f"aa:bb:cc:0e:fe:{n & 255:02x}", ip="10.21.9.10")
+    await agent.join()
+    device_id = await approve(admin, agent, room_mode="fixed")
+    assert (await agent.heartbeat(capabilities=["screen", "tunnel"])).status_code == 200  # an older agent
+    await settle(app)
+    assert dc.seen == [] and await row_of(device_id) is None
+    assert (await status_of(admin))[device_id]["state"] == "agent_outdated"  # not "waiting for the DC"
+    assert (await agent.heartbeat(capabilities=["screen", "tunnel", "domain"])).status_code == 200  # updated
+    await settle(app)
+    assert len(dc.seen) == 1
+
+
+# --------------------------------------------------------------------------- the name check (P9-3)
+
+
+async def test_invalid_names_are_not_joined(app, admin, dc):
+    await switch(admin, "org")
+    ids = {}
+    for name in ("A-VERY-LONG-COMPUTER-NAME", "12345", "-lab", "lab-", "lab_pc"):
+        agent, device_id = await pc(app, admin, hostname=name)
+        ids[name] = (agent, device_id)
+    await settle(app)
+    assert dc.seen == [] and dc.ou_calls == []
+    st = await status_of(admin)
+    for name, (agent, device_id) in ids.items():
+        assert st[device_id]["state"] == "invalid_name" and st[device_id]["error"] == NAME_HELP, name
+        assert st[device_id]["machine_name"] == name and st[device_id]["blob_waiting"] is False
+        assert (await section(app, agent))["state"] == "invalid_name"
+    assert NAME_HELP == "rename the PC to 15 characters or less (letters, digits, hyphens)"
+    assert len(await audits("domainjoin.invalid_name")) == 5
+    await settle(app)
+    assert len(await audits("domainjoin.invalid_name")) == 5  # a pass doesn't audit it again
+
+    # Renamed (its agent reports the new name in the heartbeat): joined at the next pass.
+    agent, device_id = ids["lab_pc"]
+    agent.hostname = "LAB-PC"
+    assert (await agent.heartbeat()).status_code == 200
+    await settle(app)
+    assert (await row_of(device_id)).state == "ready" and [r["machine_name"] for r in dc.seen] == ["LAB-PC"]
+    assert (await row_of(device_id)).last_error is None
+
+
+# --------------------------------------------------------------------------- the queue
+
+
+async def test_provisioning_stores_the_blob_encrypted_and_wakes_the_agent(app, admin, dc):
+    wake: list[Event] = []
+
+    async def on_wake(event: Event) -> None:
+        wake.append(event)
+
+    app.state.bus.subscribe("agent.config.changed", on_wake)
+    app.state.bus.subscribe("domainjoin.>", on_wake)  # the directory module's
+    try:
+        b, (rooms) = await make_building("Main", ["M1"])
+        agent, device_id = await pc(app, admin, rooms[0], hostname="LAB1-PC01")
+        assert await section(app, agent) is None  # no policy yet
+        await switch(admin, "org")
+        await settle(app)
+    finally:
+        app.state.bus._subs[:] = [x for x in app.state.bus._subs if x[1] is not on_wake]
+
+    assert dc.seen == [{"machine_name": "LAB1-PC01", "ou_dn": OU, "reuse": False}]
+    assert list((dc.jobs / "results").iterdir()) == [] and list((dc.jobs / "requests").iterdir()) == []  # nothing is left on disk
+    row = await row_of(device_id)
+    assert row.state == "ready" and row.machine_name == "LAB1-PC01" and row.attempts == 0 and row.last_error is None
+    assert row.computer_dn == f"CN=LAB1-PC01,{OU}" and row.computer_sid == "S-1-5-21-1-2-3-1105"
+    plain = dc.blob_of("LAB1-PC01")
+    assert row.blob_enc is not None and row.blob_enc != plain and plain not in row.blob_enc  # encrypted at rest
+    assert decrypt_secret(row.blob_enc) == plain
+    assert abs((datetime.now(UTC) - row.blob_created_at).total_seconds()) < 60
+
+    assert any(e.payload.get("device_id") == device_id and e.payload.get("reason") == "domain join blob ready" for e in wake)
+    (provisioned,) = [e for e in wake if e.subject == "domainjoin.provisioned"]
+    assert provisioned.payload == {"device_id": device_id, "computer_dn": f"CN=LAB1-PC01,{OU}"}
+    entry = (await audits("domainjoin.provisioned"))[0]
+    assert entry.actor_type == "system" and entry.target_type == "device" and entry.target_id == device_id
+    assert entry.building_ids == [uuid.UUID(b)]  # a manager of the building sees it
+    assert entry.details["machine_name"] == "LAB1-PC01"
+    assert "OFFLINE-JOIN" not in json.dumps(entry.details)  # the blob never reaches the audit log
+
+    st = (await status_of(admin))[device_id]
+    assert st["state"] == "ready" and st["blob_waiting"] is True and st["enabled"] is True
+    assert "savefile" not in json.dumps(st) and plain not in json.dumps(st)
+
+    await settle(app)
+    assert len(dc.seen) == 1  # a ready PC is left alone
+
+
+async def test_dc_refusal_backs_off_and_retries(app, admin, dc):
+    dc.mode = "fail"
+    await switch(admin, "org")
+    agent, device_id = await pc(app, admin, hostname="DJ-FAIL")
+    await settle(app)
+    row = await row_of(device_id)
+    assert row.state == "failed" and row.attempts == 1 and row.blob_enc is None and row.reuse is False
+    assert row.last_error == "machine account already exists"
+    assert 50 <= (row.next_attempt_at - datetime.now(UTC)).total_seconds() <= 61  # a minute
+    assert (await status_of(admin))[device_id]["state"] == "failed"
+    assert (await section(app, agent)) == {"enabled": True, "domain": "ad.test", "netbios": "AD", "state": "failed", "blob": False,
+                                           "reboot": {"nightly": "02:00"}}
+    (entry,) = await audits("domainjoin.failed")
+    assert entry.details["stage"] == "provisioning" and entry.details["error"] == "machine account already exists"
+
+    await settle(app)
+    assert len(dc.seen) == 1  # the delay is not over: no new request
+
+    async with db.sessionmaker()() as s:  # ... now it is
+        r = (await s.execute(select(DomainJoin))).scalar_one()
+        r.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+        await s.commit()
+    await settle(app)
+    row = await row_of(device_id)
+    assert len(dc.seen) == 2 and row.state == "failed" and row.attempts == 2
+    assert 290 <= (row.next_attempt_at - datetime.now(UTC)).total_seconds() <= 301  # then five minutes
+    assert len(await audits("domainjoin.failed")) == 1  # only the first failure of a series is audited
+
+    dc.mode = "ok"
+    async with db.sessionmaker()() as s:
+        r = (await s.execute(select(DomainJoin))).scalar_one()
+        r.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+        await s.commit()
+    await settle(app)
+    row = await row_of(device_id)
+    assert row.state == "ready" and row.attempts == 0 and row.last_error is None and row.next_attempt_at is None
+
+
+async def test_timeout_fails_cleans_up_and_asks_to_reuse_the_account(app, admin, dc, monkeypatch):
+    monkeypatch.setattr(dcqueue, "TIMEOUT_S", 0.3)
+    dc.mode = "silent"
+    await switch(admin, "org")
+    _, device_id = await pc(app, admin, hostname="DJ-SLOW")
+    await settle(app)
+    row = await row_of(device_id)
+    assert row.state == "failed" and "did not answer" in row.last_error and row.reuse is True and row.attempts == 1
+    assert list((dc.jobs / "requests").iterdir()) == []  # the request nobody took is withdrawn
+
+    dc.mode = "ok"
+    async with db.sessionmaker()() as s:
+        r = (await s.execute(select(DomainJoin))).scalar_one()
+        r.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+        await s.commit()
+    await settle(app)
+    assert dc.seen == [{"machine_name": "DJ-SLOW", "ou_dn": OU, "reuse": True}]
+    assert (await row_of(device_id)).state == "ready"
+
+
+async def test_a_dc_that_answers_none_does_not_hold_up_the_rest_for_long(app, admin, dc, monkeypatch):
+    monkeypatch.setattr(dcqueue, "TIMEOUT_S", 0.3)
+    monkeypatch.setattr(service, "BATCH", 2)
+    dc.mode = "silent"
+    ids = [(await pc(app, admin, hostname=f"DJ-DOWN{i}"))[1] for i in range(5)]
+    await switch(admin, "org")
+    await app.state.bus.drain()  # the one pass the assignment started
+    states = sorted([(await row_of(i)).state for i in ids])
+    assert states == ["failed", "failed", "requested", "requested", "requested"]  # one batch asked, the rest waits
+
+
+async def test_a_directory_that_is_not_ready_is_not_a_failure(app, admin, dc, monkeypatch):
+    from smp.modules.directory.ldapconn import DirectoryError
+
+    async def not_ready(s, device):
+        raise DirectoryError("directory.dc_not_ready", "the domain controller is not ready", 503)
+
+    monkeypatch.setattr(service, "computer_ou", not_ready)
+    _, device_id = await pc(app, admin, hostname="DJ-NODIR")
+    await switch(admin, "org")
+    await settle(app)
+    row = await row_of(device_id)
+    assert row.state == "requested" and row.attempts == 0 and "not ready" in row.last_error and dc.seen == []
+    assert await audits("domainjoin.failed") == []
+
+
+async def test_an_unwritable_queue_is_the_dc_not_being_up(app, admin, dc):
+    """The DC makes requests/ and results/ (its user owns them); the server can't. A failure to write is
+    "not ready": the PC stays requested, the try doesn't count, nothing is audited as a failure."""
+    if os.geteuid() == 0:
+        pytest.skip("root can write anywhere")
+    _, device_id = await pc(app, admin, hostname="DJ-NOQ")
+    (dc.jobs / "requests").chmod(0o500)
+    try:
+        await switch(admin, "org")
+        await settle(app)
+    finally:
+        (dc.jobs / "requests").chmod(0o700)
+    row = await row_of(device_id)
+    assert row.state == "requested" and row.attempts == 0 and "cannot write the request" in row.last_error
+    assert 50 <= (row.next_attempt_at - datetime.now(UTC)).total_seconds() <= 61
+    assert await audits("domainjoin.failed") == []
+
+    async with db.sessionmaker()() as s:
+        r = (await s.execute(select(DomainJoin))).scalar_one()
+        r.next_attempt_at = None
+        await s.commit()
+    await settle(app)
+    assert (await row_of(device_id)).state == "ready" and (await row_of(device_id)).last_error is None
+
+
+async def test_garbled_and_blobless_answers_fail(app, admin, dc):
+    await switch(admin, "org")
+
+    async def answer(content: dict):
+        dc.mode = "silent"
+        task = asyncio.create_task(settle(app))
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+            files = list((dc.jobs / "requests").glob("*.json"))
+            if files:
+                (dc.jobs / "results" / files[0].name).write_text(json.dumps(content))
+                files[0].unlink()
+                break
+        await task
+
+    _, device_id = await pc(app, admin, hostname="DJ-ODD")
+    await answer({"ok": True, "machine_name": "DJ-ODD", "dn": "x", "sid": "y", "savefile_b64": "not base64 !!"})
+    row = await row_of(device_id)
+    assert row.state == "failed" and "no usable join file" in row.last_error and row.blob_enc is None
+
+
+async def test_results_left_behind_are_swept(app, admin, dc):
+    await switch(admin, "org")
+    stale = dc.jobs / "results" / ("a" * 32 + ".json")
+    stale.write_text(json.dumps({"ok": True, "savefile_b64": "QUJD"}))
+    fresh = dc.jobs / "results" / ("b" * 32 + ".json")
+    fresh.write_text("{}")
+    os.utime(stale, (1, 1))
+    await settle(app)
+    assert not stale.exists() and fresh.exists()  # only the old one: it may be a request still being answered
+
+
+# --------------------------------------------------------------------------- the agent's section
+
+
+async def test_section_shape_and_determinism(app, admin):
+    agent, device_id = await pc(app, admin, hostname="SECTION1")
+    await switch(admin, "org", nightly_reboot="03:30")
+    expected = {"enabled": True, "domain": "ad.test", "netbios": "AD", "state": "requested", "blob": False,
+                "reboot": {"nightly": "03:30"}}
+    assert await section(app, agent) == expected  # before the service has looked at it
+    await settle(app)
+    ready = await section(app, agent)
+    assert ready == {**expected, "state": "ready", "blob": True}
+    assert await section(app, agent) == ready  # same state, same section (configs are hashed)
+
+    async with db.sessionmaker()() as s:  # the version hash the heartbeat sends
+        device = (await s.execute(select(Device).where(Device.agent_id == agent.fingerprint))).scalar_one()
+        v1 = (await agent_config(app.state.registry, s, device))[1]
+        assert v1 == (await agent_config(app.state.registry, s, device))[1]
+    assert (await agent.heartbeat()).json()["config"]["domainjoin"] == ready
+
+
+async def test_section_absent_when_off_pending_or_retired(app, admin, monkeypatch):
+    agent, device_id = await pc(app, admin, hostname="SECTION2")
+    a = await switch(admin, "org")
+    assert await section(app, agent) is not None
+    monkeypatch.setattr(ldapconn, "readiness", lambda: Readiness("dc_not_ready", detail="no info.json"))
+    assert await section(app, agent) is None  # the directory is not ready
+    monkeypatch.setattr(ldapconn, "readiness", lambda: Readiness("ok", INFO))
+    async with db.sessionmaker()() as s:
+        device = await s.get(Device, uuid.UUID(device_id))
+        device.status = DeviceStatus.RETIRED
+        await s.commit()
+    assert await section(app, agent) is None
+    async with db.sessionmaker()() as s:
+        device = await s.get(Device, uuid.UUID(device_id))
+        device.status = DeviceStatus.ACTIVE
+        await s.commit()
+    assert await section(app, agent) is not None
+    assert (await admin.delete(f"/api/v1/policy-assignments/{a}")).status_code == 204
+    assert await section(app, agent) is None
+
+
+async def test_netbios_falls_back_to_the_domain_label(app, admin, monkeypatch):
+    agent, _ = await pc(app, admin, hostname="SECTION3")
+    await switch(admin, "org")
+    from dataclasses import replace
+    monkeypatch.setattr(ldapconn, "readiness", lambda: Readiness("ok", replace(INFO, netbios="", domain="school.example.org")))
+    s = await section(app, agent)
+    assert s["netbios"] == "SCHOOL" and s["domain"] == "school.example.org"
+
+
+# --------------------------------------------------------------------------- the agent's endpoints
+
+
+async def test_blob_endpoint(app, admin, dc):
+    agent, device_id = await pc(app, admin, hostname="BLOBPC")
+    r = await agent.post(BLOB, {})
+    assert r.status_code == 403 and r.json()["code"] == "domainjoin.not_enabled"  # no policy
+
+    await switch(admin, "org")
+    r = await agent.post(BLOB, {})
+    assert r.status_code == 404 and r.json()["code"] == "domainjoin.no_blob"  # not provisioned yet
+    await settle(app)
+
+    for _ in range(2):  # fetched again until the PC has joined (it may have crashed halfway)
+        r = await agent.post(BLOB, {})
+        assert r.status_code == 200, r.text
+        assert r.json() == {"machine_name": "BLOBPC", "savefile_b64": dc.blob_of("BLOBPC")}
+        assert r.headers["cache-control"] == "no-store"
+    delivered = await audits("domainjoin.delivered")
+    assert len(delivered) == 1 and delivered[0].actor_type == "agent" and delivered[0].target_id == device_id  # once
+    assert (await row_of(device_id)).delivered_at is not None
+    assert (await row_of(device_id)).blob_enc is not None  # kept: a crash needs it again
+
+    assert (await agent.post(BLOB, {}, headers={**agent.headers(BLOB, b"{}"), "x-smp-signature": "AAAA"})).status_code == 401
+    stranger = FakeAgent(app, hostname="STRANGER", mac="aa:bb:cc:0e:ee:01", ip="10.21.8.8")
+    assert (await stranger.post(BLOB, {})).status_code == 401  # not approved
+
+
+async def test_blob_needs_a_valid_signature_and_a_fresh_timestamp(app, admin):
+    agent, _ = await joined_pc_after_policy(app, admin)
+    old = int(datetime.now(UTC).timestamp()) - 3600
+    assert (await agent.post(BLOB, {}, ts=old)).status_code == 401
+
+
+async def joined_pc_after_policy(app, admin, **kw):
+    await switch(admin, "org")
+    return await joined_pc(app, admin, **kw)
+
+
+async def test_unreadable_blob_is_made_again(app, admin, dc):
+    agent, device_id = await joined_pc_after_policy(app, admin, hostname="KEYLOST")
+    async with db.sessionmaker()() as s:
+        row = (await s.execute(select(DomainJoin))).scalar_one()
+        row.blob_enc = "not a fernet token"
+        await s.commit()
+    assert (await agent.post(BLOB, {})).status_code == 404
+    await settle(app)
+    row = await row_of(device_id)
+    assert row.state == "ready" and decrypt_secret(row.blob_enc) == dc.blob_of("KEYLOST")
+    assert dc.seen[-1]["reuse"] is True
+
+
+async def test_state_changed_event(app, admin, dc):
+    agent, device_id = await joined_pc_after_policy(app, admin, hostname="EVENTPC")
+    seen: list[Event] = []
+
+    async def on_state(event: Event) -> None:
+        seen.append(event)
+
+    app.state.bus.subscribe("domainjoin.state_changed", on_state)
+    try:
+        assert (await agent.post(REPORT, {"state": "joined_pending_reboot"})).status_code == 200
+        assert (await agent.post(REPORT, {"state": "joined_pending_reboot"})).status_code == 200  # no change, no event
+        await app.state.bus.drain()
+    finally:
+        app.state.bus._subs[:] = [x for x in app.state.bus._subs if x[1] is not on_state]
+    assert [e.payload for e in seen] == [{"device_id": device_id, "state": "joined_pending_reboot", "old_state": "ready"}]
+
+
+async def test_reports_delete_the_blob_and_are_audited_on_change(app, admin, dc):
+    agent, device_id = await joined_pc_after_policy(app, admin, hostname="REPORTPC")
+    assert (await agent.post(BLOB, {})).status_code == 200
+
+    r = await agent.post(REPORT, {"state": "failed", "error": "ERROR_ACCESS_DENIED", "domain": None, "edition": "Professional"})
+    assert r.status_code == 200 and r.json() == {"state": "failed"}
+    row = await row_of(device_id)
+    assert row.state == "failed" and row.last_error == "ERROR_ACCESS_DENIED" and row.edition == "Professional"
+    assert row.blob_enc is not None and row.reported_at is not None  # it may try again with the blob
+    assert (await section(app, agent))["blob"] is True and (await section(app, agent))["state"] == "failed"
+    await settle(app)
+    assert len(dc.seen) == 1  # the PC failed with its blob: the server does not ask the DC again
+    (entry,) = await audits("domainjoin.failed")
+    assert entry.details["stage"] == "agent" and entry.actor_type == "agent"
+    assert (await agent.post(REPORT, {"state": "failed", "error": "ERROR_ACCESS_DENIED"})).status_code == 200
+    assert len(await audits("domainjoin.failed")) == 1  # the same report is not audited twice
+
+    r = await agent.post(REPORT, {"state": "joined_pending_reboot", "domain": "ad.test"})
+    assert r.status_code == 200
+    row = await row_of(device_id)
+    assert row.state == "joined_pending_reboot" and row.blob_enc is None and row.blob_created_at is None and row.last_error is None
+    assert row.reported_domain == "ad.test"
+    assert (await agent.post(BLOB, {})).status_code == 404  # gone now
+    assert (await section(app, agent)) == {"enabled": True, "domain": "ad.test", "netbios": "AD", "state": "joined_pending_reboot",
+                                           "blob": False, "reboot": {"nightly": "02:00"}}
+
+    assert (await agent.post(REPORT, {"state": "joined", "domain": "ad.test"})).status_code == 200
+    assert (await row_of(device_id)).state == "joined"
+    pending, joined = await audits("domainjoin.joined_pending_reboot"), await audits("domainjoin.joined")
+    assert len(pending) == 1 and len(joined) == 1 and joined[0].details["domain"] == "ad.test"
+    assert (await status_of(admin))[device_id]["state"] == "joined" and (await status_of(admin))[device_id]["domain"] == "ad.test"
+
+    # Nothing more to do for a joined PC, also after a rename (Windows keeps the account) and a new pass.
+    agent.hostname = "RENAMED"
+    assert (await agent.heartbeat()).status_code == 200
+    await settle(app)
+    assert len(dc.seen) == 1 and (await row_of(device_id)).state == "joined" and (await row_of(device_id)).machine_name == "REPORTPC"
+
+    assert (await agent.post(REPORT, {"state": "trust_broken", "error": "The trust relationship failed"})).status_code == 200
+    row = await row_of(device_id)
+    assert row.state == "trust_broken" and (await audits("domainjoin.trust_broken"))
+    assert (await status_of(admin))[device_id]["error"] == "The trust relationship failed"
+
+
+async def test_reports_without_a_row_and_bad_reports(app, admin, dc):
+    agent, device_id = await pc(app, admin, hostname="HOMEPC")
+    await switch(admin, "org")
+    dc.mode = "silent"
+    r = await agent.post(REPORT, {"state": "unsupported_edition", "edition": "Home"})
+    assert r.status_code == 200
+    row = await row_of(device_id)
+    assert row.state == "unsupported_edition" and row.edition == "Home" and row.machine_name == "HOMEPC"
+    assert (await audits("domainjoin.unsupported_edition"))[0].details["edition"] == "Home"
+    dc.mode = "ok"
+    await settle(app)
+    assert dc.seen == []  # an unsupported edition is not provisioned until a person retries
+
+    for body in ({"state": "ready"}, {"state": "joined", "error": "x" * 501}, {"domain": "ad.test"}, {"state": "nonsense"}):
+        r = await agent.post(REPORT, body)
+        assert r.status_code == 422 and r.json()["code"] == "domainjoin.bad_request", body
+    assert (await row_of(device_id)).state == "unsupported_edition"
+
+
+async def test_a_report_from_a_pc_outside_the_policy_is_refused(app, admin):
+    room = (await admin.post("/api/v1/rooms", json={"name": "Lab Off"})).json()
+    agent, _ = await pc(app, admin, room["id"], hostname="OUTSIDE")
+    await switch(admin, "room", room["id"], enabled=False)
+    r = await agent.post(REPORT, {"state": "joined"})
+    assert r.status_code == 403 and r.json()["code"] == "domainjoin.not_enabled"
+
+
+# --------------------------------------------------------------------------- expiry
+
+
+async def test_an_unfetched_blob_expires_after_a_day_and_is_made_again(app, admin, dc):
+    agent, device_id = await joined_pc_after_policy(app, admin, hostname="EXPIRES")
+    first = (await row_of(device_id)).blob_enc
+    async with db.sessionmaker()() as s:
+        row = (await s.execute(select(DomainJoin))).scalar_one()
+        row.blob_created_at = datetime.now(UTC) - timedelta(hours=23)
+        await s.commit()
+    await settle(app)
+    assert (await row_of(device_id)).blob_enc == first and len(dc.seen) == 1  # not yet
+
+    async with db.sessionmaker()() as s:
+        row = (await s.execute(select(DomainJoin))).scalar_one()
+        row.blob_created_at = datetime.now(UTC) - timedelta(hours=25)
+        await s.commit()
+    await settle(app)
+    row = await row_of(device_id)
+    assert (await audits("domainjoin.expired"))[0].target_id == device_id
+    assert len(dc.seen) == 2 and dc.seen[1]["reuse"] is True  # made again, for the account that exists
+    assert row.state == "ready" and row.blob_enc is not None and row.blob_enc != first
+    assert (datetime.now(UTC) - row.blob_created_at).total_seconds() < 60
+
+
+async def test_an_old_blob_is_deleted_even_when_the_policy_is_off(app, admin, dc):
+    agent, device_id = await joined_pc_after_policy(app, admin, hostname="OLDBLOB")
+    async with db.sessionmaker()() as s:
+        row = (await s.execute(select(DomainJoin))).scalar_one()
+        row.blob_created_at = datetime.now(UTC) - timedelta(hours=30)
+        await s.commit()
+    (assignment,) = [a["id"] for a in (await admin.get("/api/v1/policy-assignments")).json()]
+    assert (await admin.delete(f"/api/v1/policy-assignments/{assignment}")).status_code == 204
+    await settle(app)
+    row = await row_of(device_id)
+    assert row.blob_enc is None and row.state == "requested" and len(dc.seen) == 1  # no policy: not made again
+
+
+# --------------------------------------------------------------------------- who sees and who retries
+
+
+async def test_status_is_scoped_like_the_devices_list(app, admin):
+    await switch(admin, "org")
+    ba, (a1,) = await make_building("A", ["A1"])
+    bb, (b1,) = await make_building("B", ["B1"])
+    _, in_a = await pc(app, admin, a1)
+    _, in_b = await pc(app, admin, b1)
+    _, nowhere = await pc(app, admin)
+    await settle(app)
+
+    assert set(await status_of(admin)) == {in_a, in_b, nowhere}
+    async with login_scoped(app, "mgr-a", [{"role": "manager", "building_id": ba}]) as mgr:
+        assert set(await status_of(mgr)) == {in_a}  # only the building's computers
+    async with login_scoped(app, "teach-b", [{"role": "teacher", "room_id": b1}]) as teacher:
+        assert set(await status_of(teacher)) == {in_b}  # a teacher reads their room's (as the tunnel status)
+    async with login_scoped(app, "stud", [{"role": "student"}]) as student:
+        assert (await student.get(STATUS)).status_code == 403
+
+
+async def test_retry_permission_and_scope(app, admin, dc):
+    dc.mode = "fail"
+    await switch(admin, "org")
+    ba, (a1,) = await make_building("A", ["A1"])
+    bb, (b1,) = await make_building("B", ["B1"])
+    _, in_a = await pc(app, admin, a1, hostname="RETRY-A")
+    _, in_b = await pc(app, admin, b1, hostname="RETRY-B")
+    _, nowhere = await pc(app, admin, hostname="RETRY-N")
+    await settle(app)
+    assert {(await row_of(d)).state for d in (in_a, in_b, nowhere)} == {"failed"}
+    dc.mode = "ok"
+    url = lambda d: f"/api/v1/domainjoin/devices/{d}/retry"  # noqa: E731
+
+    async with login_scoped(app, "mgr-a", [{"role": "manager", "building_id": ba}]) as mgr:
+        assert (await mgr.post(url(in_b))).status_code == 404  # another building's: it is not there for them
+        assert (await mgr.post(url(nowhere))).status_code == 404  # unit level: needs an org-wide grant
+        assert (await mgr.post(url(uuid.uuid4()))).status_code == 404
+        r = await mgr.post(url(in_a))
+        assert r.status_code == 200, r.text
+        assert r.json()["state"] == "requested" and r.json()["error"] is None and r.json()["attempts"] == 0
+        await app.state.bus.drain()
+        await svc(app).idle()
+        assert (await row_of(in_a)).state == "ready"  # tried at once, no waiting for the backoff
+        assert (await row_of(in_b)).state == "failed"
+        retry = (await audits("domainjoin.retry"))[0]
+        assert retry.actor_type == "user" and retry.target_id == in_a and retry.details["from"] == "failed"
+        assert len(retry.building_ids) == 1  # of the computer's room, so the building's managers read it
+        assert dc.seen[-1] == {"machine_name": "RETRY-A", "ou_dn": OU, "reuse": True}  # the account may exist
+
+    async with login_scoped(app, "teach-a", [{"role": "teacher", "room_id": a1}]) as teacher:
+        assert (await teacher.post(url(in_a))).status_code == 403  # teachers don't have domainjoin.manage
+    assert (await admin.post(url(nowhere))).status_code == 200
+
+
+async def test_retry_states(app, admin, dc):
+    agent, device_id = await joined_pc_after_policy(app, admin, hostname="STATES")
+    url = f"/api/v1/domainjoin/devices/{device_id}/retry"
+
+    for state in ("joined", "joined_pending_reboot", "trust_broken"):
+        assert (await agent.post(REPORT, {"state": state})).status_code == 200
+        r = await admin.post(url)
+        assert r.status_code == 409 and r.json()["code"] == "domainjoin.not_retryable", state
+
+    assert (await agent.post(REPORT, {"state": "unsupported_edition", "edition": "Home"})).status_code == 200
+    r = await admin.post(url)  # e.g. after the edition was upgraded
+    assert r.status_code == 200 and r.json()["state"] == "requested"
+    await app.state.bus.drain()
+    await svc(app).idle()
+    assert (await row_of(device_id)).state == "ready" and len(dc.seen) == 2
+
+    async with db.sessionmaker()() as s:  # a name that was bad is checked again at the retry
+        device = await s.get(Device, uuid.UUID(device_id))
+        device.hostname = "bad_name"
+        await s.commit()
+    r = await admin.post(url)
+    assert r.status_code == 200 and r.json()["state"] == "invalid_name" and r.json()["error"] == NAME_HELP
+    assert len(dc.seen) == 2
+
+    (assignment,) = [a["id"] for a in (await admin.get("/api/v1/policy-assignments")).json()]
+    assert (await admin.delete(f"/api/v1/policy-assignments/{assignment}")).status_code == 204
+    r = await admin.post(url)
+    assert r.status_code == 409 and r.json()["code"] == "domainjoin.not_enabled"

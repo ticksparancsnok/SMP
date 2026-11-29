@@ -10,7 +10,9 @@ from smp.core.module import Module, ModuleRegistry
 from smp.modules.agent import AgentModule
 from smp.modules.agentdns import AgentDnsModule
 from smp.modules.classroom import ClassroomModule
+from smp.modules.directory import DirectoryModule
 from smp.modules.dns import DnsModule
+from smp.modules.domainjoin import DomainJoinModule
 from smp.modules.shortlinks import ShortlinksModule
 from smp.modules.software import SoftwareModule
 from smp.modules.tunnel import TunnelModule
@@ -26,6 +28,8 @@ def all_modules() -> list[Module]:
         SoftwareModule(),
         TunnelModule(),
         AgentDnsModule(),
+        DirectoryModule(),
+        DomainJoinModule(),
         # IdentityModule(),
     ]
 

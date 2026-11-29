@@ -16,11 +16,12 @@ FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f0
 # krb5-user: kinit; chrony: the time service; nftables + iproute2: firewall and routes;
 # tdb-tools: tdbbackup, which the backup needs; ldb-tools, ldap-utils, smbclient,
 #   bind9-host, bind9-dnsutils (dig, nsupdate: samba_dnsupdate needs it): inspection and the health check; acl + attr: SYSVOL's POSIX ACLs and
-#   extended attributes; python3: the backup tool and the provisioning wrapper.
+#   extended attributes; python3: the backup tool, the provisioning wrapper, the join-queue worker (dc-jobs.py) and the certificate tool (python3-cryptography; samba pulls it in too, named
+#   here because tls-cert.py needs it).
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         samba samba-ad-dc samba-ad-provision winbind krb5-user chrony nftables iproute2 \
-        ldb-tools ldap-utils smbclient bind9-host bind9-dnsutils acl attr python3 tdb-tools \
+        ldb-tools ldap-utils smbclient bind9-host bind9-dnsutils acl attr python3 python3-cryptography tdb-tools \
     && rm -rf /var/lib/apt/lists/* \
     # the packages' default config and databases: the DC keeps its config in the volume
     && rm -f /etc/samba/smb.conf /etc/krb5.conf /etc/chrony/chrony.conf \
@@ -29,8 +30,8 @@ RUN apt-get update \
     && ln -s /var/lib/samba/etc/krb5.conf /etc/krb5.conf \
     && mkdir -p /smp
 
-COPY lib.sh entrypoint.sh backup-tool.py dc-backup dc-restore healthcheck /smp/
-RUN chmod 0755 /smp/entrypoint.sh /smp/backup-tool.py /smp/dc-backup /smp/dc-restore /smp/healthcheck
+COPY lib.sh entrypoint.sh backup-tool.py tls-cert.py dc-jobs.py dc-backup dc-restore healthcheck /smp/
+RUN chmod 0755 /smp/entrypoint.sh /smp/backup-tool.py /smp/tls-cert.py /smp/dc-jobs.py /smp/dc-backup /smp/dc-restore /smp/healthcheck
 
 # The domain lives in this one volume: databases, SYSVOL, smb.conf and krb5.conf.
 VOLUME /var/lib/samba

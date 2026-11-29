@@ -7,6 +7,7 @@
 import { computed, onMounted, reactive, ref, shallowRef } from 'vue'
 import { api, errorText } from '../api/client'
 import type { Token, TokenCreated, TunnelGateway } from '../api/types'
+import DirectoryStatus from '../components/DirectoryStatus.vue'
 import LockLogoSettings from '../components/LockLogoSettings.vue'
 import Pager from '../components/Pager.vue'
 import SchemaForm from '../components/SchemaForm.vue'
@@ -37,11 +38,15 @@ onMounted(async () => {
 // Read-only status of the tunnel gateway, shown with the tunnel settings (absent when unreachable).
 const gateway = ref<TunnelGateway | null>(null)
 
+// Bumped when the directory settings were saved, so its status block looks again.
+const directoryReload = ref(0)
+
 async function saveSettings(name: string) {
   status[name] = undefined
   try {
     values[name] = await api.put<Record<string, unknown>>(`/modules/${name}/settings`, values[name])
     status[name] = { ok: true, text: t('common.saved') }
+    if (name === 'directory') directoryReload.value++
   } catch (e) {
     status[name] = { ok: false, text: errorText(e) }
   }
@@ -102,6 +107,7 @@ async function revoke(token: Token) {
       <div v-if="canWrite"><button>{{ t('common.save') }}</button></div>
       <!-- not a setting field: its own upload, saved at once (the buttons don't submit this form) -->
       <LockLogoSettings v-if="m.name === 'classroom'" :disabled="!canWrite" />
+      <DirectoryStatus v-if="m.name === 'directory' && can('directory.manage')" :reload="directoryReload" />
       <div v-if="m.name === 'tunnel' && gateway" class="stack">
         <h3>{{ t('settings.tunnel.gateway') }}</h3>
         <p v-if="!gateway.shared_dir_present" class="muted small">{{ t('settings.tunnel.gateway_none') }}</p>

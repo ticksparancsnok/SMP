@@ -15,11 +15,13 @@
 #     never provision; if .env names another domain than the volume holds, it refuses;
 #  5. (re)writes smb.conf and krb5.conf in the volume (everything SMP manages is set here,
 #     so a changed SMP_DC_IP or LAN setting takes effect on the next start);
-#  6. sets the domain's password and lockout policy, makes sure SMP's directory-sync
+#  6. makes the LDAPS certificate (an SMP CA and a server certificate for dc.<domain>, see
+#     tls-cert.py), sets the domain's password and lockout policy, makes sure SMP's directory-sync
 #     account (OU=SMP, smp-sync) exists with the right limits, and publishes what the SMP
 #     server needs to use it in the shared volume /dc-share (see "The service account");
-#  7. starts chrony (time for the PCs, MS-SNTP) and then Samba itself (exec, so Samba is
-#     the container's main process and a Samba crash restarts the container).
+#  7. starts chrony (time for the PCs, MS-SNTP), the provisioning-queue worker (dc-jobs.py,
+#     offline domain join: see "The provisioning queue") and then Samba itself (exec, so
+#     Samba is the container's main process and a Samba crash restarts the container).
 #
 # Everything the domain needs is in the one volume /var/lib/samba (databases, SYSVOL,
 # smb.conf, krb5.conf, the TLS certificate): /etc/samba/smb.conf and /etc/krb5.conf are
@@ -36,6 +38,11 @@
 # by the SMP server), generated here when missing. Like the Administrator's it reaches
 # samba-tool through the environment of one python process, never as a command-line
 # argument, and is never printed.
+#
+# The offline-join queue is a second shared volume, /dc-jobs (dcjobs): the server writes
+# request files, dc-jobs.py (started below, before Samba) answers them. It never sees a
+# password on a command line either: the sync account's password reaches `net` through the
+# environment.
 #
 # Tests: SMP_DC_DRY_RUN=1 makes a configuration error exit 1 instead of waiting.
 set -eu
@@ -290,7 +297,8 @@ fi
 
 # Written at every start: this is the only place that sets them. Not in here (Samba's
 # defaults are right): SMBv1 (off), NTLMv1 and LANMAN (off), DNS dynamic updates (secure
-# only), the LDAPS certificate (generated into private/tls on first start).
+# only). The LDAPS certificate is tls-cert.py's: Samba reads it from its default files in
+#   private/tls (tls cafile/certfile/keyfile), so no setting is needed here.
 # - interfaces + bind interfaces only = no: Samba listens on every address (the docker
 #   network's too: the SMP server talks to it by name) but registers only SMP_DC_IP;
 #   samba_dnsupdate ignores `interfaces`, hence --current-ip.
@@ -369,6 +377,22 @@ if [ "$first_start" = 1 ]; then
     samba-tool user setexpiry Administrator --noexpiry > /dev/null 2>&1 || warn "could not set 'password never expires' on Administrator (harmless)"
 fi
 
+# ---- the LDAPS certificate ----------------------------------------------------------
+
+# Samba's own certificate (made when Samba first starts) has no subjectAltName and no
+# authorityKeyIdentifier, so Python, Java and Go refuse it even with a pinned CA. tls-cert.py
+# puts an SMP CA and a server certificate for dc.<domain> (with the name as subjectAltName)
+# into the files Samba reads by default, before Samba starts, and renews them when they have
+# less than 180 days left. Offline, like everything below. A failure only warns: Samba then
+# uses (or makes) its own certificate, which Windows and `ldapsearch -x` still accept.
+tls_ok=0
+if tls_out=$(python3 -I /smp/tls-cert.py ensure "$data/private/tls" "$domain" 180 2>&1); then
+    tls_ok=1
+    say "LDAPS certificate for dc.$domain: $tls_out"
+else
+    warn "could not set up the LDAPS certificate: $tls_out; Samba's own certificate stays (a client that verifies it will refuse it)"
+fi
+
 # ---- password policy, SMP's service account, the shared volume ----------------------
 
 # Done here, offline (Samba is not running yet): samba-tool then works on the database files
@@ -378,9 +402,11 @@ fi
 
 # The domain's password and lockout policy (history 0: SMP sets one-time passwords, and a
 # history would refuse a reset to a password used before; max age 0: passwords never expire,
-# schools reset them through SMP; the lockout is short and high, see the settings above).
+# schools reset them through SMP; the lockout is short and high, see the settings above;
+# complexity off: SMP's own rule (password_problem) is the one users see, AD only adds the
+# 8-character minimum. An option to enforce strong passwords on both is a later to-do).
 domain_policy() {
-    samba-tool domain passwordsettings set --complexity=on --min-pwd-length=8 \
+    samba-tool domain passwordsettings set --complexity=off --min-pwd-length=8 \
         --min-pwd-age=0 --max-pwd-age=0 --history-length=0 \
         --account-lockout-threshold="$lockout_threshold" \
         --account-lockout-duration="$lockout_minutes" \
@@ -388,9 +414,9 @@ domain_policy() {
 }
 if domain_policy; then
     if [ "$lockout_threshold" -eq 0 ]; then
-        say "password policy: complexity on, at least 8 characters, no expiry, no history, no account lockout"
+        say "password policy: complexity off, at least 8 characters, no expiry, no history, no account lockout"
     else
-        say "password policy: complexity on, at least 8 characters, no expiry, no history, lockout after $lockout_threshold wrong passwords for $lockout_minutes minute(s)"
+        say "password policy: complexity off, at least 8 characters, no expiry, no history, lockout after $lockout_threshold wrong passwords for $lockout_minutes minute(s)"
     fi
 else
     warn "could not set the domain's password policy (samba-tool domain passwordsettings failed); the previous policy stays"
@@ -402,12 +428,15 @@ share_put() {
     _t=$share/.$1.new
     rm -f "$_t"
     ( umask 077 && cat > "$_t" ) || { rm -f "$_t"; return 1; }
-    chown "$3" "$_t" && chmod "$2" "$_t" && mv -f "$_t" "$share/$1" || { rm -f "$_t"; return 1; }
+    if chown "$3" "$_t" && chmod "$2" "$_t" && mv -f "$_t" "$share/$1"; then
+        return 0
+    fi
+    rm -f "$_t"
+    return 1
 }
 
-# share_ca: copy Samba's own TLS CA certificate (public) to the shared volume when it differs.
-# The key pair is made by Samba when it starts (the first time: after this script), so this
-# also runs every few seconds from the loop at the end.
+# share_ca: copy the TLS CA certificate (public; made by tls-cert.py above) to the shared volume
+# when it differs. Also runs every few seconds from the loop at the end, for a failed write.
 share_ca() {
     _src=$data/private/tls/ca.pem
     [ -s "$_src" ] || return 1
@@ -430,7 +459,7 @@ gen_password() {
 # CN=Users, OUTSIDE OU=SMP on purpose: SMP's sync only ever touches OU=SMP, so it can never
 # delete, disable or move its own account. Rights: full control of OU=SMP and what is below
 # (that includes creating and deleting objects, writing every attribute, and the extended
-# right "Reset password"), nothing anywhere else. Not a member of any privileged group.
+# right "Reset password"; not OU=SMP itself), nothing anywhere else. Not a member of any privileged group.
 sync_account() {
     _pw=$1
     _ou="OU=SMP,$base_dn"
@@ -471,10 +500,13 @@ sys.exit(rc)
     samba-tool user unlock "$sync_user" > /dev/null 2>&1 || true
     _sid=$(samba-tool user show "$sync_user" --attributes=objectSid 2> /dev/null | sed -n 's/^objectSid: //p')
     case $_sid in S-1-5-21-*[0-9]) ;; *) warn "cannot read the SID of $sync_user"; return 1 ;; esac
-    # dsacl set only ADDS an entry (a second run would repeat it), so only when the SID is
-    # not in the OU's ACL yet.
-    if ! samba-tool dsacl get --objectdn="$_ou" 2> /dev/null | grep -q -F ";$_sid)"; then
-        samba-tool dsacl set --objectdn="$_ou" --sddl="(A;CI;GA;;;$_sid)" > /dev/null 2>&1 \
+    # Two entries (dsacl set only ADDS entries, so only when the second one is not there yet):
+    # everything below OU=SMP: full control (GA: create, delete, every attribute, Reset password;
+    # CI inherits it to all child objects, leaf objects like users included; IO = not on OU=SMP
+    # itself); on OU=SMP itself only: list, read, create and delete children. It can therefore not
+    # delete, rename, move or re-permission OU=SMP, nor link a group policy to it.
+    if ! samba-tool dsacl get --objectdn="$_ou" 2> /dev/null | grep -q -F "(A;;CCDCLCRPLO;;;$_sid)"; then
+        samba-tool dsacl set --objectdn="$_ou" --sddl="(A;CIIO;GA;;;$_sid)(A;;CCDCLCRPLO;;;$_sid)" > /dev/null 2>&1 \
             || { warn "cannot give $sync_user control of $_ou"; return 1; }
     fi
 }
@@ -499,7 +531,10 @@ sync_setup() {
         printf '%s' "$_pw" | share_put sync-password 600 "$server_uid:$server_uid" || { warn "cannot write $_pwf"; return 1; }
         say "$sync_user: new password generated into $_pwf"
     else
-        chown "$server_uid:$server_uid" "$_pwf" && chmod 600 "$_pwf" || { warn "cannot set the owner and mode of $_pwf"; return 1; }
+        if ! { chown "$server_uid:$server_uid" "$_pwf" && chmod 600 "$_pwf"; }; then
+            warn "cannot set the owner and mode of $_pwf"
+            return 1
+        fi
     fi
     sync_account "$_pw" || { _pw=''; return 1; }
     _pw=''
@@ -536,11 +571,29 @@ chrony_pid=$!
 sleep 1
 [ -d "/proc/$chrony_pid" ] || misconfigured "chronyd (the time service) did not start (see above)"
 
-# While Samba runs: re-check the gateway's address, and publish the TLS CA certificate (Samba
-# makes it when it starts, on the very first start, and again if it ever has to renew it).
-# Every 2 seconds at first, so the first start's certificate is there soon, then every 10.
+# The provisioning queue (offline domain join, Phase 9): dc-jobs.py polls /dc-jobs/requests
+# every 2 seconds and runs `net offlinejoin provision` as smp-sync for each valid request. It
+# waits for Samba itself. Only when the dcjobs volume is mounted (docker-compose.yml). If it
+# stops (it should not), it is started again after a minute. See "The provisioning queue" in
+# docs/domain-controller.md.
+jobs=/dc-jobs
+if [ -d "$jobs" ]; then
+    (
+        while :; do
+            python3 -I /smp/dc-jobs.py serve "$domain" "$netbios" || true
+            sleep 60
+        done
+    ) &
+else
+    warn "$jobs is missing (docker-compose.yml mounts the dcjobs volume there): offline domain joins are not served"
+fi
+
+# While Samba runs: re-check the gateway's address, and publish the TLS CA certificate again
+# if it did not work before (it normally already did, above). Every 2 seconds at first, then
+# every 10.
 (
     n=0
+    day=0
     while :; do
         if [ "$n" -lt 20 ]; then
             n=$((n + 1))
@@ -550,6 +603,17 @@ sleep 1
         fi
         route_sync
         share_ca || true
+        # Once a day: a certificate with less than 30 days left (this container has run for
+        # years) is renewed by a restart, which runs tls-cert.py again. Needs `restart:`.
+        day=$((day + 1))
+        if [ "$day" -ge 8640 ]; then
+            day=0
+            # (only when this start could make a certificate: else a daily restart would not help)
+            if [ "$tls_ok" = 1 ] && ! python3 -I /smp/tls-cert.py check "$data/private/tls" "$domain" 30 > /dev/null 2>&1; then
+                warn "the LDAPS certificate needs renewing: restarting this container"
+                kill -TERM 1
+            fi
+        fi
     done
 ) &
 

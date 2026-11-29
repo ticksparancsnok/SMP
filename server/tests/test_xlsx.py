@@ -135,6 +135,7 @@ async def test_import_dry_run_then_import(app, admin):
         "skipped": ["mar.van"],
         "groups_created": ["9.C"],
         "errors": [],
+        "warnings": [],
     }
     assert (await admin.get("/api/v1/users", params={"q": "kiss.peter"})).json()["total"] == 0  # nothing written
 

@@ -24,11 +24,14 @@
 //!   tunnel.rs    the device tunnel's network adapter (Wintun, loaded at run time).
 //!   dns.rs       the DNS resolver's sockets, the adapters' DNS servers (with a snapshot to
 //!                restore) and the browsers' secure-DNS policies; registry.rs: small helpers.
+//!   domain.rs    joining the domain (capabilities/domain): NetRequestOfflineDomainJoin in memory,
+//!                sessions for the restart decision, InitiateShutdownW, the secure channel's status.
 //!   software.rs  installing software for capabilities/software: msiexec, detection
 //!                rules (Windows Installer, registry), restarts (shutdown.exe).
 
 mod capture;
 pub mod dns;
+mod domain;
 pub mod helper;
 mod input_block;
 mod input_inject;
@@ -196,6 +199,11 @@ pub fn tun_backend() -> Box<dyn crate::capabilities::tunnel::tun::TunBackend> {
 /// The DNS resolver's sockets, adapters and browser policies (capabilities/dns).
 pub fn dns_backend(state_dir: PathBuf) -> Box<dyn crate::capabilities::dns::backend::DnsBackend> {
     Box::new(dns::WindowsDnsBackend::new(state_dir))
+}
+
+/// Joining the school's domain (capabilities/domain): the Windows side.
+pub fn domain_backend() -> Box<dyn crate::capabilities::domain::backend::DomainBackend> {
+    Box::new(domain::WindowsDomain)
 }
 
 /// Is Windows' display language Hungarian? (The tray tooltip is Hungarian or English;

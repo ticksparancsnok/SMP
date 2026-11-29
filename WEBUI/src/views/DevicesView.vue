@@ -7,13 +7,13 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, errorText } from '../api/client'
-import type { AgentDownload, ApproveIn, Building, Device, DeviceStatus, DeviceTunnel, InstallCommand, JoinRequest, Page, Room } from '../api/types'
+import type { AgentDownload, ApproveIn, Building, Device, DeviceJoin, DeviceStatus, DeviceTunnel, InstallCommand, JoinRequest, Page, Room } from '../api/types'
 import { copyText } from '../clipboard'
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
 import RemotePicker from '../components/RemotePicker.vue'
-import { DEVICE_STATUSES, deviceStatusClass, deviceStatusLabel, fmtFingerprint, fmtRelative, isOnline } from '../format'
-import { t } from '../i18n'
+import { DEVICE_STATUSES, deviceStatusClass, deviceStatusLabel, fmtDate, fmtFingerprint, fmtRelative, isOnline } from '../format'
+import { t, tOr } from '../i18n'
 import { usePage, usePageSize } from '../paging'
 import { can, canAnywhere, hasModule } from '../session'
 
@@ -57,6 +57,7 @@ async function load() {
     error.value = errorText(e)
   }
   loadTunnel()
+  loadJoin()
 }
 
 // ---------------------------------------------------------------- device tunnel (optional extra)
@@ -109,6 +110,73 @@ function tunnelShort(d: Device): string {
   if (state === 'stale') return t('devices.tunnel_short_stale')
   if (state === 'registered') return t('devices.tunnel_short_registered')
   return t('devices.tunnel_short_unregistered')
+}
+
+// ---------------------------------------------------------------- domain join (optional extra)
+// Same idea as the tunnel: one extra request per refresh, scoped by the server; without the
+// module (or when the request fails) the page shows no join info.
+const joins = shallowRef<Map<string, DeviceJoin>>(new Map())
+async function loadJoin() {
+  if (!hasModule('domainjoin')) return
+  try {
+    joins.value = new Map((await api.get<DeviceJoin[]>('/domainjoin/status')).map((s) => [s.device_id, s]))
+  } catch {
+    joins.value = new Map()
+  }
+}
+
+// What a retry may start over from (the server decides too: 409 domainjoin.not_retryable).
+const JOIN_RETRYABLE = ['requested', 'ready', 'failed', 'invalid_name', 'unsupported_edition', 'joined_other_domain']
+const JOIN_BADGE: Record<string, string> = {
+  none: 'closed',
+  requested: 'info',
+  provisioning: 'info',
+  ready: 'info',
+  joined_pending_reboot: 'warning',
+  joined: 'ok',
+  unsupported_edition: 'warning',
+  invalid_name: 'warning',
+  joined_other_domain: 'warning',
+  trust_broken: 'danger',
+  failed: 'danger',
+  agent_outdated: 'closed',
+}
+// States whose server-side detail (English text) is worth a line of its own.
+const JOIN_SHOWS_ERROR = ['requested', 'failed', 'invalid_name']  // invalid_name: the badge says only "Rename the PC"
+/** The join as the Devices page shows it; null = joining is not on for this PC (or it is not approved). */
+function joinOf(d: Device): { key: string; info: DeviceJoin } | null {
+  const info = joins.value.get(d.id)
+  if (!info || !info.enabled || d.status !== 'active') return null
+  return { key: info.state ?? 'none', info }
+}
+const joinLabel = (key: string) => tOr(`devices.join.${key}`, key)
+function joinTitle(d: Device): string {
+  const j = joinOf(d)
+  if (!j) return ''
+  const parts = [joinLabel(j.key)]
+  if (j.info.error) parts.push(j.info.error)
+  if (j.info.next_attempt_at) parts.push(t('devices.join_next_try', { when: fmtDate(j.info.next_attempt_at) }))
+  if (j.info.domain && j.key !== 'joined') parts.push(t('devices.join_domain', { domain: j.info.domain }))
+  return parts.join('\n')
+}
+const canRetryJoin = (d: Device) => {
+  const j = joinOf(d)
+  return !!j && JOIN_RETRYABLE.includes(j.key) && can('domainjoin.manage', d.room_id)
+}
+const retryingJoin = ref(new Set<string>())
+async function retryJoin(d: Device) {
+  retryingJoin.value = new Set(retryingJoin.value).add(d.id)
+  try {
+    await api.post(`/domainjoin/devices/${d.id}/retry`)
+    error.value = ''
+  } catch (e) {
+    error.value = errorText(e)
+  } finally {
+    const next = new Set(retryingJoin.value)
+    next.delete(d.id)
+    retryingJoin.value = next
+  }
+  loadJoin()
 }
 
 /** Back to the first page after a filter change; the [limit, offset] watcher loads it. */
@@ -535,6 +603,12 @@ async function showPolicies(d: Device) {
           </td>
           <td>
             <span class="badge" :class="deviceStatusClass(d.status)">{{ deviceStatusLabel(d.status) }}</span>
+            <template v-if="joinOf(d)">
+              <br /><span class="badge" :class="JOIN_BADGE[joinOf(d)!.key] ?? ''" :title="joinTitle(d)">{{ joinLabel(joinOf(d)!.key) }}</span>
+              <template v-if="joinOf(d)!.info.error && JOIN_SHOWS_ERROR.includes(joinOf(d)!.key)">
+                <br /><span class="muted small">{{ joinOf(d)!.info.error }}</span>
+              </template>
+            </template>
           </td>
           <td>
             <span class="dot" :class="{ on: isOnline(d.last_seen_at) }"></span>{{ fmtRelative(d.last_seen_at) }}
@@ -554,6 +628,9 @@ async function showPolicies(d: Device) {
           <td>
             <div class="actions">
               <button class="ghost small" @click="showPolicies(d)">{{ t('devices.policies') }}</button>
+              <button v-if="canRetryJoin(d)" class="ghost small" :disabled="retryingJoin.has(d.id)" @click="retryJoin(d)">
+                {{ t('devices.join_retry') }}
+              </button>
               <template v-if="canWriteDevice(d)">
                 <button class="ghost small" @click="openEdit(d)">{{ t('common.edit') }}</button>
                 <button class="danger small" @click="remove(d)">{{ t('common.delete') }}</button>

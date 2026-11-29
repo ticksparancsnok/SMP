@@ -7,7 +7,7 @@ import logging
 import time
 import uuid
 from datetime import timedelta
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NoReturn
 
 from fastapi import (
     APIRouter,
@@ -33,6 +33,7 @@ from smp.core.context import (
 )
 from smp.core.db import get_session, utcnow
 from smp.core.errors import AppError
+from smp.core.identity import LDAP_SOURCE, password_directory
 from smp.core.models import (
     AuditLog,
     AuthSession,
@@ -211,15 +212,22 @@ async def login(body: LoginIn, request: Request, response: Response, db: Annotat
 
     now = utcnow()
     ok, reason = False, "unknown or disabled user"
+    refused: AppError | None = None  # a provider that can say more than "wrong": a locked or unreachable domain account
     if (user is not None) and (not user.disabled):
         provider = request.app.state.identity_providers.get(user.auth_source)
-        ok = provider is not None and await provider.verify_password(user, body.password)
-        reason = "bad password"
+        try:
+            ok = provider is not None and await provider.verify_password(user, body.password)
+        except AppError as e:
+            refused, reason = e, e.code
+        else:
+            reason = "bad password"
+        # Every provider: a one-time password stops working when it expires.
         if ok and user.otp_expires_at is not None and user.otp_expires_at <= now:
             ok, reason = False, "one-time password expired"
 
     if not ok:
-        throttle.record_failure(body.username)
+        if refused is None or refused.status_code == status.HTTP_423_LOCKED:  # an unreachable domain is no guess
+            throttle.record_failure(body.username)
         _audit_login(db, request, org.id, user, body.username, False, reason)
         try:
             await db.commit()
@@ -229,7 +237,7 @@ async def login(body: LoginIn, request: Request, response: Response, db: Annotat
             log.exception("could not write login_failed audit entry: user=%r ip=%s reason=%s", body.username, ip, reason)
             await db.rollback()
         await asyncio.sleep(deadline - time.perf_counter())
-        raise bad
+        raise refused or bad
 
     # This should be the case :D
     assert user is not None  # ruff: ignore[assert]
@@ -292,8 +300,14 @@ async def change_password(body: PasswordChangeIn, response: Response, ctx: Ctx =
     if p is None or p.kind != "user":
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "only users have passwords")
     user = await ctx.get(User, p.id)
-    if user.auth_source != AuthSource.LOCAL:
+    domain = user.auth_source == LDAP_SOURCE  # the password is in the domain, and changed there
+    directory = password_directory(ctx.request.app)
+    if user.auth_source not in (AuthSource.LOCAL, LDAP_SOURCE):
         raise AppError(status.HTTP_400_BAD_REQUEST, "auth.external_password", "password is managed by an external directory")
+    if domain and directory is None:
+        raise AppError(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "directory.unavailable", "The domain controller cannot be reached right now."
+        )
     # The same per-account counter as the login (smp/core/throttle.py), so an open
     # session (a teacher's unlocked PC) can't be used to guess the account's password.
     throttle: LoginThrottle = ctx.request.app.state.login_throttle
@@ -301,7 +315,8 @@ async def change_password(body: PasswordChangeIn, response: Response, ctx: Ctx =
     if not throttle.allowed(ip, user.username):
         raise AppError(status.HTTP_429_TOO_MANY_REQUESTS, "auth.too_many_attempts", "too many attempts, try again later")
     throttle.record_attempt(ip)
-    if not await verify_password_async(user.password_hash, body.current_password):
+
+    async def wrong_current() -> NoReturn:
         throttle.record_failure(user.username)
         ctx.audit("core.auth.password_change_failed", user, {"reason": "wrong current password"})
         if throttle.locked(user.username):
@@ -312,14 +327,31 @@ async def change_password(body: PasswordChangeIn, response: Response, ctx: Ctx =
             raise AppError(status.HTTP_429_TOO_MANY_REQUESTS, "auth.too_many_attempts", "too many attempts, try again later")
         await ctx.commit()
         raise AppError(status.HTTP_400_BAD_REQUEST, "auth.wrong_current_password", "The current password is incorrect.")
-    throttle.record_success(user.username)
+
+    if not domain:
+        if not await verify_password_async(user.password_hash, body.current_password):
+            await wrong_current()
+        throttle.record_success(user.username)
     if body.new_password == body.current_password:
         raise AppError(
             status.HTTP_400_BAD_REQUEST, "auth.password_unchanged", "The new password must be different from the current one."
         )
     if problem := password_problem(body.new_password, user.username):
         raise AppError.from_problem(status.HTTP_400_BAD_REQUEST, problem)
-    user.password_hash = await hash_password_async(body.new_password)
+    if domain:
+        # SMP's rules are met; the domain checks the current password (a bind) and has its own rules too.
+        assert directory is not None  # ruff: ignore[assert]
+        try:
+            await directory.change_password(ctx.db, user, body.current_password, body.new_password)
+        except AppError as e:
+            if e.code == "auth.wrong_current_password":
+                await wrong_current()
+            if e.code == "directory.password_rejected":
+                throttle.record_success(user.username)  # the current one was right
+            raise
+        throttle.record_success(user.username)
+    else:
+        user.password_hash = await hash_password_async(body.new_password)
     was_forced = user.must_change_password
     user.must_change_password = False
     clear_otp(user)
@@ -327,7 +359,7 @@ async def change_password(body: PasswordChangeIn, response: Response, ctx: Ctx =
     # start a fresh one, so a token known to anyone else stops working.
     await ctx.db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
     await _start_session(ctx.db, ctx.request, response, user)
-    ctx.audit("core.auth.password_change", user, {"forced": was_forced})
+    ctx.audit("core.auth.password_change", user, {"forced": was_forced, **({"directory": True} if domain else {})})
     await ctx.commit()
 
 

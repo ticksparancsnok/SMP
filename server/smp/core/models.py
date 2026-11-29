@@ -68,9 +68,10 @@ class Organization(UUIDPk, Timestamps, Base):
 
 class AuthSource(enum.StrEnum):
     """Where a user's credentials live. 'local' = password hash in our DB.
-    The identity module will add ldap / google / entra providers."""
+    Other providers (google / entra) may follow."""
 
     LOCAL = "local"
+    LDAP = "ldap"  # Samba AD (the directory module's LdapIdentityProvider); the password lives there
 
 
 class User(UUIDPk, Timestamps, OrgScoped, Base):
@@ -105,6 +106,10 @@ class User(UUIDPk, Timestamps, OrgScoped, Base):
     # fields are cleared when the user sets their own password.
     otp_secret: Mapped[str | None] = mapped_column(Text)
     otp_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    # No account in the domain (Samba AD): the directory module skips this user. For the
+    # break-glass admin made by `smp bootstrap`, who must still log in when the DC is down.
+    local_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
 
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # The user's own UI settings (e.g. rows per page per list), so they follow the

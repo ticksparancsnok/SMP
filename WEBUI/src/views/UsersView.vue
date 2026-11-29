@@ -6,19 +6,21 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { api, errorText } from '../api/client'
-import type { Building, Group, Page, Room, User } from '../api/types'
+import type { Building, DirectoryWarning, Group, Page, PasswordReset, Room, User } from '../api/types'
 import ImportDialog from '../components/ImportDialog.vue'
 import Modal from '../components/Modal.vue'
 import OtpDisplay from '../components/OtpDisplay.vue'
 import Pager from '../components/Pager.vue'
 import UserDialog from '../components/UserDialog.vue'
-import { fmtDate, fmtRelative, roleLabel, roleScopeName, ROLES } from '../format'
+import { fmtDate, fmtRelative, roleLabel, roleScopeName, ROLES, warningText } from '../format'
 import { locale, t } from '../i18n'
 import { usePageSize } from '../paging'
 import { can, canAnywhere, session } from '../session'
 
 const limit = usePageSize('users')
 const users = ref<User[]>([])
+// "Local only" means something only next to domain accounts (no domain: everyone is local)
+const anyDomainAccount = computed(() => users.value.some((u) => u.auth_source === 'ldap'))
 const total = ref(0)
 const offset = ref(0)
 const q = ref('')
@@ -39,16 +41,14 @@ const importOpen = ref(false)
 
 // Class teachers (not admins) can issue a new one-time password to their students;
 // the server marks those rows with can_reset_password.
-const issued = ref<{ username: string; otp: string; until: string | null } | null>(null)
+const issued = ref<{ username: string; otp: string; until: string | null; warnings: DirectoryWarning[] } | null>(null)
 
 async function teacherReset(u: User) {
   if (!confirm(t('users.confirm_reset', { name: u.display_name || u.username }))) return
   try {
-    const r = await api.post<{ one_time_password: string | null; otp_expires_at: string | null }>(
-      `/users/${u.id}/password`,
-      {},
-    )
-    if (r.one_time_password) issued.value = { username: u.username, otp: r.one_time_password, until: r.otp_expires_at }
+    const r = await api.post<PasswordReset>(`/users/${u.id}/password`, {})
+    if (r.one_time_password)
+      issued.value = { username: u.username, otp: r.one_time_password, until: r.otp_expires_at ?? null, warnings: r.warnings }
     load()
   } catch (e) {
     error.value = errorText(e)
@@ -224,6 +224,12 @@ function saved() {
             <div class="chips">
               <span v-if="u.disabled" class="badge danger">{{ t('users.disabled') }}</span>
               <span v-else class="badge ok">{{ t('common.active') }}</span>
+              <span v-if="u.auth_source === 'ldap'" class="badge" :title="t('users.domain_account_title')">
+                {{ t('users.domain_account') }}
+              </span>
+              <span v-if="u.local_only && anyDomainAccount" class="badge" :title="t('users.local_only_title')">
+                {{ t('users.local_only') }}
+              </span>
               <span
                 v-if="u.otp_status === 'active'"
                 class="badge info"
@@ -278,6 +284,7 @@ function saved() {
   </div>
 
   <Modal v-if="issued" :title="t('users.new_otp')" @close="issued = null">
+    <div v-for="(w, i) in issued.warnings" :key="i" class="alert warn">{{ warningText(w) }}</div>
     <OtpDisplay :username="issued.username" :otp="issued.otp" :until="issued.until" />
     <div class="modal-foot">
       <button @click="issued = null">{{ t('common.done') }}</button>

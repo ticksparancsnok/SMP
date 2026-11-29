@@ -8,6 +8,7 @@
     smp status                        is the database reachable, is the school set up?
     smp migrate                       apply DB migrations
     smp dns-sync                      push the DNS block/allowlists to the sinkhole (install.sh does)
+    smp directory-sync [--org-slug X] sync SMP's users, groups and rooms to the Windows domain (Samba AD)
     smp bootstrap --org-name "X" ...  create the first org + admin (idempotent per org slug)
                   --otp               ...with a one-time password instead of a typed one
     smp create-token --name dns --perm core.policies.read --perm core.devices.read
@@ -124,6 +125,7 @@ async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-
             username=args.admin_username,
             display_name="Administrator",
             roles=[RoleAssignment(org_id=org.id, role=Role.ADMIN)],
+            local_only=True,  # the break-glass login: no domain account, so it works when the DC is down
         )
         otp = None
         if args.otp:
@@ -209,6 +211,39 @@ async def _dns_sync(args) -> None:
     except httpx.HTTPError as e:
         sys.exit(f"dns-sync: the DNS sinkhole at {url} didn't take the lists ({type(e).__name__}: {e})")  # ruff: ignore[line-too-long]
     print(f"dns-sync: {payload.entries} blocked and {payload.allowlist} allowed domain(s) sent to {url}")  # ruff: ignore[line-too-long, print]
+
+
+async def _directory_sync(args) -> None:
+    """Sync users, groups and rooms to the domain now (the server does it after each change and every few
+    minutes; this is for a first fill, a restored database or a replaced DC). Exit 1 if it failed."""
+    from smp.core import db
+    from smp.core.config import get_settings
+    from smp.core.models import Organization
+    from smp.modules import build_registry
+    from smp.modules.directory.ldapconn import DirectoryError
+    from smp.modules.directory.service import service
+
+    db.init_engine()
+    try:
+        async with db.sessionmaker()() as s:
+            org = (await s.execute(select(Organization).where(Organization.slug == args.org_slug))).scalar_one_or_none()
+        if org is None:
+            print("directory-sync: school not set up yet, nothing to sync")  # ruff: ignore[print]
+            return
+        try:
+            result = await service.run(org.id, reason="cli", registry=build_registry(get_settings().enabled_module_names()))
+        except DirectoryError as e:
+            sys.exit(f"directory-sync: {e.message}")
+    finally:
+        await db.dispose_engine()
+    writes = ", ".join(f"{n} {k}" for k, n in sorted(result.writes.items())) or "nothing to change"
+    print(f"directory-sync: {result.counts.get('users', 0)} user(s), {result.counts.get('groups', 0)} group(s): {writes}")  # ruff: ignore[print]
+    for w in result.warnings:
+        print(f"directory-sync: note: {w}", file=sys.stderr)  # ruff: ignore[print]
+    if not result.ok:
+        for e in result.errors:
+            print(f"directory-sync: error: {e}", file=sys.stderr)  # ruff: ignore[print]
+        sys.exit(f"directory-sync: {len(result.errors)} object(s) could not be synced")
 
 
 def _preflight_problems() -> list[tuple[str, str]]:
@@ -420,6 +455,10 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     ds = sub.add_parser("dns-sync", help="push the DNS block/allowlists to the sinkhole")  # ruff: ignore[line-too-long]
     ds.add_argument("--org-slug", default=get_settings().default_org)
     ds.set_defaults(func=lambda a: asyncio.run(_dns_sync(a)))
+
+    dr = sub.add_parser("directory-sync", help="sync users, groups and rooms to the Windows domain (Samba AD)")  # ruff: ignore[line-too-long]
+    dr.add_argument("--org-slug", "--org", dest="org_slug", default=get_settings().default_org)
+    dr.set_defaults(func=lambda a: asyncio.run(_directory_sync(a)))
 
     pf = sub.add_parser("preflight", help="check configuration and database login; explain problems")  # ruff: ignore[line-too-long]
     pf.add_argument("--fail-delay", type=int, default=30, help="seconds to wait before exiting on failure")  # ruff: ignore[line-too-long]

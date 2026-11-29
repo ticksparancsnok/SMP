@@ -99,10 +99,14 @@ services:
       # What the DC publishes for the directory sync (read-only volume): ca.pem, info.json
       # and sync-password. Empty while the domain profile has never run.
       SMP_AD_SHARE_DIR: /dc-share
+      # The offline-join queue (read-write on both sides, see docs/domain-controller.md):
+      # the server writes requests/<id>.json, the DC answers in results/<id>.json.
+      SMP_AD_JOBS_DIR: /dc-jobs
     volumes:
       - softwaredata:/app/data/software
       - wgshared:/wg-shared
       - dcshare:/dc-share:ro
+      - dcjobs:/dc-jobs
     expose:
       - "8000"  # nginx only; not published on the host
     depends_on:
@@ -330,6 +334,10 @@ services:
       # domain's names), read-only in the `server` service: see "The service account" in
       # docs/domain-controller.md.
       - dcshare:/dc-share
+      # The provisioning queue (offline domain join): requests/ and results/, both owned by
+      # the server's uid and mode 700; only this container and `server` mount it. See
+      # "The provisioning queue" in docs/domain-controller.md.
+      - dcjobs:/dc-jobs
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -379,6 +387,10 @@ volumes:
   # directory-sync account's password, the TLS CA and the domain's names. Rewritten at every
   # DC start, so it needs no backup; empty without the domain.
   dcshare:
+  # The offline-join provisioning queue between `server` and `samba-dc` (profile "domain"):
+  # requests/ and results/. Short-lived files only (a result holds a machine password until
+  # the server reads it; the DC deletes unread ones after 15 minutes), so it needs no backup.
+  dcjobs:
 
 secrets:
   # Domain controller (profile "domain"): the Administrator's initial password, a file next to

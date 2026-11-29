@@ -47,6 +47,7 @@ windows = { version = "0.62", features = [
     "Win32_Globalization",                    # system UI language (tray tooltip HU/EN)
     "Win32_Graphics_Gdi",                     # screen capture (BitBlt)
     "Win32_NetworkManagement_IpHelper",       # tunnel adapter: address, routes, MTU
+    "Win32_NetworkManagement_NetManagement",  # domain join: NetGetJoinInformation, NetRequestOfflineDomainJoin, Netlogon
     "Win32_NetworkManagement_Ndis",           # (the adapter's LUID)
     "Win32_Networking_WinSock",               # (addresses in those calls)
     "Win32_Security",                         # tokens, file ACLs
@@ -59,6 +60,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Pipes",                     # service <-> session helper
     "Win32_System_Registry",                  # Windows version
     "Win32_System_RemoteDesktop",             # sessions, logged-in user (WTS)
+    "Win32_System_Shutdown",                  # domain join: InitiateShutdownW (planned restart)
     "Win32_System_SystemInformation",         # boot time (software: restart pending?)
     "Win32_System_Threading",                 # start the helper in the user's session
     "Win32_UI_HiDpi",

@@ -3,8 +3,8 @@
 The program that runs on the school's computers. It asks the SMP server to manage
 the computer (an admin approves it), keeps a heartbeat, and runs **capabilities**:
 screen monitoring, the screen lock, software installation and (when the server turns it
-on) a WireGuard tunnel to the school's gateway and a local DNS resolver that sends every
-lookup to the school's sinkhole.
+on) a WireGuard tunnel to the school's gateway, a local DNS resolver that sends every
+lookup to the school's sinkhole, and the join to the school's domain.
 
 One `smp-agent.exe` (about 4 MB, no runtime or DLLs to install) does everything; what
 it does depends on the command it's started with.
@@ -487,6 +487,63 @@ SMP; admins upload the installers there). Everything runs as SYSTEM, without a w
   installation; `logs\<package id>.log` is the Windows Installer log) and
   `software.json` (what SMP installed, product codes, failures, pending restarts).
 
+## Domain join
+
+When the server turns it on (config section `domainjoin`, Phase 9 of
+`docs/plans/domain-tunnel-roadmap.md`), the agent joins the PC to the school's Active
+Directory domain by itself: no `djoin` by hand, no domain admin password on the PC.
+
+1. The server makes the PC's computer account and the offline-join data and says `blob: true`.
+2. The agent fetches the data once (`POST /api/v1/domainjoin/agent/blob`, signed like every
+   request) and applies it to the running Windows with `NetRequestOfflineDomainJoin`
+   (flag `NETSETUP_PROVISION_ONLINE_CALLER`, the Windows directory), **in memory**. The
+   data holds the machine account's password, so it is never written to disk or logged
+   and the buffers are overwritten after use.
+3. It sets `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\CurrentVersion\Winlogon\SyncForegroundPolicy`
+   = 1 ("always wait for the network at computer startup and logon"), so that a group change
+   made in SMP applies at the next logon instead of the one after.
+4. It restarts Windows (planned shutdown, 30 s warning, not forced) when that disturbs nobody:
+   * **nobody logged on** (no user session, console or remote): at once;
+   * **someone logged on**: only in the nightly window (the server's `reboot.nightly`, default
+     02:00, for 2 hours, local time) **and** only if every session is locked (no input for 10
+     minutes when Windows says) or disconnected for 15 minutes. Anyone working: never.
+   Until then the state is `joined_pending_reboot` ("waiting for restart"), also after an
+   agent restart (the wait is remembered in `domainjoin.json` in the state folder).
+5. After the restart `NetGetJoinInformation` says the domain: `joined`.
+
+Every change of state is reported (`POST /api/v1/domainjoin/agent/report`): `unsupported_edition`
+(Windows Home can't join), `invalid_name` (the name isn't a NetBIOS name of at most 15
+letters, digits and `-`, not starting or ending with `-`: **never renamed**, rename the PC), `joined_other_domain` (left
+alone), `joined_pending_reboot`, `joined`, `trust_broken` (see below), `failed` (one English
+line; the fetch is retried after 1, 2, 4, ... 30 minutes).
+
+Guard rails: a restart is only asked for after a successful join, once per join; no new join
+within 30 minutes of the last one; a PC whose sessions can't be read is not restarted. A
+restart that was asked for but didn't happen (cancelled, or blocked by an app with unsaved
+work) is not asked for again: restart the PC by hand.
+
+`trust_broken` is detection only (repair comes later): every 30 minutes the agent reads the
+secure channel's last status (`I_NetLogonControl2`, `NETLOGON_CONTROL_TC_QUERY`) and reports
+it only for "access denied" / "no trust account" codes, never for "no DC reachable".
+
+The code: `src/capabilities/domain/` (decisions in `engine.rs` and `rules.rs`, tested on
+Linux with a fake PC and a fake server) and `src/platform/win/domain.rs` (the Windows calls).
+
+**Trying it on a Windows VM** (the Windows part is compile-checked only):
+
+* Watch: `C:\ProgramData\SMP\logs` (lines starting `domain:`; `RUST_LOG=debug` shows each wait
+  for the restart), `C:\ProgramData\SMP\domainjoin.json` (pending join: uptime, boot time,
+  `restart_requested`), Event Viewer -> Windows Logs -> System, event 1074 (the planned restart, reason
+  "Operating System: Reconfiguration (Planned)", user SYSTEM), and `reg query
+  "HKLM\SOFTWARE\Policies\Microsoft\Windows NT\CurrentVersion\Winlogon" /v SyncForegroundPolicy`.
+* Simulate: with someone logged on, the log keeps saying it waits. Log off (or sign out the RDP
+  session): the restart follows within 30 s. For the nightly rule set the server's `reboot.nightly`
+  to a time a few minutes ahead, lock the screen and leave it alone for 10 minutes; a disconnected
+  RDP session needs 15 minutes. An unlocked session must never be restarted.
+* After the restart: `nltest /dsgetdc:<domain>`, `Test-ComputerSecureChannel` (admin), and a domain logon.
+  For `trust_broken`: reset the computer account's password on the DC, then wait up to 30 minutes
+  (and make one logon attempt, so the secure channel has a status).
+
 ## How it works
 
 ```
@@ -596,6 +653,10 @@ agent/
                                 (endpoint.rs), the adapter trait + a fake (tun.rs), the
                                 tunnel itself (session.rs), the control thread (worker.rs),
                                 embedded wintun.dll on disk (wintun_file.rs), tests (tests.rs)
+        domain/                 domain join: config (config.rs), the join data (blob.rs, wiped after use),
+                                plain rules (rules.rs), domainjoin.json (store.rs), the signed requests
+                                (api.rs), the OS trait (backend.rs), the state machine (engine.rs),
+                                fakes + tests (fake.rs, tests.rs)
         update.rs               automatic updates
       platform/                 OS-specific bits behind one interface
         generic.rs              Linux (development, tests, demo PCs with a fake screen)
@@ -607,6 +668,7 @@ agent/
                                 software (msiexec, registry, shutdown.exe),
                                 the tunnel's Wintun adapter (tunnel.rs),
                                 the DNS resolver's sockets, adapters and browser policies (dns.rs),
+                                the domain join: offline join, sessions, restart (domain.rs),
                                 registry helpers (registry.rs),
                                 DPAPI, ACLs (mod.rs explains how they fit together)
 ```

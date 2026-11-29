@@ -1,0 +1,230 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+"""Domain join endpoints (mounted at /api/v1/domainjoin).
+
+For agents (signed requests, like every agent endpoint):
+    POST /agent/blob     the PC's offline-join blob (404 domainjoin.no_blob when there is none)
+    POST /agent/report   how the join went on the PC
+
+For people:
+    GET  /status                 per computer: is joining on, where it is, the last error (Devices page)
+    POST /devices/{id}/retry     clear a failed or refused join and try again now (domainjoin.manage)
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Request, status
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import select
+
+from smp.core import db
+from smp.core.context import Ctx, require
+from smp.core.errors import AppError
+from smp.core.events import Event
+from smp.core.models import Device, DeviceStatus, Policy, PolicyAssignment
+from smp.core.security import decrypt_secret
+from smp.modules.agent.api import _audit, authenticate_agent
+from smp.modules.domainjoin import KIND, MANAGE, NAME_HELP, domainjoin_policy, initial_state, valid_netbios_name
+from smp.modules.domainjoin import models as m
+from smp.modules.domainjoin.models import DomainJoin
+from smp.modules.domainjoin.service import ERROR_MAX, DomainJoinService, building_ids_of
+
+router = APIRouter()
+
+# Who may read the per-computer status: whoever may see the computer in the Devices list, and only
+# those computers (same filter as there, and as the tunnel's status). It shows nothing beyond what
+# that page and the readable policies imply, so no permission of its own.
+READ_DEVICES = "core.devices.read"
+
+
+def _service(request: Request) -> DomainJoinService:
+    return request.app.state.registry.get("domainjoin").service
+
+
+async def _enabled_device(s, found) -> Device:
+    """The agent's device, if it is approved and the policy is on for it (else 403 domainjoin.not_enabled)."""
+    device = await s.get(Device, found.id)
+    if (device is None or device.org_id != found.org_id or device.status != DeviceStatus.ACTIVE
+            or device.agent_public_key is None or await domainjoin_policy(s, device) is None):
+        raise AppError(status.HTTP_403_FORBIDDEN, "domainjoin.not_enabled", "joining the domain is not enabled for this computer")
+    return device
+
+
+# --------------------------------------------------------------------------- agents: blob
+
+
+@router.post("/agent/blob", include_in_schema=False)
+async def blob(request: Request) -> JSONResponse:
+    """The blob of a PC whose join is provisioned (a signed request). It stays available until the PC
+    reports that it joined, so a PC that crashed halfway can fetch it again."""
+    found, _raw = await authenticate_agent(request)
+    async with db.sessionmaker()() as s:
+        device = await _enabled_device(s, found)
+        row = (await s.execute(select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
+        plain = decrypt_secret(row.blob_enc) if row is not None and row.blob_enc is not None else None
+        if row is not None and row.blob_enc is not None and plain is None:
+            # Unreadable (the server key changed): make a new one.
+            row.blob_enc = row.blob_created_at = None
+            row.state, row.reuse, row.next_attempt_at = m.REQUESTED, True, None
+            await s.commit()
+            _service(request).kick_background()
+        if row is None or plain is None:
+            raise AppError(status.HTTP_404_NOT_FOUND, "domainjoin.no_blob", "no join file is waiting for this computer")
+        if row.delivered_at is None:
+            row.delivered_at = datetime.now(UTC)
+            _audit(s, found.org_id, "domainjoin.delivered", request, device,
+                   {"hostname": device.hostname, "machine_name": row.machine_name}, building_ids=await building_ids_of(s, device))
+            await s.commit()
+        return JSONResponse({"machine_name": row.machine_name, "savefile_b64": plain}, headers={"Cache-Control": "no-store"})
+
+
+# --------------------------------------------------------------------------- agents: report
+
+
+class ReportIn(BaseModel):
+    state: Literal["unsupported_edition", "invalid_name", "joined_other_domain", "joined_pending_reboot", "joined",
+                   "trust_broken", "failed"]
+    domain: str | None = Field(None, max_length=255)  # the domain the PC is joined to now, if any
+    edition: str | None = Field(None, max_length=64)  # Windows edition, e.g. "Professional"
+    error: str | None = Field(None, max_length=ERROR_MAX)
+
+
+class ReportOut(BaseModel):
+    state: str
+
+
+@router.post("/agent/report", response_model=ReportOut, include_in_schema=False)
+async def report(request: Request) -> ReportOut:
+    """How the join went on the PC (a signed request). Everything is stored; a change of state is audited.
+    The blob is deleted once the PC has joined, and when it can't use it (it stays after a failure: the
+    PC may try again)."""
+    found, raw = await authenticate_agent(request)
+    try:
+        body = ReportIn.model_validate_json(raw or b"{}")
+    except ValidationError as e:
+        raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "domainjoin.bad_request", "invalid body") from e
+    async with db.sessionmaker()() as s:
+        device = await _enabled_device(s, found)
+        row = (await s.execute(select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
+        if row is None:
+            row = DomainJoin(org_id=device.org_id, device_id=device.id, state=m.REQUESTED, machine_name=device.hostname)
+            s.add(row)
+        old_state, old_error = row.state, row.last_error
+        row.state = body.state
+        row.last_error = (body.error or None) if body.state not in (m.JOINED, m.JOINED_PENDING_REBOOT) else None
+        row.reported_at, row.reported_domain, row.edition = datetime.now(UTC), body.domain, body.edition
+        if body.state != m.FAILED:  # a failed PC may try again with the blob; in every other state it has no use
+            row.blob_enc = row.blob_created_at = None
+        if body.state in (m.JOINED, m.JOINED_PENDING_REBOOT):
+            row.attempts, row.next_attempt_at = 0, None
+        changed = (old_state, old_error) != (row.state, row.last_error)
+        if changed:
+            details = {"hostname": device.hostname, "domain": body.domain, "edition": body.edition, "error": row.last_error}
+            if body.state == m.FAILED:
+                details["stage"] = "agent"
+            _audit(s, found.org_id, f"domainjoin.{body.state}", request, device, details, building_ids=await building_ids_of(s, device))
+        await s.commit()
+        state = row.state
+    if changed and old_state != state:  # the PC's own config shows the state; the directory module follows it
+        bus = request.app.state.bus
+        await bus.publish(Event(subject="domainjoin.state_changed", org_id=found.org_id, payload={
+            "device_id": str(found.id), "state": state, "old_state": old_state}))
+        await bus.publish(Event(subject="agent.config.changed", org_id=found.org_id, payload={
+            "device_id": str(found.id), "reason": "domain join state changed"}))
+    return ReportOut(state=state)
+
+
+# --------------------------------------------------------------------------- status
+
+
+class DeviceJoin(BaseModel):
+    device_id: uuid.UUID
+    enabled: bool  # joining is on for it by policy
+    # None: not on, or not approved yet and nothing happened. Otherwise one of requested, provisioning, ready,
+    # joined_pending_reboot, joined, unsupported_edition, invalid_name, joined_other_domain, trust_broken, failed.
+    state: str | None = None
+    machine_name: str | None = None
+    error: str | None = None  # why it failed or was refused (the UI translates the state; this is the detail)
+    attempts: int = 0
+    next_attempt_at: datetime | None = None  # when a failed request is tried again
+    blob_waiting: bool = False  # the join file is made and the PC has not reported success yet
+    delivered_at: datetime | None = None  # the PC fetched the join file
+    reported_at: datetime | None = None  # the PC's last report
+    domain: str | None = None  # the domain the PC says it is joined to
+    edition: str | None = None  # its Windows edition, as it reported
+
+
+def _entry(device: Device, row: DomainJoin | None, enabled: bool) -> DeviceJoin:
+    state = row.state if row is not None else (initial_state(device) if enabled and device.status == DeviceStatus.ACTIVE else None)
+    if row is None and state == m.REQUESTED and "domain" not in (device.agent_capabilities or []):
+        state = "agent_outdated"  # shown only: the service skips PCs whose agent can't join (no row is made)
+    if row is None:
+        return DeviceJoin(device_id=device.id, enabled=enabled, state=state,
+                          error=NAME_HELP if state == m.INVALID_NAME else None)
+    return DeviceJoin(
+        device_id=device.id, enabled=enabled, state=state, machine_name=row.machine_name or None, error=row.last_error,
+        attempts=row.attempts, next_attempt_at=row.next_attempt_at, blob_waiting=row.blob_enc is not None,
+        delivered_at=row.delivered_at, reported_at=row.reported_at, domain=row.reported_domain, edition=row.edition,
+    )
+
+
+@router.get("/status", response_model=list[DeviceJoin])
+async def join_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))) -> list[DeviceJoin]:
+    stmt = ctx.select(Device).order_by(Device.hostname)
+    if (rooms := ctx.principal.rooms_with(READ_DEVICES)) is not None:  # as in the Devices list
+        stmt = stmt.where(Device.room_id.in_(rooms))
+    devices = list((await ctx.db.execute(stmt)).scalars())
+    rows = {r.device_id: r for r in (await ctx.db.execute(ctx.select(DomainJoin))).scalars()}
+    # Nobody assigned a domainjoin policy yet (the usual case): off for all, without a lookup per computer.
+    any_policy = await ctx.db.scalar(
+        select(PolicyAssignment.id).join(Policy, Policy.id == PolicyAssignment.policy_id)
+        .where(PolicyAssignment.org_id == ctx.org_id, Policy.kind == KIND).limit(1)
+    ) is not None
+    return [_entry(d, rows.get(d.id), any_policy and await domainjoin_policy(ctx.db, d) is not None) for d in devices]
+
+
+# --------------------------------------------------------------------------- retry
+
+# What a retry may start over from. Not a joined PC (nothing to do), not a request with the DC, and not
+# a broken trust (repairing it comes later, P9-4: a new blob would not repair it).
+RETRYABLE = {m.REQUESTED, m.READY, m.FAILED, m.INVALID_NAME, m.UNSUPPORTED_EDITION, m.JOINED_OTHER_DOMAIN}
+
+
+@router.post("/devices/{device_id}/retry", response_model=DeviceJoin)
+async def retry(device_id: uuid.UUID, ctx: Ctx = Depends(require(MANAGE, any_room=True))) -> DeviceJoin:
+    """Try the join of this computer again now: forgets the failure and the backoff, and asks the domain
+    controller again (the account is reused when it exists). Needs the permission for the computer's room."""
+    device = await ctx.get(Device, device_id)
+    if not ctx.principal.can(MANAGE, room_id=device.room_id):
+        raise AppError(status.HTTP_404_NOT_FOUND, "not_found", "Device not found", entity="Device")  # don't leak it
+    if device.status != DeviceStatus.ACTIVE or device.agent_public_key is None or await domainjoin_policy(ctx.db, device) is None:
+        raise AppError(status.HTTP_409_CONFLICT, "domainjoin.not_enabled", "joining the domain is not enabled for this computer")
+    row = (await ctx.db.execute(ctx.select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
+    if row is not None and row.state not in RETRYABLE:
+        raise AppError(status.HTTP_409_CONFLICT, "domainjoin.not_retryable", f"a computer that is {row.state} cannot be retried",
+                       state=row.state)
+    old_state = row.state if row is not None else None
+    if row is None:
+        row = DomainJoin(org_id=ctx.org_id, device_id=device.id)
+        ctx.db.add(row)
+    row.machine_name, row.blob_enc, row.blob_created_at, row.delivered_at = device.hostname, None, None, None
+    row.attempts, row.next_attempt_at, row.reuse = 0, None, True
+    if valid_netbios_name(device.hostname):
+        row.state, row.last_error = m.REQUESTED, None
+    else:
+        row.state, row.last_error = m.INVALID_NAME, NAME_HELP
+    ctx.audit("domainjoin.retry", device, {"hostname": device.hostname, "from": old_state, "to": row.state})
+    await ctx.commit()
+    _service_of(ctx).kick_background()
+    return _entry(device, row, True)
+
+
+def _service_of(ctx: Ctx) -> DomainJoinService:
+    return ctx.registry.get("domainjoin").service

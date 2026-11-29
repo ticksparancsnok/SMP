@@ -1,0 +1,485 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+"""Running the directory sync: when, one at a time, and what is remembered about it.
+
+A run (`run`) loads a snapshot of SMP, reads the directory over LDAPS in a thread, makes it match
+(sync.py), stores the mapping and the audit entries, and publishes `directory.synced`. What triggers one:
+
+  events    the core.user/group/room/building events and this module's settings; a burst collapses
+            into one run after a short debounce
+  timer     every `reconcile_interval_minutes` (events are in-process and are lost on a crash or a
+            restart, and someone may have changed the directory by hand), and a retry after a minute
+            when a run failed
+  start     a first run in the background shortly after the server starts
+  people    POST /api/v1/directory/sync and `smp directory-sync`
+
+Runs are serialised per school (an asyncio lock in a process, a Postgres advisory lock between the
+server and the CLI). Nothing here raises into an event handler or the timer: a failure is logged,
+shown in the status, audited once (not once per retry), and tried again.
+
+Phase 8 (passwords through the directory) uses `ensure_user` / `ensure_users`: make sure the account
+exists now, and learn its DN. Phase 9 (the domain join) uses `computer_ou_dn`: make sure the OU a device's computer
+account belongs in exists now, and learn its DN.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import uuid
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any
+
+from sqlalchemy import delete, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from smp.core import db
+from smp.core.config import get_settings
+from smp.core.db import utcnow
+from smp.core.events import Event
+from smp.core.models import AuditLog, Device, ModuleSetting, Organization, Room, User
+from smp.core.module import ModuleRegistry
+from smp.core.roles import ROLE_DEFS
+from smp.modules.directory import DirectorySettings
+from smp.modules.directory.desired import OU_UNASSIGNED, BuildContext, build
+from smp.modules.directory.ldapconn import DirectoryError, DirInfo, readiness, require_ready, service_connection
+from smp.modules.directory.ldapdir import LdapDir, LdapOpError
+from smp.modules.directory.models import KIND_OU, KIND_USER, STATE_ACTIVE, DirectoryObject
+from smp.modules.directory.snapshot import Snapshot, load_snapshot
+from smp.modules.directory.sync import MapEntry, Outcome, Reconciler
+
+log = logging.getLogger(__name__)
+
+DEBOUNCE_S = 2.0  # events within this time of the first one share a run (tests: 0)
+TICK_S = 30.0  # how often the timer looks whether a run is due
+STARTUP_DELAY_S = 5.0  # the first run after the server started
+RETRY_S = 60.0  # after a failed run
+STAFF_PERMISSION = "classroom.staff_session"
+DOMAINJOIN_MODULE = "domainjoin"
+MAX_AUDITED_ERRORS = 20  # new kinds of error audited per run
+MAX_LISTED = 200  # entries of the "unmanaged" / "not managed by SMP" lists kept for the status
+
+
+@dataclass
+class RunInfo:
+    """What the status shows about the last run."""
+
+    at: datetime
+    reason: str
+    ok: bool
+    duration_s: float
+    writes: dict[str, int] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    error: str | None = None  # why the run could not run at all
+    error_code: str | None = None
+    counts: dict[str, int] = field(default_factory=dict)
+    only_users: bool = False
+
+
+@dataclass
+class OrgState:
+    last_run: RunInfo | None = None
+    last_success_at: datetime | None = None
+    next_due_at: datetime | None = None
+    running: bool = False
+    unmanaged: list[dict[str, str]] = field(default_factory=list)
+    not_managed_users: list[dict[str, str]] = field(default_factory=list)
+    kept: list[str] = field(default_factory=list)
+    reported: set[str] = field(default_factory=set)  # errors already audited; cleared by a clean run
+
+
+def _staff_roles(registry: ModuleRegistry, snap: Snapshot) -> frozenset[str]:
+    """The roles that carry the staff permission: the one definition of "staff" (classroom.staff_session)."""
+    roles = set(ROLE_DEFS) | {a[0] for u in snap.users for a in u.assignments}
+    out = set()
+    for r in roles:
+        perms = registry.role_permissions(r)
+        if "*" in perms or STAFF_PERMISSION in perms:
+            out.add(r)
+    return frozenset(out)
+
+
+def _domainjoin_enabled(registry: ModuleRegistry | None) -> bool:
+    """Is the domainjoin module (the one that makes computer accounts) installed and enabled? `None`: not known yet (assume so)."""
+    return registry is None or registry.get(DOMAINJOIN_MODULE) is not None
+
+
+async def load_settings(s: AsyncSession, org_id: uuid.UUID) -> DirectorySettings:
+    row = await s.get(ModuleSetting, (org_id, "directory"))
+    return DirectorySettings.model_validate(row.data if row else {})
+
+
+async def default_org_id() -> uuid.UUID | None:
+    async with db.sessionmaker()() as s:
+        return (await s.execute(select(Organization.id).where(Organization.slug == get_settings().default_org))).scalar_one_or_none()
+
+
+@asynccontextmanager
+async def _advisory_lock(org_id: uuid.UUID) -> AsyncIterator[None]:
+    """One run per school across processes (the server and `smp directory-sync`)."""
+    key = int.from_bytes(org_id.bytes[:8], "big", signed=True) ^ 0x4449524543  # "DIREC"
+    async with db.sessionmaker()() as s:
+        await s.execute(text("SELECT pg_advisory_lock(:k)"), {"k": key})
+        try:
+            yield
+        finally:
+            try:
+                await s.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
+            except Exception:  # noqa: BLE001
+                await s.invalidate()  # a broken connection drops its locks
+
+
+def _work(info: DirInfo, snap: Snapshot, mapping: dict[tuple[str, str], MapEntry], staff_roles: frozenset[str],
+          retention_days: int, only_users: set[str] | None, now: datetime, only_ous: set[str] | None = None) -> Outcome:
+    """The blocking part, in a thread: read the directory, compute the desired state, reconcile."""
+    try:
+        with service_connection(patient=only_users is None) as conn:  # a one-user run has a person waiting
+            ld = LdapDir(conn, info)
+            tree = ld.read_tree(with_members=only_users is None)
+            foreign = ld.read_foreign()
+            ctx = BuildContext(
+                domain=info.domain, staff_roles=staff_roles, taken_sam=foreign.sam, taken_upn=foreign.upn,
+                mapped_sam={m.key: m.sam for m in mapping.values() if m.kind == KIND_USER and m.state == STATE_ACTIVE and m.sam},
+            )
+            desired = build(snap, ctx)
+            return Reconciler(ld, desired, tree, foreign, mapping, now=now, retention_days=retention_days,
+                              domain=info.domain, only_users=only_users, only_ous=only_ous).run()
+    except LdapOpError as e:  # a refused search: the account cannot read OU=SMP, or the OU is missing
+        raise DirectoryError("directory.unavailable", f"the directory refused to be read: {e}") from e
+
+
+class DirectoryService:
+    def __init__(self) -> None:
+        self.registry: ModuleRegistry | None = None  # the app's; else one is built when needed
+        self._fallback: ModuleRegistry | None = None
+        self._locks: dict[uuid.UUID, asyncio.Lock] = {}
+        self._queued: set[uuid.UUID] = set()
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._loop_task: asyncio.Task[None] | None = None
+        self._state: dict[uuid.UUID, OrgState] = {}
+
+    def reset(self) -> None:
+        """Forget everything remembered (tests: the database was emptied)."""
+        self._queued.clear()
+        self._state.clear()
+        self._locks.clear()
+
+    def state(self, org_id: uuid.UUID) -> OrgState:
+        return self._state.setdefault(org_id, OrgState())
+
+    def _registry(self, given: ModuleRegistry | None) -> ModuleRegistry:
+        if given is not None:
+            self.registry = given
+            return given
+        if self.registry is not None:
+            return self.registry
+        if self._fallback is None:
+            from smp.modules import build_registry
+
+            self._fallback = build_registry(get_settings().enabled_module_names())
+        return self._fallback
+
+    # ------------------------------------------------------------------ lifecycle
+
+    async def start(self, bus: Any = None) -> None:
+        """Start the timer. `bus`: the app's, for the `directory.synced` events of the runs it starts."""
+        if self._loop_task is not None:
+            self._loop_task.cancel()
+        self._loop_task = asyncio.create_task(self._loop(bus), name="directory-sync")
+
+    async def stop(self) -> None:
+        task, self._loop_task = self._loop_task, None
+        for t in [task, *self._tasks]:
+            if t is not None:
+                t.cancel()
+        await asyncio.gather(*(t for t in [task, *self._tasks] if t is not None), return_exceptions=True)
+        self._tasks.clear()
+
+    async def _loop(self, bus: Any = None) -> None:
+        await asyncio.sleep(STARTUP_DELAY_S)
+        while True:
+            try:
+                await self.tick(bus)
+            except Exception:
+                log.exception("directory: the periodic sync failed")
+            await asyncio.sleep(TICK_S)
+
+    async def tick(self, bus: Any = None) -> None:
+        """Run the sync if it is due (never run, the interval is over, or the retry time has come)."""
+        if readiness().info is None or (org_id := await default_org_id()) is None:
+            return
+        st = self.state(org_id)
+        if st.running or (st.next_due_at is not None and utcnow() < st.next_due_at):
+            return
+        await self.run_quiet(org_id, "timer", bus)
+
+    # ------------------------------------------------------------------ events
+
+    async def on_event(self, event: Event, bus: Any = None) -> None:
+        if readiness().info is None:  # no domain, or the DC is not up: nothing to do (the timer will run when it is)
+            return
+        if event.subject.startswith(("core.device.", "domainjoin.")) and not _domainjoin_enabled(self.registry):
+            return  # no domain join on this install: devices have no computer accounts
+        self.schedule(event.org_id, bus)
+
+    async def on_policy_changed(self, event: Event, bus: Any = None) -> None:
+        """A device moved to another room (core.policy.changed carries device_id, old_room_id, room_id): its account follows.
+        A network-mode laptop moves without a core.device.updated, so this is the only event it sets off."""
+        p = event.payload
+        if p.get("device_id") and p.get("old_room_id") != p.get("room_id"):
+            await self.on_event(Event(subject="core.device.moved", org_id=event.org_id, payload=p), bus)
+
+    async def on_settings_changed(self, event: Event, bus: Any = None) -> None:
+        if event.payload.get("module") == "directory" and readiness().info is not None:
+            self.schedule(event.org_id, bus)
+
+    def schedule(self, org_id: uuid.UUID, bus: Any = None) -> None:
+        """Run soon; changes meanwhile share this run. `bus`: where `directory.synced` is published."""
+        if org_id in self._queued:
+            return
+        self._queued.add(org_id)
+        task = asyncio.create_task(self._scheduled(org_id, bus), name="directory-sync-event")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _scheduled(self, org_id: uuid.UUID, bus: Any = None) -> None:
+        if DEBOUNCE_S:
+            await asyncio.sleep(DEBOUNCE_S)
+        self._queued.discard(org_id)  # changes from now on need a run of their own
+        await self.run_quiet(org_id, "event", bus)
+
+    async def wait_idle(self) -> None:
+        """Wait for the scheduled runs (tests)."""
+        while self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+
+    async def run_quiet(self, org_id: uuid.UUID, reason: str, bus: Any = None) -> None:
+        """run() for the timer and events: never raises, the failure is in the status."""
+        try:
+            await self.run(org_id, reason=reason, bus=bus)
+        except DirectoryError as e:
+            log.info("directory: sync skipped (%s): %s", e.code, e.message)
+        except Exception:
+            log.exception("directory: sync failed")
+
+    # ------------------------------------------------------------------ the run
+
+    async def run(
+        self, org_id: uuid.UUID, *, reason: str = "manual", registry: ModuleRegistry | None = None,
+        only_users: set[uuid.UUID] | None = None, session: AsyncSession | None = None, bus: Any = None,
+        only_ous: set[str] | None = None,
+    ) -> RunInfo:
+        """Make the directory match SMP now. Raises DirectoryError when there is nothing to sync with (no domain, DC not up,
+        sync switched off) or the run could not be done at all; a run that went through but had trouble with some objects
+        returns a RunInfo with ok False and the errors.
+
+        `only_users`: only the fixed OUs and these users (Phase 8 needs the account of a user just made). `session`: the
+        caller's, for reading the snapshot, so that its uncommitted changes (the user just created) are seen. `bus`: the
+        event bus to publish `directory.synced` on (none: no event; the service keeps no bus of its own, as there may be
+        several apps in one process, in tests). `only_ous`: with `only_users`, also these building/room OUs (by key) and their
+        parents (Phase 9 needs the OU of a room now)."""
+        info = require_ready()
+        async with db.sessionmaker()() as s:
+            if not (await load_settings(s, org_id)).sync_enabled:
+                raise DirectoryError("directory.sync_disabled", "the directory sync is switched off in the settings", 409)
+        registry = self._registry(registry)
+        lock = self._locks.setdefault(org_id, asyncio.Lock())
+        async with lock:
+            st = self.state(org_id)
+            st.running = True
+            try:
+                async with _advisory_lock(org_id):
+                    return await self._run_locked(org_id, info, reason, registry, only_users, session, bus, only_ous)
+            finally:
+                st.running = False
+
+    async def _run_locked(self, org_id: uuid.UUID, info: DirInfo, reason: str, registry: ModuleRegistry,
+                          only_users: set[uuid.UUID] | None, session: AsyncSession | None, bus: Any = None,
+                          only_ous: set[str] | None = None) -> RunInfo:
+        started = time.monotonic()
+        now = utcnow()
+        st = self.state(org_id)
+        outcome: Outcome | None = None
+        failure: DirectoryError | None = None
+        settings = DirectorySettings()
+        try:
+            async with db.sessionmaker()() as s:
+                settings = await load_settings(s, org_id)
+                rows = (await s.execute(select(DirectoryObject).where(DirectoryObject.org_id == org_id))).scalars().all()
+                mapping = {(r.kind, r.smp_key): MapEntry(r.kind, r.smp_key, r.object_guid, r.object_sid, r.sam_account_name,
+                                                        r.dn, r.state, r.deleted_at, dict(r.data or {})) for r in rows}
+                snap = await load_snapshot(session or s, org_id, computers=only_users is None,
+                                           joins=_domainjoin_enabled(registry))
+            only = {str(u) for u in only_users} if only_users is not None else None
+            outcome = await asyncio.to_thread(_work, info, snap, mapping, _staff_roles(registry, snap),
+                                              settings.deleted_retention_days, only, now, only_ous)
+            failure = outcome.fatal
+            await self._persist(org_id, outcome, mapping, reason, only_users is not None, st)
+        except DirectoryError as e:
+            failure = e
+        duration = time.monotonic() - started
+        ok = failure is None and outcome is not None and not outcome.errors
+        info_out = RunInfo(
+            at=now, reason=reason, ok=ok, duration_s=round(duration, 2), only_users=only_users is not None,
+            writes=dict(outcome.writes) if outcome else {}, errors=[e.message for e in outcome.errors] if outcome else [],
+            warnings=outcome.warnings[:MAX_LISTED] if outcome else [], error=failure.message if failure else None,
+            error_code=failure.code if failure else None, counts=outcome.counts if outcome else {},
+        )
+        st.last_run = info_out
+        if only_users is None:  # a one-user run (Phase 8) must not postpone the full reconcile, nor count as one
+            st.next_due_at = utcnow() + (timedelta(minutes=settings.reconcile_interval_minutes) if ok else timedelta(seconds=RETRY_S))
+        if outcome is not None and only_users is None:
+            st.unmanaged = outcome.unmanaged[:MAX_LISTED]
+            st.not_managed_users = outcome.not_managed_users[:MAX_LISTED]
+            st.kept = outcome.kept
+        if ok and only_users is None:
+            st.last_success_at = utcnow()
+        if failure is not None and failure.code in ("directory.unavailable", "directory.bind_failed", "directory.internal"):
+            await self._audit_failure(org_id, st, failure.message)
+        if bus is not None:
+            await bus.publish(Event(subject="directory.synced", org_id=org_id, payload={
+                "ok": ok, "reason": reason, "writes": info_out.writes, "errors": len(info_out.errors),
+            }))
+        if failure is not None:
+            raise failure
+        return info_out
+
+    async def _persist(self, org_id: uuid.UUID, outcome: Outcome, mapping: dict[tuple[str, str], MapEntry], reason: str,
+                       partial: bool, st: OrgState) -> None:
+        """The mapping rows, and the audit entries: system rows, so the log shows what the sync did and failed to do."""
+        async with db.sessionmaker()() as s:
+            existing = {(r.kind, r.smp_key): r for r in
+                        (await s.execute(select(DirectoryObject).where(DirectoryObject.org_id == org_id))).scalars()}
+            for key, m in mapping.items():
+                if m.drop and key in existing:
+                    await s.execute(delete(DirectoryObject).where(DirectoryObject.id == existing[key].id))
+            await s.flush()
+            for key, m in mapping.items():
+                if m.drop or not m.dirty:
+                    continue
+                row = existing.get(key)
+                if row is None:
+                    s.add(DirectoryObject(org_id=org_id, kind=m.kind, smp_key=m.key, object_guid=m.guid, object_sid=m.sid,
+                                          sam_account_name=m.sam, dn=m.dn, state=m.state, deleted_at=m.deleted_at, data=m.data))
+                else:
+                    row.object_guid, row.object_sid, row.sam_account_name, row.dn = m.guid, m.sid, m.sam, m.dn
+                    row.state, row.deleted_at, row.data = m.state, m.deleted_at, m.data
+            if outcome.total_writes:
+                s.add(AuditLog(
+                    org_id=org_id, actor_type="system", actor_name="directory", action="directory.sync",
+                    details={"reason": reason, "writes": dict(outcome.writes), "counts": outcome.counts,
+                             "errors": len(outcome.errors)},
+                ))
+            for item in outcome.audits:
+                s.add(AuditLog(
+                    org_id=org_id, actor_type="system", actor_name="directory", action=item.action, target_type=item.target_type,
+                    target_id=item.target_id, details=item.details, building_ids=_uuids(item.building_ids)))
+            fresh = 0
+            for err in outcome.errors:
+                if err.message in st.reported or fresh >= MAX_AUDITED_ERRORS:
+                    continue
+                st.reported.add(err.message)
+                fresh += 1
+                s.add(AuditLog(
+                    org_id=org_id, actor_type="system", actor_name="directory",
+                    action="directory.user.error" if err.user_key else "directory.sync.error",
+                    target_type="user" if err.user_key else None, target_id=err.user_key,
+                    details={"message": err.message}, building_ids=_uuids(err.building_ids)))
+            if not outcome.errors and outcome.fatal is None and not partial:
+                st.reported.clear()
+            await s.commit()
+
+    async def _audit_failure(self, org_id: uuid.UUID, st: OrgState, message: str) -> None:
+        """A run that could not run at all (the DC unreachable, the sync account refused): audited once per kind, not per retry."""
+        if message in st.reported:
+            return
+        st.reported.add(message)
+        try:
+            async with db.sessionmaker()() as s:
+                s.add(AuditLog(org_id=org_id, actor_type="system", actor_name="directory", action="directory.sync.error",
+                               details={"message": message}))
+                await s.commit()
+        except Exception:
+            log.exception("directory: could not audit a failure")
+
+    # ------------------------------------------------------------------ Phase 8
+
+    async def ensure_users(self, session: AsyncSession, users: Sequence[User], registry: ModuleRegistry | None = None) -> dict[uuid.UUID, str]:
+        """Make sure each of these users has its account in the directory right now; returns user id -> DN.
+
+        One directory read for all of them, so import hundreds of users with one call. `session` is the caller's: its uncommitted
+        changes (the user just created) are seen; nothing of it is written or committed. Raises DirectoryError when the directory
+        can't be used, or when a user can't have an account (`directory.local_only`, `directory.user_not_synced`,
+        `directory.sync_failed` with the reason)."""
+        if not users:
+            return {}
+        org_id = users[0].org_id
+        ids = {u.id for u in users}
+        for u in users:
+            if u.local_only:
+                raise DirectoryError("directory.local_only", f"{u.username}: this user is not part of the domain (local only)", 409)
+        info_out = await self.run(org_id, reason="ensure_user", registry=registry, only_users=ids, session=session)
+        async with db.sessionmaker()() as s:
+            rows = {r.smp_key: r for r in (await s.execute(
+                select(DirectoryObject).where(DirectoryObject.org_id == org_id, DirectoryObject.kind == KIND_USER,
+                                              DirectoryObject.smp_key.in_([str(i) for i in ids])))).scalars()}
+        out: dict[uuid.UUID, str] = {}
+        for u in users:
+            row = rows.get(str(u.id))
+            if row is None or row.state != STATE_ACTIVE:
+                why = next((e for e in info_out.errors if u.username in e), None) or "the account could not be created"
+                raise DirectoryError("directory.sync_failed", f"{u.username}: {why}")
+            out[u.id] = row.dn
+        return out
+
+    async def ensure_user(self, session: AsyncSession, user: User, registry: ModuleRegistry | None = None) -> str:
+        return (await self.ensure_users(session, [user], registry))[user.id]
+
+    # ------------------------------------------------------------------ Phase 9
+
+    async def computer_ou_dn(self, session: AsyncSession, device: Device, registry: ModuleRegistry | None = None) -> str:
+        """The DN of the OU the device's computer account belongs in, created first if needed (the room's OU under its building
+        or under OU=No building, or OU=Unassigned when the device has no room). One quick directory pass: the fixed OUs and
+        that OU path only, seeing `session`'s uncommitted changes (a room just assigned). Raises DirectoryError when the
+        directory can't be used (`directory.not_configured`, `dc_not_ready`, `sync_disabled`, `unavailable`, ...) or when the
+        OU could not be made (`directory.sync_failed` with the reason)."""
+        key = OU_UNASSIGNED
+        if device.room_id is not None:
+            room = await session.get(Room, device.room_id)
+            if room is not None and room.org_id == device.org_id:
+                key = f"r:{room.id}"
+        info_out = await self.run(device.org_id, reason="computer_ou", registry=registry, only_users=set(), only_ous={key},
+                                  session=session)
+        async with db.sessionmaker()() as s:
+            row = (await s.execute(select(DirectoryObject).where(
+                DirectoryObject.org_id == device.org_id, DirectoryObject.kind == KIND_OU, DirectoryObject.smp_key == key,
+            ))).scalar_one_or_none()
+        if info_out.errors or row is None:
+            why = info_out.errors[0] if info_out.errors else "the OU could not be created"
+            raise DirectoryError("directory.sync_failed", f"the computer OU of the device could not be made: {why}")
+        return row.dn
+
+
+def _uuids(values: list[str] | None) -> list[uuid.UUID] | None:
+    return [uuid.UUID(v) for v in values] if values else None
+
+
+# One service per process: the module, the CLI and Phase 8's helpers all share its locks and status.
+service = DirectoryService()
+
+
+async def ensure_user(db_session: AsyncSession, user: User, registry: ModuleRegistry | None = None) -> str:
+    """The DN of the user's account in the domain, created (or brought up to date) first if needed (Phase 8)."""
+    return await service.ensure_user(db_session, user, registry)
+
+
+async def ensure_users(db_session: AsyncSession, users: Sequence[User], registry: ModuleRegistry | None = None) -> dict[uuid.UUID, str]:
+    return await service.ensure_users(db_session, users, registry)
+

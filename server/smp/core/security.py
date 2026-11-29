@@ -93,8 +93,14 @@ OTP_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 
 
 def generate_otp() -> str:
-    """e.g. "k7mp-x4qr-9zte" (3 groups of 4, ~59 bits)."""
-    return "-".join("".join(secrets.choice(OTP_ALPHABET) for _ in range(4)) for _ in range(3))
+    """e.g. "k7mp-x4qr-9zte" (3 groups of 4, ~59 bits).
+
+    Always has a letter and a digit (and the hyphens): the domain's password complexity wants three of
+    upper case, lower case, digits and symbols, and a one-time password is set as the domain password."""
+    while True:
+        chars = [secrets.choice(OTP_ALPHABET) for _ in range(12)]
+        if any(c.isdigit() for c in chars) and any(c.isalpha() for c in chars):
+            return "-".join("".join(chars[i : i + 4]) for i in (0, 4, 8))
 
 
 def hash_otps(otps: list[str]) -> list[str]:

@@ -1,0 +1,663 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+"""Making the directory match the desired state (desired.py): the reconcile.
+
+Synchronous (blocking LDAP): run it with asyncio.to_thread. It works on plain data: the desired state, the
+tree read from the directory, and the mapping rows (SMP key -> objectGUID). Every step compares first and
+writes only what differs, so a second run changes nothing (the writes are counted: LdapDir.writes).
+
+Order, which matters:
+  1. OUs, parents first (a rename or move of an OU carries its children along)
+  2. users (create, rename/move, update, enable/disable)
+  3. groups (create, rename, update)
+  4. group memberships (an exact mirror, by objectGUID so a moved user is still the same member)
+  5. users deleted in SMP: disabled, renamed (freeing the logon name), moved to OU=Disabled
+  6. groups and OUs SMP no longer has (an OU only if it is empty)
+  7. accounts that have been disabled for the retention period are deleted for good
+
+Computer accounts (made by the domain-join phase, never here) are adopted by name below OU=SMP, mapped by objectGUID and
+moved with their device's room (a modifyDN of the same object: deleting a computer account breaks the PC's trust). Their
+password, SPNs and everything else are never written; only the location, the disabled flag and the description of an account
+whose device was deleted in SMP (disabled, moved to OU=Unassigned, purged after the retention like a user).
+
+Objects are found by objectGUID (the mapping). An object that is not mapped yet is adopted when it is
+where we would create it: an OU by its DN, a user or group (below OU=SMP only) by sAMAccountName. That is
+how a lost or restored database recovers. Only mapped objects are ever deleted.
+"""
+
+from __future__ import annotations
+
+import logging
+import secrets
+import string
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any
+
+from smp.modules.directory import naming
+from smp.modules.directory.desired import (
+    OU_DISABLED,
+    OU_UNASSIGNED,
+    DComputer,
+    Desired,
+    DGroup,
+    DOu,
+    DUser,
+)
+from smp.modules.directory.ldapconn import DirectoryError, encode_password
+from smp.modules.directory.ldapdir import (
+    GROUP_TYPE_GLOBAL_SECURITY,
+    UAC_DISABLED,
+    UAC_NORMAL,
+    AObj,
+    Foreign,
+    LdapDir,
+    LdapOpError,
+    Tree,
+    WriteRefused,
+    escape,
+    norm_dn,
+    parent_dn,
+    split_dn,
+)
+from smp.modules.directory.models import (
+    KIND_COMPUTER,
+    KIND_GROUP,
+    KIND_OU,
+    KIND_ROLEGROUP,
+    KIND_USER,
+    STATE_ACTIVE,
+    STATE_DELETED,
+)
+
+log = logging.getLogger(__name__)
+
+# LDAP result codes after which creating a user is not retried the careful way
+_NO_FALLBACK = {32, 50, 68}  # noSuchObject, insufficientAccessRights, entryAlreadyExists
+MAX_ERRORS = 100
+REMOVED_PREFIX = "device removed from SMP on "  # the description of the account of a deleted device
+
+
+def random_password() -> str:
+    """A password nobody knows, with all four character classes (the domain requires complexity)."""
+    symbols = "!#$%&*+-=?@^_"
+    alphabet = string.ascii_letters + string.digits + symbols
+    chars = [secrets.choice(string.ascii_uppercase), secrets.choice(string.ascii_lowercase),
+             secrets.choice(string.digits), secrets.choice(symbols), *(secrets.choice(alphabet) for _ in range(28))]
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
+def _why(e: Exception) -> str:
+    """An error as text for the status and the audit log: an LDAP refusal says what it is, a bug its type."""
+    return str(e) if isinstance(e, LdapOpError) else f"{type(e).__name__}: {e}"
+
+
+@dataclass
+class MapEntry:
+    """One row of directory_objects, as plain data."""
+
+    kind: str
+    key: str
+    guid: str
+    sid: str | None
+    sam: str | None
+    dn: str
+    state: str = STATE_ACTIVE
+    deleted_at: datetime | None = None
+    data: dict[str, Any] = field(default_factory=dict)
+    dirty: bool = False
+    new: bool = False
+    drop: bool = False
+
+
+@dataclass
+class AuditItem:
+    action: str
+    target_type: str
+    target_id: str | None
+    details: dict[str, Any]
+    building_ids: list[str] | None = None  # buildings of the user's assignments (None: an org-level entry)
+
+
+@dataclass
+class Err:
+    message: str
+    user_key: str | None = None
+    building_ids: list[str] | None = None
+
+
+@dataclass
+class Outcome:
+    writes: Counter[str] = field(default_factory=Counter)
+    errors: list[Err] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    unmanaged: list[dict[str, str]] = field(default_factory=list)  # objects below OU=SMP SMP did not make
+    not_managed_users: list[dict[str, str]] = field(default_factory=list)  # accounts outside OU=SMP
+    kept: list[str] = field(default_factory=list)  # OUs SMP no longer has but that are not empty
+    audits: list[AuditItem] = field(default_factory=list)
+    counts: dict[str, int] = field(default_factory=dict)
+    fatal: DirectoryError | None = None  # the run stopped: the connection or the sync account failed
+
+    @property
+    def total_writes(self) -> int:
+        return sum(self.writes.values())
+
+
+class Reconciler:
+    def __init__(
+        self, ld: LdapDir, desired: Desired, tree: Tree, foreign: Foreign | None, mapping: dict[tuple[str, str], MapEntry],
+        *, now: datetime, retention_days: int, domain: str, only_users: set[str] | None = None,
+        only_ous: set[str] | None = None,
+    ) -> None:
+        self.ld, self.desired, self.tree, self.foreign = ld, desired, tree, foreign
+        self.mapping = mapping
+        self.now, self.retention_days, self.domain = now, retention_days, domain
+        self.only_users = only_users  # a single-user sync: only the fixed OUs and these users
+        self.need_ous = self._with_parents(only_ous or set())  # ... and these building/room OUs (with their parents)
+        self.out = Outcome()
+        self.obj: dict[tuple[str, str], AObj] = {}  # (kind, key) -> the directory object, as it is now
+        self.owner: dict[str, tuple[str, str]] = {g: (m.kind, m.key) for (_, _), m in mapping.items() if (g := m.guid)}
+        self.orig_dn_guid = {norm_dn(o.dn): o.guid for o in tree.objs.values()}  # member values name DNs as read
+
+    def _with_parents(self, keys: set[str]) -> set[str]:
+        parent = {d.key: d.parent for d in self.desired.ous}
+        out: set[str] = set()
+        for k in keys:
+            while k is not None and k not in out:
+                out.add(k)
+                k = parent.get(k)
+        return out
+
+    # ------------------------------------------------------------------ the run
+
+    def run(self) -> Outcome:
+        try:
+            self._ous()
+            self._users()
+            if self.only_users is None:
+                self._computers()
+                self._groups()
+                self._memberships()
+                self._soft_delete_users()
+                self._soft_delete_computers()
+                self._delete_groups()
+                self._delete_ous()
+                self._purge()
+                self._report_unmanaged()
+        except DirectoryError as e:
+            self.out.fatal = e
+        except WriteRefused as e:  # a bug: never write outside OU=SMP
+            log.error("directory: %s", e)
+            self.out.fatal = DirectoryError("directory.internal", str(e), 500)
+        except Exception as e:  # noqa: BLE001 - a bug; the mapping of what was done so far is still saved
+            log.exception("directory: unexpected error in the sync")
+            self.out.fatal = DirectoryError("directory.internal", f"unexpected error: {_why(e)}", 500)
+        self._finish()
+        return self.out
+
+    def _err(self, message: str, user_key: str | None = None, buildings: tuple | list | None = None) -> None:
+        log.warning("directory: %s", message)
+        if len(self.out.errors) < MAX_ERRORS:
+            self.out.errors.append(Err(message, user_key, [str(b) for b in buildings] if buildings else None))
+
+    # ------------------------------------------------------------------ finding and mapping
+
+    def _find(self, key: tuple[str, str], want: str, adopt) -> AObj | None:
+        m = self.mapping.get(key)
+        obj = self.tree.objs.get(m.guid) if m else None
+        if obj is not None and obj.kind != want:
+            obj = None
+        if obj is None:
+            cand = adopt()
+            if cand is not None and cand.kind == want and self.owner.get(cand.guid, key) == key:
+                obj = cand  # not made by us (or its mapping was lost), but exactly where we would put it
+        if obj is not None:
+            self.owner[obj.guid] = key
+            self.obj[key] = obj
+        return obj
+
+    def _map(self, key: tuple[str, str], obj: AObj, **extra: Any) -> MapEntry:
+        kind, k = key
+        sam = obj.one("sAMAccountName")
+        m = self.mapping.get(key)
+        if m is None:
+            m = self.mapping[key] = MapEntry(kind, k, obj.guid, obj.sid, sam, obj.dn, new=True, dirty=True)
+        for name, value in (("guid", obj.guid), ("sid", obj.sid), ("sam", sam), ("dn", obj.dn), *extra.items()):
+            if getattr(m, name) != value:
+                setattr(m, name, value)
+                m.dirty = True
+        self.owner[obj.guid] = key
+        self.obj[key] = obj
+        return m
+
+    def _want(self, obj: AObj, changes: dict[str, list[Any]], attr: str, value: str | None) -> None:
+        cur = obj.all(attr)
+        if value is None:
+            if cur:
+                changes[attr] = []
+        elif cur != [value]:
+            changes[attr] = [value]
+
+    def _apply_changes(self, obj: AObj, changes: dict[str, list[Any]]) -> None:
+        if not changes:
+            return
+        old_sam = obj.one("sAMAccountName")
+        self.ld.modify(obj.dn, changes)
+        for attr, values in changes.items():
+            if values:
+                obj.attrs[attr.lower()] = [str(v) for v in values]
+            else:
+                obj.attrs.pop(attr.lower(), None)
+        if "sAMAccountName" in changes:
+            self.tree.reindex(obj, obj.dn, old_sam)
+
+    def _relocate(self, obj: AObj, attr: str, name: str, parent: str) -> None:
+        """Give `obj` the RDN `attr=name` below `parent` (one modifyDN renames and moves)."""
+        moved = norm_dn(parent_dn(obj.dn)) != norm_dn(parent)
+        if obj.one(attr) == name and not moved:
+            return
+        old_dn, old_sam = obj.dn, obj.one("sAMAccountName")
+        new_dn = self.ld.rename(old_dn, f"{attr}={escape(name)}", parent if moved else None)
+        obj.dn = new_dn
+        obj.attrs[attr.lower()] = [name]
+        self.tree.reindex(obj, old_dn, old_sam)
+        if obj.kind == "ou":
+            self.tree.rebase(old_dn, new_dn)
+
+    # ------------------------------------------------------------------ 1. OUs
+
+    def _ous(self) -> None:
+        for d in self.desired.ous:
+            if self.only_users is not None and d.key[:2] in ("b:", "r:") and d.key not in self.need_ous:
+                continue
+            try:
+                self._ensure_ou(d)
+            except (DirectoryError, WriteRefused):
+                raise
+            except Exception as e:  # noqa: BLE001 - one object must not stop the run
+                self._err(f"OU {d.name!r}: {_why(e)}")
+
+    def _ensure_ou(self, d: DOu) -> None:
+        if d.parent is None:
+            parent = self.ld.root
+        else:
+            parent_obj = self.obj.get((KIND_OU, d.parent))
+            if parent_obj is None:
+                self._err(f"OU {d.name!r}: its parent OU does not exist")
+                return
+            parent = parent_obj.dn
+        key = (KIND_OU, d.key)
+        target = f"OU={escape(d.name)},{parent}"
+        obj = self._find(key, "ou", lambda: self.tree.by_dn.get(norm_dn(target)))
+        if obj is None:
+            self.ld.add(target, ["top", "organizationalUnit"], {"ou": d.name})
+            guid, sid, dn = self.ld.ids_of(target)
+            obj = AObj(dn=dn, guid=guid, kind="ou", sid=sid, attrs={"ou": [d.name]})
+            self.tree.add(obj)
+        else:
+            self._relocate(obj, "OU", d.name, parent)
+        self._map(key, obj)
+
+    # ------------------------------------------------------------------ 2. users
+
+    def _users(self) -> None:
+        for d in self.desired.users:
+            if self.only_users is not None and d.key not in self.only_users:
+                continue
+            try:
+                self._ensure_user(d)
+            except (DirectoryError, WriteRefused):
+                raise
+            except Exception as e:  # noqa: BLE001
+                self._err(f"user {d.username!r}: {_why(e)}", d.key, d.building_ids)
+
+    def _ensure_user(self, d: DUser) -> None:
+        parent_obj = self.obj.get((KIND_OU, d.ou))
+        if parent_obj is None:
+            self._err(f"user {d.username!r}: OU={d.ou} does not exist", d.key, d.building_ids)
+            return
+        key = (KIND_USER, d.key)
+        obj = self._find(key, "user", lambda: self.tree.by_sam.get(d.sam.lower()))
+        if obj is None:
+            obj = self._create_user(d, f"CN={escape(d.name)},{parent_obj.dn}")
+        else:
+            self._relocate(obj, "CN", d.name, parent_obj.dn)
+            changes: dict[str, list[Any]] = {}
+            self._want(obj, changes, "sAMAccountName", d.sam)
+            self._want(obj, changes, "userPrincipalName", d.upn)
+            self._want(obj, changes, "displayName", d.display_name)
+            self._want(obj, changes, "mail", d.mail)
+            self._want(obj, changes, "description", d.description)
+            if bool(obj.uac & UAC_DISABLED) != d.disabled:
+                changes["userAccountControl"] = [((obj.uac or UAC_NORMAL) & ~UAC_DISABLED) | (UAC_DISABLED if d.disabled else 0)]
+            self._apply_changes(obj, changes)
+        buildings = [str(b) for b in d.building_ids]
+        m = self.mapping.get(key)
+        data = {**(m.data if m else {}), "buildings": buildings}
+        self._map(key, obj, state=STATE_ACTIVE, deleted_at=None, data=data)
+
+    def _create_user(self, d: DUser, dn: str) -> AObj:
+        uac = UAC_NORMAL | (UAC_DISABLED if d.disabled else 0)
+        password = encode_password(random_password())
+        classes = ["top", "person", "organizationalPerson", "user"]
+        attrs: dict[str, Any] = {
+            "sAMAccountName": d.sam, "userPrincipalName": d.upn, "displayName": d.display_name,
+            "description": d.description, "userAccountControl": uac,
+        }
+        if d.mail:
+            attrs["mail"] = d.mail
+        try:
+            # One atomic add: the account never exists without its unusable password and "must change at next logon".
+            self.ld.add(dn, classes, {**attrs, "unicodePwd": password, "pwdLastSet": 0})
+        except LdapOpError as e:
+            if e.code in _NO_FALLBACK:
+                raise
+            log.info("directory: the atomic add of %s was refused (%s); creating it in steps", dn, e)
+            self.ld.add(dn, classes, {**attrs, "userAccountControl": UAC_NORMAL | UAC_DISABLED})
+            try:
+                self.ld.modify(dn, {"unicodePwd": [password]})
+                self.ld.modify(dn, {"pwdLastSet": [0]})
+                self.ld.modify(dn, {"userAccountControl": [uac]})
+            except LdapOpError:
+                self.ld.delete(dn)  # never leave an account without its unusable password, enabled by a later run
+                raise
+        guid, sid, real_dn = self.ld.ids_of(dn)
+        stored = {k.lower(): [str(v)] for k, v in attrs.items()}
+        stored["cn"] = [d.name]
+        obj = AObj(dn=real_dn, guid=guid, kind="user", sid=sid, attrs=stored)
+        self.tree.add(obj)
+        return obj
+
+    # ------------------------------------------------------------------ 2b. computers
+
+    def _computers(self) -> None:
+        for d in self.desired.computers:
+            try:
+                self._ensure_computer(d)
+            except (DirectoryError, WriteRefused):
+                raise
+            except Exception as e:  # noqa: BLE001
+                self._err(f"computer {d.name or d.key!r}: {_why(e)}")
+
+    def _move(self, obj: AObj, parent: str) -> None:
+        """Move `obj` below `parent`, keeping its name (one modifyDN: the same object, so the PC's trust stays)."""
+        if norm_dn(parent_dn(obj.dn)) == norm_dn(parent):
+            return
+        old_dn, old_sam = obj.dn, obj.one("sAMAccountName")
+        obj.dn = self.ld.rename(old_dn, split_dn(old_dn)[0], parent)
+        self.tree.reindex(obj, old_dn, old_sam)
+
+    def _ensure_computer(self, d: DComputer) -> None:
+        """Find the account (by the mapping, else by name below OU=SMP: the domain join made it there) and put it in the OU of
+        its device's room. An account that is not there yet is not made here: the domain join creates it."""
+        key = (KIND_COMPUTER, d.key)
+        m = self.mapping.get(key)
+        obj = self._find(key, "computer", lambda: self.tree.by_computer_sam.get(d.sam.lower()) if d.sam else None)
+        if obj is None:
+            if m is not None and not m.drop and m.state == STATE_ACTIVE:
+                m.drop = True  # it is gone from the directory (hand-deleted): forget it; adopted again if it comes back
+            return
+        parent_obj = self.obj.get((KIND_OU, d.ou))
+        if parent_obj is None:
+            self._err(f"computer {d.name or d.key!r}: OU={d.ou} does not exist")
+            return
+        self._move(obj, parent_obj.dn)
+        changes: dict[str, list[Any]] = {}
+        if (obj.one("description") or "").startswith(REMOVED_PREFIX):  # the device is in SMP again: undo what the removal did
+            changes["description"] = []
+            if obj.uac & UAC_DISABLED:
+                changes["userAccountControl"] = [obj.uac & ~UAC_DISABLED]
+        self._apply_changes(obj, changes)
+        data = {**(m.data if m else {}), "buildings": [str(b) for b in d.building_ids], "name": d.name or (m.data.get("name") if m else "")}
+        self._map(key, obj, state=STATE_ACTIVE, deleted_at=None, data=data)
+
+    # ------------------------------------------------------------------ 3. groups
+
+    def _groups(self) -> None:
+        for g in self.desired.groups:
+            try:
+                self._ensure_group(g)
+            except (DirectoryError, WriteRefused):
+                raise
+            except Exception as e:  # noqa: BLE001
+                self._err(f"group {g.name!r}: {_why(e)}")
+
+    def _ensure_group(self, g: DGroup) -> None:
+        parent_obj = self.obj.get((KIND_OU, g.ou))
+        if parent_obj is None:
+            self._err(f"group {g.name!r}: OU={g.ou} does not exist")
+            return
+        key = (g.kind, g.key)
+        obj = self._find(key, "group", lambda: self.tree.by_sam.get(g.sam.lower()))
+        if obj is None:
+            dn = f"CN={escape(g.name)},{parent_obj.dn}"
+            attrs = {"sAMAccountName": g.sam, "description": g.description, "groupType": GROUP_TYPE_GLOBAL_SECURITY}
+            self.ld.add(dn, ["top", "group"], attrs)
+            guid, sid, real_dn = self.ld.ids_of(dn)
+            obj = AObj(dn=real_dn, guid=guid, kind="group", sid=sid, attrs={
+                "cn": [g.name], "samaccountname": [g.sam], "description": [g.description]})
+            self.tree.add(obj)
+        else:
+            self._relocate(obj, "CN", g.name, parent_obj.dn)
+            changes: dict[str, list[Any]] = {}
+            self._want(obj, changes, "sAMAccountName", g.sam)
+            self._want(obj, changes, "description", g.description or None)
+            self._apply_changes(obj, changes)
+        self._map(key, obj, state=STATE_ACTIVE)
+
+    # ------------------------------------------------------------------ 4. memberships
+
+    def _memberships(self) -> None:
+        # Users that should be in the directory but are not there now (an error, a skipped name): their current
+        # memberships are left alone rather than removed.
+        unsure = {m.guid for (kind, key), m in self.mapping.items()
+                  if kind == KIND_USER and key in self.desired.present_users and (kind, key) not in self.obj}
+        for g in self.desired.groups:
+            gobj = self.obj.get((g.kind, g.key))
+            if gobj is None:
+                continue
+            try:
+                self._sync_members(g, gobj, unsure)
+            except (DirectoryError, WriteRefused):
+                raise
+            except Exception as e:  # noqa: BLE001
+                self._err(f"members of {g.name!r}: {_why(e)}")
+
+    def _sync_members(self, g: DGroup, gobj: AObj, unsure: set[str]) -> None:
+        want: dict[str, AObj] = {}  # guid -> user object
+        for ukey in g.members:
+            u = self.obj.get((KIND_USER, ukey))
+            if u is not None:
+                want[u.guid] = u
+        have: dict[str, str] = {}  # guid -> the DN the group lists it under
+        foreign: list[str] = []
+        for member_dn in gobj.members:
+            guid = self.orig_dn_guid.get(norm_dn(member_dn))
+            if guid is None or guid not in self.tree.objs:
+                foreign.append(member_dn)  # not a thing below OU=SMP (or already gone): SMP does not allow it in its groups
+            else:
+                have[guid] = member_dn
+        add = [u.dn for guid, u in want.items() if guid not in have]
+        remove = [self.tree.objs[guid].dn for guid in have if guid not in want and guid not in unsure] + foreign
+        if not add and not remove:
+            return
+        self.ld.change_members(gobj.dn, add, remove)
+        kept = [self.tree.objs[guid].dn for guid in have if guid in want or guid in unsure]
+        gobj.members = kept + add
+
+    # ------------------------------------------------------------------ 5. deleted users
+
+    def _soft_delete_users(self) -> None:
+        for (kind, key), m in list(self.mapping.items()):
+            if kind != KIND_USER or m.state != STATE_ACTIVE or m.drop or key in self.desired.present_users:
+                continue
+            buildings = m.data.get("buildings") or None
+            try:
+                self._soft_delete(m, buildings)
+            except (DirectoryError, WriteRefused):
+                raise
+            except Exception as e:  # noqa: BLE001
+                self._err(f"deleted user {m.sam or key}: {_why(e)}", key, buildings)
+
+    def _soft_delete(self, m: MapEntry, buildings: list[str] | None) -> None:
+        obj = self.tree.objs.get(m.guid)
+        if obj is None:  # the account is gone already
+            m.drop = True
+            return
+        disabled_ou = self.obj.get((KIND_OU, OU_DISABLED))
+        if disabled_ou is None:
+            self._err(f"deleted user {m.sam}: OU=Disabled does not exist", m.key, buildings)
+            return
+        self.owner[obj.guid] = (m.kind, m.key)
+        sam = naming.deleted_sam(m.key)
+        was = m.sam or obj.one("sAMAccountName") or ""
+        changes: dict[str, list[Any]] = {}
+        self._want(obj, changes, "sAMAccountName", sam)
+        self._want(obj, changes, "userPrincipalName", f"{sam}@{self.domain}")
+        if not (obj.one("description") or "").startswith("deleted in SMP on "):
+            changes["description"] = [f"deleted in SMP on {self.now.date().isoformat()}"]
+        if not obj.uac & UAC_DISABLED:
+            changes["userAccountControl"] = [(obj.uac or UAC_NORMAL) | UAC_DISABLED]
+        self._apply_changes(obj, changes)
+        self._relocate(obj, "CN", sam, disabled_ou.dn)  # the CN too: it must not collide with a user of the same name
+        self._map((m.kind, m.key), obj, state=STATE_DELETED, deleted_at=self.now)
+        self.out.audits.append(AuditItem(
+            "directory.user.disable", "user", m.key,
+            {"username": was, "reason": "deleted in SMP", "purge_after_days": self.retention_days}, buildings))
+
+    def _soft_delete_computers(self) -> None:
+        for (kind, key), m in list(self.mapping.items()):
+            if kind != KIND_COMPUTER or m.state != STATE_ACTIVE or m.drop or key in self.desired.present_computers:
+                continue
+            buildings = m.data.get("buildings") or None
+            try:
+                self._soft_delete_computer(m, buildings)
+            except (DirectoryError, WriteRefused):
+                raise
+            except Exception as e:  # noqa: BLE001
+                self._err(f"removed computer {m.sam or key}: {_why(e)}", None, buildings)
+
+    def _soft_delete_computer(self, m: MapEntry, buildings: list[str] | None) -> None:
+        """The device is gone from SMP: disable the account and move it to OU=Unassigned (so an empty room OU can go). Never
+        deleted at once, and nothing but the flag, the description and the place is written."""
+        obj = self.tree.objs.get(m.guid)
+        if obj is None:  # the account is gone already
+            m.drop = True
+            return
+        unassigned = self.obj.get((KIND_OU, OU_UNASSIGNED))
+        if unassigned is None:
+            self._err(f"removed computer {m.sam}: OU=Unassigned does not exist", None, buildings)
+            return
+        self.owner[obj.guid] = (m.kind, m.key)
+        changes: dict[str, list[Any]] = {}
+        if not (obj.one("description") or "").startswith(REMOVED_PREFIX):
+            changes["description"] = [f"{REMOVED_PREFIX}{self.now.date().isoformat()}"]
+        if not obj.uac & UAC_DISABLED:
+            changes["userAccountControl"] = [(obj.uac or UAC_NORMAL) | UAC_DISABLED]
+        self._apply_changes(obj, changes)
+        self._move(obj, unassigned.dn)
+        self._map((m.kind, m.key), obj, state=STATE_DELETED, deleted_at=self.now)
+        self.out.audits.append(AuditItem(
+            "directory.computer.disable", "device", m.key,
+            {"computer": m.sam or obj.one("sAMAccountName"), "reason": "device deleted in SMP",
+             "purge_after_days": self.retention_days}, buildings))
+
+    # ------------------------------------------------------------------ 6. groups and OUs SMP no longer has
+
+    def _delete_groups(self) -> None:
+        wanted = {(g.kind, g.key) for g in self.desired.groups} | {(KIND_ROLEGROUP, k) for k in self.desired.skipped_groups}
+        wanted |= {(KIND_GROUP, k) for k in self.desired.skipped_groups}
+        for (kind, key), m in list(self.mapping.items()):
+            if kind not in (KIND_GROUP, KIND_ROLEGROUP) or (kind, key) in wanted or m.drop:
+                continue
+            obj = self.tree.objs.get(m.guid)
+            try:
+                if obj is not None:
+                    self.ld.delete(obj.dn)
+                    self.tree.remove(obj)
+                m.drop = True
+            except (DirectoryError, WriteRefused):
+                raise
+            except Exception as e:  # noqa: BLE001
+                self._err(f"group {m.sam or key}: {_why(e)}")
+
+    def _delete_ous(self) -> None:
+        wanted = {(KIND_OU, d.key) for d in self.desired.ous}
+        gone = [(m, self.tree.objs[m.guid]) for (kind, key), m in self.mapping.items()
+                if kind == KIND_OU and (kind, key) not in wanted and not m.drop and m.guid in self.tree.objs]
+        for m, obj in sorted(gone, key=lambda x: -len(split_dn(x[1].dn))):  # deepest first
+            if self.tree.children_of(obj.dn):
+                self.out.kept.append(obj.dn)  # something is still in it (a computer, a hand-made object): keep it
+                continue
+            try:
+                self.ld.delete(obj.dn)
+                self.tree.remove(obj)
+                m.drop = True
+            except (DirectoryError, WriteRefused):
+                raise
+            except Exception as e:  # noqa: BLE001
+                self._err(f"OU {obj.one('ou') or m.key}: {_why(e)}")
+        for (kind, key), m in self.mapping.items():  # the OU is gone from the directory already
+            if kind == KIND_OU and (kind, key) not in wanted and m.guid not in self.tree.objs:
+                m.drop = True
+
+    # ------------------------------------------------------------------ 7. purge
+
+    def _purge(self) -> None:
+        limit = timedelta(days=self.retention_days)
+        for (kind, key), m in list(self.mapping.items()):
+            if kind not in (KIND_USER, KIND_COMPUTER) or m.state != STATE_DELETED or m.drop:
+                continue
+            if m.deleted_at is None:  # should not happen: start the clock now rather than delete at once
+                m.deleted_at, m.dirty = self.now, True
+                continue
+            if self.now - m.deleted_at < limit:
+                continue
+            obj = self.tree.objs.get(m.guid)
+            buildings = m.data.get("buildings") or None
+            try:
+                if obj is not None:
+                    self.ld.delete(obj.dn)
+                    self.tree.remove(obj)
+                m.drop = True
+            except (DirectoryError, WriteRefused):
+                raise
+            except Exception as e:  # noqa: BLE001
+                self._err(f"purging the account {m.sam or key}: {_why(e)}", key if kind == KIND_USER else None, buildings)
+                continue
+            self.out.audits.append(AuditItem(
+                f"directory.{kind}.purge", "device" if kind == KIND_COMPUTER else "user", key,
+                {"reason": f"disabled for {self.retention_days} days after the deletion in SMP"}, buildings))
+
+    # ------------------------------------------------------------------ the end
+
+    def _report_unmanaged(self) -> None:
+        known = {m.guid for m in self.mapping.values() if not m.drop} | set(self.owner)
+        for o in sorted(self.tree.objs.values(), key=lambda o: o.dn.lower()):
+            if o.guid not in known and o.kind != "computer":  # computer accounts are the domain-join phase's
+                self.out.unmanaged.append({"dn": o.dn, "kind": o.kind})
+        if self.foreign is not None:
+            self.out.not_managed_users = list(self.foreign.users)
+
+    def _finish(self) -> None:
+        for m in self.mapping.values():
+            if m.drop:
+                continue
+            obj = self.tree.objs.get(m.guid)
+            if obj is not None and m.dn != obj.dn:
+                m.dn, m.dirty = obj.dn, True
+        live = [m for m in self.mapping.values() if not m.drop]
+        self.out.counts = {
+            "users": sum(1 for m in live if m.kind == KIND_USER and m.state == STATE_ACTIVE),
+            "pending_purge": sum(1 for m in live if m.kind == KIND_USER and m.state == STATE_DELETED),
+            "computers": sum(1 for m in live if m.kind == KIND_COMPUTER and m.state == STATE_ACTIVE),
+            "computers_pending_purge": sum(1 for m in live if m.kind == KIND_COMPUTER and m.state == STATE_DELETED),
+            "groups": sum(1 for m in live if m.kind in (KIND_GROUP, KIND_ROLEGROUP)),
+            "ous": sum(1 for m in live if m.kind == KIND_OU),
+        }
+        self.out.writes = self.ld.writes
+        self.out.warnings = list(self.desired.warnings)
