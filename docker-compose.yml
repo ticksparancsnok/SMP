@@ -96,9 +96,13 @@ services:
       # address PCs use for the domain controller. Empty = no domain.
       SMP_AD_DOMAIN: ${SMP_AD_DOMAIN:-}
       SMP_DC_IP: ${SMP_DC_IP:-}
+      # What the DC publishes for the directory sync (read-only volume): ca.pem, info.json
+      # and sync-password. Empty while the domain profile has never run.
+      SMP_AD_SHARE_DIR: /dc-share
     volumes:
       - softwaredata:/app/data/software
       - wgshared:/wg-shared
+      - dcshare:/dc-share:ro
     expose:
       - "8000"  # nginx only; not published on the host
     depends_on:
@@ -275,8 +279,9 @@ services:
 
   # Samba Active Directory domain controller for the school's Windows domain: Kerberos, LDAP
   # (LDAPS for SMP), SMB (SYSVOL), DNS for the AD zone and a time service (chrony) for the
-  # PCs. The first start provisions the domain from SMP_AD_DOMAIN / SMP_AD_NETBIOS /
-  # SMP_AD_ADMIN_PASSWORD (.env, written by install.sh); later starts never do, and refuse
+  # PCs. The first start provisions the domain from SMP_AD_DOMAIN / SMP_AD_NETBIOS (.env,
+  # written by install.sh) and the Administrator's password (./secrets/ad_admin_password,
+  # written by install.sh too, see `secrets:` at the bottom); later starts never do, and refuse
   # a changed domain name. The whole DC (databases, SYSVOL, smb.conf, TLS certificate) is
   # the sambadata volume. See samba-dc/entrypoint.sh and docs/domain-controller.md.
   # Addressing, no NAT: the PCs reach SMP_DC_IP, an extra address the entrypoint puts on
@@ -292,19 +297,39 @@ services:
     environment:
       SMP_AD_DOMAIN: ${SMP_AD_DOMAIN:-}
       SMP_AD_NETBIOS: ${SMP_AD_NETBIOS:-}
-      # only read at the first start (creates the domain's Administrator)
-      SMP_AD_ADMIN_PASSWORD: ${SMP_AD_ADMIN_PASSWORD:-}
       SMP_DC_IP: ${SMP_DC_IP:-10.77.0.2}
       SMP_DC_LAN_ACCESS: ${SMP_DC_LAN_ACCESS:-off}
       SMP_DC_LAN_ALLOW: ${SMP_DC_LAN_ALLOW:-}
       SMP_DOCKER_SUBNET: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}
       SMP_WG_SUBNET: ${SMP_WG_SUBNET:-10.77.0.0/16}
+      # Password lockout: wrong passwords before an account locks (0 = never), and for how
+      # many minutes it stays locked (also the time after which the count restarts).
+      SMP_AD_LOCKOUT_THRESHOLD: ${SMP_AD_LOCKOUT_THRESHOLD:-20}
+      SMP_AD_LOCKOUT_MINUTES: ${SMP_AD_LOCKOUT_MINUTES:-2}
+    # The SMP server reaches LDAPS at this name, the one in the DC's TLS certificate
+    # (dc.<domain>), which resolves to the DC's docker address. The fallback only keeps
+    # compose rendering when the variable is empty (then the service is never started).
+    networks:
+      default:
+        aliases:
+          - dc.${SMP_AD_DOMAIN:-domain.invalid}
+    # The Administrator's password, as a file at /run/secrets/ad_admin_password (not an
+    # environment variable, so `docker inspect` does not show it). Only read at the first
+    # start. Compose needs the file to exist whenever this service is created, even for a
+    # later start that does not read it (and for `run` of this service, e.g. dc-restore);
+    # a stack without the `domain` profile never looks at it.
+    secrets:
+      - ad_admin_password
     # Docker's DNS stays the resolver (it finds `wg`); names it does not know are asked of
     # Samba's own DNS on loopback, so the container sees its zone (samba_dnsupdate needs it).
     dns:
       - 127.0.0.1
     volumes:
       - sambadata:/var/lib/samba
+      # Written here at every start (SMP's service account password, the TLS CA, the
+      # domain's names), read-only in the `server` service: see "The service account" in
+      # docs/domain-controller.md.
+      - dcshare:/dc-share
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -350,3 +375,14 @@ volumes:
   wgshared:
   # Windows domain (profile "domain"): the whole domain controller (see samba-dc/)
   sambadata:
+  # What the DC tells the SMP server (profile "domain", read-only in `server`): the
+  # directory-sync account's password, the TLS CA and the domain's names. Rewritten at every
+  # DC start, so it needs no backup; empty without the domain.
+  dcshare:
+
+secrets:
+  # Domain controller (profile "domain"): the Administrator's initial password, a file next to
+  # .env (owner root, mode 600), written by install.sh when the domain is set up and never
+  # touched by upgrade.sh. Compose only checks the file for services that are started.
+  ad_admin_password:
+    file: ./secrets/ad_admin_password

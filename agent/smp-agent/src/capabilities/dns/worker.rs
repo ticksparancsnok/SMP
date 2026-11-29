@@ -14,6 +14,10 @@
 //!     the resolver keeps serving), and `browser_policies(true)`;
 //!  4. every 60 s (and when the network changed) `adapters_ok()`, else point them again.
 //!
+//! The school's block list for the browsers (`browser_blocklist` in the config) is handed to
+//! the backend while the listeners run, whenever it differs from what was handed over last
+//! (a failure is tried again every `adapters_check`); stopping takes it away again.
+//!
 //! Stopping (config off, agent stop, Drop) puts the PC's DNS back FIRST, then stops the
 //! listeners. If the listeners die later (or can't be bound again) and the mode is
 //! `fail_open`, the DNS settings are restored at once, so the PC isn't left without
@@ -31,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use super::backend::DnsBackend;
 use super::cache::Clock;
-use super::config::{DnsConfig, FailureMode, Parsed};
+use super::config::{BrowserBlock, DnsConfig, FailureMode, Parsed};
 use super::packet::{self, TYPE_A};
 use super::resolver::{PublicHost, Resolver};
 use super::server::{Limits, Listeners, Sockets, SharedResolver};
@@ -150,6 +154,12 @@ struct Live {
     pointed_once: bool,
     adapters_set: bool,
     browser_on: bool,
+    /// What the backend was last given as the browsers' block list (None: nothing yet).
+    browser_list: Option<Vec<BrowserBlock>>,
+    /// The backend was asked to write a list: it must be asked to take it away at the end.
+    browser_list_touched: bool,
+    /// Not before this: after a failure.
+    browser_list_retry: Instant,
     backoff: Duration,
 }
 
@@ -258,6 +268,9 @@ impl Worker {
                     pointed_once: false,
                     adapters_set: false,
                     browser_on: false,
+                    browser_list: None,
+                    browser_list_touched: false,
+                    browser_list_retry: Instant::now(),
                     backoff: self.parts.timing.adapter_backoff_min,
                 });
             }
@@ -312,6 +325,7 @@ impl Worker {
                 flag_after.store(false, Ordering::SeqCst);
             }
         }
+        self.sync_browser_list(l, now);
         self.status.lock().unwrap().route = resolver.current_route();
 
         match l.adapters {
@@ -364,6 +378,33 @@ impl Worker {
         match self.parts.backend.browser_policies(true) {
             Ok(()) => l.browser_on = true,
             Err(why) => self.warn_once(format!("can't set the browsers' DNS policies: {why}")),
+        }
+    }
+
+    /// Give the backend the browsers' block list when it isn't the one it has.
+    fn sync_browser_list(&mut self, l: &mut Live, now: Instant) {
+        if l.browser_list.as_ref() == Some(&l.cfg.browser_blocklist) || now < l.browser_list_retry {
+            return;
+        }
+        if let Some(why) = l.cfg.browser_list_problem.clone() {
+            self.warn_once(format!("the server's block list for the browsers can't be used ({why}); the browsers get none"));
+        }
+        if l.cfg.browser_blocklist_truncated {
+            self.warn_once("the school's block list is longer than the browsers' policies take; the server sent only part of it".into());
+        }
+        let list = l.cfg.browser_blocklist.clone();
+        l.browser_list_touched |= !list.is_empty();
+        match self.parts.backend.browser_blocklist(&list) {
+            Ok(()) => {
+                if !list.is_empty() || l.browser_list.as_ref().is_some_and(|old| !old.is_empty()) {
+                    log::info!("dns: the browsers' block list is now {} domain(s)", list.len());
+                }
+                l.browser_list = Some(list);
+            }
+            Err(why) => {
+                self.warn_once(format!("can't set the browsers' block list: {why}; trying again in {} s", self.parts.timing.adapters_check.as_secs()));
+                l.browser_list_retry = now + self.parts.timing.adapters_check;
+            }
         }
     }
 
@@ -452,6 +493,11 @@ impl Worker {
         if l.browser_on {
             if let Err(why) = self.parts.backend.browser_policies(false) {
                 log::warn!("dns: can't take the browsers' DNS policies away: {why}");
+            }
+        }
+        if l.browser_list_touched {
+            if let Err(why) = self.parts.backend.browser_blocklist(&[]) {
+                log::warn!("dns: can't take the browsers' block list away: {why}");
             }
         }
         if let Some(mut listeners) = l.listeners.take() {

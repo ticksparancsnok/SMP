@@ -8,9 +8,11 @@
                                       intact domain backup
   backup-tool.py unpack FILE STAGE    verify, then lay the files out in STAGE the way the
                                       running DC keeps them (STAGE must not exist yet)
+  backup-tool.py size FILE            print how many bytes `unpack` would write (no checksums
+                                      are verified: for the free-space check before it)
 
 Used by dc-backup (check, before the stream leaves the container) and by dc-restore
-(unpack). The archive is untrusted input: only plain files and directories under known
+(size, then unpack). The archive is untrusted input: only plain files and directories under known
 top-level names are ever written, and nothing outside STAGE. Messages go to stderr.
 """
 import hashlib
@@ -47,6 +49,8 @@ def members(tar):
         n = clean(m.name)
         if n is None:
             fail("unsafe path in the archive: %r" % m.name)
+        if "before-restore" in n or ".restore-" in n:
+            fail("the archive contains dc-restore's safety copy (%r): Samba's backup no longer skips it, see the comment in dc-restore" % m.name)
         if m.isreg() or m.isdir():
             out[n] = m
         elif m.issym() and n == "etc/smb.conf":
@@ -88,6 +92,20 @@ def verify(tar, mem):
     if count == 0 or "private/sam.ldb" not in sums or "private/secrets.ldb" not in sums:
         fail("SHA256SUM does not cover the databases")
     return count
+
+
+def unpacked_size(tar, mem):
+    """The bytes unpack() would write: the files it lays out, plus SYSVOL's tree."""
+    total = 0
+    for n, m in mem.items():
+        if m.isreg() and (n.startswith("private/") or n == "state/etc/smb.conf"
+                          or (posixpath.dirname(n) == "state" and n.endswith(".tdb"))):
+            total += m.size
+    inner = tarfile.open(fileobj=io.BytesIO(tar.extractfile(mem["sysvol.tar.gz"]).read()), mode="r:*")
+    for m in inner.getmembers():
+        if m.isreg() and not m.name.endswith(".NTACL"):
+            total += m.size
+    return total
 
 
 def write_file(src, dest, mode):
@@ -160,11 +178,16 @@ def clear_backup_markers(path):
 
 
 def main():
-    if len(sys.argv) < 3 or sys.argv[1] not in ("check", "unpack") or (sys.argv[1] == "unpack") != (len(sys.argv) == 4):
-        fail("usage: backup-tool.py check FILE | unpack FILE STAGE")
+    if len(sys.argv) < 3 or sys.argv[1] not in ("check", "unpack", "size") or (sys.argv[1] == "unpack") != (len(sys.argv) == 4):
+        fail("usage: backup-tool.py check FILE | unpack FILE STAGE | size FILE")
     tar = open_tar(sys.argv[2])
     try:
         mem = members(tar)
+        if sys.argv[1] == "size":
+            if "sysvol.tar.gz" not in mem or not mem["sysvol.tar.gz"].isreg() or "private/sam.ldb" not in mem:
+                fail("not a domain backup")
+            print(unpacked_size(tar, mem))
+            return
         count = verify(tar, mem)
         print("smp-dc: backup: %d files verified" % count, file=sys.stderr)
         if sys.argv[1] == "unpack":

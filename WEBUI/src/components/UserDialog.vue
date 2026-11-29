@@ -178,7 +178,14 @@ async function resetPassword(generate: boolean) {
       <div class="row">
         <div class="field">
           <label>{{ t('common.username') }}</label>
-          <input v-model="form.username" :disabled="!isNew" required pattern="[A-Za-z0-9._@\-]+" />
+          <input
+            v-model="form.username"
+            :disabled="!isNew"
+            required
+            maxlength="64"
+            pattern="(?!\.)(?!.*\.\.)[A-Za-z0-9._\-]+(?<!\.)"
+            :title="t('userdlg.username_hint')"
+          />
         </div>
         <div class="field">
           <label>{{ t('common.display_name') }}</label>

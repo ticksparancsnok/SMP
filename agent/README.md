@@ -304,7 +304,8 @@ would be done, so no adapter is ever touched there.
              "doh":    {"path": "/api/v1/agentdns/agent/query"},
              "block_ip": "192.168.1.10", "block_ttl": 60,
              "listen": {"port": 53},
-             "rules": [{"zone": "ad.example.org", "servers": ["10.77.0.2"]}]}
+             "rules": [{"zone": "ad.example.org", "servers": ["10.77.0.2"]}],
+             "browser_blocklist": ["friv.com", ".exact.example.org"]}
 ```
 
 - **Strict.** No section or `enabled` not `true` = nothing runs and `dns.json` is removed.
@@ -312,8 +313,9 @@ would be done, so no adapter is ever touched there.
   unusable server address, a bad port or path, a `block_ip` that isn't an IPv4 address or is
   `0.0.0.0`, a root zone in `rules`...) is *invalid*: logged once, resolver stays off, `dns.json`
   untouched. `tunnel` is there only while the tunnel is enabled for the PC; `block_ip` may be
-  `""`; `listen.port` is for tests; `rules` is optional (Phase 6 sends the AD zone). Unknown
-  keys are ignored.
+  `""`; `listen.port` is for tests; `rules` is optional (Phase 6 sends the AD zone);
+  `browser_blocklist` (and `browser_blocklist_truncated`) are optional too, and a bad list never
+  makes the section invalid (see the end of this section). Unknown keys are ignored.
 - **`dns.json`** (state folder, same permissions as `agent.json`): the last good section. The
   resolver starts from it at boot, before the first heartbeat. Only a config the *server*
   answered with can remove it (no or disabled section). A device the server rejects (401: removed
@@ -368,7 +370,9 @@ would be done, so no adapter is ever touched there.
   State changes are logged once each: lines starting with `dns:` in `agent.log`.
 - **Backend** (`capabilities/dns/backend.rs`, `DnsBackend`): `bind_udp`, `bind_tcp`,
   `point_adapters(listen, mode)` (fail_open keeps the old servers behind ours, fail_closed doesn't;
-  snapshot first; idempotent), `adapters_ok`, `restore_adapters`, `browser_policies(on)`.
+  snapshot first; idempotent), `adapters_ok`, `restore_adapters`, `browser_policies(on)`,
+  `browser_blocklist(domains)` (the worker hands it the config's list while the listeners run,
+  again after a change or a failure, and an empty one at the end; see "Known limitation" below).
   `platform::dns_backend()` makes it: the Windows stub, or on Linux `backend::fake::FakeBackend`.
 
 Testing: `cargo-docker test dns` runs everything on loopback (fake upstreams for the routing rules,
@@ -388,6 +392,74 @@ block page; `smp-agent dns-restore` puts everything back (`ipconfig /all` as bef
 details to look at: that an empty server string really switches an adapter back to DHCP, the
 `HardwareInterface` bit, and the policy names (Edge's are from Microsoft's page; Chrome's and
 Firefox's from memory/summaries).
+
+Tried on a Windows 10 VM in the lab (2026-11-29): the adapter shows `127.0.0.1, <previous server>`
+(`fail_open`), the "SMP" adapter has no DNS server, AD names resolve through the rule to the DC,
+blocked names answer the block page address on the LAN.
+
+### Known limitation: HTTPS sites don't show the block page
+
+DNS blocking alone can't show SMP's block page for an `https://` site. The browser expects a
+valid certificate for *that* name (e.g. `friv.com`), and the block page can't have one; for sites
+with HSTS (many popular ones, some preloaded in the browser) the browser doesn't even offer
+"continue anyway". The site is still blocked, but the student sees a certificate error instead
+of the block page. Every DNS filter has this limit. Off the LAN it shows as "can't be reached"
+instead (the `0.0.0.0` rewrite above). Plain `http://` sites do get the block page.
+
+Built: the agent also writes SMP's own block list into the browsers' enterprise policies, so
+Chrome, Edge and Firefox show their own "blocked by your organization" page for a blocked
+site, HTTPS and HSTS included (the DNS block page still serves everything else). Rejected: an SMP
+root certificate on every PC so the block page can impersonate any site (whoever has the
+server's CA key could then intercept HTTPS on every school PC). How it works and where it stops:
+
+- **What is sent.** The `agentdns` section gets `"browser_blocklist": ["friv.com",
+  ".exact.example.org", ...]` (server: `modules/dns/browser.py`): the school's blocked domains
+  minus what the allowlist re-allows (the sinkhole's own matching), sorted, lower case.
+  `friv.com` means the domain and its subdomains; a leading dot (`.exact.example.org`) that exact
+  name only (an entry added without "include subdomains"). Left out because a browser policy
+  can't say the same: a blocked name with an allowlist entry *below* it (block `example.com`,
+  allow `sub.example.com`: DNS alone handles that one) and SMP's built-in list (DNS-over-HTTPS
+  servers, iCloud Private Relay). It exists only while the agentdns policy is on for the PC, and
+  changes to either list wake the agents' config at once (`dns.blocklist.updated`,
+  `dns.allowlist.updated`; the server keeps the computed list per school until one of them, or
+  5 minutes). Older agents ignore the field.
+- **Size.** At most **1000** entries: Chrome and Edge take 1000 per `URLBlocklist` (more are
+  ignored), Firefox 1000 per `WebsiteFilter` array. When the school's list is longer (in practice:
+  a hosts-file import with tens of thousands of domains), only the *hand-added* entries are sent
+  (the imported ones are dropped as a whole, not cut off alphabetically; the first 1000 if even
+  those are too many) and the section carries `"browser_blocklist_truncated": true` (the server
+  logs a warning, the agent too). Domains that are not in the browser list stay blocked by DNS
+  and show the certificate error on HTTPS sites, as before.
+- **Where it is written** (HKLM, REG_SZ values named `1`, `2`, ... `N`; a list is replaced
+  as a whole, values beyond the new count are deleted):
+
+  | browser | key | entry for `friv.com` | exact-only entry |
+  |---|---|---|---|
+  | Chrome | `SOFTWARE\Policies\Google\Chrome\URLBlocklist` | `friv.com` | `.friv.com` |
+  | Edge | `SOFTWARE\Policies\Microsoft\Edge\URLBlocklist` | `friv.com` | `.friv.com` |
+  | Firefox | `SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter\Block` | `*://*.friv.com/*` | `*://friv.com/*` |
+
+  Check in the browser: `chrome://policy`, `edge://policy`, `about:policies` (Active; "Reload
+  policies" there if it doesn't show yet). Chrome and Edge refresh policies while running, Firefox
+  reads them at start.
+- **Ownership**, like the secure-DNS values above: a list key that already exists and isn't ours
+  (the school's group policy, a hand-made value) is never touched, only logged. What the agent
+  wrote is recorded in `HKLM\SOFTWARE\SMP\AgentDnsPolicies` (`chrome_url_blocklist`,
+  `edge_url_blocklist`, `firefox_website_filter`: a fingerprint of the values, or `writing` in the
+  middle of a change). A list someone changed after the agent wrote it is theirs from then on.
+  Turning DNS off, stopping the agent or service, `smp-agent uninstall` and `smp-agent
+  dns-restore` delete the values and the key of the lists the agent wrote, and the agent's start
+  with no resolver config does the same for leftovers of a crashed run. A school allowlist policy
+  of its own (Chrome `URLAllowlist`, Firefox `Exceptions`) still wins over our entries.
+- **Config checking.** `browser_blocklist` is checked as a whole: more than 1000 entries, an
+  entry that isn't a plain lower-case domain name (at least two labels, no IP address, nothing
+  that means something in a policy pattern), or a duplicate rejects the list, and the browsers get
+  none (logged). The rest of the section still works: a bad list never switches the resolver off.
+- **Limits.** Only Chrome, Edge and Firefox, and only on Windows, and only while the agent's DNS
+  feature is on for the PC. Other browsers, other Chromium browsers (Brave, Opera...) and private
+  or portable copies that ignore machine policy are not covered. The browsers' page is theirs
+  ("blocked by your organization", no SMP wording, no language switch). A user with
+  administrator rights can undo the policy values (as they could undo the DNS settings).
 
 ## Software
 

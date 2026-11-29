@@ -214,6 +214,9 @@ fn base_config() -> DnsConfig {
         block_ttl: 60,
         listen_port: 0,
         rules: vec![],
+        browser_blocklist: vec![],
+        browser_blocklist_truncated: false,
+        browser_list_problem: None,
     }
 }
 
@@ -1619,5 +1622,105 @@ fn with_a_saved_config_the_resolver_starts_instead_and_nothing_is_restored_first
     rig.wait_state(State::Active);
     assert_eq!(rig.restores(), 0, "{:?}", rig.fake.calls());
     assert!(loopback_first(&rig.fake.servers()));
+    rig.dns.stop();
+}
+
+// ---- the school's block list for the browsers ----------------------------------------------
+
+fn block_calls(rig: &Rig) -> Vec<Vec<String>> {
+    rig.fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::BrowserBlocklist(list) => Some(list.into_iter().map(|b| if b.exact { format!(".{}", b.host) } else { b.host }).collect()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn with_list(port: u16, list: Value) -> Value {
+    let mut s = section(port, "fail_open");
+    s["browser_blocklist"] = list;
+    s
+}
+
+fn names(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn the_browsers_block_list_follows_the_config_and_goes_when_the_resolver_stops() {
+    let mut rig = Rig::new();
+    rig.dns.apply_config(Some(&with_list(rig.port, json!(["friv.com", ".exact.example.org"]))));
+    rig.wait_state(State::Active);
+    eventually("the list is handed over", Duration::from_secs(5), || (block_calls(&rig).len() == 1).then_some(()));
+    assert_eq!(block_calls(&rig), vec![names(&["friv.com", ".exact.example.org"])]);
+    // the same list again: nothing new is asked
+    rig.dns.apply_config(Some(&with_list(rig.port, json!(["friv.com", ".exact.example.org"]))));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(block_calls(&rig).len(), 1);
+    // a different one replaces it
+    rig.dns.apply_config(Some(&with_list(rig.port, json!(["poki.com"]))));
+    eventually("the new list", Duration::from_secs(5), || (block_calls(&rig).len() == 2).then_some(()));
+    assert_eq!(block_calls(&rig)[1], names(&["poki.com"]));
+    // the field gone: an empty list (ours are taken away)
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    eventually("the empty list", Duration::from_secs(5), || (block_calls(&rig).len() == 3).then_some(()));
+    assert!(block_calls(&rig)[2].is_empty());
+    // and with a list again, then the resolver stops: the list is taken away with it
+    rig.dns.apply_config(Some(&with_list(rig.port, json!(["a.example"]))));
+    eventually("a list again", Duration::from_secs(5), || (block_calls(&rig).len() == 4).then_some(()));
+    rig.dns.stop();
+    let calls = block_calls(&rig);
+    assert_eq!(calls.len(), 5);
+    assert!(calls[4].is_empty(), "taken away at the end: {calls:?}");
+}
+
+#[test]
+fn a_resolver_that_never_had_a_list_does_not_ask_for_one_to_be_taken_away_at_the_end() {
+    let mut rig = Rig::new();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    rig.dns.stop();
+    assert!(block_calls(&rig).iter().all(|l| l.is_empty()), "{:?}", block_calls(&rig));
+    assert!(block_calls(&rig).len() <= 1, "at most the start-up's clean-up call: {:?}", block_calls(&rig));
+}
+
+#[test]
+fn a_list_the_agent_cannot_use_is_dropped_and_the_resolver_runs_on() {
+    let mut rig = Rig::new();
+    rig.dns.apply_config(Some(&with_list(rig.port, json!(["friv.com", "not a domain", "*.evil.com"]))));
+    rig.wait_state(State::Active);
+    assert!(rig.ask("www.example.org").is_some());
+    eventually("the browsers get an empty list", Duration::from_secs(5), || (!block_calls(&rig).is_empty()).then_some(()));
+    assert!(block_calls(&rig).iter().all(|l| l.is_empty()), "none of it was used: {:?}", block_calls(&rig));
+    rig.dns.stop();
+}
+
+#[test]
+fn a_failing_policy_write_is_retried_and_does_not_disturb_the_resolver() {
+    let mut rig = Rig::new();
+    rig.fake.with(|s| s.fail_browser_list = Some("access denied".into()));
+    rig.dns.apply_config(Some(&with_list(rig.port, json!(["friv.com"]))));
+    rig.wait_state(State::Active);
+    eventually("tried again", Duration::from_secs(5), || (block_calls(&rig).len() >= 3).then_some(()));
+    assert!(rig.ask("www.example.org").is_some());
+    rig.fake.with(|s| s.fail_browser_list = None);
+    let tried = block_calls(&rig).len();
+    eventually("one more, now working", Duration::from_secs(5), || (block_calls(&rig).len() > tried).then_some(()));
+    let after = block_calls(&rig).len();
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(block_calls(&rig).len(), after, "once it worked, no more asking");
+    rig.dns.stop();
+}
+
+#[test]
+fn the_saved_config_brings_the_list_back_at_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    config::save(dir.path(), &with_list(port, json!(["friv.com"]))).unwrap();
+    let mut rig = Rig::in_dir(dir, port, |_| {});
+    rig.wait_state(State::Active);
+    eventually("the list", Duration::from_secs(5), || (block_calls(&rig) == vec![names(&["friv.com"])]).then_some(()));
     rig.dns.stop();
 }

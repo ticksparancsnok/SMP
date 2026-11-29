@@ -44,7 +44,7 @@ use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
 use crate::capabilities::dns::adapters::{self, AdapterInfo, AdapterOps};
 use crate::capabilities::dns::backend::{AdapterReport, DnsBackend};
-use crate::capabilities::dns::config::FailureMode;
+use crate::capabilities::dns::config::{BrowserBlock, FailureMode};
 use crate::capabilities::dns::policies::{self, Data, PolicyOps};
 
 use super::registry;
@@ -93,10 +93,23 @@ impl DnsBackend for WindowsDnsBackend {
         Ok(())
     }
 
+    fn browser_blocklist(&mut self, blocks: &[BrowserBlock]) -> Result<(), String> {
+        let report = policies::apply_blocklist(&WinRegistry, blocks)?;
+        if !report.left_alone.is_empty() {
+            log::info!("dns: browser block lists already set by someone else (group policy?), left alone: {:?}", report.left_alone);
+        }
+        Ok(())
+    }
+
     fn restore_leftovers(&mut self) {
         if adapters::Snapshot::exists(&self.state_dir) {
             log::warn!("dns: a resolver that is no longer configured left the adapters changed; restoring them");
             restore_adapters_from_file(&self.state_dir);
+        }
+        // and the browser policy values (and block lists) it wrote: nothing records them but the marker key
+        let left = policies::off(&WinRegistry);
+        if !left.ours.is_empty() {
+            log::warn!("dns: removed {} browser policy value(s) a resolver that is no longer configured had written", left.ours.len());
         }
     }
 }
@@ -361,7 +374,21 @@ impl PolicyOps for WinRegistry {
         match data {
             Data::Str(s) => registry::set_string(HKEY_LOCAL_MACHINE, key, name, s),
             Data::Dword(d) => registry::set_dword(HKEY_LOCAL_MACHINE, key, name, *d),
+            Data::Other => Err(format!("{key}\\{name}: can't write a value of an unknown type")),
         }
+    }
+
+    fn list(&self, key: &str) -> Option<Vec<(String, Data)>> {
+        let values = registry::list_values(HKEY_LOCAL_MACHINE, key)?;
+        Some(values.into_iter().map(|(name, value)| (name, match value {
+            registry::Value::String(text) => Data::Str(text.into()),
+            registry::Value::Dword(d) => Data::Dword(d),
+            registry::Value::Other => Data::Other,
+        })).collect())
+    }
+
+    fn delete_key(&self, key: &str) {
+        registry::delete_key(HKEY_LOCAL_MACHINE, key);
     }
 
     fn delete(&self, key: &str, name: &str) {

@@ -14,7 +14,8 @@
 //!
 //! On Windows (`platform/win/dns.rs`) the backend also points the physical adapters at the
 //! resolver (with a snapshot to restore, `adapters.rs`) and switches the browsers' own
-//! secure DNS off (`policies.rs`); elsewhere a fake backend only records what would happen.
+//! secure DNS off and writes the school's block list into theirs (`policies.rs`); elsewhere a
+//! fake backend only records what would happen.
 //!
 //!   packet.rs     DNS wire format: parsing untrusted messages, building answers
 //!   cache.rs      the answer cache, TTL rules
@@ -24,7 +25,7 @@
 //!   worker.rs     the control thread: bind, self-test, adapters, restore, status
 //!   backend.rs    the operating-system hooks (+ a fake for tests and for Linux)
 //!   adapters.rs   which adapters, what to set, the snapshot and the restore (plain logic)
-//!   policies.rs   the browsers' secure-DNS policy values (plain logic)
+//!   policies.rs   the browsers' policy values: secure DNS off, the block lists (plain logic)
 //!   config.rs     the section, parsed strictly, and dns.json
 
 #[cfg(any(windows, test))]

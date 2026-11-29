@@ -6,7 +6,9 @@
 # SMP uninstaller: stops and removes every SMP container (all profiles: frp, acme, tunnel,
 # domain), the images built for them, the network, and every data volume (database, DNS,
 # software uploads, tunnel keys, domain controller). This DELETES ALL SMP DATA.
-# Unrelated Docker containers are not touched. The files in this folder (.env, nginx/certs, ...) are left alone.
+# It also removes this install's scheduled-backup timer (needs root where it was installed).
+# Unrelated Docker containers are not touched. The files in this folder (.env, secrets/, backups/,
+# nginx/certs, ...) are left alone.
 #
 #   ./uninstall.sh
 set -euo pipefail
@@ -17,6 +19,11 @@ cd "$(dirname "$0")"
 echo "This removes all SMP containers and DELETES ALL SMP DATA (users, settings, audit log, domain)."
 read -r -p "Type DELETE to continue: " answer || true
 [ "$answer" = DELETE ] || { echo "stopped, nothing removed"; exit 1; }
+
+# The backup timer first: it must not start a backup of data that is being deleted. Works without .env.
+if [ -f tools/backup.sh ]; then
+    bash tools/backup.sh --remove-timer || echo "warning: couldn't remove the scheduled backup timer (run ./uninstall.sh as root, or tools/backup.sh --remove-timer)" >&2
+fi
 
 # By compose's project label, not `docker compose down`: that needs a complete .env, and
 # this must also work when .env is gone or broken. Nothing outside this project is touched.

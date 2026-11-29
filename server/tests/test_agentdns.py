@@ -10,6 +10,7 @@ import asyncio
 import socket
 import time
 import uuid
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -23,6 +24,9 @@ from smp.modules.agent import AgentModule
 from smp.modules.agent.api import agent_config
 from smp.modules.agent.crypto import MAX_SKEW_SECONDS
 from smp.modules.agentdns import DOH_PATH
+from smp.modules.dns.browser import browser_blocklist
+from smp.modules.dns.imports import IMPORTED_BY
+from smp.modules.dns.models import DnsBlocklistEntry
 from tests.conftest import login_scoped, make_building, make_client
 from tests.test_agent import FakeAgent, approve
 
@@ -117,6 +121,7 @@ def fresh_proxy(app, monkeypatch):
     proxy.udp_timeout, proxy.tcp_timeout, proxy.retries, proxy.max_inflight = 3.0, 3.0, 1, 256
     proxy.inflight = 0
     proxy.clock = time.monotonic
+    app.state.registry.get("agentdns").browser_lists.invalidate()
     settings = get_settings()
     monkeypatch.setattr(settings, "sinkhole_ip", "")
     monkeypatch.setattr(settings, "dns_port", 53)
@@ -331,6 +336,148 @@ async def test_the_ad_zone_goes_to_the_domain_controller(app, admin, monkeypatch
 
 def test_changes_wake_the_agents():
     assert {"core.policy.changed", "core.settings.changed"} <= set(AgentModule.WAKE_ON)
+
+
+# --------------------------------------------------------------------------- the browsers' block list
+
+BLOCK = "/api/v1/dns/blocklist"
+ALLOW = "/api/v1/dns/allowlist"
+
+
+@pytest.fixture
+def no_sinkhole_sync(monkeypatch):
+    async def nothing(org_id) -> None:
+        return None
+
+    monkeypatch.setattr("smp.modules.dns.api.sync_org", nothing)
+
+
+async def block(admin, domain: str, include_subdomains: bool = True) -> None:
+    r = await admin.post(BLOCK, json={"domain": domain, "include_subdomains": include_subdomains})
+    assert r.status_code == 201, r.text
+
+
+async def allow(admin, domain: str, include_subdomains: bool = True) -> None:
+    r = await admin.post(ALLOW, json={"domain": domain, "include_subdomains": include_subdomains})
+    assert r.status_code == 201, r.text
+
+
+async def insert(device_id: str, *domains: str, imported: bool = False, include_subdomains: bool = True) -> uuid.UUID:
+    async with db.sessionmaker()() as s:
+        org_id = (await s.get(Device, uuid.UUID(device_id))).org_id
+        for d in domains:
+            s.add(DnsBlocklistEntry(org_id=org_id, domain=d, include_subdomains=include_subdomains, reason="imported" if imported else "",
+                                    added_by=IMPORTED_BY + "someone" if imported else "someone", added_at=datetime.now(UTC)))
+        await s.commit()
+        return org_id
+
+
+async def test_the_browser_list_is_the_effective_block_list(app, admin, no_sinkhole_sync):
+    agent, device_id = await pc(app, admin)
+    await switch(admin, "org")
+    assert "browser_blocklist" not in await section(app, agent), "nothing blocked: no field"
+
+    await block(admin, "friv.com")
+    await block(admin, "poki.com")
+    await block(admin, "Only.Example.org", include_subdomains=False)
+    await block(admin, "carved.com")
+    await block(admin, "reallowed.net")
+    await allow(admin, "poki.com")  # a hole in the list: allowlist wins
+    await allow(admin, "sub.carved.com")  # an exception below a blocked name: the policy can't say that
+    await allow(admin, "reallowed.net", include_subdomains=False)
+    await insert(device_id, "ads.example.net", "x.imported.org", imported=True)
+    await settle(app)
+    s = await section(app, agent)
+    assert s["browser_blocklist"] == [".only.example.org", "ads.example.net", "friv.com", "x.imported.org"]
+    assert "browser_blocklist_truncated" not in s
+
+    # the same state, the same section and version (deterministic)
+    assert await section(app, agent) == s
+    a, b = (await agent.heartbeat()).json(), (await agent.heartbeat()).json()
+    assert a["config_version"] == b["config_version"] and a["config"]["agentdns"]["browser_blocklist"] == s["browser_blocklist"]
+
+    # the policy off for this PC: the whole section (and with it the list) is gone
+    await switch(admin, "device", device_id, enabled=False)
+    assert await section(app, agent) is None
+
+
+async def test_a_list_change_changes_the_config_and_wakes_the_agents(app, admin, no_sinkhole_sync):
+    agent, _ = await pc(app, admin)
+    await switch(admin, "org")
+    hub = app.state.registry.get("agent").hub
+    before = (await agent.heartbeat()).json()["config_version"]
+    generation = hub.generation
+
+    await block(admin, "friv.com")
+    await settle(app)
+    assert hub.generation > generation, "the blocklist event woke the agents"
+    after = (await agent.heartbeat()).json()
+    assert after["config_version"] != before and after["config"]["agentdns"]["browser_blocklist"] == ["friv.com"]
+
+    generation = hub.generation
+    await allow(admin, "friv.com")
+    await settle(app)
+    assert hub.generation > generation, "so did the allowlist event"
+    third = (await agent.heartbeat()).json()
+    assert "browser_blocklist" not in third["config"]["agentdns"] and third["config_version"] == before  # empty again: as before
+
+    generation = hub.generation
+    entries = (await admin.get(BLOCK)).json()["items"]
+    assert (await admin.delete(f"{BLOCK}/{entries[0]['id']}")).status_code == 204
+    await settle(app)
+    assert hub.generation > generation, "and a deletion"
+
+
+async def test_the_browser_list_is_capped_and_the_hand_added_entries_come_first(app, admin, monkeypatch):
+    agent, device_id = await pc(app, admin)
+    await switch(admin, "org")
+    manual = [f"m{i}.example.org" for i in range(3)]
+    imported = [f"i{i}.example.net" for i in range(4)]
+    org_id = await insert(device_id, *manual)
+    await insert(device_id, *imported, imported=True)
+
+    async def listed(limit: int):
+        async with db.sessionmaker()() as s:
+            return await browser_blocklist(s, org_id, limit)
+
+    full = await listed(7)  # everything fits exactly
+    assert (list(full.entries), full.truncated) == (sorted(manual + imported), False)
+    short = await listed(6)  # the imports don't fit: none of them is sent
+    assert (list(short.entries), short.truncated) == (manual, True)
+    cut = await listed(2)  # even the hand-added ones don't: the first ones, in order
+    assert (list(cut.entries), cut.truncated) == (manual[:2], True)
+    only = await listed(3)  # the hand-added ones fill it: still no imports
+    assert (list(only.entries), only.truncated) == (manual, True)
+
+    # through the config: the flag travels, the cache is used and cleared
+    monkeypatch.setattr("smp.modules.agentdns.BROWSER_LIST_MAX", 6)
+    app.state.registry.get("agentdns").browser_lists.invalidate()
+    s = await section(app, agent)
+    assert s["browser_blocklist"] == manual and s["browser_blocklist_truncated"] is True
+
+
+async def test_the_browser_list_is_remembered_until_the_lists_change(app, admin, monkeypatch, no_sinkhole_sync):
+    agent, device_id = await pc(app, admin)
+    await switch(admin, "org")
+    await block(admin, "friv.com")
+    await settle(app)
+    calls = []
+    real = browser_blocklist
+
+    async def counting(*a, **kw):
+        calls.append(1)
+        return await real(*a, **kw)
+
+    monkeypatch.setattr("smp.modules.agentdns.browser_blocklist", counting)
+    cache = app.state.registry.get("agentdns").browser_lists
+    cache.invalidate()
+    for _ in range(3):
+        assert (await section(app, agent))["browser_blocklist"] == ["friv.com"]
+    assert len(calls) == 1, "computed once for three configs"
+    await block(admin, "poki.com")
+    await settle(app)
+    assert (await section(app, agent))["browser_blocklist"] == ["friv.com", "poki.com"]
+    assert len(calls) == 2
 
 
 # --------------------------------------------------------------------------- DNS over HTTPS

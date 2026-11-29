@@ -376,8 +376,10 @@ class HeartbeatIn(BaseModel):
     address: str | None = Field(default=None, max_length=64)
     # What this agent can do (its capabilities' names); None from agents before 1.0.4.
     capabilities: list[Annotated[str, Field(max_length=32)]] | None = Field(default=None, max_length=32)
-    # The console user's Windows SID (Phase S: matched against the directory user's objectSid
-    # once the school has a domain); None from agents that don't report it. Not stored.
+    # The console user's Windows SID (Phase S step 2: matched against the directory user's
+    # objectSid, classroom/staff_session.py); None from agents that don't report it. Not stored on
+    # the device: it is decided on again at every heartbeat, and the classroom module keeps the
+    # last one in memory for the re-check after a role change.
     user_sid: str | None = Field(default=None, max_length=256)
     # Hybrid HTTPS: which route the agent used for this request, "lan" or "public"; absent
     # while it has no LAN address. Anything else is ignored (see ROUTES), not rejected.

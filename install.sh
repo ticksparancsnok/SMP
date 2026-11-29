@@ -20,14 +20,18 @@
 #    or also over the internet through a VPS running frps (hybrid / online)
 #    It also offers (default no) a Samba AD domain controller for Windows logon: the domain
 #    name, who may reach it, and its address; the Administrator password is generated
-#    into .env. The DC creates the domain by itself on its first start; the installer
-#    waits until it is healthy
+#    into the file secrets/ad_admin_password (not .env). The DC creates the domain by
+#    itself on its first start; the installer waits until it is healthy
+#    It also asks how often to back up (off, hourly, daily or weekly; default daily) and
+#    for how many days to keep the backups (default 14); see tools/backup.sh
 # 2. builds and starts the containers (nginx in front, HTTPS with a self-signed
 #    certificate unless nginx/certs/ holds a real one) and waits until all is up.
 #    The server image also compiles the Windows agent, offered at
 #    https://<smp>/downloads/smp-agent.exe
 # 3. on first setup: asks for the school name and the admin username, creates them,
 #    and prints the admin's one-time password (changed at first sign-in)
+# 4. installs (or refreshes, from .env) the timer that makes the scheduled backups:
+#    tools/backup.sh --install-timer. A timer that can't be installed is only a warning.
 #
 # Answers can also be piped in (one per line), e.g. for automated test installs
 # (`bash install.sh < answers`, not `curl ... | bash`: the script itself would be stdin).
@@ -402,14 +406,21 @@ dc_ask() {
     fi
 }
 
-# dc_save: writes the answers of dc_ask into .env (after access_save: COMPOSE_PROFILES keeps its profiles).
+write_secret() {  # write_secret NAME VALUE -> secrets/NAME (the folder mode 700, the file 600, no newline at the end)
+    mkdir -p secrets && chmod 700 secrets
+    if ! { (umask 077 && printf '%s' "$2" >"secrets/$1") && chmod 600 "secrets/$1"; }; then die "can't write secrets/$1"; fi
+}
+
+# dc_save: writes the answers of dc_ask into .env (and the Administrator password into secrets/) (after access_save: COMPOSE_PROFILES keeps its profiles).
 dc_save() {
     [ "$DC_ON" = yes ] || return 0
     local profiles
     env_nl
     env_set SMP_AD_DOMAIN "$DC_DOMAIN"
     env_set SMP_AD_NETBIOS "$DC_NETBIOS"
-    env_set SMP_AD_ADMIN_PASSWORD "$(gen_ad_password)"  # generated, never asked: only the DC's first provisioning uses it
+    # Generated, never asked: only the DC's first provisioning uses it. A file (compose passes it as a secret), not
+    # .env and not an environment variable: `docker inspect` doesn't show it. upgrade.sh never touches secrets/.
+    write_secret ad_admin_password "$(gen_ad_password)"
     env_set SMP_DC_IP "$DC_IP"
     env_set SMP_DC_LAN_ACCESS "$DC_LAN"
     [ "$DC_LAN" != allowlist ] || env_set SMP_DC_LAN_ALLOW "$DC_ALLOW"
@@ -422,6 +433,38 @@ dc_save() {
         env_set COMPOSE_FILE docker-compose.yml:docker-compose.dc-lan.yml
     fi
     env_set COMPOSE_PROFILES "$profiles"
+}
+
+# ------------------------------------------------------------------ scheduled backups
+# Asked once, on a FRESH .env only, like the questions above. An .env without these keys means daily / 14 days
+# (tools/backup.sh). They are applied by tools/backup.sh --install-timer, which every run of this installer does.
+is_backup_interval() { case $1 in off | hourly | daily | weekly) return 0 ;; *) return 1 ;; esac; }
+is_days() { [[ $1 =~ ^[1-9][0-9]{0,3}$ ]]; }
+
+# backup_ask: the questions, answers in BK_INTERVAL / BK_KEEP (nothing is written yet)
+backup_ask() {
+    BK_INTERVAL=daily BK_KEEP=14
+    say ""
+    say "SMP can back itself up on a schedule (encrypted, into backups/scheduled/ in this folder):"
+    say "the database, and the domain controller if you set one up."
+    while :; do
+        ask BK_INTERVAL "Scheduled backups (off, hourly, daily or weekly)" daily
+        BK_INTERVAL=${BK_INTERVAL,,}
+        is_backup_interval "$BK_INTERVAL" && break
+        warn "type off, hourly, daily or weekly"
+    done
+    [ "$BK_INTERVAL" != off ] || return 0
+    while :; do
+        ask BK_KEEP "Keep the backups for how many days (the newest one is always kept)" 14
+        is_days "$BK_KEEP" && break
+        warn "not a number of days (a whole number, 1 or more): $BK_KEEP"
+    done
+}
+
+backup_save() {
+    env_nl
+    env_set SMP_BACKUP_INTERVAL "$BK_INTERVAL"
+    env_set SMP_BACKUP_KEEP_DAYS "$BK_KEEP"
 }
 
 # Sourced (the tests do that): only the helpers above are wanted, not an installation.
@@ -616,6 +659,7 @@ if [ ! -f .env ]; then
     # Asked before .env exists: if this is interrupted, the next run asks again.
     access_ask
     dc_ask
+    backup_ask
     cp .env.example .env
     chmod 600 .env  # holds the secrets (and the frp / Cloudflare tokens): readable by its owner only
     env_set SMP_DB_PASSWORD "$(secret)"
@@ -625,10 +669,19 @@ if [ ! -f .env ]; then
     env_set SMP_DNS_SINKHOLE_URL "http://dns-sinkhole:8080"
     access_save
     dc_save
+    backup_save
     say "created .env with new random secrets (keep a copy away from this server: without it the database and its backups can't be opened)"
+    [ "${DC_ON:-no}" != yes ] || say "the domain's Administrator password is in secrets/ad_admin_password (keep a copy away from this server too)"
 else
     say "using the existing .env"
     access_existing_env
+    # With the domain on, compose needs secrets/ad_admin_password to exist (an empty file is fine once
+    # the DC is provisioned). Builds before it kept the password in .env: move it into the file.
+    if [[ ,$(env_get COMPOSE_PROFILES), == *,domain,* ]] && [ ! -f secrets/ad_admin_password ]; then
+        write_secret ad_admin_password "$(env_get SMP_AD_ADMIN_PASSWORD)"
+        sed -i '/^SMP_AD_ADMIN_PASSWORD=/d' .env
+        say "the domain's Administrator password file is secrets/ad_admin_password"
+    fi
     if ! key_ok "$(env_get SMP_SECRET_KEY)"; then
         warn "SMP_SECRET_KEY in .env is missing, too short or a placeholder (the server refuses to start with it)."
         yesno "Generate a new random one?" y || die "set SMP_SECRET_KEY in .env (at least 32 random characters) and run again"
@@ -849,6 +902,16 @@ if grep -qx samba-dc <<<"$services"; then
     fi
 fi
 
+# ------------------------------------------------------------------ scheduled backups
+# (Re)applies SMP_BACKUP_INTERVAL from .env: the systemd timer, or a cron file. Not a reason to stop: SMP itself is up.
+backups_ok=yes
+if [ -f tools/backup.sh ]; then
+    step "Scheduled backups"
+    bash tools/backup.sh --install-timer || { backups_ok=no; warn "The scheduled backups are NOT set up (see above). SMP works; fix it, then run ./install.sh again or: tools/backup.sh --install-timer (as root)."; }
+else
+    backups_ok=no
+fi
+
 # ------------------------------------------------------------------ summary
 https_port=$(env_get SMP_HTTPS_PORT)
 https_port=${https_port:-443}
@@ -901,13 +964,25 @@ if [ $dc_on = yes ]; then
     wg_port=$(env_get SMP_WG_PORT)
     say ""
     say "Domain:      $(env_get SMP_AD_DOMAIN) (NetBIOS $(env_get SMP_AD_NETBIOS)), domain controller at $dc_ip"
-    say "             Administrator password: SMP_AD_ADMIN_PASSWORD in .env (the domain's Administrator: a break-glass"
+    say "             Administrator password: in the file secrets/ad_admin_password (the domain's Administrator: a break-glass"
     say "             account for emergencies, not for daily use; keep a copy away from this server)"
     case $(env_get SMP_DC_LAN_ACCESS) in
         on) say "             PCs on the school network reach it directly at $dc_ip; PCs elsewhere through the tunnel" ;;
         allowlist) say "             only through the tunnel, and from the LAN addresses in SMP_DC_LAN_ALLOW: $(env_get SMP_DC_LAN_ALLOW)" ;;
         *) say "             PCs reach it only through the tunnel (WireGuard gateway, UDP port ${wg_port:-51820}); nothing on the LAN can" ;;
     esac
+fi
+bk_interval=$(env_get SMP_BACKUP_INTERVAL)
+bk_keep=$(env_get SMP_BACKUP_KEEP_DAYS)
+say ""
+if [ "${bk_interval:-daily}" = off ]; then
+    say "Backups:     off (SMP_BACKUP_INTERVAL=off in .env; set hourly, daily or weekly and run ./install.sh to switch them on)"
+elif [ $backups_ok = yes ]; then
+    say "Backups:     ${bk_interval:-daily}, kept ${bk_keep:-14} days, encrypted, in $PWD/backups/scheduled/"
+    say "             list: tools/backup.sh --list   restore: tools/backup.sh --restore backups/scheduled/<time>"
+    say "             keep .env and secrets/ safe away from this server: a backup only opens with the SMP_BACKUP_KEY in .env"
+else
+    warn "Backups:     NOT scheduled (see the warning above)"
 fi
 if [ "$cert_mode" != letsencrypt-cloudflare ] && grep -qs "SMP self-signed" <(dc exec -T nginx openssl x509 -in /etc/nginx/certs/fullchain.pem -noout -subject 2>/dev/null); then
     say ""

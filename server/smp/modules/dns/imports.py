@@ -49,6 +49,9 @@ from smp.modules.dns.models import DnsAllowlistEntry, DnsBlocklistEntry
 MAX_IMPORT_BYTES = 50 * 1024 * 1024  # nginx allows 64 MB; the biggest common lists are ~10 MB
 CHUNK = 10_000
 KEEP_FOR_S = 30 * 60
+# `added_by` of every row an import saves ("imported by: <name>"): what tells them from hand-added
+# entries (api.py create_entry stores the person's name). browser.py relies on it.
+IMPORTED_BY = "imported by: "
 # Memory: a job holds its whole domain list (a 50 MB file is ~2 million domains, a few
 # hundred MB as Python strings) from upload until it's done or forgotten. So each person
 # has one import at a time (a new upload replaces their unconfirmed preview), and a
@@ -192,7 +195,7 @@ async def check(job: ImportJob, content: bytes) -> None:
 
 async def save(job: ImportJob, actor: Actor, bus, sync_org) -> None:
     """Insert the new domains in chunks (one transaction), audit, then sync the sinkhole."""
-    added_by = f"imported by: {job.owner_name}"
+    added_by = f"{IMPORTED_BY}{job.owner_name}"
     now = datetime.now(UTC)
     job.progress_current, job.progress_total = 0, len(job.new)
     try:

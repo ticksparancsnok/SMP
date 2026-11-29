@@ -9,6 +9,7 @@ The whole install/upgrade (containers, database) isn't run here; see the PR note
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -33,6 +34,7 @@ BASE = {
     "tools/version.sh": VERSION_SH.read_text(),
     "tools/release.sh": RELEASE_SH.read_text(),
     "tools/db-backup.sh": (ROOT / "tools" / "db-backup.sh").read_text(),
+    "tools/backup.sh": (ROOT / "tools" / "backup.sh").read_text(),
     "server/Dockerfile": "FROM scratch\n",
     ".env.example": "SMP_SECRET_KEY=\n",
     "server/smp/migrations/versions/0001.py": "one\n",
@@ -93,7 +95,7 @@ def test_upgrade_replaces_removes_and_backs_up_but_never_touches_local_state(tmp
     # Local state that must survive, whatever the release contains.
     (target / ".env").write_text("SMP_SECRET_KEY=keep-me\n")
     make_tree(target, {"nginx/certs/fullchain.pem": "pinned cert\n", "nginx/certs/privkey.pem": "key\n",
-                       "backups/old/x": "x\n", "my-notes.txt": "mine\n"})
+                       "backups/old/x": "x\n", "secrets/ad_admin_password": "Pw1\n", "my-notes.txt": "mine\n"})
     (target / "docs" / "a.md").write_text("edited by hand\n")  # changed locally, and in the release
     old_upgrade = target / "upgrade.sh"
     os.link(old_upgrade, tmp_path / "running-upgrade.sh")  # what a running bash still reads
@@ -107,6 +109,7 @@ def test_upgrade_replaces_removes_and_backs_up_but_never_touches_local_state(tmp
            "server__smp__migrations__versions__0003.py": "three\n",
            # A release must never be able to replace these:
            ".env": "SMP_SECRET_KEY=from-the-release\n",
+           "secrets__ad_admin_password": "from the release\n",
            "nginx__certs__fullchain.pem": "another cert\n"},
     )
     backup = target / "backups" / "b1"
@@ -126,6 +129,7 @@ def test_upgrade_replaces_removes_and_backs_up_but_never_touches_local_state(tmp
     assert (target / "nginx/certs/privkey.pem").read_text() == "key\n"
     assert (target / "my-notes.txt").read_text() == "mine\n"
     assert (target / "backups/old/x").read_text() == "x\n"
+    assert (target / "secrets/ad_admin_password").read_text() == "Pw1\n"
     # the backup: previous copies (with the hand edit) and the lists
     assert (backup / "docs/a.md").read_text() == "edited by hand\n"
     assert (backup / "server/smp/migrations/versions/0002_dropped.py").read_text() == "two\n"
@@ -351,3 +355,91 @@ def test_version_diff_lists_every_component_that_changed(tmp_path):
     broken.write_text("[server]\nversion = \"1.0.3\"\n")  # sections missing
     r = subprocess.run(["sh", str(VERSION_SH), "--diff", str(installed), str(broken)], capture_output=True, text=True)
     assert r.returncode != 0  # upgrade.sh stops with a message instead of guessing
+
+
+# ---- tools/backup.sh: the schedule (timer / cron files), without Docker or systemd
+
+BACKUP_SH = ROOT / "tools" / "backup.sh"
+
+
+def backup_sh(folder: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """tools/backup.sh of a copy of the real one in `folder`, with the schedule files redirected into folder/{systemd,cron}."""
+    make_tree(folder, {"docker-compose.yml": "services: {}\n", "tools/backup.sh": BACKUP_SH.read_text()})
+    (folder / "systemd").mkdir(exist_ok=True)
+    (folder / "cron").mkdir(exist_ok=True)
+    e = {**os.environ, "SMP_SYSTEMD_DIR": str(folder / "systemd"), "SMP_CRON_DIR": str(folder / "cron"),
+         "SMP_BACKUP_NO_SYSTEMCTL": "1", **(env or {})}
+    return subprocess.run(["bash", str(folder / "tools" / "backup.sh"), *args], capture_output=True, text=True, env=e, timeout=30)
+
+
+def test_backup_unit_names_are_unique_per_folder_and_cron_safe(tmp_path):
+    def name(folder: str) -> str:
+        r = subprocess.run(["bash", "-c", f'source "{BACKUP_SH}"; backup_unit_name "$1"', "-", folder], capture_output=True, text=True, check=True)
+        return r.stdout
+    a, b, c = name("/opt/smp"), name("/opt/smp-2"), name("/opt/smp/2")
+    assert a.startswith("smp-backup-opt-smp-") and len({a, b, c}) == 3
+    assert all(re.fullmatch(r"[A-Za-z0-9-]+", n) for n in (a, b, c))  # run-parts skips cron.d names with a dot
+    assert name("/opt/smp") == a  # stable
+
+
+@pytest.mark.parametrize(("interval", "calendar", "delay"), [("hourly", "hourly", "5min"), ("daily", "daily", "30min"), ("weekly", "weekly", "30min")])
+def test_install_timer_writes_a_systemd_service_and_timer(tmp_path, interval, calendar, delay):
+    folder = (tmp_path / "smp").resolve()
+    folder.mkdir()
+    (folder / ".env").write_text(f"SMP_BACKUP_INTERVAL={interval}\nSMP_BACKUP_KEEP_DAYS=7\n")
+    r = backup_sh(folder, "--install-timer", env={"SMP_BACKUP_SCHEDULER": "systemd"})
+    assert r.returncode == 0, r.stderr
+    [timer] = (folder / "systemd").glob("smp-backup-*.timer")
+    [service] = (folder / "systemd").glob("smp-backup-*.service")
+    assert timer.stem == service.stem and "kept 7 days" in r.stdout
+    t, s = timer.read_text(), service.read_text()
+    assert f"OnCalendar={calendar}\n" in t and f"RandomizedDelaySec={delay}\n" in t and "Persistent=true\n" in t
+    assert "WantedBy=timers.target" in t
+    assert f"ExecStart={folder}/tools/backup.sh run\n" in s and f"WorkingDirectory={folder}\n" in s and "Type=oneshot" in s
+    # off removes it again; --remove-timer is repeatable
+    (folder / ".env").write_text("SMP_BACKUP_INTERVAL=off\n")
+    r = backup_sh(folder, "--install-timer", env={"SMP_BACKUP_SCHEDULER": "systemd"})
+    assert r.returncode == 0 and not list((folder / "systemd").iterdir())
+    assert backup_sh(folder, "--remove-timer").returncode == 0
+
+
+def test_install_timer_defaults_to_daily_without_the_settings(tmp_path):
+    folder = (tmp_path / "smp").resolve()
+    folder.mkdir()
+    (folder / ".env").write_text("SMP_SECRET_KEY=x\n")
+    r = backup_sh(folder, "--install-timer", env={"SMP_BACKUP_SCHEDULER": "systemd"})
+    assert r.returncode == 0 and "kept 14 days" in r.stdout
+    assert "OnCalendar=daily" in next((folder / "systemd").glob("*.timer")).read_text()
+
+
+def test_install_timer_cron_fallback_and_remove(tmp_path):
+    folder = (tmp_path / "smp").resolve()
+    folder.mkdir()
+    (folder / ".env").write_text("SMP_BACKUP_INTERVAL=daily\n")
+    r = backup_sh(folder, "--install-timer", env={"SMP_BACKUP_SCHEDULER": "cron"})
+    assert r.returncode == 0, r.stderr
+    [cron] = (folder / "cron").iterdir()
+    assert re.fullmatch(r"[A-Za-z0-9-]+", cron.name)
+    line = [x for x in cron.read_text().splitlines() if x[:1].isdigit()][0]
+    assert re.fullmatch(rf"\d+ [1-4] \* \* \* root {re.escape(str(folder))}/tools/backup.sh run 2>&1 \| logger -t {cron.name}", line)
+    r = backup_sh(folder, "--remove-timer")
+    assert r.returncode == 0 and not list((folder / "cron").iterdir())
+
+
+def test_install_timer_without_systemd_or_cron_warns_and_fails(tmp_path):
+    folder = (tmp_path / "smp").resolve()
+    folder.mkdir()
+    (folder / ".env").write_text("SMP_BACKUP_INTERVAL=daily\n")
+    r = backup_sh(folder, "--install-timer", env={"SMP_BACKUP_SCHEDULER": "none"})
+    assert r.returncode != 0 and "NOT installed" in r.stdout
+    assert not list((folder / "systemd").iterdir()) and not list((folder / "cron").iterdir())
+
+
+@pytest.mark.parametrize("env_text", ["SMP_BACKUP_INTERVAL=monthly\n", "SMP_BACKUP_KEEP_DAYS=0\n", "SMP_BACKUP_KEEP_DAYS=a\n"])
+def test_install_timer_refuses_bad_settings(tmp_path, env_text):
+    folder = (tmp_path / "smp").resolve()
+    folder.mkdir()
+    (folder / ".env").write_text(env_text)
+    r = backup_sh(folder, "--install-timer", env={"SMP_BACKUP_SCHEDULER": "systemd"})
+    assert r.returncode != 0 and "SMP_BACKUP_" in r.stderr
+    assert not list((folder / "systemd").iterdir())

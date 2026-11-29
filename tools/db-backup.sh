@@ -22,18 +22,17 @@
 #                         encrypted -> FILE (chmod 600), then checked by smp_dc_verify
 #   smp_dc_verify FILE    decrypts FILE completely and checks that it is a readable tar
 #   smp_dc_restore FILE   replaces the DC's state (the sambadata volume) with FILE, in a one-off
-#                         container (/smp/dc-restore). The DC must be stopped. Unlike the database,
-#                         the replaced state is NOT kept.
+#                         container (/smp/dc-restore). The DC must be stopped. The replaced state
+#                         is kept inside the volume (.before-restore.sock, see docs/domain-controller.md).
 #
 # Encryption is `smp backup` (server/smp/core/backup.py: streamed AES-256-GCM) with
 # SMP_BACKUP_KEY from .env, in a one-off server container: the key reaches only that
 # container (not the running server, not a command line), and the host needs nothing
 # but docker. The dump itself never touches the disk unencrypted.
 #
-# TODO(scheduled-backups, issue #13): backups are only made by upgrade.sh, before an
-# upgrade. smp_db_backup is meant to be reused for regular (e.g. nightly) backups, with
-# their own retention (upgrade.sh keeps only its newest backup) and a copy off the server.
-# The same goes for smp_dc_backup (it needs the DC running, and says so when it isn't).
+# Used by upgrade.sh (a backup before every upgrade) and by tools/backup.sh (scheduled backups,
+# with their own retention and restore).
+# TODO(issue #13): a copy of the backups off the server is not automated yet.
 
 # The server image's `smp backup`; works whether or not the server is running. Compose's
 # own progress lines are shown only when it fails (they'd bury the messages that matter).
@@ -124,11 +123,12 @@ smp_dc_backup() {
 smp_dc_verify() {
     local file=$1 members
     [ -s "$file" ] || { echo "no backup at $file" >&2; return 1; }
-    # The whole file is decrypted (a damaged or cut-off one fails) and must be a tar with files in
-    # it; `cat` takes what tar leaves unread (its end padding) so decrypting never stops early.
+    # The whole file is decrypted (a damaged or cut-off one fails) and must be a tar.bz2 with files in
+    # it (samba-tool's format; -j because tar can't detect compression on a pipe); `cat` takes what
+    # tar leaves unread (its end padding) so decrypting never stops early.
     (
         set -o pipefail
-        _smp_backup_cmd decrypt <"$file" | { members=$(tar -t) && [ -n "$members" ] && cat >/dev/null; }
+        _smp_backup_cmd decrypt <"$file" | { members=$(tar -tj) && [ -n "$members" ] && cat >/dev/null; }
     ) || { echo "the backup $file can't be read (wrong SMP_BACKUP_KEY in .env, or a damaged file)" >&2; return 1; }
 }
 

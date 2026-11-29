@@ -33,17 +33,24 @@ Samba keeps the Windows permissions of SYSVOL files in an extended attribute. By
 
 ## Settings (`.env`)
 
-All are read by `install.sh` and passed through `docker-compose.yml`.
+All are read by `install.sh` and passed through `docker-compose.yml`. The `Administrator`'s password is not a setting in `.env`: see "The Administrator password" below.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `SMP_AD_DOMAIN` | none (required) | The AD domain's DNS name, like `ad.iskola.hu`. At least two labels, never `.local`. **It must differ from the SMP web hostname** (the PCs' resolver sends the whole AD zone to the DC, and the web hostname must keep resolving publicly). The realm is the same name in upper case; the DC is `dc.<domain>`. |
 | `SMP_AD_NETBIOS` | none (required) | The NetBIOS domain name: at most 15 characters, `A-Z`, `0-9` and `-`. Not `DC`. |
-| `SMP_AD_ADMIN_PASSWORD` | none (required once) | The `Administrator`'s password. **Only read on the very first start**, when the domain is created. Must meet AD complexity: at least 8 characters and at least 3 of upper case, lower case, digits, symbols. |
 | `SMP_DC_IP` | `10.77.0.2` | The one address PCs use for the DC. It is the A record of `dc.<domain>` and the target of every SRV record. In tunnel mode an address inside the tunnel subnet (`.2` to `.15`); in LAN mode a free LAN address of the Docker host. Never inside `SMP_DOCKER_SUBNET`, and not the tunnel gateway's own address. |
 | `SMP_DC_LAN_ACCESS` | `off` | `off`, `allowlist` or `on`: who may reach the DC from the school LAN (below). |
 | `SMP_DC_LAN_ALLOW` | empty | `allowlist` only: comma separated IPv4 addresses or networks (`192.168.1.50,192.168.2.0/24`), prefix 8 to 32, no host bits. |
 | `SMP_DOCKER_SUBNET`, `SMP_WG_SUBNET` | `172.31.255.0/24`, `10.77.0.0/16` | The same values as for the rest of the stack; the firewall trusts these two networks. |
+
+### The Administrator password
+
+The password of the domain's built-in `Administrator` is a **file**, not an environment variable: `secrets/ad_admin_password` in the install folder (next to `.env`; `install.sh` writes it when the domain is set up: one line, owner root, mode 600, and `upgrade.sh` never touches it). `docker-compose.yml` declares it as a compose secret, so the container sees it as `/run/secrets/ad_admin_password`. Consequences:
+
+- **It is only read at the very first start**, when the domain is created, and must meet AD complexity: at least 8 characters and at least 3 of upper case, lower case, digits, symbols. One trailing newline is ignored. If the file is missing, empty or unreadable at that moment, or the password is too weak, the container prints `NOT STARTED: ...` naming the path; fix the file, then `docker compose --profile domain up -d`.
+- After the domain exists the container does not need its content (a start where the file is empty works). **Compose still needs the file to exist** whenever the `domain` profile is active: without it `docker compose up` and `docker compose run samba-dc ...` (the restore) fail with `bind source path does not exist`. Stacks without the domain never look at it.
+- `docker inspect` and `docker compose config` show the file's path but **not the password** (it is in no environment variable, argument or label of the container). The remaining known limit: **root on the Docker host can read the file**, and also the volume and the domain database (password hashes, Kerberos keys) behind it, so this hides the password from `docker inspect` and from non-root Docker users only. After the first start change the password inside the domain; the file is not used again.
 
 A wrong setting is not a crash. The container prints `smp-dc: NOT STARTED: <what is wrong>` with the fix, reports unhealthy and waits. Fix `.env`, then `docker compose --profile domain up -d`.
 
@@ -55,7 +62,7 @@ The first start creates the domain from `SMP_AD_DOMAIN` and `SMP_AD_NETBIOS`. La
 
 With no database in the volume, the entrypoint validates the settings and runs `samba-tool domain provision` (role `dc`, Samba's internal DNS, RFC 2307 attributes on, controller name `dc`). It takes about a minute (the health check allows three). It then writes `smb.conf` and `krb5.conf`, sets the `Administrator`'s password to never expire (it is the break-glass account; nobody logs in to this stack to change it), and starts Samba. If provisioning fails, the half-made state is deleted and the next start tries again.
 
-The `Administrator` password reaches `samba-tool` through the environment of one process, never on a command line, and is never printed. It does stay in the container's environment, like every setting, so `docker inspect` shows it. After the domain exists, change the password inside the domain; the value in `.env` is not used again.
+The `Administrator` password is read from the secret file (see "The Administrator password") and reaches `samba-tool` through the environment of one short-lived process, never on a command line, and is never printed. After the domain exists, change the password inside the domain; the file is not used again.
 
 ## Addressing and firewall
 
@@ -115,7 +122,40 @@ docker compose --profile domain run --rm --no-deps -T --entrypoint /smp/dc-resto
 docker compose --profile domain up -d samba-dc
 ```
 
-It replaces the content of the `sambadata` volume (also a fresh, empty volume). After it, the next normal start runs **the same domain**: same domain SID, same controller name `dc`, same Kerberos keys and machine secrets. The order is: read the stream, check every checksum and unpack into a staging directory, check the database opens, then swap (old files aside, new files in, SYSVOL's permissions rebuilt, old files deleted). Anything wrong **before the swap** (not a tar, truncated, a changed byte, missing parts) stops with `restore failed: ... the volume was not changed`; a failure during the swap puts the old files back.
+(The `samba-dc` service needs `secrets/ad_admin_password` to exist even for this one-off container, see "The Administrator password"; `install.sh` keeps it there.)
+
+It replaces the content of the `sambadata` volume (also a fresh, empty volume). After it, the next normal start runs **the same domain**: same domain SID, same controller name `dc`, same Kerberos keys and machine secrets. The order is: read the stream, check that the volume has room, check every checksum and unpack into a staging directory, check the database opens, then swap (old files aside, new files in, SYSVOL's permissions rebuilt) and finally keep the old files as `.before-restore.sock` (below). Anything wrong **before the swap** (not a tar, truncated, a changed byte, missing parts, not enough free space) stops with `restore failed: ... the volume was not changed`; a failure during the swap puts the old files back.
+
+### The replaced state is kept: `.before-restore.sock`
+
+A restore does not delete what it replaces. The previous domain files are moved to the directory `/var/lib/samba/.before-restore.sock` inside the `sambadata` volume (the next restore replaces it; a restore into an empty volume leaves none). The name ends in `.sock` on purpose: `samba-tool domain backup offline` walks all of `/var/lib/samba` but skips directories named `*.sock`, which keeps this copy (and the restore's working directories `.restore-stage.sock` and `.restore-old.sock`) out of `dc-backup`'s output; Samba itself and `dbcheck` only look at the live files. `dc-backup` refuses an archive that contains such a directory, so a future Samba that stops skipping them is noticed.
+
+- **It costs disk space until the next restore**: the volume then holds the live domain plus a full copy of the previous one (about twice the size of the domain; the check below asks for room for a third copy). Delete it when you do not need it: `docker compose --profile domain run --rm --no-deps --entrypoint rm samba-dc -rf /var/lib/samba/.before-restore.sock` (DC stopped).
+- **Free space is checked first.** The restore needs about the unpacked size of the backup plus 10 percent and 64 MB free in the volume (the previous `.before-restore.sock` still counts as used until the new restore succeeded). If there is less, it stops with `not enough free space in the volume ... Nothing was changed` and names the previous copy as the thing to delete.
+- **Putting the previous state back by hand** (the restore was a mistake): stop the DC, then swap the live files and `.before-restore.sock` in a one-off container. The state you undo is kept in `.before-restore.sock` again, so this can be repeated:
+
+  ```sh
+  docker compose --profile domain stop samba-dc
+  docker compose --profile domain run --rm --no-deps -T --entrypoint sh samba-dc -c '
+  set -eu
+  cd /var/lib/samba
+  [ -d .before-restore.sock ] || { echo "no .before-restore.sock: nothing to put back"; exit 1; }
+  [ ! -e .swap.sock ] || { echo ".swap.sock exists: remove it first"; exit 1; }
+  mkdir .swap.sock
+  for f in * .[!.]*; do
+    [ -e "$f" ] || continue
+    case $f in .before-restore.sock | .swap.sock) ;; *) mv "$f" .swap.sock/ ;; esac
+  done
+  for f in .before-restore.sock/* .before-restore.sock/.[!.]*; do
+    [ -e "$f" ] && mv "$f" .
+  done
+  rmdir .before-restore.sock
+  mv .swap.sock .before-restore.sock
+  '
+  docker compose --profile domain up -d samba-dc
+  ```
+
+  (If the restore itself stopped half way, `.restore-old.sock` exists and the next restore refuses to run: the old domain is in it; move its files back into `/var/lib/samba` or delete it.)
 
 How it works and why not `samba-tool domain backup restore`: that command always creates a **new** controller name (`--newservername`) and deletes the old one, which would change the DC's name, its DNS records and its machine account. An offline backup is a plain copy of the files, so the restore puts the files back: the databases, the TLS certificate, the SYSVOL tree, and it removes the markers that tell Samba "this database is a backup, do not start". `smb.conf` is regenerated at the next start from `.env`.
 
@@ -124,7 +164,7 @@ Limits to know:
 - **Everything since the backup is lost**: accounts created, passwords changed, groups, join state. Windows PCs change their machine password about every 30 days; a PC whose password changed after the backup no longer matches ("trust relationship failed") and must be joined again. After a restore, let SMP re-sync the directory (Phase 7) before anything else.
 - **One controller only.** The restore keeps the DC's identity and does not reset the replication invocation ID, which is right for a single DC. If a second DC were ever added, a restore would need Samba's own procedure.
 - **SYSVOL's Windows permissions are rebuilt from the database** (`samba-tool ntacl sysvolreset`) rather than copied, so manual changes to SYSVOL permissions are not kept. The files themselves (group policy, scripts) are.
-- The restore reads the stream into the container's temporary storage first: it needs free space about the size of the backup, and the same again inside the volume while it swaps.
+- The restore reads the stream into the container's temporary storage first: it needs free space about the size of the backup there, and room for the unpacked backup in the volume (see above).
 - The archive's Samba version should not be newer than the image's (see below).
 
 ## Upgrading Samba
@@ -161,7 +201,8 @@ A Kerberos test from inside: `kinit Administrator@<REALM>` (the container's `krb
 
 - **`NOT STARTED: ...`**: the message says what is wrong and the fix; then `docker compose --profile domain up -d` recreates the container.
   - *the domain in the volume is X but .env says Y*: see "The domain cannot be renamed".
-  - *SMP_AD_ADMIN_PASSWORD does not meet the AD password rules*: use a stronger password; it is only needed for the first start.
+  - *the Administrator's password file /run/secrets/ad_admin_password is missing, empty or unreadable* or *the password in ... does not meet the AD password rules*: write a (stronger) password into `secrets/ad_admin_password` in the install folder; it is only needed for the first start.
+  - *`bind source path does not exist ... secrets/ad_admin_password`* (from `docker compose up` or `run`, no container started): the file must exist whenever the `domain` profile is active, even though a later start does not read it; create it (it may be empty once the domain exists).
   - *cannot add ... (the service needs the NET_ADMIN capability)*: the service was started without its compose settings.
   - *the firewall rules are not accepted by nftables*: `sudo modprobe nf_tables` on the host.
   - *SMP_DC_IP ... is inside SMP_DOCKER_SUBNET*: give the DC an address of its own (tunnel mode: `10.77.0.2`).

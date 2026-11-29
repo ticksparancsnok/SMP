@@ -4,7 +4,7 @@
 
 //! What the resolver needs from the operating system, behind one trait (made by
 //! `platform::dns_backend()`): binding its sockets, pointing the PC's network adapters
-//! at it, and switching the browsers' own secure DNS off. Windows' implementation is
+//! at it, switching the browsers' own secure DNS off, and giving them the school's block list. Windows' implementation is
 //! `platform/win/dns.rs` (a stub in this step: it binds sockets and touches nothing
 //! else); everything else gets `fake::FakeBackend`, which records what it was asked and
 //! keeps an in-memory "adapter", so the whole lifecycle is testable on Linux.
@@ -12,7 +12,7 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 
-use super::config::FailureMode;
+use super::config::{BrowserBlock, FailureMode};
 
 /// What `point_adapters` did, for the log.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,6 +46,11 @@ pub trait DnsBackend: Send {
     /// away again.
     fn browser_policies(&mut self, on: bool) -> Result<(), String>;
 
+    /// Put these domains into the browsers' own block lists (policies.rs), replacing what
+    /// we put there before; an empty slice takes our lists away. A list that already exists
+    /// and isn't ours is left alone. Only while the resolver runs (the worker's business).
+    fn browser_blocklist(&mut self, blocks: &[BrowserBlock]) -> Result<(), String>;
+
     /// A resolver that crashed may have left the adapters pointing at nothing. Called when
     /// the agent starts with no resolver config to start from: puts the snapshot back if
     /// there is one, and does nothing otherwise.
@@ -72,7 +77,7 @@ pub mod fake {
     use std::sync::{Arc, Mutex};
 
     use super::{bind_tcp_std, bind_udp_std, AdapterReport, DnsBackend};
-    use crate::capabilities::dns::config::FailureMode;
+    use crate::capabilities::dns::config::{BrowserBlock, FailureMode};
 
     /// What the backend was asked, in order.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +87,7 @@ pub mod fake {
         Point(Vec<IpAddr>, FailureMode),
         Restore,
         Browser(bool),
+        BrowserBlocklist(Vec<BrowserBlock>),
     }
 
     /// The in-memory "adapter": its DNS servers.
@@ -104,6 +110,8 @@ pub mod fake {
         /// `point_adapters` fails with this.
         pub fail_point: Option<String>,
         pub fail_browser: Option<String>,
+        /// `browser_blocklist` fails with this.
+        pub fail_browser_list: Option<String>,
         /// When set, `restore_adapters` notes whether this loopback port was still bound (the
         /// restore must come before the listeners stop).
         pub probe_port: Option<u16>,
@@ -119,6 +127,7 @@ pub mod fake {
                 busy_ports: Vec::new(),
                 fail_point: None,
                 fail_browser: None,
+                fail_browser_list: None,
                 probe_port: None,
                 restore_saw_listener: None,
             }
@@ -210,6 +219,15 @@ pub mod fake {
         fn restore_leftovers(&mut self) {
             if self.state.lock().unwrap().snapshot.is_some() {
                 self.restore_adapters();
+            }
+        }
+
+        fn browser_blocklist(&mut self, blocks: &[BrowserBlock]) -> Result<(), String> {
+            let mut s = self.state.lock().unwrap();
+            s.calls.push(Call::BrowserBlocklist(blocks.to_vec()));
+            match s.fail_browser_list.clone() {
+                Some(why) => Err(why),
+                None => Ok(()),
             }
         }
 

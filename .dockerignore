@@ -19,6 +19,9 @@
 **/*.log
 **/.env
 **/.env.*
+# the domain admin password file and the (large, encrypted) backups of an install folder
+secrets
+backups
 server/tests
 docs
 # The agent's source goes in (the server image compiles smp-agent.exe), but not its

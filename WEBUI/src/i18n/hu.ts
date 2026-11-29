@@ -166,6 +166,8 @@ const hu: Dictionary = {
   'code.password.too_few_distinct': 'A jelszó legalább {min} különböző karakterből álljon.',
   'code.password.too_common': 'Ez a jelszó túl gyakori, könnyen kitalálható. Válassz másikat.',
   'code.password.contains_username': 'A jelszó nem tartalmazhatja a felhasználónevet.',
+  'code.users.invalid_username':
+    "Érvénytelen felhasználónév: '{username}'. 1-64 karakter lehet: ékezet nélküli betű, szám és . _ - (nincs @, nincs szóköz); nem kezdődhet és nem végződhet ponttal, és nem lehet benne két egymás melletti pont.",
   'code.users.email_taken': 'Ez az e-mail cím már egy másik felhasználóhoz tartozik.',
   'code.users.admin_not_room_scoped': 'Az adminisztrátor szerepkör nem köthető teremhez.',
   'code.users.cannot_disable_self': 'Saját magadat nem tilthatod le.',
@@ -236,7 +238,8 @@ const hu: Dictionary = {
     `a fejléc legyen: ${p.expected_hu} vagy ${p.expected} (ez van: ${p.found || 'üres'})`,
   'code.import.too_many_rows': 'legfeljebb {max} sor importálható egyszerre',
   'code.import.missing_username': 'hiányzik a felhasználónév',
-  'code.import.invalid_username': "érvénytelen felhasználónév: '{username}' (csak betű, szám, . _ @ - ; ékezet nélkül)",
+  'code.import.invalid_username':
+    "érvénytelen felhasználónév: '{username}' (1-64 karakter: ékezet nélküli betű, szám és . _ - ; nem lehet benne @; nem kezdődhet és nem végződhet ponttal, és nem lehet benne két egymás melletti pont)",
   'code.import.duplicate_username': "a(z) '{username}' felhasználónév már szerepel a {row}. sorban",
   'code.import.name_too_long': 'a név legfeljebb {max} karakter lehet',
   'code.import.class_too_long': 'az osztály neve legfeljebb {max} karakter lehet',
@@ -351,6 +354,8 @@ const hu: Dictionary = {
 
   'userdlg.new_title': 'Új felhasználó',
   'userdlg.edit_title': 'Szerkesztés: {username}',
+  'userdlg.username_hint':
+    '1-64 karakter: betű, szám és . _ - (ékezet és @ nélkül); nem kezdődhet és nem végződhet ponttal, és nem lehet benne két egymás melletti pont',
   'userdlg.password_label': 'Jelszó – első belépéskor cserélni kell',
   'userdlg.password_otp': 'Egyszeri jelszó generálása (ajánlott)',
   'userdlg.password_custom': 'Egyedi jelszó',
@@ -380,7 +385,7 @@ const hu: Dictionary = {
   'import.columns_other': 'Name | Username | Class',
   'import.columns_other_after': ' is elfogadottak.',
   'import.intro':
-    '(több osztály vesszővel elválasztva). Minden importált felhasználó diák lesz, és saját egyszeri jelszót kap, amivel első belépéskor saját jelszót választ. A már létező felhasználónevek kimaradnak, a hiányzó osztályok létrejönnek.',
+    '(több osztály vesszővel elválasztva). Minden importált felhasználó diák lesz, és saját egyszeri jelszót kap, amivel első belépéskor saját jelszót választ. A már létező felhasználónevek kimaradnak, a hiányzó osztályok létrejönnek. Felhasználónév: 1-64 karakter, csak betű, szám és . _ - lehet (ékezet és @ nélkül), pont nem lehet az elején és a végén.',
   'import.sample': 'Minta letöltése',
   'import.file': 'Fájl',
   'import.buildings': 'Épület',

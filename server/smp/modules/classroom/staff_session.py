@@ -16,27 +16,70 @@ and the readers below ignore a stale flag.
 
 from __future__ import annotations
 
+import re
 import uuid
+from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from smp.core.config import get_settings
 from smp.core.models import Device
+
+if TYPE_CHECKING:
+    from smp.core.models import User
+
+STAFF_PERMISSION = "classroom.staff_session"
+# A user of a Windows domain: S-1-5-21-<three domain numbers>-<RID>. The SID of a local
+# account is S-1-5-21-<the PC's numbers>-<RID> and looks the same; it is told apart only by
+# not matching any user's objectSid.
+DOMAIN_USER_SID_RE = re.compile(r"S-1-5-21-\d{1,10}-\d{1,10}-\d{1,10}-\d{1,10}")
+
+
+def is_domain_sid(sid: str | None) -> bool:
+    """Does `sid` have the shape of a domain user's SID (the only kind that is ever looked up)?"""
+    return bool(sid) and DOMAIN_USER_SID_RE.fullmatch(sid or "") is not None
+
+
+async def _user_by_sid(db: AsyncSession, org_id: uuid.UUID, sid: str) -> User | None:
+    """The SMP user whose domain account has this objectSid, from the directory module. Without
+    the module (not built, not enabled in this install, or no domain) there is nobody to find,
+    the same way agentdns treats a missing tunnel module."""
+    enabled = get_settings().enabled_module_names()
+    if enabled is not None and "directory" not in enabled:
+        return None
+    try:
+        from smp.modules.directory.lookup import user_by_sid
+    except ImportError:
+        return None
+    return await user_by_sid(db, org_id, sid)
 
 
 async def decide(db: AsyncSession, registry, device: Device, user_name: str | None, user_sid: str | None) -> bool:
     """Is the user now logged in at `device` a staff member? Called only while the
     setting `staff_exemption` is on and a user is logged in.
 
-    Step 1 (today): always False. No local Windows account counts as staff (roadmap O8),
-    and a bare local account name is never matched against SMP usernames (it is
-    spoofable, roadmap section 6 / 11).
-    Step 2 (with the domain, phases 7 and 9): match the agent's `user_sid` against the
-    objectSid stored on an SMP user, then ask that user's principal for
-    `classroom.staff_session`. The core.user.updated re-check of the devices where the
-    user is logged in comes with it (nothing to re-check while this is constant).
+    Step 2: the agent's `user_sid`, if it is a domain user's SID, is matched against the
+    objectSid of an SMP user (modules/directory/lookup.py); that user is staff when their
+    principal has `classroom.staff_session` (any teacher-or-higher assignment anywhere, O7).
+    Everything else is False: a local account, an unknown SID, a missing SID (an agent
+    from before Phase S), a disabled user, a PC without a domain. `user_name` is never
+    matched against SMP usernames: a bare account name is spoofable (roadmap section 6 / 11).
     """
-    return False
+    return await staff_for_sid(db, registry, device.org_id, user_sid)
+
+
+async def staff_for_sid(db: AsyncSession, registry, org_id: uuid.UUID, user_sid: str | None) -> bool:
+    """decide() for a SID alone (the re-check after a role change has no heartbeat to ask)."""
+    if not is_domain_sid(user_sid):
+        return False
+    assert user_sid is not None
+    user = await _user_by_sid(db, org_id, user_sid)
+    if user is None or user.disabled:
+        return False
+    from smp.core.context import principal_for_user
+
+    return (await principal_for_user(db, user, registry)).can(STAFF_PERMISSION)
 
 
 def is_staff(device: Device, exemption_enabled: bool) -> bool:

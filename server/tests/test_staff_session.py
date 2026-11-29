@@ -305,3 +305,183 @@ async def test_running_remote_session_ends_when_the_pc_turns_staff(app, admin, m
         assert await ws.close_code() == (4000, "classroom.remote_staff_session")
         assert mod.frames.get(device_id, "thumb") is None
         await ws.leave()
+
+
+# --------------------------------------------------------------------------- step 2: the domain SID decides
+
+DOM = "S-1-5-21-111-222-333"
+
+
+class FakeDirectory:
+    """Stands in for smp.modules.directory.lookup.user_by_sid: SID -> the SMP user with that username."""
+
+    def __init__(self, monkeypatch, sids: dict[str, str]) -> None:
+        self.sids = sids
+        self.calls: list[str] = []
+        monkeypatch.setattr(staff_session, "_user_by_sid", self.lookup)
+
+    async def lookup(self, db_, org_id, sid):
+        from smp.core.models import User
+
+        self.calls.append(sid)
+        name = self.sids.get(sid)
+        if name is None:
+            return None
+        return (await db_.execute(select(User).where(User.org_id == org_id, User.username == name))).scalar_one()
+
+
+async def make_user(admin, username: str, role: str) -> str:
+    r = await admin.post("/api/v1/users", json={"username": username, "password": "Initial-Pass-1", "roles": [{"role": role}]})
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+async def staff_flag(agent: FakeAgent) -> bool:
+    async with db.sessionmaker()() as s:
+        return bool(await s.scalar(select(Device.staff_session).where(Device.agent_id == agent.fingerprint)))
+
+
+async def test_domain_sid_of_a_teacher_is_staff_and_a_student_is_not(app, admin, monkeypatch):
+    room, (pc,) = await setup_room(app, admin, n=1)
+    await set_exemption(admin, True)
+    await make_user(admin, "dom.teacher", "teacher")
+    await make_user(admin, "dom.student", "student")
+    directory = FakeDirectory(monkeypatch, {f"{DOM}-1105": "dom.teacher", f"{DOM}-1106": "dom.student"})
+
+    r = await pc.heartbeat(user="dom.teacher", user_sid=f"{DOM}-1105")
+    assert r.json()["config"]["classroom"] == {"active": False, "session_user": "dom.teacher"}
+    assert await staff_flag(pc) is True
+    # the student logs on: not staff, the lock and monitoring are back
+    r = await pc.heartbeat(user="dom.student", user_sid=f"{DOM}-1106")
+    assert r.json()["config"]["classroom"]["session_user"] == "dom.student" and await staff_flag(pc) is False
+    assert directory.calls == [f"{DOM}-1105", f"{DOM}-1106"]
+
+
+async def test_local_unknown_and_missing_sids_are_not_staff_and_names_never_match(app, admin, monkeypatch):
+    room, (pc,) = await setup_room(app, admin, n=1)
+    await set_exemption(admin, True)
+    await make_user(admin, "dom.teacher2", "teacher")
+    directory = FakeDirectory(monkeypatch, {f"{DOM}-1105": "dom.teacher2"})
+    # a local account (or a domain user SMP doesn't know) named exactly like the teacher: its SID is not on file
+    await pc.heartbeat(user="dom.teacher2", user_sid="S-1-5-21-9-8-7-1001")
+    assert await staff_flag(pc) is False
+    # same for the name written as DOMAIN\user, and for no SID at all (an agent from before Phase S)
+    await pc.heartbeat(user="AD\\dom.teacher2", user_sid=f"{DOM}-9999")
+    assert await staff_flag(pc) is False
+    await pc.heartbeat(user="dom.teacher2")
+    assert await staff_flag(pc) is False
+    # SIDs that are not a domain user's (well-known, malformed) are not even looked up
+    n = len(directory.calls)
+    for sid in ("S-1-5-18", "S-1-5-32-544", "S-1-5-21-1-2-3", "S-1-5-21-1-2-3-4-5", "junk", "S-1-5-21-1-2-3-4\n"):
+        await pc.heartbeat(user="dom.teacher2", user_sid=sid)
+        assert await staff_flag(pc) is False
+    assert len(directory.calls) == n
+
+
+async def test_a_disabled_domain_user_is_not_staff(app, admin, monkeypatch):
+    room, (pc,) = await setup_room(app, admin, n=1)
+    await set_exemption(admin, True)
+    uid = await make_user(admin, "dom.teacher3", "teacher")
+    FakeDirectory(monkeypatch, {f"{DOM}-1107": "dom.teacher3"})
+    await pc.heartbeat(user="dom.teacher3", user_sid=f"{DOM}-1107")
+    assert await staff_flag(pc) is True
+    assert (await admin.patch(f"/api/v1/users/{uid}", json={"disabled": True})).status_code == 200
+    await app.state.bus.drain()  # core.user.updated: the PC is re-checked without a heartbeat
+    assert await staff_flag(pc) is False
+
+
+async def test_no_directory_module_means_no_domain(app, admin, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    room, (pc,) = await setup_room(app, admin, n=1)
+    await set_exemption(admin, True)
+    await make_user(admin, "dom.teacher4", "teacher")
+    sid = f"{DOM}-1108"
+    # the module is not importable (not built / not installed) ...
+    monkeypatch.setitem(sys.modules, "smp.modules.directory.lookup", None)
+    await pc.heartbeat(user="dom.teacher4", user_sid=sid)
+    assert await staff_flag(pc) is False
+    monkeypatch.undo()
+
+    # ... or not enabled in this install: the lookup is not even imported
+    calls = []
+
+    async def lookup(*a):
+        calls.append(a)
+
+    fake = SimpleNamespace(user_by_sid=lookup)
+    monkeypatch.setitem(sys.modules, "smp.modules.directory.lookup", fake)
+    monkeypatch.setattr(staff_session, "get_settings", lambda: SimpleNamespace(enabled_module_names=lambda: {"classroom"}))
+    await pc.heartbeat(user="dom.teacher4", user_sid=sid)
+    assert await staff_flag(pc) is False and calls == []
+    monkeypatch.setattr(staff_session, "get_settings", lambda: SimpleNamespace(enabled_module_names=lambda: None))
+    await pc.heartbeat(user="dom.teacher4", user_sid=sid)
+    assert len(calls) == 1 and calls[0][2] == sid  # (db, org_id, sid)
+
+
+async def test_setting_off_ignores_domain_sids(app, admin, monkeypatch):
+    room, (pc,) = await setup_room(app, admin, n=1)
+    await make_user(admin, "dom.teacher5", "teacher")
+    directory = FakeDirectory(monkeypatch, {f"{DOM}-1109": "dom.teacher5"})
+    r = await pc.heartbeat(user="dom.teacher5", user_sid=f"{DOM}-1109")
+    assert r.json()["config"]["classroom"] == {"active": False}
+    assert await staff_flag(pc) is False and directory.calls == []
+
+
+# --------------------------------------------------------------------------- role changes re-check the PCs
+
+
+async def test_role_change_rechecks_the_users_pcs_and_wakes_the_agents(app, admin, monkeypatch):
+    room, (pc, other) = await setup_room(app, admin, n=2)
+    await set_exemption(admin, True)
+    uid = await make_user(admin, "dom.teacher6", "student")
+    await make_user(admin, "dom.student6", "student")
+    directory = FakeDirectory(monkeypatch, {f"{DOM}-1110": "dom.teacher6", f"{DOM}-1111": "dom.student6"})
+    await pc.heartbeat(user="dom.teacher6", user_sid=f"{DOM}-1110")
+    await other.heartbeat(user="dom.student6", user_sid=f"{DOM}-1111")
+    assert await staff_flag(pc) is False
+    hub = app.state.registry.get("agent").hub
+
+    async def roles(*role_list: str) -> None:
+        r = await admin.put(f"/api/v1/users/{uid}/roles", json=[{"role": x} for x in role_list])
+        assert r.status_code == 200, r.text
+        await app.state.bus.drain()
+
+    # promoted to teacher while logged in: exempt at once, no heartbeat needed, and the long polls wake
+    directory.calls.clear()
+    gen = hub.generation
+    await roles("teacher")
+    assert await staff_flag(pc) is True and await staff_flag(other) is False
+    assert hub.generation > gen
+    assert directory.calls.count(f"{DOM}-1111") == 1  # one lookup to see that the PC isn't theirs
+    assert (await config_of(app, pc)) == {"active": False, "session_user": "dom.teacher6"}
+
+    # demoted: the lock and monitoring are back
+    gen = hub.generation
+    await roles("student")
+    assert await staff_flag(pc) is False and hub.generation > gen
+
+    # a change that decides nothing new wakes nobody
+    gen = hub.generation
+    await roles("student")
+    assert await staff_flag(pc) is False and hub.generation == gen
+
+
+async def test_role_change_does_nothing_while_the_setting_is_off_or_nobody_is_logged_in(app, admin, monkeypatch):
+    room, (pc,) = await setup_room(app, admin, n=1)
+    uid = await make_user(admin, "dom.teacher7", "student")
+    directory = FakeDirectory(monkeypatch, {f"{DOM}-1112": "dom.teacher7"})
+    await set_exemption(admin, True)
+    await pc.heartbeat(user="dom.teacher7", user_sid=f"{DOM}-1112")
+    await set_exemption(admin, False)
+    directory.calls.clear()
+    assert (await admin.put(f"/api/v1/users/{uid}/roles", json=[{"role": "teacher"}])).status_code == 200
+    await app.state.bus.drain()
+    assert directory.calls == [] and await staff_flag(pc) is False
+
+    await set_exemption(admin, True)
+    await pc.heartbeat(user=None)  # logged off: no domain session to re-check
+    assert (await admin.put(f"/api/v1/users/{uid}/roles", json=[{"role": "student"}])).status_code == 200
+    await app.state.bus.drain()
+    assert directory.calls == []

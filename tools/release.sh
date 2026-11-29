@@ -25,7 +25,8 @@
 #   nginx/certs/        the HTTPS certificate. The PC agents pin the self-signed one
 #                       (agent/smp-agent/src/core/tls.rs): a new one would cut off every
 #                       installed agent
-#   backups/            previous files kept by upgrades
+#   secrets/            secret files that are not in .env (the domain Administrator's password)
+#   backups/            previous files kept by upgrades, and the scheduled backups
 #   .smp-manifest       written by smp_apply itself
 #
 # Plan lists (one path per line, relative to TARGET): added, changed, removed (files of
@@ -34,11 +35,11 @@
 
 SMP_MANIFEST=.smp-manifest
 SMP_REQUIRED_FILES=(Version.toml docker-compose.yml install.sh upgrade.sh tools/version.sh tools/release.sh
-    tools/db-backup.sh server/Dockerfile .env.example)
+    tools/db-backup.sh tools/backup.sh server/Dockerfile .env.example)
 
 smp_protected() {
     case $1 in
-        .env | .smp-manifest | nginx/certs/* | backups/*) return 0 ;;
+        .env | .smp-manifest | nginx/certs/* | secrets/* | backups/*) return 0 ;;
         *) return 1 ;;
     esac
 }

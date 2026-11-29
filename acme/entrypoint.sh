@@ -17,8 +17,11 @@
 #    (lego renews when 30 days or less are left). A failed attempt is retried after 1 hour.
 #  - The Cloudflare token arrives as CF_DNS_API_TOKEN (from CLOUDFLARE_API_TOKEN in .env);
 #    it needs Zone:Read and DNS:Edit on the zone of the hostname, nothing else.
-#  - SMP_ACME_STAGING=1 uses Let's Encrypt's staging CA (lab only: its certificates are
-#    not trusted, so PCs and browsers refuse them). State goes to nginx/certs/acme-staging/.
+#  - SMP_ACME_STAGING=1 is a DRY RUN: it requests a certificate from Let's Encrypt's staging
+#    CA (state in nginx/certs/acme-staging/) to test the Cloudflare token and the DNS
+#    challenge, and reports success or failure, but NEVER installs it: a staging certificate
+#    is untrusted, and PCs that are already enrolled would refuse the server (they pin the
+#    certificate they saw and trust OS-trusted ones, nothing else). Set it to 0 for the real one.
 #  - Tests/troubleshooting: SMP_ACME_ONCE=1 does one cycle and exits (its exit status is
 #    the result); SMP_ACME_LEGO overrides the lego binary.
 set -eu
@@ -65,7 +68,7 @@ umask 077
 if [ "$staging" = 1 ]; then
     server=https://acme-staging-v02.api.letsencrypt.org/directory
     state=$certs/acme-staging
-    say "WARNING: SMP_ACME_STAGING=1: using Let's Encrypt STAGING. The certificate is not trusted: use this in a lab only, never on a site whose PCs are already enrolled."
+    say "SMP_ACME_STAGING=1: DRY RUN against Let's Encrypt STAGING. This tests the token and the DNS challenge only; the staging certificate is NOT installed, nginx/certs/ stays as it is. Set SMP_ACME_STAGING=0 to get the real certificate."
 else
     server=https://acme-v02.api.letsencrypt.org/directory
     state=$certs/acme
@@ -109,6 +112,10 @@ cycle() {
         run_lego run || return 1
     fi
     [ -s "$lineage.crt" ] && [ -s "$lineage.key" ] || { say "lego produced no certificate"; return 1; }
+    if [ "$staging" = 1 ]; then
+        say "dry run succeeded: the token and the DNS challenge work. The staging certificate was NOT installed. Set SMP_ACME_STAGING=0 for the real certificate."
+        return 0
+    fi
     install_cert
 }
 

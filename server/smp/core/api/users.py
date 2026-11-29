@@ -36,6 +36,7 @@ from smp.core.policy import emit_policy_changed, remove_assignments_for
 from smp.core.security import hash_password_async, require_secret_key
 from smp.core.tokens import delete_tokens_of
 from smp.core.uploads import read_limited
+from smp.core.usernames import check_username
 from smp.core.xlsx_users import (
     DATETIME_FORMATS,
     FILE_NAMES,
@@ -111,7 +112,7 @@ class PasswordResetOut(BaseModel):
 
 
 class UserCreate(BaseModel):
-    username: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._@-]+$")
+    username: str  # the rule (smp/core/usernames.py) is checked in create_user, with a code the UI can translate
     display_name: str = ""
     email: EmailStr | None = None
     # Omitted: a one-time password is generated (returned once, exportable until used).
@@ -488,6 +489,12 @@ async def create_user(body: UserCreate, ctx: Ctx = Depends(require(USERS_WRITE, 
 
     A manager (limited to buildings) may only create teachers and students; a role
     without a scope goes to every building they manage."""
+    try:
+        check_username(body.username)
+    except ValueError as e:
+        raise AppError(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "users.invalid_username", f"invalid username: {e}", username=body.username
+        ) from e
     acc = await _access(ctx)
     if not body.roles and not acc.org_wide_write:
         raise AppError(

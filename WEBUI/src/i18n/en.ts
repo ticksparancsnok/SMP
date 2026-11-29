@@ -171,6 +171,8 @@ const en = {
   'code.password.too_few_distinct': 'The password must contain at least {min} different characters.',
   'code.password.too_common': 'This password is too common and easy to guess. Choose another one.',
   'code.password.contains_username': 'The password must not contain the username.',
+  'code.users.invalid_username':
+    "Invalid username: '{username}'. Use 1-64 characters: letters, digits and . _ - without accents (no @, no spaces); it must not start or end with a dot or contain two dots in a row.",
   'code.users.email_taken': 'This e-mail address already belongs to another user.',
   'code.users.admin_not_room_scoped': 'The administrator role cannot be limited to a room.',
   'code.users.cannot_disable_self': 'You cannot disable yourself.',
@@ -242,7 +244,8 @@ const en = {
     `the header row must be: ${p.expected} or ${p.expected_hu} (found: ${p.found || 'empty'})`,
   'code.import.too_many_rows': 'at most {max} rows can be imported at once',
   'code.import.missing_username': 'the username is missing',
-  'code.import.invalid_username': "invalid username: '{username}' (only letters, digits and . _ @ -, without accents)",
+  'code.import.invalid_username':
+    "invalid username: '{username}' (1-64 characters: letters, digits and . _ - without accents; no @; must not start or end with a dot or contain two dots in a row)",
   'code.import.duplicate_username': "the username '{username}' already appears in row {row}",
   'code.import.name_too_long': 'the name can be at most {max} characters',
   'code.import.class_too_long': 'a class name can be at most {max} characters',
@@ -357,6 +360,8 @@ const en = {
   // user dialog
   'userdlg.new_title': 'New user',
   'userdlg.edit_title': 'Edit: {username}',
+  'userdlg.username_hint':
+    '1-64 characters: letters, digits and . _ - (no accents, no @); not starting or ending with a dot, no two dots in a row',
   'userdlg.password_label': 'Password – must be changed at first login',
   'userdlg.password_otp': 'Generate a one-time password (recommended)',
   'userdlg.password_custom': 'Custom password',
@@ -387,7 +392,7 @@ const en = {
   'import.columns_other': 'Név | Felhasználónév | Osztály',
   'import.columns_other_after': ' work too.',
   'import.intro':
-    '(several classes separated by commas). Every imported user becomes a student and gets their own one-time password, which they use to choose their own password at first login. Existing usernames are skipped, missing classes are created.',
+    '(several classes separated by commas). Every imported user becomes a student and gets their own one-time password, which they use to choose their own password at first login. Existing usernames are skipped, missing classes are created. Usernames: 1-64 characters, letters, digits and . _ - only (no accents, no @), not starting or ending with a dot.',
   'import.sample': 'Download sample',
   'import.file': 'File',
   'import.buildings': 'Building',

@@ -45,7 +45,11 @@
 # the old version, then (server stopped) imports the database from the backup, so
 # everything done in SMP since that upgrade is lost. The database it replaces is kept as
 # smp_before_restore until the next restore. The domain controller's state is imported back
-# the same way (stopped meanwhile); what it replaces is not kept.
+# the same way (stopped meanwhile); what it replaces is kept inside its volume as
+# .before-restore.sock until the next restore (docs/domain-controller.md).
+#
+# It holds the lock backups/.lock for its whole run, so a scheduled backup (tools/backup.sh) never
+# runs during an upgrade or a rollback (it skips; a running one is waited for first).
 #
 # PCs update their agent by themselves to the one the new version offers (within a few
 # minutes, see agent/README.md "Updates"; Settings -> Device agents can switch it off).
@@ -167,6 +171,18 @@ main() {
     local installed
     installed=$(sh tools/version.sh release) || die "can't read the installed version from Version.toml"
     say "installed: SMP $installed in $here"
+    # One backup at a time: a scheduled backup (tools/backup.sh) holds this lock while it runs, and a
+    # scheduled backup that starts during the upgrade finds it taken and skips (its next run catches up).
+    if command -v flock >/dev/null; then
+        mkdir -p -m 700 backups
+        exec 9>>backups/.lock
+        if ! flock -n 9; then
+            say "a scheduled backup is running; waiting for it to finish (up to 30 minutes)"
+            flock -w 1800 9 || die "a backup is still running (backups/.lock): try again when it has finished"
+        fi
+    else
+        warn "flock is missing (util-linux): not checking for a running scheduled backup"
+    fi
     # shellcheck source=tools/db-backup.sh
     source tools/db-backup.sh
 
@@ -324,8 +340,8 @@ main() {
 # Only the newest upgrade backup is kept: a rollback can only go one upgrade back anyway
 # (older backups belong to older files and database layouts). Only folders upgrade.sh made
 # are removed; anything else in backups/ stays.
-# TODO(scheduled-backups, issue #13): regular backups (tools/db-backup.sh) will need a
-# retention of their own; keep them out of this pruning (e.g. backups/scheduled/).
+# Scheduled backups (tools/backup.sh) live in backups/scheduled/ with a retention of their own and
+# are not matched here.
 prune_backups() {  # prune_backups KEEP_DIR
     local d removed=0
     for d in backups/*-from-*/; do
@@ -388,7 +404,7 @@ rollback_to() {
     fi
     if [ $have_dc = yes ]; then
         say "domain:    the domain controller goes back to the backup of $(date -r "$dir/domain.smpbackup" '+%Y-%m-%d %H:%M')"
-        warn "Domain changes since then are lost (accounts, passwords, joined PCs), and the current domain state is NOT kept."
+        warn "Domain changes since then are lost (accounts, passwords, joined PCs); the current state is kept as .before-restore.sock in the DC's volume until the next restore."
     elif smp_dc_enabled 2>/dev/null; then
         say "domain:    this backup has no domain controller backup: the domain controller is left as it is"
     fi

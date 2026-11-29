@@ -5,11 +5,20 @@
 //! Small registry helpers shared by the tray icon policy (tray_visibility.rs) and the DNS
 //! resolver's backend (dns.rs): one value at a time, by key path, creating keys on write.
 
-use windows::core::HSTRING;
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::core::{HSTRING, PWSTR};
+use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegCloseKey, RegDeleteKeyValueW, RegDeleteKeyW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW, HKEY,
+    KEY_READ, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
+
+/// A value found by `list_values`.
+pub(super) enum Value {
+    String(String),
+    Dword(u32),
+    /// Another type (binary, REG_EXPAND_SZ, multi-string...), or too big to read here.
+    Other,
+}
 
 pub(super) fn get_string(root: HKEY, path: &str, name: &str) -> Option<String> {
     let mut buf = [0u16; 2048];
@@ -57,5 +66,52 @@ pub(super) fn delete_value(root: HKEY, path: &str, name: &str) {
     // SAFETY: plain registry call with valid strings.
     unsafe {
         let _ = RegDeleteKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name));
+    }
+}
+
+/// Every value of a key (name and data), in the registry's order; None if the key can't be
+/// opened (it doesn't exist).
+pub(super) fn list_values(root: HKEY, path: &str) -> Option<Vec<(String, Value)>> {
+    let mut key = HKEY::default();
+    // SAFETY: the key is closed before returning; every buffer below is ours and its size is passed.
+    unsafe {
+        if RegOpenKeyExW(root, &HSTRING::from(path), None, KEY_READ, &mut key) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut values = Vec::new();
+        let mut name = vec![0u16; 16_384]; // the longest a value name can be
+        let mut data = vec![0u8; 8192];
+        for index in 0.. {
+            let (mut name_len, mut data_len, mut kind) = (name.len() as u32, data.len() as u32, 0u32);
+            let err = RegEnumValueW(key, index, Some(PWSTR(name.as_mut_ptr())), &mut name_len, None, Some(&mut kind),
+                                    Some(data.as_mut_ptr()), Some(&mut data_len));
+            let text = String::from_utf16_lossy(&name[..name_len as usize]);
+            if err == ERROR_MORE_DATA {
+                values.push((text, Value::Other)); // a value bigger than our buffer is no value of ours
+                continue;
+            }
+            if err != ERROR_SUCCESS {
+                break; // ERROR_NO_MORE_ITEMS
+            }
+            let bytes = &data[..data_len as usize];
+            values.push((text, match kind {
+                k if k == REG_SZ.0 && bytes.len() & 1 == 0 => {
+                    let wide: Vec<u16> = bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    Value::String(String::from_utf16_lossy(&wide).trim_end_matches('\0').to_string())
+                }
+                k if k == REG_DWORD.0 && bytes.len() == 4 => Value::Dword(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+                _ => Value::Other,
+            }));
+        }
+        let _ = RegCloseKey(key);
+        Some(values)
+    }
+}
+
+/// Delete a key that has no subkeys (its values go with it). Fails quietly otherwise.
+pub(super) fn delete_key(root: HKEY, path: &str) {
+    // SAFETY: plain registry call with a valid string.
+    unsafe {
+        let _ = RegDeleteKeyW(root, &HSTRING::from(path));
     }
 }

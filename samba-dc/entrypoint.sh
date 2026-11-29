@@ -15,18 +15,27 @@
 #     never provision; if .env names another domain than the volume holds, it refuses;
 #  5. (re)writes smb.conf and krb5.conf in the volume (everything SMP manages is set here,
 #     so a changed SMP_DC_IP or LAN setting takes effect on the next start);
-#  6. starts chrony (time for the PCs, MS-SNTP) and then Samba itself (exec, so Samba is
+#  6. sets the domain's password and lockout policy, makes sure SMP's directory-sync
+#     account (OU=SMP, smp-sync) exists with the right limits, and publishes what the SMP
+#     server needs to use it in the shared volume /dc-share (see "The service account");
+#  7. starts chrony (time for the PCs, MS-SNTP) and then Samba itself (exec, so Samba is
 #     the container's main process and a Samba crash restarts the container).
 #
 # Everything the domain needs is in the one volume /var/lib/samba (databases, SYSVOL,
 # smb.conf, krb5.conf, the TLS certificate): /etc/samba/smb.conf and /etc/krb5.conf are
 # symlinks into it.
 #
-# The Administrator password (SMP_AD_ADMIN_PASSWORD) is used for the first provisioning
-# only. It reaches samba-tool through the environment of one python process, never as a
-# command-line argument, and is never printed. (It stays in the container's environment
-# like every other setting, so `docker inspect` shows it: keep it out of the logs of
-# whatever starts the stack, and change the password in the domain after the first start.)
+# The Administrator password is a compose secret: the file ./secrets/ad_admin_password of
+# the install folder, mounted at /run/secrets/ad_admin_password (docker-compose.yml). It is
+# read for the first provisioning only; a later start does not need its content. It is never
+# an environment variable of the container (so `docker inspect` does not show it). It
+# reaches samba-tool through the environment of one python process, never as a
+# command-line argument, and is never printed.
+#
+# The sync account's password is a file of the shared volume (/dc-share/sync-password, read
+# by the SMP server), generated here when missing. Like the Administrator's it reaches
+# samba-tool through the environment of one python process, never as a command-line
+# argument, and is never printed.
 #
 # Tests: SMP_DC_DRY_RUN=1 makes a configuration error exit 1 instead of waiting.
 set -eu
@@ -40,6 +49,10 @@ etc=$data/etc
 smbconf=$etc/smb.conf
 dc_name=dc
 wg_host=wg            # the gateway's service name (docker's DNS resolves it)
+pw_file=/run/secrets/ad_admin_password   # compose secret; read at the first start only
+share=/dc-share       # volume dcshare: read-write here, read-only in the SMP server
+sync_user=smp-sync    # SMP's directory-sync account (lives in CN=Users, controls OU=SMP only)
+server_uid=10001      # the SMP server's user (server/Dockerfile): owner of sync-password
 
 say() { echo "smp-dc: $*"; }
 warn() { echo "smp-dc: $*" >&2; }
@@ -109,6 +122,16 @@ if [ "$lan_mode" = allowlist ]; then
     done
     [ -n "$lan_allow" ] || warn "SMP_DC_LAN_ACCESS=allowlist but SMP_DC_LAN_ALLOW is empty: nothing from the LAN is let through (same as off)"
 fi
+
+# Account lockout (roadmap Phase 8): after THRESHOLD wrong passwords an account is locked for
+# MINUTES (and the count restarts after MINUTES). A short lock and a high threshold, so that
+# guessing cannot keep a whole class locked out. Threshold 0 = no lockout.
+lockout_threshold=${SMP_AD_LOCKOUT_THRESHOLD:-20}
+lockout_minutes=${SMP_AD_LOCKOUT_MINUTES:-2}
+case $lockout_threshold in '' | *[!0-9]* | 0?*) misconfigured "SMP_AD_LOCKOUT_THRESHOLD '$lockout_threshold' is not a whole number (0 = no lockout, otherwise 1 to 999)" ;; esac
+[ "$lockout_threshold" -le 999 ] || misconfigured "SMP_AD_LOCKOUT_THRESHOLD '$lockout_threshold' is more than 999"
+case $lockout_minutes in '' | *[!0-9]* | 0*) misconfigured "SMP_AD_LOCKOUT_MINUTES '$lockout_minutes' is not a whole number of minutes, 1 or more (0 would lock accounts until an administrator unlocks them)" ;; esac
+[ "${#lockout_minutes}" -le 5 ] && [ "$lockout_minutes" -le 99999 ] || misconfigured "SMP_AD_LOCKOUT_MINUTES '$lockout_minutes' is more than 99999"
 
 # ---- the volume --------------------------------------------------------------------
 
@@ -214,8 +237,18 @@ wipe_state() {
 }
 
 if [ "$provisioned" = 0 ]; then
-    pw=${SMP_AD_ADMIN_PASSWORD:-}
-    [ -n "$pw" ] || misconfigured "SMP_AD_ADMIN_PASSWORD is empty: it sets the Administrator's password when the domain is created (first start)"
+    # The password comes from the compose secret file, not from the environment. One
+    # trailing newline is dropped (an editor or `echo` adds it). The `x` keeps $(...) from
+    # eating newlines that belong to the password.
+    nl='
+'
+    pw=''
+    if [ -f "$pw_file" ] && [ -r "$pw_file" ]; then
+        pw=$(cat "$pw_file" 2> /dev/null && echo x) || pw=''
+        pw=${pw%x}
+        pw=${pw%"$nl"}
+    fi
+    [ -n "$pw" ] || misconfigured "the Administrator's password file $pw_file is missing, empty or unreadable. It sets the Administrator's password when the domain is created (first start). Write the password (one line) to ./secrets/ad_admin_password in the SMP install folder (owner root, mode 600; docker-compose.yml mounts it here)"
     # Samba's default policy: at least 7 characters, and 3 of: upper case, lower case, digit,
     # anything else. (samba-tool checks too; this gives the message before the long run.)
     classes=0
@@ -224,7 +257,7 @@ if [ "$provisioned" = 0 ]; then
     case $pw in *[0-9]*) classes=$((classes + 1)) ;; esac
     case $pw in *[!A-Za-z0-9]*) classes=$((classes + 1)) ;; esac
     { [ "${#pw}" -ge 8 ] && [ "$classes" -ge 3 ]; } \
-        || misconfigured "SMP_AD_ADMIN_PASSWORD does not meet the AD password rules: at least 8 characters, using at least 3 of upper case, lower case, digits and symbols (it is only read on the first start; the domain does not exist yet)"
+        || misconfigured "the password in $pw_file does not meet the AD password rules: at least 8 characters, using at least 3 of upper case, lower case, digits and symbols (it is only read on the first start; the domain does not exist yet)"
     say "no domain in the volume yet: provisioning $realm (NetBIOS $netbios, domain controller $dc_name). This takes about a minute."
     rm -f "$smbconf"
     out=$(mktemp)
@@ -246,6 +279,7 @@ sys.exit(samba_tool("domain", "provision", "--server-role=dc", "--use-rfc2307",
         misconfigured "provisioning the domain failed (see above; nothing was kept, the next start tries again). A refused password or NetBIOS name is the usual cause"
     fi
     rm -f "$out"
+    unset pw
     say "domain $realm provisioned"
     first_start=1
 else
@@ -335,6 +369,148 @@ if [ "$first_start" = 1 ]; then
     samba-tool user setexpiry Administrator --noexpiry > /dev/null 2>&1 || warn "could not set 'password never expires' on Administrator (harmless)"
 fi
 
+# ---- password policy, SMP's service account, the shared volume ----------------------
+
+# Done here, offline (Samba is not running yet): samba-tool then works on the database files
+# directly, with no password and no network. All of it is repeated at every start, so a
+# restored backup, a changed .env or a lost /dc-share volume is put right by a restart. A
+# failure is a warning, not a stop: the PCs' logons matter more than SMP's directory sync.
+
+# The domain's password and lockout policy (history 0: SMP sets one-time passwords, and a
+# history would refuse a reset to a password used before; max age 0: passwords never expire,
+# schools reset them through SMP; the lockout is short and high, see the settings above).
+domain_policy() {
+    samba-tool domain passwordsettings set --complexity=on --min-pwd-length=8 \
+        --min-pwd-age=0 --max-pwd-age=0 --history-length=0 \
+        --account-lockout-threshold="$lockout_threshold" \
+        --account-lockout-duration="$lockout_minutes" \
+        --reset-account-lockout-after="$lockout_minutes" > /dev/null 2>&1
+}
+if domain_policy; then
+    if [ "$lockout_threshold" -eq 0 ]; then
+        say "password policy: complexity on, at least 8 characters, no expiry, no history, no account lockout"
+    else
+        say "password policy: complexity on, at least 8 characters, no expiry, no history, lockout after $lockout_threshold wrong passwords for $lockout_minutes minute(s)"
+    fi
+else
+    warn "could not set the domain's password policy (samba-tool domain passwordsettings failed); the previous policy stays"
+fi
+
+# share_put NAME MODE OWNER: the content comes on stdin. Atomic (a temporary file in the same
+# directory, then rename), so the server never reads half a file.
+share_put() {
+    _t=$share/.$1.new
+    rm -f "$_t"
+    ( umask 077 && cat > "$_t" ) || { rm -f "$_t"; return 1; }
+    chown "$3" "$_t" && chmod "$2" "$_t" && mv -f "$_t" "$share/$1" || { rm -f "$_t"; return 1; }
+}
+
+# share_ca: copy Samba's own TLS CA certificate (public) to the shared volume when it differs.
+# The key pair is made by Samba when it starts (the first time: after this script), so this
+# also runs every few seconds from the loop at the end.
+share_ca() {
+    _src=$data/private/tls/ca.pem
+    [ -s "$_src" ] || return 1
+    ! cmp -s "$_src" "$share/ca.pem" || return 0
+    share_put ca.pem 644 0:0 < "$_src" || { warn "cannot write $share/ca.pem"; return 1; }
+    say "TLS CA certificate published in $share/ca.pem"
+}
+
+# gen_password: 40 random letters and digits (all three classes present, so it always meets
+# the domain's complexity rule); no newline.
+gen_password() {
+    while :; do
+        _p=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 40)
+        case $_p in *[A-Z]*) case $_p in *[a-z]*) case $_p in *[0-9]*) break ;; esac ;; esac ;; esac
+    done
+    printf '%s' "$_p"
+}
+
+# sync_account PASSWORD: OU=SMP, the account smp-sync and its rights. The account lives in
+# CN=Users, OUTSIDE OU=SMP on purpose: SMP's sync only ever touches OU=SMP, so it can never
+# delete, disable or move its own account. Rights: full control of OU=SMP and what is below
+# (that includes creating and deleting objects, writing every attribute, and the extended
+# right "Reset password"), nothing anywhere else. Not a member of any privileged group.
+sync_account() {
+    _pw=$1
+    _ou="OU=SMP,$base_dn"
+    samba-tool ou list 2> /dev/null | grep -qx 'OU=SMP' \
+        || samba-tool ou create "$_ou" > /dev/null 2>&1 || { warn "cannot create $_ou"; return 1; }
+    if samba-tool user show "$sync_user" > /dev/null 2>&1; then _mode=setpassword; else _mode=create; fi
+    _out=$(mktemp)
+    # The password goes in through the environment of this one process, not argv.
+    if ! SMP_SYNC_PW=$_pw python3 -I -c '
+import os, sys
+from samba.netcmd.main import samba_tool
+pw = os.environ.pop("SMP_SYNC_PW")
+user = sys.argv[2]
+if sys.argv[1] == "create":
+    rc = samba_tool("user", "create", user, pw, "--description=" + sys.argv[3])
+else:
+    rc = samba_tool("user", "setpassword", user, "--newpassword=" + pw)
+sys.exit(rc)
+' "$_mode" "$sync_user" "SMP directory sync (managed by the samba-dc container)" > "$_out" 2>&1; then
+        grep -v -F -e "$_pw" "$_out" | tail -n 10 >&2
+        rm -f "$_out"
+        warn "cannot $_mode the account $sync_user"
+        return 1
+    fi
+    rm -f "$_out"
+    samba-tool user setexpiry "$sync_user" --noexpiry > /dev/null 2>&1 || warn "could not set 'password never expires' on $sync_user"
+    samba-tool user enable "$sync_user" > /dev/null 2>&1 || true
+    # No lockout for this account (a fine-grained policy), so that wrong passwords sent to
+    # the LDAP port by someone else cannot lock the sync out.
+    samba-tool domain passwordsettings pso show smp-sync-pso > /dev/null 2>&1 \
+        || samba-tool domain passwordsettings pso create smp-sync-pso 10 --complexity=on --min-pwd-length=8 \
+            --history-length=0 --min-pwd-age=0 --max-pwd-age=0 --account-lockout-threshold=0 \
+            --account-lockout-duration=1 --reset-account-lockout-after=1 > /dev/null 2>&1 \
+        || warn "could not create the password policy smp-sync-pso (the sync account can be locked out)"
+    samba-tool domain passwordsettings pso show-user "$sync_user" 2> /dev/null | grep -q "PSO 'smp-sync-pso'" \
+        || samba-tool domain passwordsettings pso apply smp-sync-pso "$sync_user" > /dev/null 2>&1 \
+        || warn "could not apply smp-sync-pso to $sync_user"
+    samba-tool user unlock "$sync_user" > /dev/null 2>&1 || true
+    _sid=$(samba-tool user show "$sync_user" --attributes=objectSid 2> /dev/null | sed -n 's/^objectSid: //p')
+    case $_sid in S-1-5-21-*[0-9]) ;; *) warn "cannot read the SID of $sync_user"; return 1 ;; esac
+    # dsacl set only ADDS an entry (a second run would repeat it), so only when the SID is
+    # not in the OU's ACL yet.
+    if ! samba-tool dsacl get --objectdn="$_ou" 2> /dev/null | grep -q -F ";$_sid)"; then
+        samba-tool dsacl set --objectdn="$_ou" --sddl="(A;CI;GA;;;$_sid)" > /dev/null 2>&1 \
+            || { warn "cannot give $sync_user control of $_ou"; return 1; }
+    fi
+}
+
+# sync_setup: the password file, then the account that uses it, then info.json.
+sync_setup() {
+    [ -d "$share" ] && [ -w "$share" ] || { warn "$share is missing or not writable (docker-compose.yml mounts the dcshare volume there): SMP's directory sync has no account"; return 1; }
+    base_dn=$(ldbsearch -H "$data/private/sam.ldb" -s base -b '' defaultNamingContext 2> /dev/null | sed -n 's/^defaultNamingContext: //p')
+    [ -n "$base_dn" ] || { warn "cannot read the domain's base DN from sam.ldb"; return 1; }
+    # The password: kept when the file is there and usable, else made. Written BEFORE it is
+    # set in the domain, so the account never has a password that is stored nowhere.
+    _pwf=$share/sync-password
+    _pw=''
+    [ ! -f "$_pwf" ] || _pw=$(cat "$_pwf" 2> /dev/null || true)
+    _cl=0
+    case $_pw in *[A-Z]*) _cl=$((_cl + 1)) ;; esac
+    case $_pw in *[a-z]*) _cl=$((_cl + 1)) ;; esac
+    case $_pw in *[0-9]*) _cl=$((_cl + 1)) ;; esac
+    case $_pw in *[!A-Za-z0-9]*) _cl=$((_cl + 1)) ;; esac
+    if [ "${#_pw}" -lt 16 ] || [ "$_cl" -lt 3 ] || [ "$(wc -c < "$_pwf")" -ne "${#_pw}" ]; then
+        _pw=$(gen_password)
+        printf '%s' "$_pw" | share_put sync-password 600 "$server_uid:$server_uid" || { warn "cannot write $_pwf"; return 1; }
+        say "$sync_user: new password generated into $_pwf"
+    else
+        chown "$server_uid:$server_uid" "$_pwf" && chmod 600 "$_pwf" || { warn "cannot set the owner and mode of $_pwf"; return 1; }
+    fi
+    sync_account "$_pw" || { _pw=''; return 1; }
+    _pw=''
+    printf '{"domain": "%s", "base_dn": "%s", "netbios": "%s", "sync_user": "%s", "smp_ou": "OU=SMP,%s", "ldap_url": "ldaps://dc.%s:636"}\n' \
+        "$domain" "$base_dn" "$netbios" "$sync_user" "$base_dn" "$domain" \
+        | share_put info.json 644 0:0 || { warn "cannot write $share/info.json"; return 1; }
+    say "$sync_user is ready: full control of OU=SMP,$base_dn only; password and domain details in $share (read-only for the SMP server)"
+}
+sync_setup || warn "SMP's directory-sync account is NOT ready (see above); the domain itself runs. Fix it, then restart this container"
+share_ca || true
+
 # chrony: the PCs take their time from the DC (Kerberos needs the clocks within 5
 # minutes; MS-SNTP signs the replies through Samba's ntp_signd socket). -x: chrony never
 # sets this container's clock (it can't, and the Docker host keeps the time); it only
@@ -360,11 +536,20 @@ chrony_pid=$!
 sleep 1
 [ -d "/proc/$chrony_pid" ] || misconfigured "chronyd (the time service) did not start (see above)"
 
-# re-check the gateway's address while Samba runs
+# While Samba runs: re-check the gateway's address, and publish the TLS CA certificate (Samba
+# makes it when it starts, on the very first start, and again if it ever has to renew it).
+# Every 2 seconds at first, so the first start's certificate is there soon, then every 10.
 (
+    n=0
     while :; do
-        sleep 10
+        if [ "$n" -lt 20 ]; then
+            n=$((n + 1))
+            sleep 2
+        else
+            sleep 10
+        fi
         route_sync
+        share_ca || true
     done
 ) &
 

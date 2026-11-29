@@ -24,7 +24,10 @@ This module is the control plane for that:
              Policy resolution (core/policy.py) lets the highest priority win first and the
              most specific target only break ties, so an assignment to a room does NOT beat
              an org assignment of a higher priority (same as the tunnel).
-  agent      the "agentdns" section of the PC's config, only while the policy is on for it
+  agent      the "agentdns" section of the PC's config, only while the policy is on for it,
+             with the school's blocked domains for the browsers' own policies
+             ("browser_blocklist": a blocked HTTPS site can't show the block page through DNS
+             alone; dns/browser.py says what is in the list and how big it may be)
   doh        POST /api/v1/agentdns/agent/query (api.py, proxy.py): a signed DNS query in,
              the sinkhole's answer out
 
@@ -41,9 +44,12 @@ this module only moves the PC's lookups to them.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import re
+import time
+import uuid
 from typing import Any, Literal
 
 from fastapi import APIRouter
@@ -51,10 +57,13 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from pydantic_core import PydanticCustomError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from smp.core import db as database
 from smp.core.config import get_settings
+from smp.core.events import Event
 from smp.core.models import Device, DeviceStatus, ModuleSetting
 from smp.core.module import Module
 from smp.core.policy import effective_policies
+from smp.modules.dns.browser import BROWSER_LIST_MAX, BrowserList, browser_blocklist
 
 log = logging.getLogger(__name__)
 
@@ -62,6 +71,7 @@ KIND = "agentdns"
 DOH_PATH = "/api/v1/agentdns/agent/query"
 BLOCK_TTL = 60  # seconds: the TTL the sinkhole gives blocked names (Site-blocker's Corefile); the agent caches them as long
 DEFAULT_DNS_PORT = 53
+BROWSER_LIST_TTL = 300  # seconds: safety net for a list change that sent no event; events clear it at once
 
 _HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9_-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9_-]{0,61}[a-z0-9])?)*$")
 
@@ -222,6 +232,47 @@ async def _tunnel_gateway(db: AsyncSession, device: Device) -> str | None:
     return str(allocator.gateway_address(net))
 
 
+class BrowserListCache:
+    """The browser block list per school. Computing it reads up to ~1000 rows, and every agent's config
+    asks for it (all of them again after each change), so it is kept until a change of the DNS lists
+    (an event, see AgentDnsModule.subscribe) or BROWSER_LIST_TTL."""
+
+    def __init__(self, clock=time.monotonic) -> None:
+        self._clock = clock
+        self._generation: dict[uuid.UUID, int] = {}
+        self._cached: dict[uuid.UUID, tuple[int, float, BrowserList]] = {}
+        self._locks: dict[uuid.UUID, asyncio.Lock] = {}
+
+    def invalidate(self, org_id: uuid.UUID | None = None) -> None:
+        if org_id is None:
+            self._generation.clear()
+            self._cached.clear()
+            return
+        self._generation[org_id] = self._generation.get(org_id, 0) + 1
+        self._cached.pop(org_id, None)
+
+    def _fresh(self, org_id: uuid.UUID) -> BrowserList | None:
+        hit = self._cached.get(org_id)
+        if hit is not None and hit[0] == self._generation.get(org_id, 0) and hit[1] > self._clock():
+            return hit[2]
+        return None
+
+    async def get(self, org_id: uuid.UUID) -> BrowserList:
+        if (hit := self._fresh(org_id)) is not None:
+            return hit
+        async with self._locks.setdefault(org_id, asyncio.Lock()):  # one computation per school at a time
+            if (hit := self._fresh(org_id)) is not None:
+                return hit
+            generation = self._generation.get(org_id, 0)
+            async with database.sessionmaker()() as s:
+                result = await browser_blocklist(s, org_id, BROWSER_LIST_MAX)
+            if result.truncated:
+                log.warning("agentdns: school %s: the DNS block list is too long for the browsers' policies "
+                            "(max %d); sending the hand-added entries only", org_id, BROWSER_LIST_MAX)
+            self._cached[org_id] = (generation, self._clock() + BROWSER_LIST_TTL, result)
+            return result
+
+
 class AgentDnsModule(Module):
     name = KIND
     title = "Agent DNS"
@@ -235,6 +286,7 @@ class AgentDnsModule(Module):
         from smp.modules.agentdns.proxy import DohProxy
 
         self.proxy = DohProxy()
+        self.browser_lists = BrowserListCache()
 
     def router(self) -> APIRouter:
         from smp.modules.agentdns.api import router
@@ -246,6 +298,16 @@ class AgentDnsModule(Module):
         # The same events wake the agents' config (AgentModule.WAKE_ON).
         for subject in ("core.policy.changed", "core.settings.changed", "core.device.*", "core.room.*", "core.building.*"):
             bus.subscribe(subject, self.proxy.on_event)
+
+        async def lists_changed(event: Event) -> None:
+            # The block list the browsers get changed: forget the computed one, then wake the agents
+            # (in this order, so that they ask again after it is gone).
+            self.browser_lists.invalidate(event.org_id)
+            await bus.publish(Event(subject="agent.config.changed", org_id=event.org_id,
+                                    payload={"reason": "DNS lists changed"}))
+
+        for subject in ("dns.blocklist.updated", "dns.allowlist.updated"):
+            bus.subscribe(subject, lists_changed)
 
     async def agent_config(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:
         """The "agentdns" section: absent unless the policy switches the resolver on for this PC.
@@ -264,6 +326,11 @@ class AgentDnsModule(Module):
         section["block_ttl"] = BLOCK_TTL
         if (rule := ad_rule()) is not None:
             section["rules"] = [rule]
+        browser = await self.browser_lists.get(device.org_id)
+        if browser.entries:
+            section["browser_blocklist"] = list(browser.entries)
+        if browser.truncated:
+            section["browser_blocklist_truncated"] = True
         return section
 
 

@@ -14,8 +14,17 @@
 //!  "doh":    {"path": "/api/v1/agentdns/agent/query"},  optional
 //!  "block_ip": "192.168.1.10", "block_ttl": 60,         block_ip may be "" (none)
 //!  "listen": {"port": 53},                              optional (tests use another port)
-//!  "rules": [{"zone": "ad.example.org", "servers": ["10.77.0.2"]}]}   optional
+//!  "rules": [{"zone": "ad.example.org", "servers": ["10.77.0.2"]}],  optional
+//!  "browser_blocklist": ["friv.com", ".exact.example.org"],            optional
+//!  "browser_blocklist_truncated": false}                              optional
 //! ```
+//!
+//! `browser_blocklist` is the school's blocked domains for the browsers' own policies
+//! (policies.rs): "example.com" blocks the domain and its subdomains, ".example.com" that exact
+//! name only (Chrome's own notation). It is checked as a whole: one doubtful entry (not a domain
+//! name, a duplicate, more than `MAX_BROWSER_ENTRIES`) rejects the list, never half of it, and
+//! the browsers then get none. The rest of the section still works: the resolver in front of every
+//! lookup must not go down because of a list for a convenience page.
 //!
 //! Unknown keys are ignored (the server may add fields). `failure_mode` is required, and
 //! at least one of `lan`, `tunnel`, `doh` must be there, otherwise the resolver would
@@ -33,6 +42,8 @@ pub const DEFAULT_BLOCK_TTL: u32 = 60;
 const MAX_RULES: usize = 32;
 const MAX_RULE_SERVERS: usize = 4;
 const MAX_PATH_LEN: usize = 200;
+/// What Chrome, Edge and Firefox take per policy ("limited to 1000 entries").
+pub const MAX_BROWSER_ENTRIES: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureMode {
@@ -58,6 +69,14 @@ pub struct Rule {
     pub servers: Vec<SocketAddr>,
 }
 
+/// One domain for the browsers to block: itself and its subdomains, or `exact` that name only.
+/// `host` is lower-case ASCII (punycode for international names).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserBlock {
+    pub host: String,
+    pub exact: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsConfig {
     pub failure_mode: FailureMode,
@@ -69,6 +88,12 @@ pub struct DnsConfig {
     pub block_ttl: u32,
     pub listen_port: u16,
     pub rules: Vec<Rule>,
+    /// For the browsers' policies, in the server's order. Empty: none (or `browser_list_problem`).
+    pub browser_blocklist: Vec<BrowserBlock>,
+    /// The server says the list is shorter than the school's block list (it didn't fit).
+    pub browser_blocklist_truncated: bool,
+    /// Why the server's list was rejected (and so is empty).
+    pub browser_list_problem: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,7 +156,63 @@ fn parse_enabled(section: &Value) -> Result<DnsConfig, String> {
         None | Some(Value::Null) => Vec::new(),
         Some(list) => parse_rules(list)?,
     };
-    Ok(DnsConfig { failure_mode, lan, tunnel, doh_path, block_ip, block_ttl, listen_port, rules })
+    let (browser_blocklist, browser_list_problem) = match section.get("browser_blocklist") {
+        None | Some(Value::Null) => (Vec::new(), None),
+        Some(list) => match parse_browser_list(list) {
+            Ok(list) => (list, None),
+            Err(why) => (Vec::new(), Some(why)),
+        },
+    };
+    let browser_blocklist_truncated = section.get("browser_blocklist_truncated").and_then(Value::as_bool) == Some(true);
+    Ok(DnsConfig {
+        failure_mode, lan, tunnel, doh_path, block_ip, block_ttl, listen_port, rules,
+        browser_blocklist, browser_blocklist_truncated, browser_list_problem,
+    })
+}
+
+fn parse_browser_list(list: &Value) -> Result<Vec<BrowserBlock>, String> {
+    let list = list.as_array().ok_or("browser_blocklist is not a list")?;
+    if list.len() > MAX_BROWSER_ENTRIES {
+        return Err(format!("browser_blocklist has more than {MAX_BROWSER_ENTRIES} entries"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut blocks = Vec::with_capacity(list.len());
+    for entry in list {
+        let text = entry.as_str().ok_or_else(|| format!("browser_blocklist: {entry} is not text"))?;
+        let block = browser_block(text).ok_or_else(|| format!("browser_blocklist: {text:?} is not a domain name"))?;
+        if !seen.insert(block.host.clone()) {
+            return Err(format!("browser_blocklist: {text:?} is there twice"));
+        }
+        blocks.push(block);
+    }
+    Ok(blocks)
+}
+
+/// "example.com" or ".example.com": a name of at least two labels (a single label such as
+/// "com" or "localhost" would block a whole top-level domain), lower-case letters, digits,
+/// hyphens (not at either end of a label) and underscores, labels of 1-63 characters, the
+/// whole name at most 253, and a last label that isn't all digits (so no IP addresses).
+/// Nothing that means something in a policy pattern (`*`, `/`, `:`, `?`, spaces...) gets in.
+fn browser_block(text: &str) -> Option<BrowserBlock> {
+    let (host, exact) = match text.strip_prefix('.') {
+        Some(rest) => (rest, true),
+        None => (text, false),
+    };
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let label_ok = |l: &&str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    };
+    if labels.len() < 2 || !labels.iter().all(label_ok) || labels[labels.len() - 1].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(BrowserBlock { host: host.to_string(), exact })
 }
 
 /// A subsection that may be missing (or null); anything else is the caller's to check.
@@ -369,6 +450,67 @@ mod tests {
             s
         });
         assert_eq!(ok.rules[0].servers, vec!["[fd00::2]:53".parse().unwrap()]);
+    }
+
+    fn listed(list: Value) -> DnsConfig {
+        let mut s = full();
+        s["browser_blocklist"] = list;
+        on(&s)
+    }
+
+    #[test]
+    fn the_browser_block_list_is_parsed() {
+        let mut s = full();
+        s["browser_blocklist"] = json!(["friv.com", ".exact.example.org", "sub.domain-x.co.uk", "xn--nnep-1sa.hu", "a_b.example.com", "1.example.com"]);
+        s["browser_blocklist_truncated"] = json!(true);
+        let c = on(&s);
+        assert_eq!(c.browser_list_problem, None);
+        assert!(c.browser_blocklist_truncated);
+        let got: Vec<(&str, bool)> = c.browser_blocklist.iter().map(|b| (b.host.as_str(), b.exact)).collect();
+        assert_eq!(got, vec![
+            ("friv.com", false), ("exact.example.org", true), ("sub.domain-x.co.uk", false),
+            ("xn--nnep-1sa.hu", false), ("a_b.example.com", false), ("1.example.com", false),
+        ]);
+        // absent, null or empty: none, and nothing wrong
+        for list in [json!(null), json!([])] {
+            let c = listed(list);
+            assert_eq!((c.browser_blocklist.len(), c.browser_list_problem, c.browser_blocklist_truncated), (0, None, false));
+        }
+        assert!(on(&full()).browser_blocklist.is_empty());
+    }
+
+    #[test]
+    fn one_bad_entry_rejects_the_whole_list_but_not_the_resolver() {
+        let bad: Vec<Value> = vec![
+            json!("com"), json!("localhost"), json!("."), json!(".com"), json!(""), json!("a..b.com"),
+            json!("-a.com"), json!("a-.com"), json!("a b.com"), json!("*.evil.com"), json!("evil.com/path"),
+            json!("evil.com:8080"), json!("https://evil.com"), json!("evil.com."), json!("Evil.com"),
+            json!("1.2.3.4"), json!("example.123"), json!("ünnep.hu"), json!("a.com\n"), json!("a.com\0"),
+            json!(5), json!(null), json!({"host": "a.com"}), json!(format!("{}.com", "a".repeat(64))),
+            json!(format!("{}.com", vec!["a".repeat(60); 5].join("."))),
+        ];
+        for entry in bad {
+            let c = listed(json!(["friv.com", entry.clone(), "poki.com"]));
+            assert!(c.browser_blocklist.is_empty(), "{entry}: the good ones aren't used either");
+            assert!(c.browser_list_problem.is_some(), "{entry}");
+            assert_eq!(c.lan, Some("192.168.1.10:5353".parse().unwrap()), "the rest of the section is intact");
+        }
+        assert!(listed(json!("friv.com")).browser_list_problem.is_some(), "not a list");
+        assert!(listed(json!(["a.com", "a.com"])).browser_list_problem.is_some(), "twice");
+        assert!(listed(json!(["a.com", ".a.com"])).browser_list_problem.is_some(), "the same name, twice");
+    }
+
+    #[test]
+    fn the_browser_block_list_has_a_size_limit() {
+        let many = |n: usize| json!((0..n).map(|i| format!("site{i}.example.com")).collect::<Vec<_>>());
+        let ok = listed(many(MAX_BROWSER_ENTRIES));
+        assert_eq!((ok.browser_blocklist.len(), ok.browser_list_problem), (MAX_BROWSER_ENTRIES, None));
+        let too_many = listed(many(MAX_BROWSER_ENTRIES + 1));
+        assert!(too_many.browser_blocklist.is_empty() && too_many.browser_list_problem.is_some());
+        // the longest name there is
+        let longest = format!("{}.{}.{}.{}.com", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(57));
+        assert_eq!(longest.len(), 253);
+        assert!(listed(json!([longest])).browser_list_problem.is_none());
     }
 
     #[test]

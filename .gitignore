@@ -1,5 +1,7 @@
 # ---- secrets / local config
 .env
+secrets/
+backups/
 .env.*
 *.env
 !.env.example

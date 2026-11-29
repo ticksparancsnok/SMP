@@ -96,6 +96,12 @@ async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-
         password = os.environ.get("SMP_BOOTSTRAP_PASSWORD") or getpass.getpass("Admin password: ")  # ruff: ignore[line-too-long]
         if problem := password_problem(password, args.admin_username):
             sys.exit(f"password rejected: {problem}")
+    from smp.core.usernames import check_username
+
+    try:
+        check_username(args.admin_username)
+    except ValueError as e:
+        sys.exit(f"username rejected: {e}")
     db.init_engine()
     async with db.sessionmaker()() as s:
         org = (await s.execute(select(Organization).where(Organization.slug == args.org_slug))).scalar_one_or_none()  # ruff: ignore[line-too-long]

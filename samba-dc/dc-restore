@@ -12,22 +12,31 @@
 # name and removes the old one. An offline backup is a copy of the files, so putting the
 # files back is the whole restore.)
 #
-# Order: (1) read the stream into a temporary file, (2) verify every checksum and unpack
-# into a staging directory inside the volume, (3) check the database opens, (4) swap:
-# old files aside, new files in, rebuild SYSVOL's ACLs, (5) delete the old files. Any
-# failure up to the end of (3) leaves the volume as it was; a failure in (4) puts the old
-# files back.
+# Order: (1) read the stream into a temporary file, (2) check the volume has room, (3)
+# verify every checksum and unpack into a staging directory inside the volume, (4) check
+# the database opens, (5) swap: old files aside, new files in, rebuild SYSVOL's ACLs, (6)
+# keep the old files as /var/lib/samba/.before-restore.sock (replacing the one an earlier
+# restore left there). Any failure up to the end of (4) leaves the volume as it was; a
+# failure in (5) puts the old files back. .before-restore.sock costs disk space until the next
+# restore; Samba never looks at it.
+#
+# Why the names end in ".sock": `samba-tool domain backup offline` walks the whole of
+# /var/lib/samba and would put every file of these directories into the backup (and open
+# their databases). It skips directories named *.sock (its rule for socket directories), so
+# the names keep them out. backup-tool.py refuses an archive that contains them anyway, so
+# a Samba that stops skipping them is noticed instead of making huge backups.
 set -eu
 
 data=/var/lib/samba
-stage=$data/.restore-stage
-old=$data/.restore-old
+stage=$data/.restore-stage.sock
+old=$data/.restore-old.sock
+keep=$data/.before-restore.sock
 
 say() { echo "smp-dc: $*" >&2; }
 die() { echo "smp-dc: restore failed: $*" >&2; exit 1; }
 
 [ -d "$data" ] && [ -w "$data" ] || die "$data is not the mounted sambadata volume"
-[ ! -e "$old" ] || die "$old exists: an earlier restore stopped half way. The previous domain is in it; move its contents back into $data (or delete it) and try again"
+[ ! -e "$old" ] || die "$old exists: an earlier restore stopped half way. The domain that was in the volume before it is in there; move its contents back into $data (or delete $old) and try again"
 [ -t 0 ] && die "no backup on stdin (use: ... < dc.tar.bz2)"
 
 tmp=$(mktemp -d /tmp/dc-restore.XXXXXX)
@@ -36,6 +45,20 @@ trap 'rm -rf "$tmp" "$stage"' EXIT
 say "reading the backup ..."
 cat > "$tmp/in" || die "could not read stdin"
 [ -s "$tmp/in" ] || die "the backup on stdin is empty"
+
+# Room in the volume: the unpacked backup (staging) has to fit next to the files in use and
+# the previous .before-restore.sock, which only go at the end. Estimated from the archive, plus
+# 10 percent and 64 MB for rounding and what the rebuild of SYSVOL's permissions adds.
+need=$(python3 -I /smp/backup-tool.py size "$tmp/in") || die "the input is not a valid domain backup; the volume was not changed"
+case $need in '' | *[!0-9]*) die "could not size the backup; the volume was not changed" ;; esac
+need=$((need + need / 10 + 64 * 1024 * 1024))
+free=$(df -Pk "$data" | awk 'NR == 2 { print $4 * 1024 }')
+case $free in '' | *[!0-9]*) die "could not read the free space of $data; the volume was not changed" ;; esac
+if [ "$free" -lt "$need" ]; then
+    hint=''
+    [ ! -e "$keep" ] || hint=" The previous restore's copy $keep ($(du -sk "$keep" 2> /dev/null | awk '{ printf "%d MB", $1 / 1024 }')) can be deleted to make room (it is only a safety copy)."
+    die "not enough free space in the volume: the restore needs about $((need / 1048576)) MB free, $((free / 1048576)) MB are. Nothing was changed.$hint"
+fi
 
 rm -rf "$stage"
 python3 -I /smp/backup-tool.py unpack "$tmp/in" "$stage" >&2 || die "the input is not a valid domain backup; the volume was not changed"
@@ -56,7 +79,7 @@ swap_back() {
     say "putting the previous domain back"
     for f in "$data"/* "$data"/.[!.]*; do
         [ -e "$f" ] || continue
-        case $f in "$old" | "$stage") continue ;; esac
+        case $f in "$old" | "$stage" | "$keep") continue ;; esac
         rm -rf "$f"
     done
     for f in "$old"/* "$old"/.[!.]*; do
@@ -67,7 +90,7 @@ swap_back() {
 }
 for f in "$data"/* "$data"/.[!.]*; do
     [ -e "$f" ] || continue
-    case $f in "$old" | "$stage") continue ;; esac
+    case $f in "$old" | "$stage" | "$keep") continue ;; esac
     mv "$f" "$old/" || { swap_back; die "could not move the old files aside; the volume was put back"; }
 done
 for f in "$stage"/* "$stage"/.[!.]*; do
@@ -81,5 +104,13 @@ if ! samba-tool ntacl sysvolreset > "$tmp/sysvol.log" 2>&1; then
     swap_back
     die "could not rebuild SYSVOL's permissions (see above); the volume was put back"
 fi
-rm -rf "$old"
+# The new state is in place: what it replaced stays as .before-restore.sock (the one before is
+# deleted now). A volume that held nothing leaves nothing to keep.
+if [ -n "$(ls -A "$old")" ]; then
+    rm -rf "$keep"
+    mv "$old" "$keep" || die "the restore worked, but the previous files could not be renamed to $keep; they are still in $old (delete it before the next restore)"
+    say "the previous domain files are kept in $keep inside the volume (until the next restore; see docs/domain-controller.md)"
+else
+    rmdir "$old"
+fi
 say "restored domain $realm: start the controller with: docker compose --profile domain up -d samba-dc"

@@ -272,7 +272,7 @@ Do this from a machine **outside the school and not the VPS**, before you change
      | openssl x509 -noout -issuer -subject -dates
    ```
 
-   For Let's Encrypt the issuer is Let's Encrypt (a staging certificate, `SMP_ACME_STAGING=1`, will not verify; that setting is for a lab only). The VPS has no certificate of its own for this name.
+   For Let's Encrypt the issuer is Let's Encrypt (`SMP_ACME_STAGING=1` is only a dry run and never installs a certificate: with it the site keeps whatever certificate it had). The VPS has no certificate of its own for this name.
 5. **The real client address reaches SMP.** From that outside machine, make one failed sign-in on the portal (`--resolve` as above, or the browser). In SMP, open the audit log as an administrator and find the `core.auth.login_failed` entry: its address (the `ip` of the entry) must be the outside machine's public address, not the VPS's and not a `172.x` docker address. If you see the VPS or docker address, the PROXY-protocol path is not working: don't switch real users.
 6. **From inside the school** the same sign-in appears with the PC's LAN address (the LAN listener on 443 is separate and never trusts a PROXY header).
 

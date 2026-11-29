@@ -392,3 +392,48 @@ def test_existing_env_is_never_asked_about_the_certificate(tmp_path: Path) -> No
     assert r.returncode == 0, r.stderr
     assert r.stdout == "" and r.stderr == ""
     assert (tmp_path / ".env").read_text() == text
+
+
+# ---- scheduled backups (backup_ask / backup_save) and the domain Administrator's secret file
+
+def test_backup_defaults_by_enter(fresh: Path) -> None:
+    r = run(fresh, "backup_ask && backup_save", ["", ""])
+    assert r.returncode == 0, r.stderr
+    assert env_of(fresh)["SMP_BACKUP_INTERVAL"] == "daily" and env_of(fresh)["SMP_BACKUP_KEEP_DAYS"] == "14"
+
+
+def test_backup_answers_and_invalid_ones_asked_again(fresh: Path) -> None:
+    r = run(fresh, "backup_ask && backup_save", ["monthly", "Weekly", "0", "ten", "30"])
+    assert r.returncode == 0, r.stderr
+    assert env_of(fresh)["SMP_BACKUP_INTERVAL"] == "weekly" and env_of(fresh)["SMP_BACKUP_KEEP_DAYS"] == "30"
+    assert r.stdout.count("type off, hourly, daily or weekly") == 1 and r.stdout.count("not a number of days") == 2
+
+
+def test_backup_off_asks_nothing_more(fresh: Path) -> None:
+    r = run(fresh, "backup_ask && backup_save", ["off"])
+    assert r.returncode == 0, r.stderr
+    assert env_of(fresh)["SMP_BACKUP_INTERVAL"] == "off" and env_of(fresh)["SMP_BACKUP_KEEP_DAYS"] == "14"
+
+
+def test_backup_stdin_closed_means_the_defaults(fresh: Path) -> None:
+    r = run(fresh, "backup_ask && backup_save", None)
+    assert r.returncode == 0, r.stderr
+    assert env_of(fresh)["SMP_BACKUP_INTERVAL"] == "daily" and env_of(fresh)["SMP_BACKUP_KEEP_DAYS"] == "14"
+
+
+def test_dc_password_goes_to_a_secret_file_not_to_env(fresh: Path) -> None:
+    script = "DC_ON=yes DC_DOMAIN=ad.iskola.hu DC_NETBIOS=ISKOLA DC_IP=10.77.0.2 DC_LAN=off; dc_save"
+    r = run(fresh, script, None)
+    assert r.returncode == 0, r.stderr
+    secret = fresh / "secrets" / "ad_admin_password"
+    pw = secret.read_text()
+    assert len(pw) == 24 and pw.isalnum() and not pw.isdigit()
+    assert stat.S_IMODE(secret.stat().st_mode) == 0o600 and stat.S_IMODE(secret.parent.stat().st_mode) == 0o700
+    env = env_of(fresh)
+    assert "SMP_AD_ADMIN_PASSWORD" not in env and pw not in (fresh / ".env").read_text()
+    assert env["SMP_AD_DOMAIN"] == "ad.iskola.hu" and env["COMPOSE_PROFILES"] == "domain,tunnel"
+
+
+def test_no_dc_writes_no_secret(fresh: Path) -> None:
+    r = run(fresh, "DC_ON=no; dc_save", None)
+    assert r.returncode == 0 and not (fresh / "secrets").exists()

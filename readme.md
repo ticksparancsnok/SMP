@@ -55,6 +55,25 @@ rebuilds what's installed and never checks for or downloads anything. In a git
 checkout (development) `./install.sh` uses the checkout's files as they are, and
 `./upgrade.sh` refuses: update with git.
 
+**Backups.** Besides the backup before each upgrade, SMP backs itself up on a schedule: the
+database and, if you set one up, the Windows domain controller, encrypted with `SMP_BACKUP_KEY`
+and checked by reading them back, into `backups/scheduled/<date-time>/` in the install folder.
+`./install.sh` asks how often on a new install; `SMP_BACKUP_INTERVAL` in `.env` is `off`,
+`hourly`, `daily` (the default, also for an `.env` without the line) or `weekly`, and
+`SMP_BACKUP_KEEP_DAYS` how many days they are kept (default 14; the newest one is always kept,
+and upgrade backups are never removed). After editing them run `./install.sh` again (or, as root,
+`tools/backup.sh --install-timer`). The schedule is a systemd timer (a cron file where there is no
+systemd) installed by `./install.sh` and removed by `./uninstall.sh`; a run that failed shows in
+`journalctl -u smp-backup-*` and `systemctl status`. A backup is skipped while an upgrade runs.
+`tools/backup.sh --list` shows them; `tools/backup.sh --restore backups/scheduled/<date-time>`
+puts one back (the database, and the domain controller when the backup has it; everything done
+since is lost, the replaced database is kept as `smp_before_restore`). It only restores a backup
+made by the version that is installed now: for an older version use `./upgrade.sh --rollback`.
+A backup only opens with the `SMP_BACKUP_KEY` in `.env`: keep `.env` and `secrets/` (the domain
+Administrator's password) safe **away from this server**, or the backups are no use after a disk
+failure. The backups themselves stay on this server too: copying them somewhere else
+is not automated yet, copy `backups/scheduled/` yourself (e.g. rsync to a NAS).
+
 If the server doesn't come up, `docker compose logs server` starts with a plain
 explanation (e.g. a database password that no longer matches the existing database).
 
@@ -79,7 +98,7 @@ HTTPS starts with a self-signed certificate (browsers warn once). For a real one
 The public name needs a certificate that browsers and the PCs already trust (a self-signed one is refused there); `SMP_CERT_MODE` picks how you get it:
 
 - `manual` (default): `fullchain.pem` and `privkey.pem` in `nginx/certs/`, as above, and you renew them.
-- `letsencrypt-cloudflare`: the compose profile `acme` gets a Let's Encrypt certificate by DNS validation through Cloudflare (the domain's DNS must be at Cloudflare) and writes it to `nginx/certs/fullchain.pem` and `privkey.pem`; its working files stay in `nginx/certs/` too. It needs `SMP_ACME_EMAIL` and `CLOUDFLARE_API_TOKEN`, a token that may edit DNS records of that one zone and nothing else (`.env`, mode 600). Certificates last 90 days; the `acme` container renews them before they expire, and with `SMP_CERT_RELOAD=1` (set by the installer) nginx notices the new file within a minute and reloads without a restart. `SMP_ACME_STAGING=1` uses Let's Encrypt's test service and is for a lab only: its certificates aren't trusted.
+- `letsencrypt-cloudflare`: the compose profile `acme` gets a Let's Encrypt certificate by DNS validation through Cloudflare (the domain's DNS must be at Cloudflare) and writes it to `nginx/certs/fullchain.pem` and `privkey.pem`; its working files stay in `nginx/certs/` too. It needs `SMP_ACME_EMAIL` and `CLOUDFLARE_API_TOKEN`, a token that may edit DNS records of that one zone and nothing else (`.env`, mode 600). Certificates last 90 days; the `acme` container renews them before they expire, and with `SMP_CERT_RELOAD=1` (set by the installer) nginx notices the new file within a minute and reloads without a restart. `SMP_ACME_STAGING=1` is a dry run against Let's Encrypt's test service: it checks the token and the DNS challenge, but never installs the (untrusted) test certificate; set it to `0` for the real one.
 
 The stack also runs the Go DNS sinkhole on **port 53 (UDP/TCP) of this server's LAN
 address** (`SMP_SINKHOLE_IP`): give that address to the school's computers as their

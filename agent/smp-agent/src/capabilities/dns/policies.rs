@@ -13,6 +13,28 @@
 //! | Firefox | `SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS` | `Enabled` | REG_DWORD 0 |
 //! | Firefox | the same | `Locked` | REG_DWORD 1 |
 //!
+//! The school's block list for the browsers (`apply_blocklist`): a site that is blocked by DNS
+//! alone and speaks HTTPS with HSTS shows the browser's certificate error, not SMP's block
+//! page. With the same domains in the browsers' own block lists, they show their "blocked by
+//! your organization" page whatever the DNS says. Each list is a registry key with the values
+//! `1`, `2`, ... (REG_SZ); the format of an entry differs:
+//!
+//! | browser | key | entry for `example.com` and its subdomains | that name only |
+//! |---|---|---|---|
+//! | Chrome  | `SOFTWARE\Policies\Google\Chrome\URLBlocklist` | `example.com` | `.example.com` |
+//! | Edge    | `SOFTWARE\Policies\Microsoft\Edge\URLBlocklist` | `example.com` | `.example.com` |
+//! | Firefox | `SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter\Block` | `*://*.example.com/*` | `*://example.com/*` |
+//!
+//! (Chrome and Edge: a host without a leading dot also covers its subdomains, with the dot it is
+//! that exact host only; at most 1000 entries. Firefox: a match pattern `*.host` is the host and
+//! its subdomains; at most 1000 entries.) A list key belongs to us only while it holds exactly
+//! what we wrote: `HKLM\SOFTWARE\SMP\AgentDnsPolicies` has one value per browser, `ok:<count>:
+//! <fingerprint of the values>`, or `writing` while we are changing the list (a crash in the
+//! middle must not make the half-written list look foreign). A key that exists and isn't ours
+//! (the school's group policy, a value set by hand) is never touched, only reported. A change
+//! of the list rewrites the values that differ and deletes the others (the ones beyond the new
+//! count); taking it away deletes the values and the key.
+//!
 //! Rules (`apply`, plain functions over `PolicyOps`, tested on Linux):
 //!   * on: a value is written only when it does not exist. An existing value belongs to
 //!     the school's group policy (or the user's): it is left alone and reported.
@@ -23,10 +45,17 @@
 
 use std::borrow::Cow;
 
+use sha2::{Digest, Sha256};
+
+use super::config::BrowserBlock;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Data {
     Str(Cow<'static, str>),
     Dword(u32),
+    /// A value of some other type (binary, expandable string...): never equal to what we write.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the registry reads such values
+    Other,
 }
 
 impl Data {
@@ -40,6 +69,7 @@ impl Data {
         match self {
             Data::Str(s) => s.to_string(),
             Data::Dword(d) => d.to_string(),
+            Data::Other => String::new(),
         }
     }
 }
@@ -62,12 +92,41 @@ pub const POLICIES: [Policy; 4] = [
     Policy { mark: "firefox_doh_locked", key: r"SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS", name: "Locked", data: Data::Dword(1) },
 ];
 
+/// One browser's block list.
+pub struct ListPolicy {
+    /// The name of the value in the marker key.
+    pub mark: &'static str,
+    pub key: &'static str,
+    /// An entry's text for a domain.
+    pub entry: fn(&BrowserBlock) -> String,
+}
+
+/// Chrome and Edge: "example.com" (with subdomains), ".example.com" (that host only).
+fn url_filter(b: &BrowserBlock) -> String {
+    if b.exact { format!(".{}", b.host) } else { b.host.clone() }
+}
+
+/// Firefox's match pattern: "*.example.com" is the host and its subdomains.
+fn match_pattern(b: &BrowserBlock) -> String {
+    if b.exact { format!("*://{}/*", b.host) } else { format!("*://*.{}/*", b.host) }
+}
+
+pub const LISTS: [ListPolicy; 3] = [
+    ListPolicy { mark: "chrome_url_blocklist", key: r"SOFTWARE\Policies\Google\Chrome\URLBlocklist", entry: url_filter },
+    ListPolicy { mark: "edge_url_blocklist", key: r"SOFTWARE\Policies\Microsoft\Edge\URLBlocklist", entry: url_filter },
+    ListPolicy { mark: "firefox_website_filter", key: r"SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter\Block", entry: match_pattern },
+];
+
 /// The registry (HKLM), as thin as it can be.
 pub trait PolicyOps {
     /// The value's data, if it exists (a string or a DWORD).
     fn get(&self, key: &str, name: &str) -> Option<Data>;
     fn set(&self, key: &str, name: &str, data: &Data) -> Result<(), String>;
     fn delete(&self, key: &str, name: &str);
+    /// All the values of a key (sorted by name), or None if the key doesn't exist.
+    fn list(&self, key: &str) -> Option<Vec<(String, Data)>>;
+    /// Remove a key that has no values left (and no subkeys: otherwise nothing happens).
+    fn delete_key(&self, key: &str);
     fn get_mark(&self, mark: &str) -> Option<String>;
     fn set_mark(&self, mark: &str, text: &str) -> Result<(), String>;
     fn delete_mark(&self, mark: &str);
@@ -115,7 +174,8 @@ pub fn on(ops: &dyn PolicyOps) -> Result<Report, String> {
     Ok(report)
 }
 
-/// Take back what we wrote and that still holds what we wrote.
+/// Take back what we wrote and that still holds what we wrote: the secure-DNS values and
+/// the browsers' block lists.
 pub fn off(ops: &dyn PolicyOps) -> Report {
     let mut report = Report::default();
     for p in &POLICIES {
@@ -129,6 +189,140 @@ pub fn off(ops: &dyn PolicyOps) -> Report {
             report.left_alone.push(label(p)); // changed (or gone) since: not ours any more
         }
         ops.delete_mark(p.mark);
+    }
+    let lists = lists_off(ops);
+    report.ours.extend(lists.ours);
+    report.left_alone.extend(lists.left_alone);
+    report
+}
+
+fn list_label(l: &ListPolicy) -> String {
+    format!(r"HKLM\{}", l.key)
+}
+
+/// What a list key holds, as text, ordered by name: the same for the same values, whatever
+/// order the registry enumerates them in. None if any value isn't a string.
+fn strings_of(values: &[(String, Data)]) -> Option<Vec<(&str, &str)>> {
+    let mut out: Vec<(&str, &str)> = values
+        .iter()
+        .map(|(name, data)| match data {
+            Data::Str(text) => Some((name.as_str(), text.as_ref())),
+            Data::Dword(_) | Data::Other => None,
+        })
+        .collect::<Option<_>>()?;
+    out.sort();
+    Some(out)
+}
+
+/// The marker's text for a list that holds exactly `values`.
+fn fingerprint(values: &[(&str, &str)]) -> String {
+    let mut hash = Sha256::new();
+    for (name, data) in values {
+        hash.update(name.len().to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(data.len().to_le_bytes());
+        hash.update(data.as_bytes());
+    }
+    let digest: String = hash.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect();
+    format!("ok:{}:{digest}", values.len())
+}
+
+const WRITING: &str = "writing";
+
+#[derive(PartialEq, Eq)]
+enum ListState {
+    /// No such key (or no values in it): ours to write.
+    Free,
+    /// We wrote it (or were writing it) and it is as we left it.
+    Ours,
+    /// Someone else's.
+    Foreign,
+}
+
+fn list_state(ops: &dyn PolicyOps, l: &ListPolicy, current: &[(String, Data)]) -> ListState {
+    match ops.get_mark(l.mark) {
+        None if current.is_empty() => ListState::Free,
+        None => ListState::Foreign,
+        Some(mark) if mark == WRITING => ListState::Ours,
+        Some(_) if current.is_empty() => ListState::Free, // deleted by someone: nothing of ours left
+        Some(mark) => match strings_of(current) {
+            Some(values) if fingerprint(&values) == mark => ListState::Ours,
+            _ => ListState::Foreign, // changed since (the school's policy now owns the key)
+        },
+    }
+}
+
+/// Put `blocks` into the browsers' block lists (an empty slice takes our lists away). A list
+/// key that already exists and isn't ours is left alone and reported in `left_alone`.
+pub fn apply_blocklist(ops: &dyn PolicyOps, blocks: &[BrowserBlock]) -> Result<Report, String> {
+    if blocks.is_empty() {
+        return Ok(lists_off(ops));
+    }
+    let mut report = Report::default();
+    for l in &LISTS {
+        let current = ops.list(l.key).unwrap_or_default();
+        let state = list_state(ops, l, &current);
+        if state == ListState::Foreign {
+            ops.delete_mark(l.mark); // a record of a list that isn't ours any more
+            report.left_alone.push(list_label(l));
+            continue;
+        }
+        let want: Vec<(String, String)> = blocks.iter().enumerate().map(|(i, b)| ((i + 1).to_string(), (l.entry)(b))).collect();
+        let want_view: Vec<(&str, &str)> = want.iter().map(|(n, d)| (n.as_str(), d.as_str())).collect();
+        let mark = fingerprint(&want_view);
+        if state == ListState::Ours && ops.get_mark(l.mark).as_deref() == Some(mark.as_str()) {
+            report.ours.push(list_label(l)); // already as wanted
+            continue;
+        }
+        // "writing" first: a crash from here on leaves a key we still own, never a half-written
+        // list that looks like someone else's
+        ops.set_mark(l.mark, WRITING)?;
+        let result = (|| {
+            for (name, data) in &want {
+                let same = current.iter().any(|(n, d)| n == name && matches!(d, Data::Str(t) if t == data));
+                if !same {
+                    ops.set(l.key, name, &Data::Str(data.clone().into())).map_err(|e| format!("writing {}\\{name}: {e}", list_label(l)))?;
+                }
+            }
+            for (name, _) in &current {
+                if !want.iter().any(|(n, _)| n == name) {
+                    ops.delete(l.key, name);
+                }
+            }
+            ops.set_mark(l.mark, &mark)
+        })();
+        if let Err(e) = result {
+            if ops.list(l.key).is_none_or(|v| v.is_empty()) {
+                ops.delete_mark(l.mark); // nothing of ours is there
+            }
+            return Err(e);
+        }
+        report.ours.push(list_label(l));
+    }
+    Ok(report)
+}
+
+/// Delete the lists we wrote (the values and the key); a list someone changed since is left alone.
+fn lists_off(ops: &dyn PolicyOps) -> Report {
+    let mut report = Report::default();
+    for l in &LISTS {
+        if ops.get_mark(l.mark).is_none() {
+            continue;
+        }
+        let current = ops.list(l.key).unwrap_or_default();
+        match list_state(ops, l, &current) {
+            ListState::Foreign => report.left_alone.push(list_label(l)),
+            ListState::Ours | ListState::Free => {
+                for (name, _) in &current {
+                    ops.delete(l.key, name);
+                }
+                if !current.is_empty() {
+                    ops.delete_key(l.key);
+                    report.ours.push(list_label(l));
+                }
+            }
+        }
+        ops.delete_mark(l.mark);
     }
     report
 }
@@ -151,7 +345,11 @@ mod tests {
     struct FakeRegistry {
         values: RefCell<HashMap<(String, String), Data>>,
         marks: RefCell<HashMap<String, String>>,
+        /// Keys that exist without values (a deleted last value leaves its key behind, as in the registry).
+        keys: RefCell<std::collections::HashSet<String>>,
         fail_set: RefCell<bool>,
+        /// `set` fails after this many more successful writes.
+        fail_after: RefCell<Option<usize>>,
     }
 
     impl PolicyOps for FakeRegistry {
@@ -163,12 +361,35 @@ mod tests {
             if *self.fail_set.borrow() {
                 return Err("access denied".into());
             }
+            if let Some(left) = self.fail_after.borrow_mut().as_mut() {
+                if *left == 0 {
+                    return Err("disk full".into());
+                }
+                *left -= 1;
+            }
+            self.keys.borrow_mut().insert(key.into());
             self.values.borrow_mut().insert((key.into(), name.into()), data.clone());
             Ok(())
         }
 
         fn delete(&self, key: &str, name: &str) {
             self.values.borrow_mut().remove(&(key.into(), name.into()));
+        }
+
+        fn list(&self, key: &str) -> Option<Vec<(String, Data)>> {
+            let values = self.values.borrow();
+            let mut found: Vec<(String, Data)> = values.iter().filter(|((k, _), _)| k == key).map(|((_, n), d)| (n.clone(), d.clone())).collect();
+            if found.is_empty() && !self.keys.borrow().contains(key) {
+                return None;
+            }
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            Some(found)
+        }
+
+        fn delete_key(&self, key: &str) {
+            if !self.values.borrow().keys().any(|(k, _)| k == key) {
+                self.keys.borrow_mut().remove(key);
+            }
         }
 
         fn get_mark(&self, mark: &str) -> Option<String> {
@@ -261,5 +482,174 @@ mod tests {
         on(&reg).unwrap();
         put(&reg, &POLICIES[0], Data::s("OFF"));
         assert_eq!(off(&reg).ours.len(), 4);
+    }
+
+    // ---- the browsers' block lists --------------------------------------------------------
+
+    fn blocks(hosts: &[&str]) -> Vec<BrowserBlock> {
+        hosts
+            .iter()
+            .map(|h| match h.strip_prefix('.') {
+                Some(rest) => BrowserBlock { host: rest.into(), exact: true },
+                None => BrowserBlock { host: (*h).into(), exact: false },
+            })
+            .collect()
+    }
+
+    fn values_of(reg: &FakeRegistry, key: &str) -> Vec<(String, String)> {
+        reg.list(key)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(n, d)| (n, match d { Data::Str(s) => s.to_string(), other => format!("{other:?}") }))
+            .collect()
+    }
+
+    const CHROME: &str = r"SOFTWARE\Policies\Google\Chrome\URLBlocklist";
+    const EDGE: &str = r"SOFTWARE\Policies\Microsoft\Edge\URLBlocklist";
+    const FIREFOX: &str = r"SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter\Block";
+
+    fn pair(n: &str, d: &str) -> (String, String) {
+        (n.to_string(), d.to_string())
+    }
+
+    #[test]
+    fn a_block_list_is_written_as_numbered_values_in_each_browsers_format() {
+        let reg = FakeRegistry::default();
+        let report = apply_blocklist(&reg, &blocks(&["friv.com", ".exact.example.org", "poki.com"])).unwrap();
+        assert_eq!((report.ours.len(), report.left_alone.len()), (3, 0));
+        assert_eq!(values_of(&reg, CHROME), vec![pair("1", "friv.com"), pair("2", ".exact.example.org"), pair("3", "poki.com")]);
+        assert_eq!(values_of(&reg, EDGE), values_of(&reg, CHROME));
+        assert_eq!(
+            values_of(&reg, FIREFOX),
+            vec![pair("1", "*://*.friv.com/*"), pair("2", "*://exact.example.org/*"), pair("3", "*://*.poki.com/*")]
+        );
+        assert_eq!(reg.marks.borrow().len(), 3);
+        assert!(reg.get_mark("chrome_url_blocklist").unwrap().starts_with("ok:3:"));
+        // the secure-DNS values are another matter: nothing of them was written
+        assert_eq!(reg.get(POLICIES[0].key, POLICIES[0].name), None);
+        // again with the same list: nothing is written (fail_set would show it)
+        *reg.fail_set.borrow_mut() = true;
+        assert_eq!(apply_blocklist(&reg, &blocks(&["friv.com", ".exact.example.org", "poki.com"])).unwrap().ours.len(), 3);
+    }
+
+    #[test]
+    fn a_shorter_list_removes_the_values_beyond_it_and_a_changed_one_replaces_them() {
+        let reg = FakeRegistry::default();
+        apply_blocklist(&reg, &blocks(&["a.com", "b.com", "c.com", "d.com"])).unwrap();
+        apply_blocklist(&reg, &blocks(&["a.com", "x.com"])).unwrap();
+        assert_eq!(values_of(&reg, CHROME), vec![pair("1", "a.com"), pair("2", "x.com")]);
+        assert_eq!(values_of(&reg, FIREFOX), vec![pair("1", "*://*.a.com/*"), pair("2", "*://*.x.com/*")]);
+        assert!(reg.get_mark("edge_url_blocklist").unwrap().starts_with("ok:2:"));
+        apply_blocklist(&reg, &blocks(&["a.com", "x.com", "y.com"])).unwrap();
+        assert_eq!(values_of(&reg, CHROME).len(), 3);
+        // and it is still ours afterwards: off takes it all
+        let off = off(&reg);
+        assert_eq!((off.ours.len(), off.left_alone.len()), (3, 0));
+        assert!(reg.list(CHROME).is_none() && reg.list(EDGE).is_none() && reg.list(FIREFOX).is_none(), "the keys are gone too");
+        assert!(reg.marks.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_empty_list_takes_ours_away() {
+        let reg = FakeRegistry::default();
+        apply_blocklist(&reg, &blocks(&["a.com"])).unwrap();
+        let report = apply_blocklist(&reg, &[]).unwrap();
+        assert_eq!(report.ours.len(), 3);
+        assert!(reg.values.borrow().is_empty() && reg.marks.borrow().is_empty());
+        assert_eq!(apply_blocklist(&reg, &[]).unwrap(), Report::default(), "nothing there: nothing happens");
+    }
+
+    #[test]
+    fn a_list_key_that_isnt_ours_is_left_alone_and_the_others_are_written() {
+        let reg = FakeRegistry::default();
+        // the school's group policy blocks something in Chrome already
+        reg.values.borrow_mut().insert((CHROME.into(), "1".into()), Data::s("school-blocked.example"));
+        let report = apply_blocklist(&reg, &blocks(&["a.com", "b.com"])).unwrap();
+        assert_eq!(report.left_alone, vec![format!(r"HKLM\{CHROME}")]);
+        assert_eq!(report.ours.len(), 2);
+        assert_eq!(values_of(&reg, CHROME), vec![pair("1", "school-blocked.example")], "not even appended to");
+        assert_eq!(reg.get_mark("chrome_url_blocklist"), None, "and not recorded as ours");
+        // changing the list later does not touch it either, and off leaves it
+        apply_blocklist(&reg, &blocks(&["a.com"])).unwrap();
+        assert_eq!(values_of(&reg, CHROME), vec![pair("1", "school-blocked.example")]);
+        let off = off(&reg);
+        assert_eq!(off.ours.len(), 2);
+        assert_eq!(values_of(&reg, CHROME), vec![pair("1", "school-blocked.example")]);
+        assert!(reg.list(EDGE).is_none());
+    }
+
+    #[test]
+    fn a_list_someone_changed_after_us_is_theirs_from_then_on() {
+        let reg = FakeRegistry::default();
+        apply_blocklist(&reg, &blocks(&["a.com", "b.com"])).unwrap();
+        // group policy refreshed the Edge key with its own list; a value was added to Firefox's
+        reg.values.borrow_mut().insert((EDGE.into(), "1".into()), Data::s("gpo.example"));
+        reg.values.borrow_mut().remove(&(EDGE.into(), "2".into()));
+        reg.values.borrow_mut().insert((FIREFOX.into(), "3".into()), Data::s("*://*.extra.example/*"));
+        let report = apply_blocklist(&reg, &blocks(&["a.com", "c.com"])).unwrap();
+        assert_eq!(report.left_alone.len(), 2, "{report:?}");
+        assert_eq!(values_of(&reg, EDGE), vec![pair("1", "gpo.example")]);
+        assert_eq!(values_of(&reg, FIREFOX).len(), 3);
+        assert_eq!(values_of(&reg, CHROME), vec![pair("1", "a.com"), pair("2", "c.com")], "Chrome's was still ours");
+        assert_eq!(reg.get_mark("edge_url_blocklist"), None);
+        assert_eq!(reg.get_mark("firefox_website_filter"), None);
+        let off = off(&reg);
+        assert_eq!(off.ours.len(), 1);
+        assert_eq!(values_of(&reg, EDGE), vec![pair("1", "gpo.example")]);
+        assert_eq!(values_of(&reg, FIREFOX).len(), 3);
+    }
+
+    #[test]
+    fn a_key_someone_emptied_is_free_again() {
+        let reg = FakeRegistry::default();
+        apply_blocklist(&reg, &blocks(&["a.com"])).unwrap();
+        for key in [CHROME, EDGE, FIREFOX] {
+            reg.values.borrow_mut().remove(&(key.into(), "1".into()));
+        }
+        let report = apply_blocklist(&reg, &blocks(&["a.com"])).unwrap();
+        assert_eq!((report.ours.len(), report.left_alone.len()), (3, 0));
+        assert_eq!(values_of(&reg, CHROME), vec![pair("1", "a.com")]);
+    }
+
+    #[test]
+    fn a_write_interrupted_midway_is_still_ours_and_is_finished_or_removed() {
+        let reg = FakeRegistry::default();
+        apply_blocklist(&reg, &blocks(&["a.com", "b.com", "c.com"])).unwrap();
+        // the next change dies after two writes: a mix of the old and the new list stays behind
+        *reg.fail_after.borrow_mut() = Some(2);
+        assert!(apply_blocklist(&reg, &blocks(&["x.com", "y.com", "z.com"])).is_err());
+        *reg.fail_after.borrow_mut() = None;
+        assert_eq!(reg.get_mark("chrome_url_blocklist").as_deref(), Some("writing"));
+        assert_eq!(values_of(&reg, CHROME), vec![pair("1", "x.com"), pair("2", "y.com"), pair("3", "c.com")]);
+        // trying again finishes it (the half-written list isn't taken for someone else's)
+        let report = apply_blocklist(&reg, &blocks(&["x.com", "y.com", "z.com"])).unwrap();
+        assert_eq!((report.ours.len(), report.left_alone.len()), (3, 0));
+        assert_eq!(values_of(&reg, CHROME), vec![pair("1", "x.com"), pair("2", "y.com"), pair("3", "z.com")]);
+        // and so would taking it away, from the half-written state
+        *reg.fail_after.borrow_mut() = Some(1);
+        assert!(apply_blocklist(&reg, &blocks(&["q.com", "r.com", "s.com"])).is_err());
+        *reg.fail_after.borrow_mut() = None;
+        assert_eq!(off(&reg).left_alone.len(), 0);
+        assert!(reg.list(CHROME).is_none() && reg.marks.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_failed_first_write_leaves_no_record_behind() {
+        let reg = FakeRegistry::default();
+        *reg.fail_set.borrow_mut() = true;
+        assert!(apply_blocklist(&reg, &blocks(&["a.com"])).is_err());
+        assert!(reg.marks.borrow().is_empty());
+        assert!(reg.values.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_secure_dns_values_and_the_lists_are_independent() {
+        let reg = FakeRegistry::default();
+        on(&reg).unwrap();
+        apply_blocklist(&reg, &blocks(&["a.com"])).unwrap();
+        assert_eq!(reg.marks.borrow().len(), 7);
+        let report = off(&reg);
+        assert_eq!((report.ours.len(), report.left_alone.len()), (7, 0));
+        assert!(reg.values.borrow().is_empty() && reg.marks.borrow().is_empty());
     }
 }
