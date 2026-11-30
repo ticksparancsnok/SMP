@@ -5,10 +5,11 @@
 
 # SMP uninstaller: stops and removes every SMP container (all profiles: frp, acme, tunnel,
 # domain), the images built for them, the network, and every data volume (database, DNS,
-# software uploads, tunnel keys, domain controller). This DELETES ALL SMP DATA.
+# software uploads, tunnel keys, domain controller; with several schools on one stack also each
+# school's DNS sinkhole, domain controller and docker network). This DELETES ALL SMP DATA.
 # It also removes this install's scheduled-backup timer (needs root where it was installed).
 # Unrelated Docker containers are not touched. The files in this folder (.env, secrets/, backups/,
-# nginx/certs, ...) are left alone.
+# nginx/certs, docker-compose.units.yml, ...) are left alone.
 #
 #   ./uninstall.sh
 set -euo pipefail
@@ -36,3 +37,6 @@ ids=$(docker network ls -q --filter "$f");      [ -z "$ids" ] || docker network 
 ids=$(docker images -q --filter "$f" | sort -u); [ -z "$ids" ] || docker rmi -f $ids >/dev/null
 
 echo "SMP removed. To start over: ./install.sh"
+if [ -d secrets/units ] || [ -f docker-compose.units.yml ]; then
+    echo "Left in this folder, from the several-schools setup: secrets/units/ (each school's domain Administrator password and DNS token) and docker-compose.units.yml (still in COMPOSE_FILE in .env). Delete them for a clean start."
+fi

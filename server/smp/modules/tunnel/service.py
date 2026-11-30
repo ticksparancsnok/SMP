@@ -28,6 +28,7 @@ from typing import Any
 from sqlalchemy import select
 
 from smp.core import db
+from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import AuditLog, Device, DeviceStatus, Organization, Room
 from smp.core.orgs import Unit, iter_orgs
@@ -103,6 +104,30 @@ async def unit_problem(s, org_id: uuid.UUID) -> str | None:
     if not _GATEWAY_ID.match(next(o.slug for o in orgs if o.id == org_id)):
         return "unit_id"
     return None
+
+
+async def check_settings(s, org_id: uuid.UUID, body: dict[str, Any]) -> None:
+    """The guard for saving the tunnel settings (`body`: what the admin sent, before defaults are filled in).
+    With several units each needs a tunnel network of its own: refuse a save without an explicit `subnet`
+    (the default 10.77.0.0/16 would overlap the other units) and one that overlaps another unit's. A
+    malformed subnet is left to the settings model's own validation. One unit: nothing to check."""
+    orgs = await iter_orgs(s)
+    if len(orgs) < 2:
+        return
+    raw = body.get("subnet")
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text:
+        raise AppError(422, "tunnel.subnet_required",
+                       "With several units, each needs a tunnel network of its own: enter a subnet.")
+    try:
+        net = allocator.parse_subnet(text)
+    except ValueError:
+        return
+    for o in orgs:
+        if o.id != org_id and (other := await effective_subnet(s, o.id)) is not None and other.overlaps(net):
+            raise AppError(422, "tunnel.subnet_overlap",
+                           f"The tunnel network {net} overlaps the one of unit {o.slug} ({other}). Choose another.",
+                           subnet=str(net), unit=o.slug, other=str(other))
 
 
 async def make_plan(s, org_id: uuid.UUID, *, multi: bool = False) -> Plan:

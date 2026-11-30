@@ -12,6 +12,9 @@
     smp unit add --slug a --name "X" --hostname a.smp.tools [--ad-domain --netbios --dc-ip --tunnel-subnet --timezone]
                                       add a school to this server (several share one stack, one host name each)
     smp unit list                     the schools on this server
+    smp unit compose [--network-base 172.30.0.0/16] [--list]
+                                      the docker-compose.units.yml (an override: each extra school's DNS sinkhole and
+                                      domain controller); tools/units.sh runs it. --list: what it would make, as KEY lines
     smp bootstrap --org-name "X" ...  create the first org + admin (idempotent per org slug)
                   --otp               ...with a one-time password instead of a typed one
     smp create-token --name dns --perm core.policies.read --perm core.devices.read
@@ -27,14 +30,22 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import ipaddress
+import itertools
+import json
 import os
 import pathlib
 import re
 import sys
 import time
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from alembic.config import Config  # ruff: ignore[typing-only-third-party-import]
 from sqlalchemy import select
+
+if TYPE_CHECKING:
+    from smp.core.models import Organization
 
 
 def alembic_config() -> Config:  # ruff: ignore[undocumented-public-function]
@@ -183,8 +194,6 @@ async def _unit_add(args) -> None:
     """Add a school to this server. Several share one stack, one host name each: a request is
     the unit whose --hostname its Host header names (smp/core/orgs.py). Then `bootstrap
     --org-slug <slug> ...` makes its first admin."""
-    import ipaddress  # ruff: ignore[import-outside-top-level]
-
     from smp.core import db  # ruff: ignore[import-outside-top-level]
     from smp.core.core_module import CoreSettings  # ruff: ignore[import-outside-top-level]
     from smp.core.models import AuditLog, ModuleSetting, Organization  # ruff: ignore[import-outside-top-level]
@@ -256,21 +265,233 @@ async def _unit_add(args) -> None:
     print(f"next: smp bootstrap --org-slug {slug} --org-name {name!r} ...  (its first admin)")  # ruff: ignore[print]
 
 
-async def _unit_list(_args) -> None:
-    """One line per unit: slug, host name, domain, DC address, name."""
+async def _load_unit_facts() -> list[tuple[Organization, str | None]]:
+    """Every unit, oldest first, with the tunnel subnet its tunnel settings name (None: none)."""
     from smp.core import db  # ruff: ignore[import-outside-top-level]
+    from smp.core.models import ModuleSetting  # ruff: ignore[import-outside-top-level]
     from smp.core.orgs import iter_orgs  # ruff: ignore[import-outside-top-level]
 
     db.init_engine()
     try:
         async with db.sessionmaker()() as s:
-            orgs = await iter_orgs(s)
+            out: list[tuple[Organization, str | None]] = []
+            for o in await iter_orgs(s):
+                row = await s.get(ModuleSetting, (o.id, "tunnel"))
+                raw = ((row.data if row else None) or {}).get("subnet")
+                out.append((o, (str(raw).strip() or None) if raw else None))
+            return out
     finally:
         await db.dispose_engine()
-    if not orgs:
+
+
+async def _unit_list(_args) -> None:
+    """One line per unit: slug, host name, domain, DC address, tunnel subnet, name."""
+    units = await _load_unit_facts()
+    if not units:
         print("no units yet; run bootstrap first")  # ruff: ignore[print]
-    for o in orgs:
-        print("\t".join([o.slug, o.hostname or "-", o.ad_domain or "-", o.dc_ip or "-", o.name]))  # ruff: ignore[print]
+    for o, subnet in units:
+        print("\t".join([o.slug, o.hostname or "-", o.ad_domain or "-", o.dc_ip or "-", subnet or "-", o.name]))  # ruff: ignore[print]
+
+
+# ---- `smp unit compose`: docker-compose.units.yml ------------------------------------------------------------------
+#
+# Several units (schools) on one stack: the unit the install-wide settings describe (the oldest one with no `ad_domain`
+# of its own, `unit_of`: it reads /dc-share and /dc-jobs themselves) keeps the main file's `samba-dc`. Every other unit
+# gets, from here: a DC (if it has a domain, a NetBIOS name and a tunnel subnet) and, every unit, a DNS sinkhole of its own
+# (an install with several units has no shared one: dns/api.py `sinkhole_target`). Each unit has a docker network
+# `unit-<slug>` holding its DC and sinkhole; the server joins them all, `wg` those of units with a tunnel, so a DC finds
+# the gateway as `wg` (samba-dc/entrypoint.sh resolves that name through docker's DNS) and routes its tunnel subnet via it.
+
+_COMPOSE_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?$")  # 'dns-sinkhole-' + slug stays one DNS label (63)
+UNIT_NETWORK_BASE = "172.30.0.0/16"  # unit i's network is the i-th /28 of it (stable: units are only ever appended)
+UNIT_NETWORK_PREFIX = 28
+_NO_NETBIOS = "no NetBIOS name"
+
+
+@dataclass(frozen=True)
+class UnitFacts:
+    """What the generator needs of a unit (all strings empty / None when not set)."""
+
+    slug: str
+    hostname: str
+    ad_domain: str
+    netbios: str
+    dc_ip: str
+    tunnel_subnet: str | None
+
+
+@dataclass(frozen=True)
+class UnitPlan:
+    """What is made for one unit: a sinkhole always, a DC when `dc_ip` is set."""
+
+    slug: str
+    hostname: str
+    network: ipaddress.IPv4Network
+    tunnel: ipaddress.IPv4Network | None
+    ad_domain: str = ""
+    netbios: str = ""
+    dc_ip: str = ""  # empty: no DC
+
+
+def plan_units(units: list[UnitFacts], base: str = UNIT_NETWORK_BASE) -> tuple[list[UnitPlan], list[str]]:
+    """The units' plans (in the given order, oldest first) and warnings. Raises ValueError for what must
+    stop the generator (a bad slug, no room in the network base, overlapping networks). Fewer than two
+    units: nothing (a single-unit install is the main file's)."""
+    from smp.modules.tunnel import allocator  # ruff: ignore[import-outside-top-level]
+
+    if len(units) < 2:
+        return [], []
+    for u in units:
+        if not _COMPOSE_SLUG_RE.fullmatch(u.slug):
+            raise ValueError(f"unit {u.slug!r}: the slug becomes service, volume and network names: lower-case letters, digits "
+                             "and '-' (not at the ends), at most 50 characters")
+    try:
+        parent = ipaddress.ip_network(base, strict=True)
+    except ValueError as e:
+        raise ValueError(f"--network-base: {e}") from e
+    if not isinstance(parent, ipaddress.IPv4Network) or not parent.is_private or parent.prefixlen > UNIT_NETWORK_PREFIX:
+        raise ValueError(f"--network-base: a private IPv4 network of at least a /{UNIT_NETWORK_PREFIX}")
+    if len(units) > 2 ** (UNIT_NETWORK_PREFIX - parent.prefixlen):
+        raise ValueError(f"--network-base {parent} has room for {2 ** (UNIT_NETWORK_PREFIX - parent.prefixlen)} units, not {len(units)}")
+    size = 2 ** (32 - UNIT_NETWORK_PREFIX)
+    warnings: list[str] = []
+    env_slug = next((u.slug for u in units if not u.ad_domain), None)  # the unit that is the main file's
+    plans: list[UnitPlan] = []
+    for i, u in enumerate(units):
+        net = ipaddress.IPv4Network((int(parent.network_address) + i * size, UNIT_NETWORK_PREFIX))
+        tunnel = None
+        if u.tunnel_subnet:
+            try:
+                tunnel = allocator.parse_subnet(u.tunnel_subnet)
+            except ValueError as e:
+                warnings.append(f"unit {u.slug}: its tunnel subnet {u.tunnel_subnet!r} is not usable ({e}): no tunnel, no DC")
+        domain = netbios = dc_ip = ""
+        if u.slug == env_slug:
+            pass  # its DC is the main file's samba-dc
+        elif u.ad_domain and tunnel is not None:
+            if not u.netbios:
+                warnings.append(f"unit {u.slug}: has a domain but {_NO_NETBIOS}: no DC (the DC needs SMP_AD_NETBIOS)")
+            else:
+                dc_ip = u.dc_ip or str(tunnel.network_address + 2)
+                try:
+                    offset = int(ipaddress.IPv4Address(dc_ip)) - int(tunnel.network_address)
+                except ValueError:
+                    offset = -1
+                if offset not in range(2, allocator.POOL_START_OFFSET) or ipaddress.IPv4Address(dc_ip) not in tunnel:
+                    warnings.append(f"unit {u.slug}: its DC address {dc_ip} is not in its tunnel subnet {tunnel} at .2 to .15: no DC")
+                    dc_ip = ""
+                else:
+                    domain, netbios = u.ad_domain, u.netbios.upper()
+        elif u.ad_domain and not u.tunnel_subnet:  # (an unusable subnet was warned about above)
+            warnings.append(f"unit {u.slug}: has a domain but no tunnel subnet: no DC (a hosted unit's DC is reached through the tunnel)")
+        plans.append(UnitPlan(u.slug, u.hostname, net, tunnel, domain, netbios, dc_ip))
+    for a, b in itertools.combinations(plans, 2):
+        if a.tunnel and b.tunnel and a.tunnel.overlaps(b.tunnel):
+            raise ValueError(f"the tunnel subnets of units {a.slug} ({a.tunnel}) and {b.slug} ({b.tunnel}) overlap")
+    for p in plans:
+        if p.tunnel and any(p.tunnel.overlaps(q.network) for q in plans):
+            raise ValueError(f"unit {p.slug}: its tunnel subnet {p.tunnel} overlaps a unit network of {parent}: use another --network-base")
+    domains = [p.ad_domain for p in plans if p.dc_ip]
+    if len(domains) != len(set(domains)):
+        raise ValueError("two units have the same domain: each DC's name (dc.<domain>) must be unique")
+    return plans, warnings
+
+
+def render_units_compose(plans: list[UnitPlan]) -> dict:  # pyright: ignore[reportMissingTypeArgument, reportUnknownParameterType]
+    """The compose override for `plans` (the output of plan_units)."""
+    services: dict = {}  # pyright: ignore[reportMissingTypeArgument, reportUnknownVariableType]
+    networks: dict = {}  # pyright: ignore[reportMissingTypeArgument, reportUnknownVariableType]
+    volumes: dict = {}  # pyright: ignore[reportMissingTypeArgument, reportUnknownVariableType]
+    secrets: dict = {}  # pyright: ignore[reportMissingTypeArgument, reportUnknownVariableType]
+    if not plans:
+        return {"services": services}
+    # `default` has to be listed again: naming any network drops the implicit one.
+    server: dict = {"networks": ["default", *(f"unit-{p.slug}" for p in plans)], "volumes": []}  # pyright: ignore[reportMissingTypeArgument, reportUnknownVariableType]
+    services["server"] = server
+    if tunnel_units := [p for p in plans if p.tunnel]:
+        services["wg"] = {
+            "environment": {"SMP_WG_DNS_UPSTREAM": ""},  # each unit's peers.json entry names its own sinkhole
+            "networks": ["default", *(f"unit-{p.slug}" for p in tunnel_units)],
+        }
+    for p in plans:
+        slug, net = p.slug, f"unit-{p.slug}"
+        networks[net] = {"ipam": {"config": [{"subnet": str(p.network)}]}}
+        secrets[f"dns_sync_token_{slug}"] = {"file": f"./secrets/units/{slug}/dns-sync-token"}
+        volumes[f"dnsdata-{slug}"] = {}
+        server["volumes"].append({"type": "bind", "source": f"./secrets/units/{slug}/dns-sync-token",
+                                  "target": f"/units/{slug}/dns-sync-token", "read_only": True,
+                                  "bind": {"create_host_path": False}})
+        services[f"dns-sinkhole-{slug}"] = {
+            "build": {"context": ".", "dockerfile": "Site-blocker/school-dns-demo/Dockerfile"},
+            # the sinkhole reads its token from the environment only: put the secret file there
+            "command": ["/bin/sh", "-c", 'export DNS_SYNC_TOKEN="$$(cat /run/secrets/dns_sync_token)"; exec ./school-dns-demo'],
+            "environment": {"SINKHOLE_IP": "0.0.0.0", "BLOCKLIST_PATH": "/app/data/blocklist.json"},  # ruff: ignore[hardcoded-bind-all-interfaces]
+            "expose": ["8080"],
+            "networks": [net],
+            "secrets": [{"source": f"dns_sync_token_{slug}", "target": "dns_sync_token"}],
+            "volumes": [f"dnsdata-{slug}:/app/data"],
+            "restart": "unless-stopped",
+        }
+        if not p.dc_ip:
+            continue
+        secrets[f"ad_admin_password_{slug}"] = {"file": f"./secrets/units/{slug}/ad_admin_password"}
+        volumes |= {f"sambadata-{slug}": {}, f"dcshare-{slug}": {}, f"dcjobs-{slug}": {}}
+        server["volumes"] += [f"dcshare-{slug}:/dc-share-{slug}:ro", f"dcjobs-{slug}:/dc-jobs-{slug}"]
+        services[f"samba-dc-{slug}"] = {
+            "profiles": ["domain"],
+            "build": "./samba-dc",
+            "hostname": "dc",  # the controller is dc.<domain>; its own network, so the name never clashes
+            "init": True,
+            "environment": {
+                "SMP_AD_DOMAIN": p.ad_domain,
+                "SMP_AD_NETBIOS": p.netbios,
+                "SMP_DC_IP": p.dc_ip,
+                "SMP_DC_LAN_ACCESS": "off",  # hosted units: tunnel and DoH only (D-M6)
+                "SMP_DOCKER_SUBNET": str(p.network),  # the DC's firewall lets this network in (server, wg)
+                "SMP_WG_SUBNET": str(p.tunnel),  # routed back through `wg`, found by name on the unit network
+                "SMP_AD_LOCKOUT_THRESHOLD": "${SMP_AD_LOCKOUT_THRESHOLD:-20}",
+                "SMP_AD_LOCKOUT_MINUTES": "${SMP_AD_LOCKOUT_MINUTES:-2}",
+                "SMP_GPO_STAFF_LOCK_MINUTES": "${SMP_GPO_STAFF_LOCK_MINUTES:-10}",
+                "SMP_GPO_CACHED_LOGONS": "${SMP_GPO_CACHED_LOGONS:-50}",
+                "SMP_GPO_PROFILE_MAX_AGE_DAYS": "${SMP_GPO_PROFILE_MAX_AGE_DAYS:-30}",
+                "SMP_PUBLIC_HOSTNAME": p.hostname or "${SMP_PUBLIC_HOSTNAME:-}",
+            },
+            "networks": {net: {"aliases": [f"dc.{p.ad_domain}"]}},  # the name in the DC's TLS certificate: the server's LDAPS host
+            "secrets": [{"source": f"ad_admin_password_{slug}", "target": "ad_admin_password"}],
+            "dns": ["127.0.0.1"],
+            "volumes": [f"sambadata-{slug}:/var/lib/samba", f"dcshare-{slug}:/dc-share", f"dcjobs-{slug}:/dc-jobs"],
+            "security_opt": ["no-new-privileges:true"],
+            "cap_drop": ["ALL"],
+            "cap_add": ["NET_ADMIN", "CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "NET_BIND_SERVICE"],
+            "healthcheck": {"test": ["CMD", "/smp/healthcheck"], "interval": "30s", "timeout": "15s", "retries": 3,
+                            "start_period": "180s"},
+            "restart": "unless-stopped",
+        }
+    return {"services": services, "networks": networks, "volumes": volumes, "secrets": secrets}
+
+
+async def _unit_compose(args) -> None:
+    """Print docker-compose.units.yml (YAML, or JSON without PyYAML), or with --list one line per unit."""
+    facts = [UnitFacts(o.slug, o.hostname or "", o.ad_domain or "", o.ad_netbios or "", o.dc_ip or "", subnet)
+             for o, subnet in await _load_unit_facts()]
+    try:
+        plans, warnings = plan_units(facts, args.network_base)
+    except ValueError as e:
+        sys.exit(f"smp unit compose: {e}")
+    for w in warnings:
+        print(f"smp unit compose: warning: {w}", file=sys.stderr)  # ruff: ignore[print]
+    if args.list:  # slug, DC (yes/no), tunnel (yes/no): what tools/units.sh makes secrets for
+        for p in plans:
+            print(f"{p.slug}\t{'yes' if p.dc_ip else 'no'}\t{'yes' if p.tunnel else 'no'}")  # ruff: ignore[print]
+        return
+    doc = render_units_compose(plans)
+    try:
+        import yaml  # ruff: ignore[import-outside-top-level]
+    except ImportError:  # JSON is valid YAML
+        print(json.dumps(doc, indent=2))  # ruff: ignore[print]
+        return
+    print("# Generated by `smp unit compose` (tools/units.sh): do not edit, it is rewritten when units change.")  # ruff: ignore[print]
+    print(yaml.safe_dump(doc, sort_keys=False, default_flow_style=False, width=1000), end="")  # ruff: ignore[print]
 
 
 async def _status(args) -> None:
@@ -582,6 +803,12 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     ua.add_argument("--timezone", default="Europe/Budapest")
     ua.set_defaults(func=lambda a: asyncio.run(_unit_add(a)))
     un.add_parser("list", help="the schools on this server").set_defaults(func=lambda a: asyncio.run(_unit_list(a)))
+    uc = un.add_parser("compose", help="print docker-compose.units.yml: each extra school's DNS sinkhole and, if it has a domain and a tunnel subnet, domain controller")
+    uc.add_argument("--network-base", default=UNIT_NETWORK_BASE,
+                    help=f"the docker networks of the units are /{UNIT_NETWORK_PREFIX}s of this (default %(default)s; must not clash with "
+                         "the main network or the tunnel subnets)")
+    uc.add_argument("--list", action="store_true", help="one line per unit instead of the YAML: slug, DC yes/no, tunnel yes/no")
+    uc.set_defaults(func=lambda a: asyncio.run(_unit_compose(a)))
 
     st = sub.add_parser("status", help="database reachable? school set up? (KEY=value lines)")  # ruff: ignore[line-too-long]
     st.add_argument("--org-slug", default=None, help="the unit (required once the server has several)")

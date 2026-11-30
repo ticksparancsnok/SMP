@@ -23,7 +23,7 @@ REAL_CLIENT = httpx.AsyncClient
 @pytest.fixture
 def sinkholes(monkeypatch, tmp_path):
     """The HTTP calls to the sinkholes, as (url, bearer token, parsed body); a fake
-    <units dir> (SMP_DNS_UNITS_DIR) to put token files in."""
+    <units dir> (Settings.dns_units_dir) to put token files in."""
     sent: list[tuple[str, str, dict]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -37,7 +37,7 @@ def sinkholes(monkeypatch, tmp_path):
         HTTPError=httpx.HTTPError,
     )
     monkeypatch.setattr(api, "httpx", fake)
-    monkeypatch.setenv("SMP_DNS_UNITS_DIR", str(tmp_path))
+    monkeypatch.setattr(get_settings(), "dns_units_dir", str(tmp_path))
     return SimpleNamespace(sent=sent, units=tmp_path)
 
 

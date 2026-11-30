@@ -31,7 +31,7 @@ be opened.
 
 **SMP 1.1.0 can't be installed over 1.0.x.** It adds a Windows domain (Samba Active
 Directory) that owns the users' passwords and changes how computers connect, and there is
-no migration between the two. Set 1.1.0 up as a new installation, then move the computers
+no migration between the two (`./upgrade.sh` of any version refuses it and changes nothing). Set 1.1.0 up as a new installation, then move the computers
 (re-enrol their agents) and the users over by hand. Within 1.1.x, `./upgrade.sh` works as
 below.
 
@@ -67,7 +67,7 @@ and upgrade backups are never removed). After editing them run `./install.sh` ag
 systemd) installed by `./install.sh` and removed by `./uninstall.sh`; a run that failed shows in
 `journalctl -u smp-backup-*` and `systemctl status`. A backup is skipped while an upgrade runs.
 `tools/backup.sh --list` shows them; `tools/backup.sh --restore backups/scheduled/<date-time>`
-puts one back (the database, and the domain controller when the backup has it; everything done
+puts one back (the database, and the domain controller when the backup has it, each extra school's in its own `domain-<slug>.smpbackup`; everything done
 since is lost, the replaced database is kept as `smp_before_restore`). It only restores a backup
 made by the version that is installed now: for an older version use `./upgrade.sh --rollback`.
 A backup only opens with the `SMP_BACKUP_KEY` in `.env`: keep `.env` and `secrets/` (the domain
@@ -101,7 +101,9 @@ The public name needs a certificate that browsers and the PCs already trust (a s
 - `manual` (default): `fullchain.pem` and `privkey.pem` in `nginx/certs/`, as above, and you renew them.
 - `letsencrypt-cloudflare`: the compose profile `acme` gets a Let's Encrypt certificate by DNS validation through Cloudflare (the domain's DNS must be at Cloudflare) and writes it to `nginx/certs/fullchain.pem` and `privkey.pem`; its working files stay in `nginx/certs/` too. It needs `SMP_ACME_EMAIL` and `CLOUDFLARE_API_TOKEN`, a token that may edit DNS records of that one zone and nothing else (`.env`, mode 600). Certificates last 90 days; the `acme` container renews them before they expire, and with `SMP_CERT_RELOAD=1` (set by the installer) nginx notices the new file within a minute and reloads without a restart. `SMP_ACME_STAGING=1` is a dry run against Let's Encrypt's test service: it checks the token and the DNS challenge, but never installs the (untrusted) test certificate; set it to `0` for the real one.
 
-**Several units on one stack** (hosted setups, e.g. `a.smp.tools` and `b.smp.tools` on one server): the server picks the unit from the host name of the request, and nginx, `frpc` and the certificate only have to accept every unit's name. Give the names with one wildcard: `SMP_SERVER_NAMES` includes `*.smp.tools,smp.tools` (the wildcard does not cover the bare name); `SMP_FRP_DOMAINS=*.smp.tools,smp.tools` (the names `frpc` registers at the VPS; empty = `SMP_PUBLIC_HOSTNAME` only); `SMP_CERT_NAMES=*.smp.tools,smp.tools` (the names on the Let's Encrypt certificate; a wildcard needs `letsencrypt-cloudflare`, DNS validation, or your own wildcard certificate; empty = `SMP_PUBLIC_HOSTNAME` only). `SMP_PUBLIC_HOSTNAME` stays one unit's name, DNS needs a `*.smp.tools` record at the VPS (`docs/frps-vps.md`), and there is still one WireGuard UDP port for all units. Such a stack serves its PCs through the tunnel and DNS over HTTPS only: blocked names answer `0.0.0.0` off the LAN, so the block page works on the LAN only. Single-name installs are unchanged.
+**Several units on one stack** (hosted setups, e.g. `a.smp.tools` and `b.smp.tools` on one server): the server picks the unit from the host name of the request, and nginx, `frpc` and the certificate only have to accept every unit's name. Give the names with one wildcard: `SMP_SERVER_NAMES` includes `*.smp.tools,smp.tools` (the wildcard does not cover the bare name); `SMP_FRP_DOMAINS=*.smp.tools,smp.tools` (the names `frpc` registers at the VPS; empty = `SMP_PUBLIC_HOSTNAME` only); `SMP_CERT_NAMES=*.smp.tools,smp.tools` (the names on the Let's Encrypt certificate; a wildcard needs `letsencrypt-cloudflare`, DNS validation, or your own wildcard certificate; empty = `SMP_PUBLIC_HOSTNAME` only). `SMP_PUBLIC_HOSTNAME` stays one unit's name, DNS needs a `*.smp.tools` record at the VPS (`docs/frps-vps.md`), and there is still one WireGuard UDP port for all units. Such a stack serves its PCs through the tunnel and DNS over HTTPS only: blocked names answer `0.0.0.0` off the LAN, so the block page works on the LAN only. Single-name installs are unchanged. `./install.sh` sets the names up when you answer that the install is the base of several schools (online mode). Add a school with `docker compose exec server smp unit add ...`, then run `tools/units.sh`: it gives each extra school its own DNS sinkhole and, when it has a domain, its own domain controller (`docker-compose.units.yml`). See [docs/hosting.md](docs/hosting.md), "Several schools on one stack".
+
+**Second domain controller.** A replica of the school's domain controller on another host of the school network keeps LAN PCs logging on when the first one's host fails: `./install.sh --replica-dc` in a fresh SMP folder on that host. PCs over the tunnel keep using the first one. See [docs/domain-controller.md](docs/domain-controller.md), "Second domain controller".
 
 The stack also runs the Go DNS sinkhole on **port 53 (UDP/TCP) of this server's LAN
 address** (`SMP_SINKHOLE_IP`): give that address to the school's computers as their

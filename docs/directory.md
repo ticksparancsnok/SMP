@@ -36,6 +36,7 @@ Computer accounts are not made by this module: the domain join (module `domainjo
 - **OU by roles**, recomputed on every sync, so a role change moves the account: Staff when any of the user's roles holds the `classroom.staff_session` permission (the role table decides, so a new role needs no change here), Students when the user has any other role, Disabled (and the account disabled) when the user has none. The same definition gives the `SMP-Staff` group.
 - **Disabled in SMP** (`users.disabled`) disables the account (it stays in its OU).
 - A new account is created in one operation with a random password nobody knows and "must change at next logon". Real passwords are Phase 8's.
+- **Activation seen at the PC:** a user who replaces a one-time (or admin-set) password at a Windows logon screen is no longer "Awaiting activation" after the next full sync (at most `reconcile_interval_minutes` later): the sync reads `pwdLastSet` and, when the domain password was set after SMP's, clears the one-time password state as a portal login would (audit `directory.user.activated`). A new one-time password issued while the sync runs is never cleared (the row is re-checked under a lock).
 - Attributes kept in step: `sAMAccountName`, `userPrincipalName`, `displayName`, `mail`, `description` (the SMP username), the disabled flag and the CN (the display name; falls back to the username; duplicates in one OU get ` (<hex>)`).
 
 ### Names
@@ -147,7 +148,7 @@ Audit actions written by the module (all actor "system", name "directory"): `dir
 
 An install that hosts several schools (units, `docs/plans/phase11-multiunit-dc2.md`) has one domain and one DC per unit, and the sync works per unit:
 
-- A unit with its own `ad_domain` column reads what its DC publishes in `<SMP_AD_SHARE_DIR>/<slug>` (so `/dc-share/<slug>`: `info.json`, `ca.pem`, `sync-password`); the DC's `info.json` must name that domain. A unit without the column uses `SMP_AD_DOMAIN` and `/dc-share` itself, exactly as a single-school install.
+- A unit with its own `ad_domain` column reads what its DC publishes in `<SMP_AD_SHARE_DIR>-<slug>` (so `/dc-share-<slug>`: `info.json`, `ca.pem`, `sync-password`); the DC's `info.json` must name that domain. A unit without the column uses `SMP_AD_DOMAIN` and `/dc-share` itself, exactly as a single-school install.
 - A run, a password reset or change, and a logon check only ever read the folder and open the connection of the unit of the user concerned, and the user principal name is `username@<that unit's domain>`. Nothing is shared between units: the sync account, the CA and the password are read from the unit's own folder on every connection.
 - The timer works through all units that have a domain, side by side. A unit's DC being down is that unit's `error` status (and audit entry) only; the others sync as usual. Each unit has its own status and its own schedule, and `GET /status` answers for the unit of the caller.
 - A unit that has no domain (no `ad_domain`, and no `SMP_AD_DOMAIN` for the install) shows `not_configured` and is skipped.
@@ -156,7 +157,7 @@ An install that hosts several schools (units, `docs/plans/phase11-multiunit-dc2.
 
 - One school (unit) per run; the timer works through every unit that has a domain (see "Several units"), the API acts on the unit of whoever calls it.
 - One DC per unit; a user's OU is one of Staff/Students/Disabled; no per-user or per-group exceptions.
-- Passwords are not synced by this module (Phase 8); new accounts cannot be used until a password is set.
+- Passwords are not synced by this module (Phase 8); new accounts cannot be used until a password is set. It only reads `pwdLastSet`, to notice a one-time password changed at a PC.
 - Computer accounts are only kept in place (location, disabled flag, description of a removed device), never made or changed otherwise; group policy and DNS of the domain are not touched here.
 - A computer account made by the join for a device that is deleted before the first sync adopted it is not known to the mapping: it stays where it is (and keeps its room OU alive, `kept_ous`) until someone removes it.
 - The status of the last run is not stored: it is empty after a server restart. The mapping and the audit entries are in the database.

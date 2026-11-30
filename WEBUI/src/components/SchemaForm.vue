@@ -13,7 +13,9 @@
 import type { JsonSchema } from '../api/types'
 import { t, tOr } from '../i18n'
 
-const props = defineProps<{ schema: JsonSchema; disabled?: boolean; i18nPrefix?: string }>()
+// `required`: keys of fields the form must have filled in beyond what the schema says (e.g. a field that is
+// only mandatory in some installs); such a field gets the browser's required check and no "optional" tag.
+const props = defineProps<{ schema: JsonSchema; disabled?: boolean; i18nPrefix?: string; required?: string[] }>()
 const model = defineModel<Record<string, unknown>>({ required: true })
 
 interface Field {
@@ -103,6 +105,7 @@ function setText(f: Field, raw: string) {
           v-else
           :value="model[f.key] ?? ''"
           :disabled="props.disabled"
+          :required="props.required?.includes(f.key)"
           @input="setText(f, ($event.target as HTMLInputElement).value)"
         />
       </template>

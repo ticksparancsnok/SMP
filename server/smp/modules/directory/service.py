@@ -38,16 +38,18 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core import db
 from smp.core.config import get_settings
 from smp.core.db import utcnow
 from smp.core.events import Event
+from smp.core.identity import LDAP_SOURCE
 from smp.core.models import AuditLog, Device, ModuleSetting, Room, User
 from smp.core.module import ModuleRegistry
 from smp.core.orgs import Unit, iter_orgs, unit_of
+from smp.core.otp import clear_otp
 from smp.core.roles import ROLE_DEFS
 from smp.modules.directory import DirectorySettings
 from smp.modules.directory.desired import OU_UNASSIGNED, BuildContext, build
@@ -348,11 +350,15 @@ class DirectoryService:
                                                         r.dn, r.state, r.deleted_at, dict(r.data or {})) for r in rows}
                 snap = await load_snapshot(session or s, org_id, computers=only_users is None,
                                            joins=_domainjoin_enabled(registry))
+                # Before the directory is read (see _clear_activated for why that order matters).
+                pending = await _pending_passwords(s, org_id) if only_users is None else {}
             only = {str(u) for u in only_users} if only_users is not None else None
             outcome = await asyncio.to_thread(_work, info, snap, mapping, _staff_roles(registry, snap),
                                               settings.deleted_retention_days, only, now, only_ous, unit)
             failure = outcome.fatal
             await self._persist(org_id, outcome, mapping, reason, only_users is not None, st)
+            if pending and outcome.fatal is None:
+                await _clear_activated(org_id, pending, outcome)
         except DirectoryError as e:
             failure = e
         duration = time.monotonic() - started
@@ -496,6 +502,55 @@ class DirectoryService:
             why = info_out.errors[0] if info_out.errors else "the OU could not be created"
             raise DirectoryError("directory.sync_failed", f"the computer OU of the device could not be made: {why}")
         return row.dn
+
+
+async def _pending_passwords(s: AsyncSession, org_id: uuid.UUID) -> dict[uuid.UUID, datetime]:
+    """Domain users whose password SMP set and who must still change it (a one-time password or an admin-set one that was
+    not used yet): user id -> the row's updated_at, as a token of this state of the row."""
+    rows = await s.execute(select(User.id, User.updated_at).where(
+        User.org_id == org_id, User.auth_source == LDAP_SOURCE, User.local_only.is_(False),
+        or_(User.must_change_password.is_(True), User.otp_secret.is_not(None))))
+    return {uid: at for uid, at in rows}
+
+
+async def _clear_activated(org_id: uuid.UUID, pending: dict[uuid.UUID, datetime], outcome: Outcome) -> None:
+    """A user who changed the one-time password in the domain (at the logon screen of a PC) is not "awaiting activation" any
+    more: clear the OTP state exactly as the portal login does (identity.py, BIND_OK). Nothing else tells SMP, as it never
+    sees the password.
+
+    pwdLastSet 0 means "must change at next logon" (what SMP writes); a positive value means somebody set the password after
+    that. Why that is also "after the OTP was issued", with no timestamp stored: SMP writes the account first and commits the
+    OTP state after (users.py, passwords.py), and `pending` was read from the database before the directory was. So an OTP
+    in `pending` has its pwdLastSet 0 in the directory already; a positive value read later is a change after it. The
+    remaining race, a new OTP committed after `pending` was read (the old pwdLastSet is then stale), is closed by
+    comparing the row's updated_at again under a row lock: any commit of that row since then skips the user this time (the
+    next run looks again)."""
+    todo = {u: (v, b) for k, (v, b) in outcome.pwd_last_set.items() if v > 0 and (u := _as_uuid(k)) in pending}
+    if not todo:
+        return
+    try:
+        async with db.sessionmaker()() as s:
+            users = (await s.execute(select(User).where(User.org_id == org_id, User.id.in_(list(todo))).with_for_update())).scalars()
+            for u in users:
+                if (u.updated_at != pending[u.id] or u.auth_source != LDAP_SOURCE or u.local_only
+                        or not (u.must_change_password or u.otp_secret is not None)):
+                    continue
+                u.must_change_password = False
+                clear_otp(u)
+                s.add(AuditLog(
+                    org_id=org_id, actor_type="system", actor_name="directory", action="directory.user.activated",
+                    target_type="user", target_id=str(u.id), building_ids=_uuids(todo[u.id][1]),
+                    details={"username": u.username, "reason": "the password was changed in the domain"}))
+            await s.commit()
+    except Exception:  # noqa: BLE001 - a missed clearing is tried again by the next run; it must not fail this one
+        log.exception("directory: could not clear the one-time passwords of users who changed them in the domain")
+
+
+def _as_uuid(value: str) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(value)
+    except ValueError:
+        return None
 
 
 def _uuids(values: list[str] | None) -> list[uuid.UUID] | None:

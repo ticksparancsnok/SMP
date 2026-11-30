@@ -2125,6 +2125,8 @@ export interface components {
             peers_with_handshake: number;
             /** Shared Dir Present */
             shared_dir_present: boolean;
+            /** Problem */
+            problem?: string | null;
         };
         /** GroupIn */
         GroupIn: {

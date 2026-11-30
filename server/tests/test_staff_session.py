@@ -67,7 +67,8 @@ def teacher(app, admin, room: dict, name: str = "teacher.s"):
 
 async def test_setting_off_changes_nothing(app, admin):
     room, (pc,) = await setup_room(app, admin, n=1)
-    assert (await admin.get(SETTINGS)).json()["staff_exemption"] is False  # off by default
+    assert (await admin.get(SETTINGS)).json()["staff_exemption"] is True  # on by default
+    await set_exemption(admin, False)
     # An agent that reports its SID: still not staff, and no session_user in the config.
     r = await pc.heartbeat(user="tanar1", user_sid=SID)
     assert r.status_code == 200 and r.json()["config"]["classroom"] == {"active": False}
@@ -422,6 +423,7 @@ async def test_no_directory_module_means_no_domain(app, admin, monkeypatch):
 
 async def test_setting_off_ignores_domain_sids(app, admin, monkeypatch):
     room, (pc,) = await setup_room(app, admin, n=1)
+    await set_exemption(admin, False)
     await make_user(admin, "dom.teacher5", "teacher")
     directory = FakeDirectory(monkeypatch, {f"{DOM}-1109": "dom.teacher5"})
     r = await pc.heartbeat(user="dom.teacher5", user_sid=f"{DOM}-1109")

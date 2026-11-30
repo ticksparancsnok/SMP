@@ -443,3 +443,16 @@ def test_install_timer_refuses_bad_settings(tmp_path, env_text):
     r = backup_sh(folder, "--install-timer", env={"SMP_BACKUP_SCHEDULER": "systemd"})
     assert r.returncode != 0 and "SMP_BACKUP_" in r.stderr
     assert not list((folder / "systemd").iterdir())
+
+
+@pytest.mark.parametrize(("installed", "refused"), [("1.0.5 A", True), ("1.0.4", True), ("1.1.0", False), ("1.1.0 A", False)])
+def test_1_1_is_never_installed_over_1_0(tmp_path, installed, refused):
+    """smp_plan (sourced from the download by every installed upgrade.sh, 1.0.x too) refuses a 1.0.x install."""
+    target = release(tmp_path, "installed", **{"Version.toml": None})
+    (target / "Version.toml").write_text(f'[server]\nversion = "{installed}"\n[release]\nversion = "1.0.4"\n')
+    new = release(tmp_path, "new", **{"Version.toml": '[server]\nversion = "1.1.0 A"\n[release]\nversion = "1.0.4"\n'})
+    script = f'set -euo pipefail; source "{RELEASE_SH}"; smp_plan "$1" "$2" "$3"'
+    r = subprocess.run(["bash", "-c", script, "-", str(new), str(target), str(tmp_path / "plan")], capture_output=True, text=True)
+    assert (r.returncode != 0) is refused, r.stderr
+    assert ("no upgrade from 1.0.x" in r.stderr) is refused
+    assert (target / "Version.toml").read_text().startswith(f'[server]\nversion = "{installed}"')  # nothing changed

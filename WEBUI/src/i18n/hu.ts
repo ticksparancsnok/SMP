@@ -240,6 +240,8 @@ const hu: Dictionary = {
   'code.tunnel.busy': 'Most nem sikerült alagútcímet kiosztani. Próbáld újra egy pillanat múlva.',
   'code.tunnel.bad_key': 'Az alagútkulcs érvénytelen: egy 32 bájtos WireGuard-kulcsnak kell lennie.',
   'code.tunnel.bad_request': 'Az alagútkérés érvénytelen.',
+  'code.tunnel.subnet_required': 'Ezen a szerveren több iskola osztozik, ezért mindegyiknek saját alagúthálózat kell: add meg az iskoláét.',
+  'code.tunnel.subnet_overlap': 'A(z) {subnet} alagúthálózat átfedésben van a(z) „{unit}” iskola hálózatával ({other}). Válassz másikat.',
   'code.domainjoin.not_enabled': 'Ennél a számítógépnél nincs bekapcsolva a tartományba léptetés (rendelj hozzá „Tartományba léptetés” szabályt a Szabályok oldalon).',
   'code.domainjoin.not_retryable': 'Ennek a számítógépnek a tartományba léptetése a mostani állapotában nem próbálható újra.',
   'code.software.no_storage': 'Ennek az SMP szervernek nincs mappája a telepítőkhöz (SMP_SOFTWARE_DIR).',
@@ -801,7 +803,7 @@ const hu: Dictionary = {
   'settings.classroom.lock_message.help': 'A tanár minden zároláskor átírhatja. Üresen: beépített mondat a tiltóoldal nyelvén (DNS beállítások).',
   'settings.classroom.staff_exemption': 'Bejelentkezett dolgozók kivétele',
   'settings.classroom.staff_exemption.help':
-    'Amíg egy tanár (vagy bárki, akinek megvan a „dolgozói munkamenet” jogosultsága) be van jelentkezve egy gépen, annak képernyőzára, megfigyelése és távvezérlése ki van kapcsolva, bármelyik teremben áll. Ehhez fel kell ismerni a dolgozói fiókokat a gépen; addig hagyd kikapcsolva.',
+    'Amíg egy tanár (vagy bárki, akinek megvan a „dolgozói munkamenet” jogosultsága) be van jelentkezve egy gépen, annak képernyőzára, megfigyelése és távvezérlése ki van kapcsolva, bármelyik teremben áll. A dolgozókat a tartományi fiókjukról ismeri fel, így iskolai tartomány nélkül senki sem kap kivételt.',
   'settings.lock_logo.title': 'Logó a zárolt képernyőn',
   'settings.lock_logo.intro': 'A tanár üzenete fölött látszik, amikor a tanár a Monitorozás oldalon zárolja a gépeket. Bármilyen képfájl jó: PNG-vé alakul, és legfeljebb 1024 pixelesre kicsinyítjük.',
   'settings.lock_logo.none': 'Még nincs saját logó: a zárolt képernyőn az SMP logója látszik.',
@@ -855,6 +857,12 @@ const hu: Dictionary = {
   'settings.tunnel.gateway_no_key': 'még nem ismert: az átjáró még nem jelentette a kulcsát',
   'settings.tunnel.gateway_peers': 'A {total} regisztrált gépből {connected} csatlakozott már',
   'settings.tunnel.gateway_none': 'Ezen a telepítésen nincs átjáró-konténer.',
+  'settings.tunnel.problem.no_subnet':
+    'Ezen a szerveren több iskola osztozik, és ennek az iskolának még nincs saját alagúthálózata, ezért nincs alagútja. Add meg lent, és mentsd el.',
+  'settings.tunnel.problem.subnet_overlap':
+    'Ennek az iskolának az alagúthálózata átfedésben van egy másik iskoláéval. Amíg valamelyiket nem módosítod, az átjáró géplistája egyik iskolánál sem frissül.',
+  'settings.tunnel.problem.unit_id':
+    'Az iskola rövid neve nem használható átjáró-egységnévnek (kisbetűk, számjegyek és kötőjel, legfeljebb 32 karakter), ezért nincs alagútja.',
   'settings.directory.sync_enabled': 'A tartomány szinkronban tartása az SMP-vel',
   'settings.directory.sync_enabled.help':
     'Kikapcsolva semmi sem íródik a tartományba, a „Szinkron most” gomb sem ír. A tartomány fiókjai és csoportjai úgy maradnak, ahogy vannak.',

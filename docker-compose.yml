@@ -96,6 +96,7 @@ services:
       # address PCs use for the domain controller. Empty = no domain.
       SMP_AD_DOMAIN: ${SMP_AD_DOMAIN:-}
       SMP_DC_IP: ${SMP_DC_IP:-}
+      SMP_DC2_IP: ${SMP_DC2_IP:-}  # a second DC on the school LAN (LAN PCs only)
       # What the DC publishes for the directory sync (read-only volume): ca.pem, info.json
       # and sync-password. Empty while the domain profile has never run.
       SMP_AD_SHARE_DIR: /dc-share
@@ -306,6 +307,7 @@ services:
       SMP_DC_IP: ${SMP_DC_IP:-10.77.0.2}
       SMP_DC_LAN_ACCESS: ${SMP_DC_LAN_ACCESS:-off}
       SMP_DC_LAN_ALLOW: ${SMP_DC_LAN_ALLOW:-}
+      SMP_DC_PEERS: ${SMP_DC_PEERS:-}  # a second DC: its host's main address + its SMP_DC_IP
       SMP_DOCKER_SUBNET: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}
       SMP_WG_SUBNET: ${SMP_WG_SUBNET:-10.77.0.0/16}
       # Password lockout: wrong passwords before an account locks (0 = never), and for how

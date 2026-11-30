@@ -63,9 +63,9 @@ class ClassroomSettings(BaseModel):
         "Empty: a built-in sentence in the block page's language (DNS settings)",
     )
     staff_exemption: bool = Field(
-        False,
+        True,
         description="While a staff member is logged in at a computer, its screen lock, monitoring and remote control "
-        "are off. Switch on only when staff accounts can be recognised (not possible before the school domain exists)",
+        "are off. Staff are recognised by their domain account: without the school domain nobody is exempt",
     )
 
 
@@ -110,7 +110,7 @@ async def lock_default_text(db: AsyncSession, org_id) -> str:
 
 
 async def staff_exemption_enabled(db: AsyncSession, org_id) -> bool:
-    """The school's switch for staff sessions (setting `staff_exemption`, off by default)."""
+    """The school's switch for staff sessions (setting `staff_exemption`, on by default)."""
     from smp.core.models import ModuleSetting
 
     row = await db.get(ModuleSetting, (org_id, "classroom"))

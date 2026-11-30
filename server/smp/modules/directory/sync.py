@@ -140,6 +140,9 @@ class Outcome:
     kept: list[str] = field(default_factory=list)  # OUs SMP no longer has but that are not empty
     audits: list[AuditItem] = field(default_factory=list)
     counts: dict[str, int] = field(default_factory=dict)
+    # SMP user key -> (pwdLastSet as read at the start of the run, the user's buildings): of the accounts that existed already.
+    # The service uses it to notice a password changed in the domain (at a PC) after SMP set a one-time password.
+    pwd_last_set: dict[str, tuple[int, list[str]]] = field(default_factory=dict)
     fatal: DirectoryError | None = None  # the run stopped: the connection or the sync account failed
 
     @property
@@ -336,6 +339,8 @@ class Reconciler:
                 changes["userAccountControl"] = [((obj.uac or UAC_NORMAL) & ~UAC_DISABLED) | (UAC_DISABLED if d.disabled else 0)]
             self._apply_changes(obj, changes)
         buildings = [str(b) for b in d.building_ids]
+        if (last_set := obj.pwd_last_set) is not None:  # a user made in this run has no value here (it is "must change" anyway)
+            self.out.pwd_last_set[d.key] = (last_set, buildings)
         m = self.mapping.get(key)
         data = {**(m.data if m else {}), "buildings": buildings}
         self._map(key, obj, state=STATE_ACTIVE, deleted_at=None, data=data)

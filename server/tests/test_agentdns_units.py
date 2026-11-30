@@ -61,7 +61,7 @@ def test_no_usable_domain_or_dc_means_no_rule(monkeypatch):
 
 @pytest.fixture
 def units_dir(tmp_path, monkeypatch):
-    monkeypatch.setenv("SMP_DNS_UNITS_DIR", str(tmp_path))
+    monkeypatch.setattr(get_settings(), "dns_units_dir", str(tmp_path))
     return tmp_path
 
 

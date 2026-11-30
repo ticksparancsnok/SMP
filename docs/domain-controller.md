@@ -49,6 +49,9 @@ All are read by `install.sh` and passed through `docker-compose.yml`. The `Admin
 | `SMP_GPO_PROFILE_MAX_AGE_DAYS` | `30` | Baseline Group Policy: a **student's** local profile unused for this many days is deleted at the PC's next start. `0` = off (no cleanup script). Whole number, 0 to 3650. |
 | `SMP_PUBLIC_HOSTNAME` | empty | The SMP server's public name (the same variable as for the rest of the stack). The agent repair script downloads the agent from `https://<it>/downloads/smp-agent.exe`. Empty = no repair script. |
 | `SMP_DOCKER_SUBNET`, `SMP_WG_SUBNET` | `172.31.255.0/24`, `10.77.0.0/16` | The same values as for the rest of the stack; the firewall trusts these two networks. |
+| `SMP_DC_PEERS` | empty | Only with a second DC: the other DC's host main LAN address and its `SMP_DC_IP`, comma separated. Those addresses may reach every port. See "Second domain controller". |
+| `SMP_DC2_IP` | empty | SMP server only: the replica's `SMP_DC_IP`, handed to LAN PCs as their second DC. |
+| `SMP_DC_ROLE`, `SMP_DC_NAME`, `SMP_DC_PRIMARY_IP` | `primary`, `dc`, none | Only on the replica's host (`docker-compose.dc-replica.yml`): `replica`, its own name (for example `dc2`) and the first DC's `SMP_DC_IP`. |
 
 ### The Administrator password
 
@@ -343,10 +346,136 @@ How it works and why not `samba-tool domain backup restore`: that command always
 Limits to know:
 
 - **Everything since the backup is lost**: accounts created, passwords changed, groups, join state. Windows PCs change their machine password about every 30 days; a PC whose password changed after the backup no longer matches ("trust relationship failed") and must be joined again. After a restore, let SMP re-sync the directory (Phase 7) before anything else.
-- **One controller only.** The restore keeps the DC's identity and does not reset the replication invocation ID, which is right for a single DC. If a second DC were ever added, a restore would need Samba's own procedure.
+- **One controller only.** The restore keeps the DC's identity and does not reset the replication invocation ID, which is right for a single DC. With a second DC ("Second domain controller") `dc-restore` **refuses**, for the volume and for a backup that knew two DCs: the old copy would roll back the replication state and corrupt the domain. A lost replica is re-joined; a total loss is rebuilt with `samba-tool domain backup restore --newservername` (see "Restore with two controllers").
 - **SYSVOL's Windows permissions are rebuilt from the database** (`samba-tool ntacl sysvolreset`) rather than copied, so manual changes to SYSVOL permissions are not kept. The files themselves (group policy, scripts) are.
 - The restore reads the stream into the container's temporary storage first: it needs free space about the size of the backup there, and room for the unpacked backup in the volume (see above).
 - The archive's Samba version should not be newer than the image's (see below).
+
+## Second domain controller
+
+Optional. A **replica**: a second `samba-dc` on **another host of the school LAN**, in the same domain. Same image, started with `SMP_DC_ROLE=replica`. Samba replicates the domain database between the two (every account, group and password change goes both ways). SYSVOL is copied by SMP's own tool (below).
+
+### What it is for
+
+- **LAN PCs keep logging on when the first DC's host is down** (a power cut, a dead disk, a rebuild). Domain PCs find a DC through the SRV records in DNS, which list both.
+- **Tunnel PCs keep the first DC only.** The replica has no tunnel. A PC that is away from the school behaves as before.
+- **SMP keeps writing to the first DC only.** The directory sync, the offline joins and the baseline Group Policy all go to `dc`. Nothing in SMP depends on the replica. While `dc` is down: no new SMP accounts, no new joins, no new SMP changes. PCs that are already joined keep logging on through the replica.
+
+Not for load sharing, and not a backup: a deleted account is deleted on both (see "Backups and restore").
+
+### Names and roles
+
+| | First DC (primary) | Replica |
+|---|---|---|
+| `SMP_DC_ROLE` | `primary` (default) | `replica` |
+| `SMP_DC_NAME` | always `dc` | its own, for example `dc2` (at most 15 characters) |
+| Compose files | `docker-compose.yml` (+ `docker-compose.dc-lan.yml`) | `docker-compose.dc-replica.yml` alone |
+| `SMP_DC_IP` | tunnel address, or a LAN address of its host | a free LAN address of the **replica's** host |
+
+A volume keeps its controller name for life. A primary volume cannot be started as a replica, nor the other way round: the container refuses (`NOT STARTED: the volume holds the domain controller ...`).
+
+### Setup
+
+You need: the first DC running **in LAN mode** (`SMP_DC_LAN_ACCESS=on` or `allowlist`, so that its ports are published on the school LAN: see "LAN mode"), a second host with Docker, and the domain Administrator's **current** password.
+
+1. **On the first DC's host: tell it about the replica.** In `.env` set `SMP_DC_PEERS` to the replica host's **main LAN address and the replica's `SMP_DC_IP`**, comma separated, for example `SMP_DC_PEERS=192.168.1.20,192.168.1.60`. Then recreate the DC: `docker compose --profile domain up -d samba-dc`. Do this **first**: the replica's join fails when the first DC does not let it in. The listed addresses may reach every port, whatever `SMP_DC_LAN_ACCESS` says. The same recreate also starts the SYSVOL stamp (below).
+2. **On the second host: install.** `./install.sh --replica-dc` is the way: it asks for the values below and the Administrator's password, writes `.env` and `secrets/ad_admin_password` and starts the replica. By hand, it is these keys in `.env` next to `docker-compose.dc-replica.yml`:
+
+   ```
+   COMPOSE_FILE=docker-compose.dc-replica.yml
+   SMP_AD_DOMAIN=<same as the first DC>
+   SMP_AD_NETBIOS=<same as the first DC>
+   SMP_DC_ROLE=replica
+   SMP_DC_NAME=dc2
+   SMP_DC_IP=<a free LAN address of THIS host>
+   SMP_DC_PRIMARY_IP=<the first DC's SMP_DC_IP>
+   SMP_DC_PEERS=<the first DC's host main LAN address>,<the first DC's SMP_DC_IP>
+   ```
+
+   and the file `secrets/ad_admin_password` (one line, owner root, mode 600) with the domain Administrator's **current** password. Unlike the first DC, the replica really uses it: at its first start it joins the domain with it. It is not read again. `SMP_DC_LAN_ACCESS` defaults to `on` here (a replica serves nobody else). `SMP_DOCKER_SUBNET` must not clash with the school's network; `SMP_DC_IP` and `SMP_DC_PRIMARY_IP` must be outside it. Start: `docker compose up -d`.
+3. **Wait.** The first start joins the domain and copies the database: a few minutes. `docker compose logs samba-dc` shows `joined <REALM> as dc2 (replica)`. A wrong setting is `NOT STARTED: <what is wrong>` as for the first DC; a failed join deletes what it made, and the next start tries again.
+4. **Check** (inside the replica, `docker compose exec samba-dc ...`):
+   - `samba-tool drs showrepl`: every partition `was successful`, `0 consecutive failure(s)`;
+   - `samba-tool fsmo show`: all roles still belong to `DC`;
+   - `samba-tool user list`: the same accounts as the first DC;
+   - `kinit Administrator@<REALM>`.
+5. **Give the PCs both DCs.** Set `SMP_DC2_IP` in the **SMP server's** `.env` (the replica's `SMP_DC_IP`). LAN PCs then get both DCs as their domain DNS servers; tunnel PCs keep the first one only.
+
+Check the two clocks as well: both hosts must keep the right time (`timedatectl`), or Kerberos fails.
+
+### Behind Docker's NAT
+
+Docker publishes the ports with NAT. A packet from the other DC does **not** arrive from its `SMP_DC_IP`: it arrives from the other **host's main LAN address**. So `SMP_DC_PEERS` on each DC lists the other host's main address **and** its `SMP_DC_IP`. (The replica adds the first DC's `SMP_DC_IP` by itself, from `SMP_DC_PRIMARY_IP`, but not its host's address.) With only the `SMP_DC_IP` in the list, the other DC's firewall drops the packets and the join or the replication times out. A replica that cannot reach the first DC says `NOT STARTED: the primary domain controller at SMP_DC_PRIMARY_IP ... does not answer LDAP`; check `SMP_DC_PEERS` on the first DC.
+
+Each DC's DNS uses **itself first**: the compose files set `dns: 127.0.0.1`, and the replica's entrypoint writes its own `resolv.conf` (itself, then the first DC).
+
+### What the replica does differently
+
+It never makes anything that SMP owns:
+
+- **No provisioning.** It joins; it never creates a domain of its own (a wrong password or no route to the first DC is `NOT STARTED`, not a new domain).
+- **No SMP service account, no share, no provisioning queue, no tunnel route.** These are in the domain or only on the first DC.
+- **No password or lockout policy, no Group Policy.** They are part of the domain and arrive by replication; the baseline GPOs are made by the first DC.
+- **Samba's own self-signed LDAPS certificate**, not SMP's CA. The CA's private key stays on the first DC (a second copy would be a second place to lose it), and the SMP server only talks to the first DC.
+- **SYSVOL is pulled** from the first DC every 60 seconds (`samba-dc/sysvol_sync.py`). Samba does not replicate SYSVOL by itself. The first DC writes a stamp file (a checksum of SYSVOL) once its content has been still for 30 seconds, and after every Group Policy change. The replica copies SYSVOL as its own machine account, accepts the copy only if it matches the stamp (before and after), waits until the GPOs it needs are in its own database, replaces its files and rebuilds the Windows permissions (`samba-tool ntacl sysvolreset`). On any failure it changes nothing and logs it once per change. The stamp only runs when `SMP_DC_PEERS` is set on the first DC.
+- **Administer Group Policy on the first DC only.** A change made on the replica is overwritten by the next pull.
+
+### Failover and its limits
+
+- **First DC down:** LAN PCs log on through the replica (Kerberos, LDAP, DNS, time, SMB). **SYSVOL is frozen** at the last pull: PCs keep the policy they had. No new SMP writes (accounts, joins, password resets from SMP). A password changed on the replica during the outage is replicated to the first DC when it returns.
+- **Tunnel PCs** do not use the replica. The tunnel normally runs on the first DC's host, so it is down too: those PCs rely on cached logons (`SMP_GPO_CACHED_LOGONS`).
+- **Replica down:** nothing changes for the SMP side; LAN PCs use the first DC.
+- **The first DC returns:** nothing to do; Samba replicates what each side missed. Do not restore the first DC from an old backup meanwhile (see "Restore with two controllers").
+- Not tested: Windows clients (the failover was tested with Samba's own tools), a real two-host LAN, a lockout counter across the two DCs (it is per DC), and a one-time password used on one DC before replication reaches the other.
+
+### The first DC is gone for good: seize and clean up
+
+Only when the first DC will **never come back** (its host and volume are lost). If it may return, start it again instead: two DCs that both believe they hold the roles corrupt the domain.
+
+On the replica (`docker compose exec samba-dc ...`):
+
+```sh
+samba-tool fsmo seize --role=all         # takes the seven roles; each first tries a transfer, so it waits a bit
+samba-tool fsmo show                     # all seven now say CN=DC2
+samba-tool domain demote --remove-other-dead-server=DC    # removes the dead DC's objects, DNS records and SYSVOL entries
+samba-tool drs kcc                       # drops the dead DC from the replication partners
+samba-tool dbcheck --cross-ncs --fix --yes    # cleans the last references to it
+samba-tool drs showrepl                  # no inbound neighbours left
+samba-tool dbcheck --cross-ncs           # 0 errors
+```
+
+Tested on two containers: after the sequence `fsmo show` lists only DC2, `drs showrepl` has no neighbours, `dbcheck` says `0 errors` (it shows 2 errors about the dead DC before the `--fix`), the dead DC's DNS records are gone and `kinit` works for the Administrator and for a user created before.
+
+What this leaves:
+
+- **The domain works on the replica alone** (LAN PCs log on). The replica is now the only DC; do not start a second container with the old name.
+- **SMP's side is down.** The SMP server reaches `dc.<domain>`, which is gone: no directory sync, joins or baseline GPO changes. A new first DC cannot be joined (a joined DC is always a replica with its own name). Two ways:
+  - **Add more replicas** for redundancy: new empty volume, a new name (`dc3`), the setup above with `SMP_DC_PRIMARY_IP` pointing at the surviving DC. This does not bring SMP's side back.
+  - **Rebuild a DC called `dc`** from a backup (below). It takes over the domain again.
+- **Re-adding the same name** (`dc2` again after losing it): first remove the old one from the survivor (`samba-tool domain demote --remove-other-dead-server=DC2`), then start the new replica on an **empty volume**.
+
+### Restore with two controllers
+
+`dc-restore` **refuses** when the volume's database or the backup's database has more than one DC (`nTDSDSA`). Putting an old copy of one DC back while the other holds newer changes is a "USN rollback": the two disagree for good. `upgrade.sh --rollback` will stop at this guard in a two-DC domain, by design.
+
+- **A broken replica:** do not restore it. Stop it, delete its volume, then on the first DC remove its old objects (`samba-tool domain demote --remove-other-dead-server=DC2`) and start a new replica on an empty volume. It copies everything again.
+- **The first DC's volume is lost, the replica lives:** seize (above), then rebuild from a backup.
+- **Total loss** (both hosts): rebuild a DC from the latest backup with Samba's own tool. `dc-backup` works on either DC.
+  - A backup that knew **one** DC restores with `dc-restore`, as in "Backups and restore".
+  - A backup of a **two-DC** domain: `samba-tool domain backup restore --backup-file=<file> --newservername=dc --targetdir=<dir>`. It gives the new DC a new identity, removes the old DCs from the database and names it `dc`. The archive's `etc/smb.conf` is a link that points outside the archive, and the tool stops on it: replace it with a copy of the archive's `state/etc/smb.conf` first. Then the result in `<dir>` has to be put into a new `sambadata` volume. **There is no script for that last step yet**, and it has not been tested end to end (only the `samba-tool` step).
+- Either way the PCs must trust the rebuilt DC: machine passwords changed since the backup do not match ("trust relationship failed", see "Backups and restore").
+
+### Upgrading
+
+Upgrade the **first DC** first (`upgrade.sh`, see "Upgrading Samba"). Check `samba-tool dbcheck --cross-ncs` there (`0 errors`). Then upgrade the replica: update its copy of the SMP files, then `docker compose build samba-dc && docker compose up -d samba-dc`, and check `dbcheck` and `drs showrepl` there too. `upgrade.sh` works on the host it runs on and makes no backup of the replica; the first DC's backup is the one to keep.
+
+### Security
+
+- **The replica holds every password hash and Kerberos key** of the domain, just as the first DC does. Anyone with root on its host (or its volume, or a backup) owns the whole domain. Put it on a **trusted host on the school LAN, never on the shared VPS** that hosts the SMP server for other schools.
+- Its ports are open to the school LAN (`SMP_DC_LAN_ACCESS=on` by default there); use `allowlist` and `SMP_DC_LAN_ALLOW` to narrow them, and set the account lockout (see "Password and lockout policy").
+- `SMP_DC_PEERS` entries may reach **every** port of the DC. List only the other DC's addresses.
+- The Administrator's password sits in `secrets/ad_admin_password` on the second host. After the first start the file is not used again: empty it, or keep it as protected as the first DC's.
+- The SMP server's trust is in the first DC's CA only. A replica never gets the CA key.
 
 ## Upgrading Samba
 

@@ -8,7 +8,9 @@
 #
 #   tools/backup.sh [run]           makes backups/scheduled/<YYYYmmdd-HHMMSS>/ with
 #                                   database.smpbackup (+ domain.smpbackup with the domain
-#                                   controller): the same encrypted, read-back-checked files
+#                                   controller, + domain-<slug>.smpbackup for each running
+#                                   unit's domain controller when several schools share the stack,
+#                                   docs/hosting.md; a stopped one is warned about and left out): the same encrypted, read-back-checked files
 #                                   ./upgrade.sh makes (tools/db-backup.sh), plus the installed
 #                                   version and the database revision. After a successful run it
 #                                   deletes scheduled backups older than SMP_BACKUP_KEEP_DAYS,
@@ -18,7 +20,7 @@
 #   tools/backup.sh --list          the scheduled backups
 #   tools/backup.sh --restore DIR [--yes]
 #                                   puts one scheduled backup back (the database, and the domain
-#                                   controller if the backup has it). Everything done since is lost;
+#                                   controllers the backup has). Everything done since is lost;
 #                                   the replaced database stays as smp_before_restore. Only for a
 #                                   backup of the version that is installed now: for an older one
 #                                   use ./upgrade.sh --rollback.
@@ -236,7 +238,7 @@ prune() {  # prune KEEP_DAYS: old scheduled backups, the newest finished one alw
 }
 
 run_backup() {
-    local keep ts dir installed dc_state=0 db_size dc_size="" start=$SECONDS  # (part is global: the EXIT trap reads it)
+    local keep ts dir installed dc_state=0 db_size dc_size="" unit_n="" start=$SECONDS  # (part is global: the EXIT trap reads it)
     [ -f .env ] || die "no .env in $here"
     keep=$(backup_keep_days)
     [ -n "$(env_get SMP_BACKUP_KEY)" ] || die "SMP_BACKUP_KEY is missing in .env (./install.sh --local creates one)"
@@ -270,10 +272,20 @@ run_backup() {
         smp_dc_backup "$part/domain.smpbackup" || die "the domain controller backup failed (see above); nothing was kept"
         dc_size=$(du -h "$part/domain.smpbackup" | cut -f1)
     fi
+    # the units' domain controllers (several schools on one stack): one file each, named with the slug
+    smp_dc_units_backup "$part" || die "a unit's domain controller backup failed (see above); nothing was kept"
+    unit_n=$(find "$part" -maxdepth 1 -name 'domain-*.smpbackup' | wc -l)
+    [ "$unit_n" != 0 ] || unit_n=""
     mv -- "$part" "$dir" || die "can't finish $dir"
     trap - EXIT
-    say "backup $dir: database $db_size${dc_size:+, domain $dc_size}, SMP $installed, $((SECONDS - start)) s"
+    say "backup $dir: database $db_size${dc_size:+, domain $dc_size}${unit_n:+, $unit_n unit domain(s)}, SMP $installed, $((SECONDS - start)) s"
     prune "$keep"
+}
+
+unit_domain_note() {  # " + N unit domain(s)" when the backup in $1 has units' domain controllers, else nothing
+    local n
+    n=$(find "$1" -maxdepth 1 -name 'domain-*.smpbackup' | wc -l)
+    [ "$n" = 0 ] || printf ' + %s unit domain(s)' "$n"
 }
 
 list_backups() {
@@ -284,14 +296,14 @@ list_backups() {
         n=${d##*/}
         printf '%s  %s %s:%s  %6s  SMP %-8s %s\n' "$d" "${n:0:4}-${n:4:2}-${n:6:2}" "${n:9:2}" "${n:11:2}" \
             "$(du -sh "$d" | cut -f1)" "$(cat "$d/installed-version" 2>/dev/null || echo '?')" \
-            "database$([ ! -f "$d/domain.smpbackup" ] || echo ' + domain')"
+            "database$([ ! -f "$d/domain.smpbackup" ] || echo ' + domain')$(unit_domain_note "$d")"
     done < <(complete_backups)
     [ $any = yes ] || say "no scheduled backups in $SCHEDULED yet"
     return 0
 }
 
 restore_backup() {  # restore_backup DIR ASSUME_YES START_DIR
-    local arg=$1 assume_yes=$2 start=$3 dir="" c installed current have_dc=no dc_here=no dc_state=0
+    local arg=$1 assume_yes=$2 start=$3 dir="" c installed current have_dc=no dc_here=no dc_state=0 unit_n units_failed=no
     for c in "$arg" "$start/$arg" "$here/$arg" "$SCHEDULED/$arg"; do
         if [ -d "$c" ]; then dir=$(cd "$c" && pwd -P); break; fi
     done
@@ -310,6 +322,7 @@ restore_backup() {  # restore_backup DIR ASSUME_YES START_DIR
     # shellcheck source=tools/db-backup.sh
     source tools/db-backup.sh
     [ ! -f "$dir/domain.smpbackup" ] || have_dc=yes
+    unit_n=$(find "$dir" -maxdepth 1 -name 'domain-*.smpbackup' | wc -l)
     smp_dc_enabled || dc_state=$?
     [ $dc_state != 2 ] || die "can't read the docker compose configuration"
     [ $dc_state != 0 ] || dc_here=yes
@@ -323,6 +336,9 @@ restore_backup() {  # restore_backup DIR ASSUME_YES START_DIR
     elif [ $dc_here = yes ]; then
         say "domain:    this backup has no domain controller backup: the domain controller is left as it is"
     fi
+    if [ "$unit_n" != 0 ]; then
+        say "units:     the domain controllers of $unit_n unit(s) go back too, each from its own file (domain-<slug>.smpbackup into samba-dc-<slug>); one that can't be restored is reported and the rest go on"
+    fi
     warn "Everything done in SMP since then is lost: users, devices, settings, blocklist entries, the audit log."
     if [ "$assume_yes" = no ]; then
         yesno "Restore this backup now?" n || die "stopped; nothing was changed"
@@ -331,6 +347,7 @@ restore_backup() {  # restore_backup DIR ASSUME_YES START_DIR
     step "Checking the backup"
     smp_db_verify "$dir/database.smpbackup" || die "nothing was changed"
     if [ $have_dc = yes ]; then smp_dc_verify "$dir/domain.smpbackup" || die "nothing was changed"; fi
+    smp_dc_units_verify "$dir" || die "nothing was changed"
     say "it opens with this SMP_BACKUP_KEY"
 
     step "Restoring the database (SMP is offline until it is back up)"
@@ -343,9 +360,14 @@ restore_backup() {  # restore_backup DIR ASSUME_YES START_DIR
         smp_dc_restore "$dir/domain.smpbackup" || die "restoring failed (see above); the domain controller is stopped. Fix it and run this again"
         say "domain controller restored"
     fi
+    if [ "$unit_n" != 0 ]; then
+        step "Restoring the units' domain controllers (each is offline until it is back up)"
+        smp_dc_units_restore "$dir" || units_failed=yes  # reported above; the others went on
+    fi
     step "Starting SMP"
     bash ./install.sh --local || die "SMP did not start (see above)"
     say "Restored. The database from before is kept as smp_before_restore (until the next restore)."
+    [ $units_failed = no ] || { warn "Not every unit's domain controller was restored (see above): those are running as they were before this restore."; return 1; }
 }
 
 usage() {

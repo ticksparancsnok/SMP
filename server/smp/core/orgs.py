@@ -103,7 +103,8 @@ class Unit:
     ad_netbios: str
     dc_ips: list[str]
     # The folders shared with this unit's DC. A unit with its own domain (the ad_domain column)
-    # has a sub-folder of each by its slug; the install-wide folders are the single unit's.
+    # has a sibling of each, suffixed by its slug (/dc-share-<slug>: a mount nested inside the
+    # read-only /dc-share can't be created); the install-wide folders are the single unit's.
     share_dir: Path
     jobs_dir: Path
 
@@ -123,7 +124,8 @@ def unit_of(org: Organization) -> Unit:
     share = Path(os.environ.get(SHARE_DIR_ENV) or DEFAULT_SHARE_DIR)
     jobs = Path(os.environ.get(JOBS_DIR_ENV) or DEFAULT_JOBS_DIR)
     if own_domain:
-        share, jobs = share / _folder_name(org.slug), jobs / _folder_name(org.slug)
+        name = _folder_name(org.slug)
+        share, jobs = share.with_name(f"{share.name}-{name}"), jobs.with_name(f"{jobs.name}-{name}")
     return Unit(
         org_id=org.id,
         slug=org.slug,

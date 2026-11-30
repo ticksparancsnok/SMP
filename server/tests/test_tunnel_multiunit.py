@@ -18,11 +18,25 @@ from sqlalchemy import select
 
 from smp.core import db
 from smp.core.config import get_settings
-from smp.core.models import Device, DeviceStatus, ModuleSetting, Organization, Policy, PolicyAssignment
+from smp.core.errors import AppError
+from smp.core.models import (
+    Device,
+    DeviceStatus,
+    ModuleSetting,
+    Organization,
+    Policy,
+    PolicyAssignment,
+    Role,
+    RoleAssignment,
+    User,
+)
+from smp.core.security import hash_password
 from smp.modules.tunnel import effective_subnet, wg
 from smp.modules.tunnel.models import TunnelPeer
 from smp.modules.tunnel.service import unit_problem
+from tests.conftest import ADMIN_PW
 from tests.test_cli import smp
+from tests.test_multiunit import at, login
 from tests.test_tunnel import gateway_status, peers_json, ready, register, svc, wg_key
 
 WG = Path(__file__).resolve().parents[2] / "wg"
@@ -142,7 +156,7 @@ async def test_a_unit_with_a_sinkhole_gets_its_dns_upstream(app, two_units, gate
     units = tmp_path / "units"
     (units / "b").mkdir(parents=True)
     (units / "b" / "dns-sync-token").write_text("secret\n")
-    monkeypatch.setenv("SMP_DNS_UNITS_DIR", str(units))
+    monkeypatch.setattr(get_settings(), "dns_units_dir", str(units))
     await svc(app).render()
     by_id = {u["id"]: u for u in peers_json(gateway_dir)["units"]}
     assert by_id["b"]["dns_upstream"] == "dns-sinkhole-b:1053" and "dns_upstream" not in by_id["default"]
@@ -213,6 +227,65 @@ async def test_one_unit_keeps_the_default_subnet(app, org):
         assert await unit_problem(s, org.id) is None
 
 
+# --------------------------------------------------------------------------- saving the settings
+
+
+async def test_saving_the_settings_needs_a_subnet_of_its_own_with_several_units(app, two_units):
+    module = app.state.registry.get("tunnel")
+    c_id = two_units["c"][0]
+    async with db.sessionmaker()() as s:
+        for body in ({}, {"subnet": ""}, {"subnet": "  "}, {"endpoint_lan": "1.2.3.4", "subnet": None}):
+            with pytest.raises(AppError) as e:
+                await module.validate_settings(s, c_id, body)
+            assert (e.value.status_code, e.value.code) == (422, "tunnel.subnet_required")
+        await module.validate_settings(s, c_id, {"subnet": "10.77.3.0/24"})
+        await module.validate_settings(s, c_id, {"subnet": "not a network"})  # the settings model reports this one
+
+
+async def test_saving_an_overlapping_subnet_is_refused_with_several_units(app, two_units):
+    module = app.state.registry.get("tunnel")
+    c_id = two_units["c"][0]
+    async with db.sessionmaker()() as s:
+        for subnet in ("10.77.0.0/16", "10.77.0.0/22", "10.77.2.0/25"):  # the default, and ones that hold/lie in A or B
+            with pytest.raises(AppError) as e:
+                await module.validate_settings(s, c_id, {"subnet": subnet})
+            assert (e.value.status_code, e.value.code) == (422, "tunnel.subnet_overlap")
+            assert e.value.params["subnet"] == subnet
+        # a unit keeps its own subnet when it saves again
+        await module.validate_settings(s, two_units["b"][0], {"subnet": "10.77.2.0/24"})
+
+
+async def test_the_settings_endpoint_refuses_a_missing_or_overlapping_subnet(app, two_units):
+    c_id = two_units["c"][0]
+    async with db.sessionmaker()() as s:
+        (await s.get(Organization, c_id)).hostname = "c.smp.tools"
+        s.add(User(org_id=c_id, username="admin", password_hash=hash_password(ADMIN_PW),
+                   roles=[RoleAssignment(org_id=c_id, role=Role.ADMIN)]))
+        await s.commit()
+    async with at(app, "c.smp.tools") as c:
+        assert (await login(c, "admin", ADMIN_PW)).status_code == 200
+        url = "/api/v1/modules/tunnel/settings"
+        for body, code in (({"endpoint_lan": "192.168.1.10"}, "tunnel.subnet_required"),
+                           ({"subnet": ""}, "tunnel.subnet_required"),
+                           ({"subnet": "10.77.0.0/16"}, "tunnel.subnet_overlap"),
+                           ({"subnet": "10.77.1.0/25"}, "tunnel.subnet_overlap")):
+            r = await c.put(url, json=body)
+            assert (r.status_code, r.json()["code"]) == (422, code), r.text
+        r = await c.put(url, json={"endpoint_lan": "192.168.1.10", "subnet": "10.77.3.0/24"})
+        assert r.status_code == 200, r.text
+        assert r.json()["subnet"] == "10.77.3.0/24"
+    async with db.sessionmaker()() as s:
+        assert str(await effective_subnet(s, c_id)) == "10.77.3.0/24"
+        assert await unit_problem(s, c_id) is None
+
+
+async def test_saving_the_settings_is_unchanged_with_one_unit(app, org):
+    module = app.state.registry.get("tunnel")
+    async with db.sessionmaker()() as s:
+        await module.validate_settings(s, org.id, {})
+        await module.validate_settings(s, org.id, {"subnet": "10.77.0.0/16"})
+
+
 # --------------------------------------------------------------------------- the CLI
 
 
@@ -221,7 +294,7 @@ async def test_cli_unit_add_with_a_tunnel_subnet(org):
     assert r.returncode == 0, r.stderr
     assert "default" in r.stderr  # the other unit has no subnet of its own: told so
     rows = [line.split("\t") for line in smp("unit", "list").stdout.splitlines()]
-    assert ["b", "b.smp.tools", "-", "10.77.5.2", "B"] in rows  # the DC defaults to the subnet's .2
+    assert ["b", "b.smp.tools", "-", "10.77.5.2", "10.77.5.0/24", "B"] in rows  # the DC defaults to the subnet's .2
 
     async def stored():
         async with db.sessionmaker()() as s:
@@ -240,4 +313,4 @@ async def test_cli_unit_add_with_a_tunnel_subnet(org):
     r = smp("unit", "add", "--slug", "f", "--name", "F", "--hostname", "f.smp.tools", "--tunnel-subnet", "10.77.6.0/24",
             "--dc-ip", "10.77.6.5")
     assert r.returncode == 0, r.stderr
-    assert ["f", "f.smp.tools", "-", "10.77.6.5", "F"] in [line.split("\t") for line in smp("unit", "list").stdout.splitlines()]
+    assert ["f", "f.smp.tools", "-", "10.77.6.5", "10.77.6.0/24", "F"] in [line.split("\t") for line in smp("unit", "list").stdout.splitlines()]

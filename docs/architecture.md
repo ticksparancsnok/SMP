@@ -47,7 +47,7 @@ Organization (a school / "unit"; every table is scoped to one)
 
 (This is the diagram at the top of `models.py`; keep the two in step.)
 
-- **Organization**: the "unit": a school today. Every table has `org_id`, so one install can host several units later, one subdomain per unit (planned, and it depends on the domain-tunnel work in `plans/domain-tunnel-roadmap.md`). The roles and scopes below are built so that split needs data changes, not new `if` branches.
+- **Organization**: the "unit": a school. Every table has `org_id`, and one install can host several units, one host name each (see "Several units on one install" below). The roles and scopes below are built so that split needs data changes, not new `if` branches.
 - **Building**: groups rooms, and is the scope a manager administers. A room is in one building or in none; rooms, devices and join requests with no building are "unit level" (only the unit-wide roles reach them). Migration 0017 turned the old free-text `rooms.building` into buildings (one per distinct trimmed text); the room API keeps a read-only `building` name next to `building_id`.
 - **User**, **Group** (class "10.B", staff, ...), **GroupMember**. A group can belong to several buildings (`group_buildings`); none means school-wide.
 - **RoleAssignment**: `(user, role, room?, building?)`: at most one of room and building, none = the whole unit. Roles are `admin`, `unit_manager`, `manager`, `teacher`, `student`; which role may sit at which scope is a table (see "Roles and scopes"). A user "belongs" to the buildings of their assignments (a building scope, or the building of a room scope).
@@ -239,11 +239,43 @@ Approved PCs join the school's Windows domain by themselves: the policy kind `do
 - **Client IPs:** nginx overwrites `X-Forwarded-For` with the real client address; the server trusts it only from SMP's docker network (`SMP_DOCKER_SUBNET`, fixed so it can be trusted), so audit IPs and the login throttle see real clients and nobody can fake theirs.
 - The server (8000) and the block page/sync API (8080) are not published; only nginx (80/443) and DNS (port 53 on the LAN address `SMP_SINKHOLE_IP`; CoreDNS listens on 1053 inside its container) are. The DNS container keeps the last synced lists on the `dnsdata` volume.
 
+## Several units on one install
+
+Phase 11 (design and decisions: [plans/phase11-multiunit-dc2.md](plans/phase11-multiunit-dc2.md); how to run it: [hosting.md](hosting.md), section 8). One server, one database, one gateway serve several schools. This is for **hosted** installs: tunnel and DNS over HTTPS only, no school LAN. One school on one stack stays the default, and a single-unit install behaves as it did before.
+
+**What a unit is.** An `organizations` row. Besides its name and slug it has `hostname` (unique), `ad_domain`, `ad_netbios` and `dc_ip`. All four are optional; an empty one falls back to the install-wide setting (`SMP_PUBLIC_HOSTNAME`, `SMP_AD_DOMAIN`, `SMP_DC_IP`). `unit_of(org)` in `smp/core/orgs.py` turns a row into the facts the modules use, so no module reads `default_org` (`SMP_DEFAULT_ORG`) or the install-wide domain settings by itself.
+
+**How a request picks its unit** (`resolve_org`, `smp/core/orgs.py`). By the `Host` header: the port is stripped, the case ignored.
+- A unit whose `hostname` equals the host wins.
+- No match and **one** unit exists: that unit, on any host name (its LAN address, `localhost`, ...).
+- No match and **several** units exist: `404 core.unknown_unit`. Never a silent default.
+- It is used by login, public routes (`public_ctx`), WebSockets, the agent's join and signed requests, and the agent DNS proxy. A session or API token of unit A is no login on unit B's host name. The background loops (directory sync, domain join, tunnel) go through every unit (`iter_orgs`).
+- The login throttle counts per account **and unit**, so the same username in two units has two counters.
+- A device talks only on its own unit's host name (401 otherwise). `devices.agent_id` is globally unique: a key that is enrolled in another unit gets `rejected` on join, and approving one into a second unit is refused (409 `agent.key_in_use`).
+
+**Per-unit infrastructure** (made by `smp unit compose`, run through `tools/units.sh`; the output is `docker-compose.units.yml`, an override in `COMPOSE_FILE`).
+- Its own **DNS sinkhole** `dns-sinkhole-<slug>` (no Site-blocker change), always.
+- Its own **domain controller** `samba-dc-<slug>`, when the unit has a domain, a NetBIOS name and a tunnel subnet. The unit the install-wide settings describe (the oldest one with no `ad_domain`) keeps the main file's `samba-dc`.
+- Each unit has a docker network `unit-<slug>` (a /28 of `SMP_UNIT_NETWORK_BASE`, default `172.30.0.0/16`) holding its DC and sinkhole. The server joins every unit network, `wg` those of units with a tunnel.
+- The **folders shared with the DC** are per unit: the server mounts `/dc-share-<slug>` (read-only) and `/dc-jobs-<slug>`. They hold the unit's `sync-password`, CA certificate and the join queue (`Unit.share_dir` / `jobs_dir`). A unit with no domain of its own uses `/dc-share` and `/dc-jobs`.
+- Each unit has its own **tunnel subnet** (`--tunnel-subnet`, for example a /24 of `10.77.0.0/16`; the DC is `.2`). Subnets must not overlap.
+- Software installers are kept per unit too (`SMP_SOFTWARE_DIR/<org_id>/`).
+
+**What stays shared.** The database (every row has `org_id`), the server process, nginx, **one `wg0`** with one key and UDP port, and **one `frpc`**. The server writes the gateway's `peers.json` as **v2**: one `units[]` entry per unit (subnet, peers, allow list, DC, DNS upstream); with one unit it is still the v1 file. The gateway keeps one nft peer set per unit and drops traffic from a unit's PCs to every other unit's addresses ([tunnel-gateway.md](tunnel-gateway.md), "Several units on one gateway"). One **wildcard certificate** (`SMP_CERT_NAMES=*.smp.tools,smp.tools`, DNS-01 through Cloudflare) and one **frp** domain list (`SMP_FRP_DOMAINS`) cover every unit's host name.
+
+**What is CLI-only.** Unit administration is the instance operator's job (D-M8): `smp unit add|list|compose`, `smp bootstrap --org-slug`, and `tools/units.sh`. There is no web role above a unit's `admin`, and no API to create a unit. With several units the CLI commands that act on one unit need `--org-slug`.
+
+**The second domain controller** ([domain-controller.md](domain-controller.md), "Second domain controller"). A replica of a unit's domain on **another host of the school LAN**, started from `docker-compose.dc-replica.yml` (same image, `SMP_DC_ROLE=replica`).
+- DC1 keeps all FSMO roles and **all SMP writes** (directory sync, joins, passwords, Group Policy); SYSVOL is pulled from it every 60 s.
+- The server publishes both DCs to the agents' domain-DNS rule (`SMP_DC2_IP`, `agentdns.ad_rule`). The tunnel's route and allow list know DC1 only, so **only LAN PCs gain from DC2**.
+- It is for a single-unit install on the school LAN; a unit with its own `dc_ip` has one DC. It does not help online PCs: the gateway lives with DC1.
+
 ## Not done yet (intentionally)
 
 - Agent: key in the TPM, automatic DNS setting on install; an MSI/installer around `smp-agent install`; software packages that are more than one file (a folder with setup.exe), MSIX/AppX, per-user (HKCU) installs
 - Monitoring with several server processes (viewer/frame state is per process)
-- Several units on one instance (routing by subdomain, an instance-level role above `admin`; the role table and `org_id` scoping are prepared for it)
+- An instance-level role above `admin` for several units (unit administration is CLI-only, see "Several units on one install"; the role table is prepared for such a role)
+- A second domain controller for tunnel PCs and for hosted units (the replica serves the school LAN only)
 - Per-org overrides of role → permission mappings (defaults come from manifests)
 - Roles granted via groups (e.g. everyone in "Staff" is a teacher). Planned with directory sync.
 - Audit retention job (setting `core.audit_retention_days` exists)

@@ -29,6 +29,7 @@ What a module provides (optional hooks):
 from __future__ import annotations
 
 import re
+import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -134,6 +135,10 @@ class Module:
         """Home-page cards for the calling user. Check permissions here: only
         return what ctx.principal is allowed to see."""
         return ()
+
+    async def validate_settings(self, db: AsyncSession, org_id: uuid.UUID, body: dict[str, Any]) -> None:  # noqa: B027
+        """Checks on a raw settings body that need the database (e.g. other units), before the model
+        fills in defaults. Raise AppError(422, ...) to refuse. Default: nothing to check."""
 
     async def agent_config(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:
         """This module's section of a device agent's config (see modules/agent). Return

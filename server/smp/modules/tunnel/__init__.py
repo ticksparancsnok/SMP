@@ -199,6 +199,12 @@ class TunnelModule(Module):
             bus.subscribe(subject, self.service.on_event)
         bus.subscribe("core.settings.changed", self.service.on_settings_changed)
 
+    async def validate_settings(self, db: AsyncSession, org_id, body: dict[str, Any]) -> None:
+        """Called by the settings endpoint with the raw request body before it is validated and stored."""
+        from smp.modules.tunnel.service import check_settings
+
+        await check_settings(db, org_id, body)
+
     async def startup(self) -> None:
         await self.service.start()
 

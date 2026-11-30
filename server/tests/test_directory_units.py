@@ -42,6 +42,11 @@ from tests.test_domainjoin import FakeDC as JobsDC
 A_DOMAIN, B_DOMAIN = "a.test", "b.test"
 
 
+def sib(base: Path, name: str) -> Path:
+    """A unit's own DC folder next to the install-wide one (smp/core/orgs.py unit_of)."""
+    return base.with_name(f"{base.name}-{name}")
+
+
 class Spy:
     """The connection factory: records every connection that is opened (which domain, which CA file, which account),
     and hands out the unit's own fake DC, or a DC that is down."""
@@ -104,8 +109,8 @@ async def units(app, org, tmp_path, monkeypatch):
         ids = (org.id, b.id, c.id)
     spy = Spy()
     for slug, domain in (("default", A_DOMAIN), ("b-school", B_DOMAIN)):
-        dc = FakeDC(share / slug)
-        publish(share / slug, domain)
+        dc = FakeDC(sib(share, slug))
+        publish(sib(share, slug), domain)
         spy.dcs[domain] = dc
     previous = ldapconn.set_connection_factory(spy)
     yield ids, spy, share, jobs
@@ -128,13 +133,13 @@ async def test_a_sync_of_one_unit_touches_only_its_own_dc(units):
     await mk_user(b, "bob")
 
     assert (await service.run(a, reason="manual")).ok
-    assert spy.domains() == {A_DOMAIN} and all(ca.startswith(str(share / "default")) for _, ca, _ in spy.calls)
+    assert spy.domains() == {A_DOMAIN} and all(ca.startswith(str(sib(share, "default"))) for _, ca, _ in spy.calls)
     assert attr(spy.dcs[A_DOMAIN], "ann", "userPrincipalName") == [f"ann@{A_DOMAIN}"]
     assert not any("bob" in str(dn) for dn in spy.dcs[B_DOMAIN].entries(SMP_OU)) and spy.dcs[B_DOMAIN].writes == []
 
     spy.calls.clear()
     assert (await service.run(b, reason="manual")).ok
-    assert spy.domains() == {B_DOMAIN} and all(ca.startswith(str(share / "b-school")) for _, ca, _ in spy.calls)
+    assert spy.domains() == {B_DOMAIN} and all(ca.startswith(str(sib(share, "b-school"))) for _, ca, _ in spy.calls)
     assert attr(spy.dcs[B_DOMAIN], "bob", "userPrincipalName") == [f"bob@{B_DOMAIN}"]
     assert service.state(a).last_run.ok and service.state(b).last_run.ok  # a status of its own each
 
@@ -144,16 +149,16 @@ async def test_readiness_reads_only_the_units_own_folder(units):
     async with db.sessionmaker()() as s:
         orgs = {o.id: o for o in (await s.execute(select(Organization))).scalars()}
     ua, ub, uc = (unit_of(orgs[i]) for i in (a, b, c))
-    assert (ua.share_dir, ub.share_dir) == (share / "default", share / "b-school")
+    assert (ua.share_dir, ub.share_dir) == (sib(share, "default"), sib(share, "b-school"))
     assert ldapconn.readiness(ua).info.domain == A_DOMAIN and ldapconn.readiness(ub).info.domain == B_DOMAIN
     assert ldapconn.readiness(uc).state == "not_configured"
 
-    publish(share / "b-school", A_DOMAIN)  # B's DC publishes A's domain: not B's, not ready (A's folder is never looked at)
+    publish(sib(share, "b-school"), A_DOMAIN)  # B's DC publishes A's domain: not B's, not ready (A's folder is never looked at)
     r = ldapconn.readiness(ub)
     assert r.state == "dc_not_ready" and r.info is None and "a.test" in r.detail
-    (share / "b-school" / "ca.pem").unlink()
-    publish(share / "b-school", B_DOMAIN)
-    assert ldapconn.readiness(ub).state == "dc_not_ready" and str(share / "b-school") in ldapconn.readiness(ub).detail
+    (sib(share, "b-school") / "ca.pem").unlink()
+    publish(sib(share, "b-school"), B_DOMAIN)
+    assert ldapconn.readiness(ub).state == "dc_not_ready" and str(sib(share, "b-school")) in ldapconn.readiness(ub).detail
     assert ldapconn.readiness(ua).state == "ok"
     with pytest.raises(DirectoryError) as e:
         ldapconn.require_ready(uc)
@@ -266,7 +271,7 @@ async def test_events_wake_only_the_unit_they_are_about(units, monkeypatch):
         await service.on_event(Event(subject="core.user.created", org_id=org_id, payload={}))
     assert woken == [a, b]  # C has no domain
     woken.clear()
-    (share / "b-school" / "info.json").unlink()  # B's DC is not up (yet): its events wait for the timer
+    (sib(share, "b-school") / "info.json").unlink()  # B's DC is not up (yet): its events wait for the timer
     for org_id in (a, b):
         await service.on_event(Event(subject="core.user.created", org_id=org_id, payload={}))
         await service.on_settings_changed(Event(subject="core.settings.changed", org_id=org_id, payload={"module": "directory"}))
@@ -275,7 +280,7 @@ async def test_events_wake_only_the_unit_they_are_about(units, monkeypatch):
 
 async def test_a_run_without_a_ready_dc_of_its_own_unit_is_refused_not_served_by_another(units):
     (a, b, _c), spy, share, _ = units
-    (share / "b-school" / "info.json").unlink()
+    (sib(share, "b-school") / "info.json").unlink()
     with pytest.raises(DirectoryError) as e:
         await service.run(b)
     assert e.value.code == "directory.dc_not_ready" and spy.calls == []
@@ -307,7 +312,7 @@ async def join_policy(org_id: uuid.UUID) -> None:
 async def queues(units, monkeypatch):
     """The join queue's fake DC of each of A and B (a task each), and the directory module's OU lookup stubbed."""
     _ids, _spy, _share, jobs = units
-    dcs = {"a": JobsDC(jobs / "default"), "b": JobsDC(jobs / "b-school")}
+    dcs = {"a": JobsDC(sib(jobs, "default")), "b": JobsDC(sib(jobs, "b-school"))}
     for fake in dcs.values():
         fake.task = asyncio.create_task(fake.run())
     monkeypatch.setattr(dcqueue, "POLL_S", 0.02)
@@ -393,20 +398,20 @@ async def test_the_queue_folder_is_the_units_and_a_sweep_stays_in_it(units):
     async with db.sessionmaker()() as s:
         orgs = {o.id: o for o in (await s.execute(select(Organization))).scalars()}
     ua, ub = unit_of(orgs[a]), unit_of(orgs[b])
-    assert dcqueue.jobs_dir(ua) == jobs / "default" and dcqueue.jobs_dir(ub) == jobs / "b-school"
+    assert dcqueue.jobs_dir(ua) == sib(jobs, "default") and dcqueue.jobs_dir(ub) == sib(jobs, "b-school")
     assert not dcqueue.dir_present(ua) and not dcqueue.dir_present(ub)  # no DC has made them
-    (jobs / "default" / "results").mkdir(parents=True)
-    (jobs / "b-school" / "results").mkdir(parents=True)
-    (jobs / "default" / "requests").mkdir()
+    (sib(jobs, "default") / "results").mkdir(parents=True)
+    (sib(jobs, "b-school") / "results").mkdir(parents=True)
+    (sib(jobs, "default") / "requests").mkdir()
     assert dcqueue.dir_present(ua) and not dcqueue.dir_present(ub)  # B's queue needs both folders of its own
-    (jobs / "default" / "results" / "x.json").write_text("{}")
-    (jobs / "b-school" / "results" / "y.json").write_text("{}")
+    (sib(jobs, "default") / "results" / "x.json").write_text("{}")
+    (sib(jobs, "b-school") / "results" / "y.json").write_text("{}")
     assert await dcqueue.sweep_results(set(), older_than_s=0, unit=ua) == 1
-    assert not (jobs / "default" / "results" / "x.json").exists() and (jobs / "b-school" / "results" / "y.json").exists()
+    assert not (sib(jobs, "default") / "results" / "x.json").exists() and (sib(jobs, "b-school") / "results" / "y.json").exists()
 
     with pytest.raises(dcqueue.JobUnavailable):  # B has no requests/ folder: nothing is written into A's, or anywhere else
         await dcqueue.run_job("PC", "OU=X", False, set(), ub)
-    assert list((jobs / "default" / "requests").iterdir()) == []
+    assert list((sib(jobs, "default") / "requests").iterdir()) == []
 
 
 async def test_a_single_unit_install_keeps_the_install_wide_folders(app, org, tmp_path, monkeypatch):

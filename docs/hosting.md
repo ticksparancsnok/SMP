@@ -116,9 +116,40 @@ Every stack schedules its own encrypted backups (`tools/backup.sh`, `SMP_BACKUP_
 ## 7. Removing a school
 
 1. In the school's folder: `tools/backup.sh run` (a last backup), copy `backups/`, `.env` and `secrets/` away if the data may be needed.
-2. `./uninstall.sh` (type `DELETE`): removes its containers, images, network, **all its data** and its backup timer. Then `rm -rf /opt/smp-<slug>`.
+2. `./uninstall.sh` (type `DELETE`): removes its containers (also a stack's units), images, networks, **all its data** and its backup timer. Then `rm -rf /opt/smp-<slug>`.
 3. Remove its checks from `/etc/smp-monitor.conf` (here and on the VPS).
 4. VPS: delete the DNS record `<hostname>`; if the UDP port is outside the reserved range, remove it from `allowPorts` and from both firewalls. The port may be handed to the next school.
+
+## 8. Several schools on one stack
+
+The default is one stack per school (above). Several schools ("units") can also share ONE stack: one server, one database, one gateway (`wg0`), one public name per school (`a.smp.tools`, `b.smp.tools`). They are **hosted only**: tunnel and DNS over HTTPS, no school LAN (decision D-M6). Design: `docs/plans/phase11-multiunit-dc2.md` section A.
+
+```sh
+cd /opt/smp-multi
+# 1. the school: its own host name, domain, NetBIOS name and tunnel network (one /24 per school, none overlapping)
+docker compose exec server smp unit add --slug b --name "School B" --hostname b.smp.tools \
+    --ad-domain ad.b.smp.tools --netbios BSCHOOL --tunnel-subnet 10.77.1.0/24     # the DC gets .2
+docker compose exec server smp bootstrap --org-slug b --org-name "School B" --otp  # its first admin
+# 2. its DNS sinkhole and domain controller
+tools/units.sh                                                                    # run it after every `unit add`
+docker compose exec server smp unit list                                          # slug, host, domain, DC, tunnel subnet, name
+```
+
+What `tools/units.sh` does: creates `secrets/units/<slug>/ad_admin_password` and `dns-sync-token` (random, mode 600, never overwritten), has the server print `docker-compose.units.yml` (`smp unit compose`), checks it with `docker compose config -q`, adds it to `COMPOSE_FILE` in `.env`, and runs `docker compose up -d`. Per school it makes a DNS sinkhole `dns-sinkhole-<slug>` and, when the school has a domain, a NetBIOS name and a tunnel subnet, a domain controller `samba-dc-<slug>`, each on its own docker network `unit-<slug>` (volumes `sambadata-`, `dcshare-`, `dcjobs-`, `dnsdata-<slug>`). The unit the install's own settings describe (the oldest one with no `--ad-domain`: the first school, before it became several) keeps the main file's `samba-dc`. Back up the new volumes and `secrets/units/` like the main ones.
+
+### Backups and upgrades with several schools
+
+- **Backups** (`tools/backup.sh`, and the one `./upgrade.sh` makes first): besides `domain.smpbackup` (the main `samba-dc`), each **running** `samba-dc-<slug>` is saved to its own `domain-<slug>.smpbackup`, encrypted with `SMP_BACKUP_KEY` like the rest and subject to the same retention. A unit's domain controller that is not running is warned about (in the journal / on screen) and left out of that backup. The units' sinkholes get their lists from the server (`smp dns-sync`); `dcshare-<slug>` and `dcjobs-<slug>` are rebuilt by the controller. **`secrets/units/` is not in any backup** (neither is `secrets/`): copy it away with the stack's `.env`.
+- **Restore** (`tools/backup.sh --restore`, `./upgrade.sh --rollback`): every `domain-<slug>.smpbackup` goes back into its own `samba-dc-<slug>` only (that service is stopped meanwhile). A unit whose domain has a second domain controller (replica) is **refused** by the restore, as for the main one: it is reported, left running as it was, and the other units go on. Re-join a lost replica instead ([domain-controller.md](domain-controller.md), "Second domain controller").
+- **Upgrades**: `docker-compose.units.yml` is made by the server, not shipped in the release, so `./upgrade.sh` runs `tools/units.sh` once more after the new version is up (a failure there is only a warning: run it by hand). A rollback does not regenerate it.
+- **Removing** the stack (`./uninstall.sh`) removes every unit's containers, volumes and networks with the rest; `secrets/units/` and `docker-compose.units.yml` stay in the folder (it says so).
+
+Before the first run:
+
+- `.env`: `SMP_WG_DNS_UPSTREAM` must be empty or absent (the script refuses otherwise); give the first school an explicit tunnel subnet in its tunnel settings and, if it has a domain controller, set `SMP_WG_SUBNET` to that subnet (the default `10.77.0.0/16` would cover the others).
+- Names: `SMP_SERVER_NAMES`, `SMP_CERT_NAMES` and `SMP_FRP_DOMAINS` need the wildcard and the bare name (`*.smp.tools,smp.tools`); the wildcard certificate needs the Cloudflare DNS challenge.
+- The docker networks of the schools are /28s of `172.30.0.0/16` (`SMP_UNIT_NETWORK_BASE` in `.env` to change it); they must not overlap `SMP_DOCKER_SUBNET`, the tunnel subnets or the host's networks. A school keeps its network when more are added after it.
+- The generated file makes `/dc-share` read-write in the `server` service (a mount below a read-only mount cannot be created); the server only reads it.
 
 ## Known limits
 

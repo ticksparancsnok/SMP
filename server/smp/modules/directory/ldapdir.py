@@ -35,7 +35,7 @@ MEMBER_CHUNK = 400  # values per modify of a group's members
 # The attributes read for every object below OU=SMP.
 TREE_ATTRS = [
     "objectGUID", "objectSid", "objectClass", "sAMAccountName", "userPrincipalName", "displayName", "description",
-    "mail", "userAccountControl", "cn", "ou",
+    "mail", "userAccountControl", "cn", "ou", "pwdLastSet",
 ]
 UAC_DISABLED = 0x2
 UAC_NORMAL = 0x200
@@ -150,6 +150,15 @@ class AObj:
             return int(self.one("userAccountControl") or 0)
         except ValueError:
             return 0
+
+    @property
+    def pwd_last_set(self) -> int | None:
+        """pwdLastSet as the FILETIME the directory holds: 0 is "must change at next logon", a positive number is when the
+        password was last set. None: not readable (absent or not a number)."""
+        try:
+            return int(self.one("pwdLastSet") or "")
+        except ValueError:
+            return None
 
 
 def _kind(classes: set[str]) -> str:

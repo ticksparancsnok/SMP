@@ -335,7 +335,7 @@ async def test_unit_of_uses_the_units_own_columns(org, monkeypatch):
     u = unit_of(b)
     assert (u.hostname, u.ad_domain, u.ad_netbios) == (B_HOST, "ad.b.smp.tools", "BSCHOOL")
     assert u.dc_ips == ["10.78.0.2"]  # its own DC; the install's second DC isn't added to it
-    assert (u.share_dir, u.jobs_dir) == (Path("/srv/share/b-school"), Path("/srv/jobs/b-school"))
+    assert (u.share_dir, u.jobs_dir) == (Path("/srv/share-b-school"), Path("/srv/jobs-b-school"))
 
     # no domain of its own: the install-wide folders and domain
     bare = unit_of(Organization(slug="c", name="C", hostname="c.smp.tools"))
@@ -349,10 +349,13 @@ def test_cli_unit_add_and_list(org):
     r = smp("unit", "add", "--slug", "b", "--name", "School B", "--hostname", "B.SMP.Tools",
             "--ad-domain", "ad.b.smp.tools", "--netbios", "bschool", "--dc-ip", "10.78.0.2")
     assert r.returncode == 0, r.stderr
+    assert smp("unit", "add", "--slug", "t", "--name", "School T", "--hostname", "t.smp.tools",
+               "--tunnel-subnet", "10.78.1.0/24").returncode == 0
     listing = smp("unit", "list")
     rows = [line.split("\t") for line in listing.stdout.splitlines()]
-    assert ["b", "b.smp.tools", "ad.b.smp.tools", "10.78.0.2", "School B"] in rows
-    assert ["default", "-", "-", "-", "Test School"] in rows
+    assert ["b", "b.smp.tools", "ad.b.smp.tools", "10.78.0.2", "-", "School B"] in rows
+    assert ["t", "t.smp.tools", "-", "10.78.1.2", "10.78.1.0/24", "School T"] in rows  # the tunnel subnet column
+    assert ["default", "-", "-", "-", "-", "Test School"] in rows
 
     # slug and host name are unique, and checked
     assert "already exists" in smp("unit", "add", "--slug", "b", "--name", "X", "--hostname", "x.smp.tools").stderr

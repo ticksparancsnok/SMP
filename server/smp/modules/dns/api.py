@@ -11,7 +11,6 @@ its parents, and for the sinkhole sync Postgres builds the JSON itself; one sync
 school at a time."""
 
 import asyncio
-import os
 import re
 import uuid
 from dataclasses import dataclass
@@ -236,8 +235,8 @@ UNIT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")  # a docker service / DN
 
 def units_dir() -> Path:
     """Where the per-unit sinkhole secrets are mounted (<dir>/<slug>/dns-sync-token, read
-    only; written by the unit generator). SMP_DNS_UNITS_DIR; read when used."""
-    return Path(os.environ.get("SMP_DNS_UNITS_DIR", "/units"))
+    only; written by the unit generator). Settings.dns_units_dir (SMP_DNS_UNITS_DIR)."""
+    return Path(get_settings().dns_units_dir)
 
 
 def _unit_token(slug: str) -> str | None:

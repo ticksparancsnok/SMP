@@ -246,6 +246,8 @@ const en = {
   'code.tunnel.busy': 'Could not give out a tunnel address just now. Try again in a moment.',
   'code.tunnel.bad_key': 'The tunnel key is not valid: it must be a 32-byte WireGuard key.',
   'code.tunnel.bad_request': 'The tunnel request is invalid.',
+  'code.tunnel.subnet_required': 'Several schools share this server, so each needs a tunnel network of its own: enter one.',
+  'code.tunnel.subnet_overlap': 'The tunnel network {subnet} overlaps the one of the school "{unit}" ({other}). Choose another.',
   'code.domainjoin.not_enabled': 'Joining the domain is not switched on for this computer (assign a Domain join policy under Policies).',
   'code.domainjoin.not_retryable': "This computer's join can't be retried in its current state.",
   'code.software.no_storage': 'This SMP server has no folder for installers (SMP_SOFTWARE_DIR).',
@@ -810,7 +812,7 @@ const en = {
   'settings.classroom.lock_message.help': "Teachers can change it each time they lock. Empty: a built-in sentence in the block page's language (DNS settings).",
   'settings.classroom.staff_exemption': 'Exempt staff logged in at a computer',
   'settings.classroom.staff_exemption.help':
-    "While a teacher (or anyone with the 'staff session' permission) is logged in at a computer, its screen lock, monitoring and remote control are off, whatever room it is in. Needs staff accounts to be recognised at the computer; leave it off until then.",
+    "While a teacher (or anyone with the 'staff session' permission) is logged in at a computer, its screen lock, monitoring and remote control are off, whatever room it is in. Staff are recognised by their domain account, so without the school domain nobody is exempt.",
   'settings.lock_logo.title': 'Logo on locked screens',
   'settings.lock_logo.intro': "Shown above the teacher's message when a teacher locks computers on the Monitoring page. Any image file works: it is converted to PNG and reduced to at most 1024 pixels.",
   'settings.lock_logo.none': 'No logo of your own yet: locked screens show the SMP logo.',
@@ -864,6 +866,12 @@ const en = {
   'settings.tunnel.gateway_no_key': 'not known yet: the gateway has not reported its key',
   'settings.tunnel.gateway_peers': '{connected} of {total} registered computers have connected',
   'settings.tunnel.gateway_none': 'No gateway container on this install.',
+  'settings.tunnel.problem.no_subnet':
+    'Several schools share this server and this school has no tunnel network of its own yet, so it has no tunnel. Enter one below and save.',
+  'settings.tunnel.problem.subnet_overlap':
+    "This school's tunnel network overlaps another school's. Until one of them is changed, the gateway's list of computers is not updated for any school.",
+  'settings.tunnel.problem.unit_id':
+    "This school's short name can't be used as a gateway unit name (lower-case letters, digits and hyphens, at most 32 characters), so it has no tunnel.",
   'settings.directory.sync_enabled': 'Keep the domain in step with SMP',
   'settings.directory.sync_enabled.help':
     "Off: nothing is written to the domain, not even by \"Sync now\". The accounts and groups there stay as they are.",

@@ -145,6 +145,13 @@ Both directions happen live, with no restart, when a valid file of the other kin
 - **v2 to v1:** the units' DC routes are removed, `wg0` goes back to the single v1 address, the peers are replaced, the v1 DC route and DNS rules come back from the environment.
 - A refused file changes nothing.
 
+### What the server writes, and what it refuses (several units)
+
+- The server writes v1 while the install has one unit, and v2 as soon as it has two. Each unit needs a tunnel `subnet` of its own in its tunnel settings: a unit without one has no tunnel (its PCs get no tunnel section), so two units never both default to `10.77.0.0/16`.
+- With several units, saving the tunnel settings without a `subnet` is refused (`422 tunnel.subnet_required`), as is a subnet that overlaps another unit's (`422 tunnel.subnet_overlap`). A single unit saves as before.
+- If the subnets overlap anyway (e.g. set through the database), the server stops updating `peers.json` for every unit until it is fixed, and logs it once.
+- `GET /api/v1/tunnel/gateway` has `problem`: `no_subnet`, `subnet_overlap`, `unit_id` (the unit's slug can't be a gateway id) or `null`. The tunnel settings page shows it.
+
 ### `status.json` in v2
 
 All v1 members keep their meaning and position; `peers` is one map with the peers of **all** units, keyed by public key. `dc_route` at the top level is `null` in v2 (it is per unit). One member is added, **only while a v2 file is in force**:

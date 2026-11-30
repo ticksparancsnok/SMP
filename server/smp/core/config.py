@@ -138,6 +138,9 @@ class Settings(BaseSettings):
     sinkhole_ip: str = ""
     dns_port: int = 53
     dns_upstream: str = "dns-sinkhole:1053"
+    # Several schools (units) on one stack: where each school's own sinkhole token is mounted
+    # (<dir>/<slug>/dns-sync-token, read only; `smp unit compose` mounts it). SMP_DNS_UNITS_DIR.
+    dns_units_dir: str = "/units"
     # The Windows domain (Samba AD DC, compose profile "domain"; docs/domain-controller.md):
     # its DNS name and the one address PCs reach the DC at. Both set = agents send the AD
     # zone to the DC, and tunnel PCs may reach it. install.sh writes them.

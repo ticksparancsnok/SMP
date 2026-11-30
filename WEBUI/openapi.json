@@ -6632,6 +6632,17 @@
      "shared_dir_present": {
       "type": "boolean",
       "title": "Shared Dir Present"
+     },
+     "problem": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Problem"
      }
     },
     "type": "object",
