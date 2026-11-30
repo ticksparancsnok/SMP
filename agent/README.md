@@ -2,7 +2,9 @@
 
 The program that runs on the school's computers. It asks the SMP server to manage
 the computer (an admin approves it), keeps a heartbeat, and runs **capabilities**:
-screen monitoring, the screen lock and software installation.
+screen monitoring, the screen lock, software installation and (when the server turns it
+on) a WireGuard tunnel to the school's gateway, a local DNS resolver that sends every
+lookup to the school's sinkhole, and the join to the school's domain.
 
 One `smp-agent.exe` (about 4 MB, no runtime or DLLs to install) does everything; what
 it does depends on the command it's started with.
@@ -129,9 +131,335 @@ The agent retries every failed request (after 1, 2, 4, ... up to 30 s), gives up
 heartbeat that doesn't answer within 60 s instead of waiting for it, drops pooled
 connections after network errors (a restarted server leaves them dead), and looks up
 the server's name at most every 30 s while it doesn't resolve (often SMP itself is the
-school's DNS). On top of that, a watchdog restarts the agent if nothing reached the
+school's DNS), and falls back to the addresses that name had the last time it did resolve
+(`public_ips` in `agent.json`, updated after every successful lookup): once the agent's own
+DNS resolver (below) is the PC's DNS server, the name would otherwise be looked up through
+the very resolver that needs the server to answer. On top of that, a watchdog restarts the agent if nothing reached the
 server for 15 minutes (`SMP_AGENT_WATCHDOG_SECONDS` changes it, e.g. for tests); on
 Windows the service manager starts it again 5 s later.
+
+## Hybrid HTTPS (LAN first, public fallback)
+
+The agent always talks to the server's public hostname (the one in `agent.json`'s
+`server`). When the server's config names its LAN address (`agent.routes.lan`:
+`{"host": "192.168.1.10", "port": 443}`, an IP address) the agent tries the LAN first:
+it connects to that address but still presents the public hostname to TLS (SNI and
+the certificate's name check), so one certificate serves both routes and no split DNS
+is needed. Without `routes` in the config (local or online installs), or when `server`
+is an IP address, nothing changes: the public route only.
+
+- **Needs an OS-trusted certificate** (Let's Encrypt, see D6 in the roadmap). On the
+  LAN route the agent accepts only a certificate the operating system trusts *for the
+  public hostname*: never the pinned (self-signed) certificate and never trust on first
+  use, so whatever answers at a private address has to prove it is the server. A
+  server with only a self-signed certificate is simply never used over the LAN.
+- **Choosing:** a TCP connect to the LAN address (1.5 s at most) decides; the choice is
+  cached. It is re-checked when the LAN address becomes known (config, or the copy in
+  `agent.json`: `lan_host`/`lan_port`, tried at startup before the first config), when
+  the network address changes, after a transport error, and every 5 minutes while on
+  the public route. Requests never wait for a check.
+- **Falling back:** a LAN request that fails (connection refused or timed out, or the
+  certificate not trusted) switches to the public route at once (the failed request is
+  repeated there when nothing had been sent yet) and the LAN isn't tried again for 5
+  minutes, or until the network changes or the server names another LAN address. A
+  config without `routes` clears the remembered address.
+- **Reported:** every heartbeat carries `route` (`"lan"` or `"public"`; left out when the
+  server named no LAN address). The `address` it reports follows the route: on the LAN
+  route it is the local address used to reach the LAN address. A certificate seen on
+  the LAN route is never pinned.
+
+## Device tunnel (WireGuard)
+
+Off unless the server's config has a `tunnel` section with `"enabled": true` (the
+server decides per room/building/device; the gateway is `docs/tunnel-gateway.md`). Then
+the PC, once approved, keeps a WireGuard tunnel to the school's `wg` gateway, from inside
+the school or from anywhere, and reaches only what the gateway's `allow` list says
+(the domain controller, DNS and the block page in the later phases). The capability is
+called `tunnel` and is listed in the heartbeat's `capabilities`.
+
+```json
+"tunnel": {"enabled": true, "gateway_public_key": "<base64, 32 bytes>",
+           "endpoints": [{"kind": "lan", "host": "192.168.1.10", "port": 51820},
+                         {"kind": "public", "host": "smp.example.org", "port": 51820}],
+           "address": "10.77.0.20",
+           "allowed_ips": ["10.77.0.1/32", "172.31.255.10/32"], "keepalive": 25}
+```
+
+- **Off by default and strict.** No section, `enabled` not `true`, or anything doubtful
+  (a key that isn't 32 bytes of base64, an endpoint without a usable host or port, no
+  IPv4 network in `allowed_ips`, a `/0` route) means: tunnel stopped, adapter removed,
+  nothing running but a thread that waits for a config. Unknown keys are ignored; one of
+  the two endpoints may be missing; IPv6 entries in `allowed_ips` are skipped (IPv4
+  only). `address` is absent until this PC registered its key.
+- **Its own key.** An X25519 key made at the first enable (never derived from the
+  device's P-256 identity key), kept in `tunnel.json` in the state folder, wrapped with
+  DPAPI on Windows exactly like the identity key and readable only by SYSTEM and
+  administrators. The file names the device identity it belongs to: a copied state
+  folder or a reset identity gets a new key.
+- **Registration.** When the server doesn't know the key yet (new or replaced), or the
+  config has no `address`, the agent sends a signed `POST /api/v1/tunnel/agent/register`
+  with `{"public_key": "<base64>"}` and gets `{"address": "10.77.0.20"}` (idempotent; a new
+  key rotates and keeps the address). It uses the answer at once; the config carries the
+  address from the next version on. Errors: `tunnel.not_enabled` (403, waits for the
+  config and asks again every 5 minutes), `tunnel.pool_exhausted` (409, every 5 minutes,
+  an admin has to act), `tunnel.key_in_use` (409, makes a new key and retries),
+  `tunnel.busy` (409, retries with a growing pause), `tunnel.bad_key` (422); anything
+  else (network, server errors) is retried after 5 s, 10 s, ... up to 5 minutes.
+- **The tunnel** (`capabilities/tunnel/session.rs`): boringtun's `noise::Tunn` (library
+  API only) with a UDP socket of our own. One thread reads IP packets from the adapter,
+  encrypts them and sends them to the gateway; one receives, decrypts and writes to the
+  adapter; the control thread runs Tunn's timers every 250 ms (handshake retries,
+  keep-alive) and re-keys an idle tunnel after 2 minutes. Like WireGuard's cryptokey
+  routing, a packet to or from an address outside `allowed_ips` is dropped.
+- **Which endpoint** (`endpoint.rs`): it follows the HTTPS route of the hybrid logic
+  above: on the LAN route the `lan` endpoint, on the public route the `public` one; with
+  no route information the `lan` endpoint first. No handshake within 10 s: the other
+  endpoint, then back again with the wait doubling each round (10 s, 20 s, 40 s, at most
+  60 s); a working tunnel stays where it is. A route change switches at once. Host names
+  are resolved with the system's resolver (IPv4 first); a name that doesn't resolve, or
+  an address inside `allowed_ips` (which would loop into the tunnel itself), makes the
+  agent use the other endpoint.
+- **The adapter, on Windows** (`platform/win/tunnel.rs`): created from the SYSTEM service
+  (so before anyone logs on) with Wintun, named "SMP", with this PC's address as a /32,
+  the MTU 1420, and **one on-link route per `allowed_ips` entry**: a split tunnel, never a
+  default route, and no DNS or other adapter is touched. It is removed (with its routes)
+  whenever the tunnel stops. Linux uses a fake adapter, `capabilities/tunnel/tun.rs`
+  (`fake`): the handshake and keep-alives with the gateway work, and no packet reaches an
+  operating system.
+- **Failing safely.** Every error is logged and retried with a growing pause, never a
+  panic, and never touches the heartbeat. `stop()` ends the threads, removes the adapter
+  and returns within about a quarter of a second (a registration still waiting for the
+  server finishes on its own).
+- **`wintun.dll`.** The prebuilt DLL from wintun.net is not in the repository (its
+  licence: `THIRD-PARTY.md`). `tools/fetch-wintun.sh` downloads the pinned release
+  (0.14.1), checks its SHA-256 and puts the DLL in `agent/smp-agent/vendor/wintun/`
+  (git-ignored); `build.rs` then embeds it. At the first use the agent writes it
+  unmodified to the state folder (`wintun.dll`; again whenever its SHA-256 differs, so
+  the single-exe auto-update brings the right one) and loads it from there. A build
+  without it looks for a `wintun.dll` next to the exe; with neither, the agent logs
+  "wintun.dll isn't part of this agent build ..." once and the tunnel stays off. The
+  server image's build runs the script itself and goes on without the tunnel if the
+  download fails.
+- **Logs:** lines starting with `tunnel:` (and `wintun:` for the driver's own messages) in
+  `agent.log`; `RUST_LOG=smp_agent=debug` adds the packet-level details.
+
+Not tested on a real Windows PC yet: the adapter, address, routes and MTU setup
+(`platform/win/tunnel.rs`) is compile-checked only. Try it on a Windows 10/11 test PC with
+the gateway running: `ipconfig` should show an adapter "SMP" with the tunnel address,
+`route print` the routes (and no extra default route), `ping <gateway tunnel address>`
+should answer, and the gateway's `wg show` the PC's last handshake.
+
+## DNS resolver (site blocking everywhere)
+
+Off unless the server's config has an `agentdns` section with `"enabled": true`. Then the
+agent runs a forwarding DNS resolver on `127.0.0.1:53` and `[::1]:53` (UDP and TCP, only
+loopback, never `0.0.0.0`) that sends the PC's lookups to the school's sinkhole (the DNS
+server that answers blocked sites with the block page): the school LAN first, then through the
+device tunnel, then as DNS over HTTPS to the SMP server, with a cache (Phase 5 of
+`docs/plans/domain-tunnel-roadmap.md`, D8). The capability is called `dns` and is listed in
+the heartbeat's `capabilities`; its config section is `agentdns`.
+
+On Windows the agent also makes the PC use it (below); on Linux a fake backend only records what
+would be done, so no adapter is ever touched there.
+
+### What it changes on Windows, and how to undo it
+
+- **Adapters** (`platform/win/dns.rs`, decisions in `capabilities/dns/adapters.rs`). Only
+  *physical* adapters: up, Ethernet or Wi-Fi, a hardware interface (not Hyper-V, WSL, VPNs) and
+  not SMP's own tunnel adapter. Before the first change the agent writes `dns-restore.json` in the
+  state folder (readable by SYSTEM and administrators only): per adapter GUID the static IPv4 and
+  IPv6 name servers from the registry (`HKLM\SYSTEM\CurrentControlSet\Services\Tcpip{,6}\
+  Parameters\Interfaces\{GUID}\NameServer`; empty = DHCP) and the servers then in effect. An
+  entry of an adapter already changed is never overwritten, so applying again after a crash keeps
+  the originals. Then `SetInterfaceDnsSettings` (Windows 10 2004 or later; older Windows: logged,
+  the resolver just isn't used): IPv4 `127.0.0.1`, and for `fail_open` followed by the servers the
+  adapter had; IPv6 `::1` (+ the old ones for `fail_open`) when the resolver listens on `::1`, else
+  IPv6 is left alone. The resolver cache is flushed once. `adapters_ok` is true while every
+  physical adapter's first IPv4 DNS server is `127.0.0.1` (checked every 60 s; an adapter that
+  appears later, or one DHCP reset, is set again).
+- **Putting it back** uses only `dns-restore.json`: each adapter that still exists gets its
+  static strings back (empty = DHCP again), the file is deleted (entries that couldn't be restored
+  stay for the next try). It runs when the config switches DNS off, when the agent or the service
+  stops (also if the agent thread is stuck: `run_service` restores from the file), at
+  `smp-agent uninstall`, and at the agent's start when a `dns-restore.json` is there but there is
+  no `dns.json` to start a resolver from (a crashed run's leftovers; with a `dns.json` the resolver
+  starts and takes over). **Manual repair** (as administrator): `smp-agent dns-restore`.
+- **Browsers' own secure DNS** is switched off by machine policy, each value only if it does not
+  exist yet (an existing value is the school's group policy: never overwritten, only logged):
+  Chrome `HKLM\SOFTWARE\Policies\Google\Chrome\DnsOverHttpsMode` = `off` (REG_SZ), Edge
+  `HKLM\SOFTWARE\Policies\Microsoft\Edge\DnsOverHttpsMode` = `off` (REG_SZ), Firefox
+  `HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS` `Enabled` = 0 and `Locked` = 1
+  (REG_DWORD). What the agent wrote is recorded in `HKLM\SOFTWARE\SMP\AgentDnsPolicies`; turning
+  DNS off (or `dns-restore`, or uninstall) deletes only recorded values that still hold exactly
+  what was written.
+- **Sockets** are bound with `SO_EXCLUSIVEADDRUSE` (no other program can bind port 53 on the same
+  address). While another program owns port 53 the state is `bind_failed`, nothing is changed
+  (except that `fail_open` restores adapters a crashed run left pointing at us), and the bind is
+  retried every minute.
+
+```json
+"agentdns": {"enabled": true, "failure_mode": "fail_open",
+             "lan":    {"host": "192.168.1.10", "port": 53},
+             "tunnel": {"host": "10.77.0.1", "port": 53},
+             "doh":    {"path": "/api/v1/agentdns/agent/query"},
+             "block_ip": "192.168.1.10", "block_ttl": 60,
+             "listen": {"port": 53},
+             "rules": [{"zone": "ad.example.org", "servers": ["10.77.0.2"]}],
+             "browser_blocklist": ["friv.com", ".exact.example.org"]}
+```
+
+- **Strict.** No section or `enabled` not `true` = nothing runs and `dns.json` is removed.
+  Anything doubtful (no/unknown `failure_mode`, none of `lan`/`tunnel`/`doh`, a loopback or
+  unusable server address, a bad port or path, a `block_ip` that isn't an IPv4 address or is
+  `0.0.0.0`, a root zone in `rules`...) is *invalid*: logged once, resolver stays off, `dns.json`
+  untouched. `tunnel` is there only while the tunnel is enabled for the PC; `block_ip` may be
+  `""`; `listen.port` is for tests; `rules` is optional (Phase 6 sends the AD zone);
+  `browser_blocklist` (and `browser_blocklist_truncated`) are optional too, and a bad list never
+  makes the section invalid (see the end of this section). Unknown keys are ignored.
+- **`dns.json`** (state folder, same permissions as `agent.json`): the last good section. The
+  resolver starts from it at boot, before the first heartbeat. Only a config the *server*
+  answered with can remove it (no or disabled section). A device the server rejects (401: removed
+  or identity reset) says nothing about DNS: `Registry::suspend` stops the resolver and puts the
+  DNS settings back, but keeps `dns.json` (a pending device that was never approved never gets
+  as far as a config, so it deletes nothing either).
+- **Routes** (`resolver.rs`): LAN, tunnel, DoH, each as the config offers them. LAN and tunnel
+  wait 1.5 s, DoH 3 s (its first connection includes a TLS handshake through the relay). The
+  route that answered last is tried first (sticky); when it fails the others are tried at once; a
+  failed route is skipped for 5 s (with all of them skipped a query fails at once). A SERVFAIL or
+  REFUSED answer isn't an answer: the next route is asked. Better routes are looked at again
+  (with a probe query for `probe.smp-agent.test`) every 5 minutes, 30 s after a failover, and
+  when the network or the route to the server changed (`Client::net_epoch`). The DoH query is
+  the DNS message with ID 0 as the body of a signed `POST` (`Client::post_bytes`, content type
+  `application/dns-message`) to the fixed `doh.path`; the answer is the raw message. All routes
+  failing = SERVFAIL (kept 5 s), never a hang.
+- **Blocked answers off the LAN.** The sinkhole answers a blocked name with `block_ip` (A) or
+  `::1` (AAAA) or an empty NOERROR (HTTPS/SVCB). Over the tunnel or DoH the block page isn't
+  reachable, so an A answer equal to `block_ip` becomes `0.0.0.0` and an authoritative AAAA
+  `::1` becomes `::` (browsers fail at once, no certificate warning; TTL at most `block_ttl`).
+  On the LAN nothing is rewritten. The cache keeps the rewritten form with the kind of route
+  (LAN or not) and serves an entry only to the same kind; it is cleared when the sticky route
+  changes kind and when the network changes.
+- **Cache**: key = name (lowercase), type, class, DO bit. Positive: shortest TTL, at least 5 s,
+  at most 1 h. Negative: `min(SOA TTL, SOA MINIMUM)` at most 5 min, 5 s without a SOA. SERVFAIL
+  and the like 5 s. Truncated answers never. TTLs count down on a hit. 4096 entries, oldest out.
+- **Rule zones** (`rules`): names at or below the zone (whole labels: `dc1.ad.x` yes, `bad.x`
+  no; the longest zone wins) go to the zone's servers instead, 1.5 s each, no TTL floor, failures
+  not cached, and a failed server is skipped for 2 s, so the zone fails fast until the tunnel is up.
+- **The server's own name** can't go over DoH (DoH needs it): it is tried on LAN and tunnel, and
+  when nothing answers, answered from the addresses the agent last connected to (TTL 60, not cached).
+- **What goes upstream**: a fresh query (random ID, RD, the client's CD and DO, a new OPT of 1232
+  bytes: the client's EDNS options such as client subnet are never forwarded); a server that answers
+  FORMERR gets it again without OPT. A client without EDNS gets no OPT back; a UDP answer larger
+  than the client's buffer (512 without EDNS) is replaced by a truncated one (`TC`) so it asks again
+  over TCP, which is forwarded over TCP. Queries are parsed defensively (`packet.rs`: compression
+  loops, bad pointers, 255-byte names, impossible counts: an error answer or nothing, never a panic).
+- **Limits**: UDP: 16 worker threads, a queue of 128 (the rest is dropped); TCP: one thread per
+  connection, at most 64, dropped after 10 s idle or 5 s for a half-sent message. Names under
+  `.invalid` are answered NXDOMAIN at once (that is also the start-up self-test).
+- **Lifecycle** (`worker.rs`): bind both loopback addresses (IPv4 is required, IPv6 optional; a
+  failure is `bind_failed` and retried every 60 s with the adapters untouched) -> start, send one
+  test query through the real socket (any answer counts) -> only then `point_adapters` (retried 5 s
+  ... 5 min while the resolver serves) and `browser_policies(true)` -> every 60 s (and after a
+  network change) `adapters_ok()`, else point them again. Switching off, stopping the agent or
+  dropping the capability puts the DNS settings back FIRST and then closes the sockets (under a
+  second). If the listeners die or can't be bound again, `fail_open` restores the settings at once,
+  `fail_closed` leaves them. `fail_open` also restores settings that a crashed earlier run left
+  pointing at a resolver that can't start now.
+- **Status**: `Dns::status()` (an `Arc<Mutex<Status>>`: state `off | starting | active | degraded |
+  bind_failed`, current route, `adapters_set`, last error) is for a later step (the heartbeat).
+  State changes are logged once each: lines starting with `dns:` in `agent.log`.
+- **Backend** (`capabilities/dns/backend.rs`, `DnsBackend`): `bind_udp`, `bind_tcp`,
+  `point_adapters(listen, mode)` (fail_open keeps the old servers behind ours, fail_closed doesn't;
+  snapshot first; idempotent), `adapters_ok`, `restore_adapters`, `browser_policies(on)`,
+  `browser_blocklist(domains)` (the worker hands it the config's list while the listeners run,
+  again after a change or a failure, and an empty one at the end; see "Known limitation" below).
+  `platform::dns_backend()` makes it: the Windows stub, or on Linux `backend::fake::FakeBackend`.
+
+Testing: `cargo-docker test dns` runs everything on loopback (fake upstreams for the routing rules,
+real UDP/TCP sockets for the listeners and the network upstream, the capability's whole lifecycle
+against the fake backend). By hand on Linux: put the section in `dns.json` in the state folder
+(`SMP_AGENT_STATE_DIR`) with `"lan": {"host": "<this PC's own non-loopback address>", "port": 5399}`
+and `"listen": {"port": 15353}`, start any DNS server there (a few lines of Python will do), run
+`smp-agent run` (needs a state folder from `smp-agent join --no-wait`; it need not reach a server)
+and `dig @127.0.0.1 -p 15353 www.example.org`; `RUST_LOG=smp_agent=debug` shows the routes.
+
+Not tried on a real Windows PC yet (compile-checked only): everything in `platform/win/dns.rs` and
+`registry.rs`. The decisions behind it (`adapters.rs`, `policies.rs`) run in the Linux tests against
+in-memory fakes. To try it: on a test PC with the server's `agentdns` section on, `ipconfig /all`
+should show `127.0.0.1` first (then the old servers with `fail_open`) on the Ethernet/Wi-Fi adapter
+and nothing changed on the "SMP" or virtual adapters; `nslookup` works and a blocked site shows the
+block page; `smp-agent dns-restore` puts everything back (`ipconfig /all` as before). Unverified
+details to look at: that an empty server string really switches an adapter back to DHCP, the
+`HardwareInterface` bit, and the policy names (Edge's are from Microsoft's page; Chrome's and
+Firefox's from memory/summaries).
+
+Tried on a Windows 10 VM in the lab (2026-11-29): the adapter shows `127.0.0.1, <previous server>`
+(`fail_open`), the "SMP" adapter has no DNS server, AD names resolve through the rule to the DC,
+blocked names answer the block page address on the LAN.
+
+### Known limitation: HTTPS sites don't show the block page
+
+DNS blocking alone can't show SMP's block page for an `https://` site. The browser expects a
+valid certificate for *that* name (e.g. `friv.com`), and the block page can't have one; for sites
+with HSTS (many popular ones, some preloaded in the browser) the browser doesn't even offer
+"continue anyway". The site is still blocked, but the student sees a certificate error instead
+of the block page. Every DNS filter has this limit. Off the LAN it shows as "can't be reached"
+instead (the `0.0.0.0` rewrite above). Plain `http://` sites do get the block page.
+
+Built: the agent also writes SMP's own block list into the browsers' enterprise policies, so
+Chrome, Edge and Firefox show their own "blocked by your organization" page for a blocked
+site, HTTPS and HSTS included (the DNS block page still serves everything else). Rejected: an SMP
+root certificate on every PC so the block page can impersonate any site (whoever has the
+server's CA key could then intercept HTTPS on every school PC). How it works and where it stops:
+
+- **What is sent.** The `agentdns` section gets `"browser_blocklist": ["friv.com",
+  ".exact.example.org", ...]` (server: `modules/dns/browser.py`): the school's blocked domains
+  minus what the allowlist re-allows (the sinkhole's own matching), sorted, lower case.
+  `friv.com` means the domain and its subdomains; a leading dot (`.exact.example.org`) that exact
+  name only (an entry added without "include subdomains"). Left out because a browser policy
+  can't say the same: a blocked name with an allowlist entry *below* it (block `example.com`,
+  allow `sub.example.com`: DNS alone handles that one) and SMP's built-in list (DNS-over-HTTPS
+  servers, iCloud Private Relay). It exists only while the agentdns policy is on for the PC, and
+  changes to either list wake the agents' config at once (`dns.blocklist.updated`,
+  `dns.allowlist.updated`; the server keeps the computed list per school until one of them, or
+  5 minutes). Older agents ignore the field.
+- **Size.** At most **1000** entries: Chrome and Edge take 1000 per `URLBlocklist` (more are
+  ignored), Firefox 1000 per `WebsiteFilter` array. When the school's list is longer (in practice:
+  a hosts-file import with tens of thousands of domains), only the *hand-added* entries are sent
+  (the imported ones are dropped as a whole, not cut off alphabetically; the first 1000 if even
+  those are too many) and the section carries `"browser_blocklist_truncated": true` (the server
+  logs a warning, the agent too). Domains that are not in the browser list stay blocked by DNS
+  and show the certificate error on HTTPS sites, as before.
+- **Where it is written** (HKLM, REG_SZ values named `1`, `2`, ... `N`; a list is replaced
+  as a whole, values beyond the new count are deleted):
+
+  | browser | key | entry for `friv.com` | exact-only entry |
+  |---|---|---|---|
+  | Chrome | `SOFTWARE\Policies\Google\Chrome\URLBlocklist` | `friv.com` | `.friv.com` |
+  | Edge | `SOFTWARE\Policies\Microsoft\Edge\URLBlocklist` | `friv.com` | `.friv.com` |
+  | Firefox | `SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter\Block` | `*://*.friv.com/*` | `*://friv.com/*` |
+
+  Check in the browser: `chrome://policy`, `edge://policy`, `about:policies` (Active; "Reload
+  policies" there if it doesn't show yet). Chrome and Edge refresh policies while running, Firefox
+  reads them at start.
+- **Ownership**, like the secure-DNS values above: a list key that already exists and isn't ours
+  (the school's group policy, a hand-made value) is never touched, only logged. What the agent
+  wrote is recorded in `HKLM\SOFTWARE\SMP\AgentDnsPolicies` (`chrome_url_blocklist`,
+  `edge_url_blocklist`, `firefox_website_filter`: a fingerprint of the values, or `writing` in the
+  middle of a change). A list someone changed after the agent wrote it is theirs from then on.
+  Turning DNS off, stopping the agent or service, `smp-agent uninstall` and `smp-agent
+  dns-restore` delete the values and the key of the lists the agent wrote, and the agent's start
+  with no resolver config does the same for leftovers of a crashed run. A school allowlist policy
+  of its own (Chrome `URLAllowlist`, Firefox `Exceptions`) still wins over our entries.
+- **Config checking.** `browser_blocklist` is checked as a whole: more than 1000 entries, an
+  entry that isn't a plain lower-case domain name (at least two labels, no IP address, nothing
+  that means something in a policy pattern), or a duplicate rejects the list, and the browsers get
+  none (logged). The rest of the section still works: a bad list never switches the resolver off.
+- **Limits.** Only Chrome, Edge and Firefox, and only on Windows, and only while the agent's DNS
+  feature is on for the PC. Other browsers, other Chromium browsers (Brave, Opera...) and private
+  or portable copies that ignore machine policy are not covered. The browsers' page is theirs
+  ("blocked by your organization", no SMP wording, no language switch). A user with
+  administrator rights can undo the policy values (as they could undo the DNS settings).
 
 ## Software
 
@@ -159,6 +487,63 @@ SMP; admins upload the installers there). Everything runs as SYSTEM, without a w
   installation; `logs\<package id>.log` is the Windows Installer log) and
   `software.json` (what SMP installed, product codes, failures, pending restarts).
 
+## Domain join
+
+When the server turns it on (config section `domainjoin`, Phase 9 of
+`docs/plans/domain-tunnel-roadmap.md`), the agent joins the PC to the school's Active
+Directory domain by itself: no `djoin` by hand, no domain admin password on the PC.
+
+1. The server makes the PC's computer account and the offline-join data and says `blob: true`.
+2. The agent fetches the data once (`POST /api/v1/domainjoin/agent/blob`, signed like every
+   request) and applies it to the running Windows with `NetRequestOfflineDomainJoin`
+   (flag `NETSETUP_PROVISION_ONLINE_CALLER`, the Windows directory), **in memory**. The
+   data holds the machine account's password, so it is never written to disk or logged
+   and the buffers are overwritten after use.
+3. It sets `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\CurrentVersion\Winlogon\SyncForegroundPolicy`
+   = 1 ("always wait for the network at computer startup and logon"), so that a group change
+   made in SMP applies at the next logon instead of the one after.
+4. It restarts Windows (planned shutdown, 30 s warning, not forced) when that disturbs nobody:
+   * **nobody logged on** (no user session, console or remote): at once;
+   * **someone logged on**: only in the nightly window (the server's `reboot.nightly`, default
+     02:00, for 2 hours, local time) **and** only if every session is locked (no input for 10
+     minutes when Windows says) or disconnected for 15 minutes. Anyone working: never.
+   Until then the state is `joined_pending_reboot` ("waiting for restart"), also after an
+   agent restart (the wait is remembered in `domainjoin.json` in the state folder).
+5. After the restart `NetGetJoinInformation` says the domain: `joined`.
+
+Every change of state is reported (`POST /api/v1/domainjoin/agent/report`): `unsupported_edition`
+(Windows Home can't join), `invalid_name` (the name isn't a NetBIOS name of at most 15
+letters, digits and `-`, not starting or ending with `-`: **never renamed**, rename the PC), `joined_other_domain` (left
+alone), `joined_pending_reboot`, `joined`, `trust_broken` (see below), `failed` (one English
+line; the fetch is retried after 1, 2, 4, ... 30 minutes).
+
+Guard rails: a restart is only asked for after a successful join, once per join; no new join
+within 30 minutes of the last one; a PC whose sessions can't be read is not restarted. A
+restart that was asked for but didn't happen (cancelled, or blocked by an app with unsaved
+work) is not asked for again: restart the PC by hand.
+
+`trust_broken` is detection only (repair comes later): every 30 minutes the agent reads the
+secure channel's last status (`I_NetLogonControl2`, `NETLOGON_CONTROL_TC_QUERY`) and reports
+it only for "access denied" / "no trust account" codes, never for "no DC reachable".
+
+The code: `src/capabilities/domain/` (decisions in `engine.rs` and `rules.rs`, tested on
+Linux with a fake PC and a fake server) and `src/platform/win/domain.rs` (the Windows calls).
+
+**Trying it on a Windows VM** (the Windows part is compile-checked only):
+
+* Watch: `C:\ProgramData\SMP\logs` (lines starting `domain:`; `RUST_LOG=debug` shows each wait
+  for the restart), `C:\ProgramData\SMP\domainjoin.json` (pending join: uptime, boot time,
+  `restart_requested`), Event Viewer -> Windows Logs -> System, event 1074 (the planned restart, reason
+  "Operating System: Reconfiguration (Planned)", user SYSTEM), and `reg query
+  "HKLM\SOFTWARE\Policies\Microsoft\Windows NT\CurrentVersion\Winlogon" /v SyncForegroundPolicy`.
+* Simulate: with someone logged on, the log keeps saying it waits. Log off (or sign out the RDP
+  session): the restart follows within 30 s. For the nightly rule set the server's `reboot.nightly`
+  to a time a few minutes ahead, lock the screen and leave it alone for 10 minutes; a disconnected
+  RDP session needs 15 minutes. An unlocked session must never be restarted.
+* After the restart: `nltest /dsgetdc:<domain>`, `Test-ComputerSecureChannel` (admin), and a domain logon.
+  For `trust_broken`: reset the computer account's password on the DC, then wait up to 30 minutes
+  (and make one logon attempt, so the secure channel has a status).
+
 ## How it works
 
 ```
@@ -166,7 +551,7 @@ SMP; admins upload the installers there). Everything runs as SYSTEM, without a w
  ┌───────────────────────────── session 0 ─────────────────────────────┐
  │ service (SYSTEM): join -> heartbeat (long poll) -> capabilities:     │
  │   screen (uploads JPEGs), lock, remote, software (installers),       │
- │   updates                                                            │
+ │   tunnel (WireGuard to the gateway), updates                         │
  └──────────────┬──────────────────┬────────────────────────────────────┘
                 │ private named pipes (SYSTEM/admins only, checked process id):
                 │ requests/answers │ remote control input (one way)
@@ -228,6 +613,7 @@ agent/
   Dockerfile.build              Rust + MinGW: builds the Linux binary and the Windows .exe
   .cargo/config.toml            Windows cross-compiling settings
   tools/make_tray_icons.py      the tray icons and the lock screen's SMP logo
+  (../tools/fetch-wintun.sh     downloads the prebuilt wintun.dll, see "Device tunnel")
   smp-agent/
     assets/                     tray icons (grey/colour, 16-32 px), lock-logo.png
     src/
@@ -235,7 +621,9 @@ agent/
       core/                     platform-independent, unit-tested on Linux
         identity.rs             the device's P-256 key, fingerprint, request signing
         state.rs                agent.json: server, wrapped key, certificate pin, device id
-        tls.rs                  which server certificates are accepted (pinning)
+        tls.rs                  which server certificates are accepted (pinning; strict on the LAN)
+        route.rs                hybrid HTTPS: LAN address, probing, the resolver (LAN first),
+                                the server name's last good addresses
         api.rs                  signed requests to the server: JSON, screen frames,
                                 downloads (updates, the lock logo, installers; resumable)
         runner.rs               join -> wait for approval -> heartbeat loop
@@ -255,6 +643,20 @@ agent/
         software/               software deployment: the worker (mod.rs), config,
                                 decisions + exit codes (plan.rs), software.json (local.rs),
                                 reports (report.rs), a fake installer for Linux (fake.rs)
+        dns/                    DNS resolver: config + dns.json (config.rs), wire format
+                                (packet.rs), cache (cache.rs), routes/rules/rewrite (resolver.rs),
+                                transports (upstream.rs), listeners (server.rs), control thread
+                                (worker.rs), OS hooks + a fake (backend.rs), adapter and browser
+                                policy decisions (adapters.rs, policies.rs), tests (tests.rs)
+        tunnel/                 device tunnel: config (config.rs), WireGuard key (keys.rs),
+                                registration (register.rs), LAN/public endpoint choice
+                                (endpoint.rs), the adapter trait + a fake (tun.rs), the
+                                tunnel itself (session.rs), the control thread (worker.rs),
+                                embedded wintun.dll on disk (wintun_file.rs), tests (tests.rs)
+        domain/                 domain join: config (config.rs), the join data (blob.rs, wiped after use),
+                                plain rules (rules.rs), domainjoin.json (store.rs), the signed requests
+                                (api.rs), the OS trait (backend.rs), the state machine (engine.rs),
+                                fakes + tests (fake.rs, tests.rs)
         update.rs               automatic updates
       platform/                 OS-specific bits behind one interface
         generic.rs              Linux (development, tests, demo PCs with a fake screen)
@@ -264,6 +666,10 @@ agent/
         win/                    Windows: service, session helper, capture, tray, lock window,
                                 input block, input injection (remote control),
                                 software (msiexec, registry, shutdown.exe),
+                                the tunnel's Wintun adapter (tunnel.rs),
+                                the DNS resolver's sockets, adapters and browser policies (dns.rs),
+                                the domain join: offline join, sessions, restart (domain.rs),
+                                registry helpers (registry.rs),
                                 DPAPI, ACLs (mod.rs explains how they fit together)
 ```
 
@@ -306,13 +712,18 @@ docker run --rm -v smp-cargo:/cargo smp-agent-build chown $(id -u):$(id -g) /car
 # The repository root is mounted (not just agent/): build.rs reads ../Version.toml
 alias cargo-docker='docker run --rm --user $(id -u):$(id -g) -e CARGO_HOME=/cargo -v smp-cargo:/cargo -v "$PWD/..":/src -w /src/agent smp-agent-build cargo'
 
+../tools/fetch-wintun.sh                                        # once: the tunnel's wintun.dll (optional)
 cargo-docker test                                               # unit tests (Linux)
 cargo-docker clippy --all-targets                               # lints, Linux
 cargo-docker clippy --target x86_64-pc-windows-gnu              # lints, Windows code
 cargo-docker build --release --target x86_64-pc-windows-gnu     # the Windows .exe
 ```
 
-The exe is `target/x86_64-pc-windows-gnu/release/smp-agent.exe`.
+The exe is `target/x86_64-pc-windows-gnu/release/smp-agent.exe`. `fetch-wintun.sh` needs
+`curl`, `unzip` and `sha256sum` on the host; without its DLL (`vendor/wintun/`) the exe
+builds fine, with a build warning, and just has no tunnel adapter. `--network host` may be
+needed in the `docker run` line when new crates have to be downloaded and containers have
+no DNS.
 
 **Version:** the agent has no version in `Cargo.toml`. It is `[agent]` in
 `../Version.toml` (the one file holding all SMP versions), compiled in by
@@ -330,13 +741,20 @@ target/debug/smp-agent status
 ```
 
 `SMP_AGENT_STATE_DIR` changes where the identity is kept (default
-`~/.local/state/smp-agent`), `SMP_AGENT_USER` the reported user, `RUST_LOG=debug`
+`~/.local/state/smp-agent`), `SMP_AGENT_USER` the reported user, `SMP_AGENT_SID` that
+user's reported SID (none by default; the heartbeat leaves the field out), `RUST_LOG=debug`
 shows every picture sent ("thumb: 8049 bytes" / "thumb: unchanged"). There is no real
 lock on Linux: a locked fake screen shows the lock picture (background and logo, no
 text) and the log says "LOCKED", so locking can be tried on the Monitoring page too.
 Remote control works too: the fake screen shows a black square where the teacher's
 pointer is, and `RUST_LOG=debug` logs every input event. Several fake PCs
 can run as containers with `--hostname LAB-PC02` and their own state directory.
+The tunnel runs with a fake adapter on Linux: with the `wg` gateway up and the tunnel
+switched on for the test PC in SMP, the PC registers its key, gets its address and holds
+a real WireGuard handshake with the gateway (the Devices page and `wg show` show it);
+only the packets of a real adapter are missing. `RUST_LOG=smp_agent=debug` shows the
+details. The unit tests, `cargo-docker test tunnel`, run the whole tunnel on loopback
+against a mock gateway.
 `SMP_AGENT_FAKE_SOFTWARE=1` pretends to install software (nothing runs; the log says what
 would, and SMP shows the results), `SMP_AGENT_FAKE_SOFTWARE_EXIT=1603` makes every
 installation fail with that exit code.
@@ -346,4 +764,6 @@ installation fail with that exit code.
 AGPL-3.0-or-later, like the rest of SMP: see [LICENSE](../LICENSE) and
 [NOTICE](../NOTICE) in the repository root (`smp-agent --help` shows the notice too).
 The exe includes the jpeg-encoder crate: this software is based in part on the work
-of the Independent JPEG Group.
+of the Independent JPEG Group, and boringtun (BSD-3-Clause) for the tunnel; it carries
+Wintun's prebuilt `wintun.dll` under its own licence. Their notices and conditions:
+[THIRD-PARTY.md](../THIRD-PARTY.md).

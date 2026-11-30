@@ -8,6 +8,8 @@ One platform for managing school computers: DNS-based site blocking with automat
 - `docs/architecture.md`: design decisions, domain model, policy resolution, permissions
 - `docs/writing-a-module.md`: how to add a service module (backend + UI page)
 - `docs/security.md`: operator checklist (secret key, reverse proxy, rate limits) and security review decisions
+- `docs/frps-vps.md`: setting up the VPS for the optional public route (hybrid / online access)
+- `docs/hosting.md`: running many schools for others (one stack per school behind one VPS): `tools/new-school.sh`, monitoring and alerts, upgrades, backups, known limits
 
 Quick start (needs Docker with the compose plugin, and curl or wget):
 
@@ -26,6 +28,12 @@ and the administrator's username. It ends by printing the administrator's **one-
 password**: sign in at https://localhost (or the LAN address it lists) with it, and
 SMP asks you to choose your own. Keep a backup of `.env`; without it the database can't
 be opened.
+
+**SMP 1.1.0 can't be installed over 1.0.x.** It adds a Windows domain (Samba Active
+Directory) that owns the users' passwords and changes how computers connect, and there is
+no migration between the two (`./upgrade.sh` of any version refuses it and changes nothing). Set 1.1.0 up as a new installation, then move the computers
+(re-enrol their agents) and the users over by hand. Within 1.1.x, `./upgrade.sh` works as
+below.
 
 **Updating:** `./upgrade.sh` in the same folder. It downloads the newest version and, if
 it's newer than the installed one (`[release]` in `Version.toml`), shows what changes,
@@ -48,6 +56,25 @@ rebuilds what's installed and never checks for or downloads anything. In a git
 checkout (development) `./install.sh` uses the checkout's files as they are, and
 `./upgrade.sh` refuses: update with git.
 
+**Backups.** Besides the backup before each upgrade, SMP backs itself up on a schedule: the
+database and, if you set one up, the Windows domain controller, encrypted with `SMP_BACKUP_KEY`
+and checked by reading them back, into `backups/scheduled/<date-time>/` in the install folder.
+`./install.sh` asks how often on a new install; `SMP_BACKUP_INTERVAL` in `.env` is `off`,
+`hourly`, `daily` (the default, also for an `.env` without the line) or `weekly`, and
+`SMP_BACKUP_KEEP_DAYS` how many days they are kept (default 14; the newest one is always kept,
+and upgrade backups are never removed). After editing them run `./install.sh` again (or, as root,
+`tools/backup.sh --install-timer`). The schedule is a systemd timer (a cron file where there is no
+systemd) installed by `./install.sh` and removed by `./uninstall.sh`; a run that failed shows in
+`journalctl -u smp-backup-*` and `systemctl status`. A backup is skipped while an upgrade runs.
+`tools/backup.sh --list` shows them; `tools/backup.sh --restore backups/scheduled/<date-time>`
+puts one back (the database, and the domain controller when the backup has it, each extra school's in its own `domain-<slug>.smpbackup`; everything done
+since is lost, the replaced database is kept as `smp_before_restore`). It only restores a backup
+made by the version that is installed now: for an older version use `./upgrade.sh --rollback`.
+A backup only opens with the `SMP_BACKUP_KEY` in `.env`: keep `.env` and `secrets/` (the domain
+Administrator's password) safe **away from this server**, or the backups are no use after a disk
+failure. The backups themselves stay on this server too: copying them somewhere else
+is not automated yet, copy `backups/scheduled/` yourself (e.g. rsync to a NAS).
+
 If the server doesn't come up, `docker compose logs server` starts with a plain
 explanation (e.g. a database password that no longer matches the existing database).
 
@@ -62,6 +89,21 @@ All web traffic goes through **nginx** (ports 80 and 443; change them with
 HTTPS starts with a self-signed certificate (browsers warn once). For a real one, put
 `fullchain.pem` and `privkey.pem` into `nginx/certs/` and run
 `docker compose restart nginx`; SMP never overwrites a certificate you provide.
+
+**Access modes** (`SMP_ACCESS_MODE` in `.env`; `./install.sh` asks on a fresh install, existing installs stay `local`):
+
+- `local` (default): SMP is reachable on the school network only. Nothing else is started or opened; this is how SMP has always run.
+- `hybrid` and `online`: SMP is also reachable from the internet through a small public server (a VPS) that runs `frps`, frp's server. `frpc`, a container of the compose profile `frp`, connects out from the school to it, so the school opens no inbound port, and the traffic arrives at a separate internal HTTPS listener of nginx (`SMP_PROXY_PORT`, default 8443, never published) that is used only by `frpc`; SMP then sees the real client addresses. The LAN listener on 443 is unchanged. TLS ends in the school's own nginx, so the VPS can't read or change the traffic. In this release both modes set up the same route; PCs choosing between the LAN and the public address by themselves comes later. Features that work outside the school need this route; without it everything keeps working inside the school only.
+- Settings: `SMP_PUBLIC_HOSTNAME` (the public name, e.g. `smp.iskola.hu`, with a DNS record, "DNS only", pointing at the VPS), `SMP_FRP_SERVER_ADDR`, `SMP_FRP_SERVER_PORT` (default 7000) and `SMP_FRP_TOKEN` (the shared secret configured in `frps`). Setting up the VPS: [docs/frps-vps.md](docs/frps-vps.md).
+
+The public name needs a certificate that browsers and the PCs already trust (a self-signed one is refused there); `SMP_CERT_MODE` picks how you get it:
+
+- `manual` (default): `fullchain.pem` and `privkey.pem` in `nginx/certs/`, as above, and you renew them.
+- `letsencrypt-cloudflare`: the compose profile `acme` gets a Let's Encrypt certificate by DNS validation through Cloudflare (the domain's DNS must be at Cloudflare) and writes it to `nginx/certs/fullchain.pem` and `privkey.pem`; its working files stay in `nginx/certs/` too. It needs `SMP_ACME_EMAIL` and `CLOUDFLARE_API_TOKEN`, a token that may edit DNS records of that one zone and nothing else (`.env`, mode 600). Certificates last 90 days; the `acme` container renews them before they expire, and with `SMP_CERT_RELOAD=1` (set by the installer) nginx notices the new file within a minute and reloads without a restart. `SMP_ACME_STAGING=1` is a dry run against Let's Encrypt's test service: it checks the token and the DNS challenge, but never installs the (untrusted) test certificate; set it to `0` for the real one.
+
+**Several units on one stack** (hosted setups, e.g. `a.smp.tools` and `b.smp.tools` on one server): the server picks the unit from the host name of the request, and nginx, `frpc` and the certificate only have to accept every unit's name. Give the names with one wildcard: `SMP_SERVER_NAMES` includes `*.smp.tools,smp.tools` (the wildcard does not cover the bare name); `SMP_FRP_DOMAINS=*.smp.tools,smp.tools` (the names `frpc` registers at the VPS; empty = `SMP_PUBLIC_HOSTNAME` only); `SMP_CERT_NAMES=*.smp.tools,smp.tools` (the names on the Let's Encrypt certificate; a wildcard needs `letsencrypt-cloudflare`, DNS validation, or your own wildcard certificate; empty = `SMP_PUBLIC_HOSTNAME` only). `SMP_PUBLIC_HOSTNAME` stays one unit's name, DNS needs a `*.smp.tools` record at the VPS (`docs/frps-vps.md`), and there is still one WireGuard UDP port for all units. Such a stack serves its PCs through the tunnel and DNS over HTTPS only: blocked names answer `0.0.0.0` off the LAN, so the block page works on the LAN only. Single-name installs are unchanged. `./install.sh` sets the names up when you answer that the install is the base of several schools (online mode). Add a school with `docker compose exec server smp unit add ...`, then run `tools/units.sh`: it gives each extra school its own DNS sinkhole and, when it has a domain, its own domain controller (`docker-compose.units.yml`). See [docs/hosting.md](docs/hosting.md), "Several schools on one stack".
+
+**Second domain controller.** A replica of the school's domain controller on another host of the school network keeps LAN PCs logging on when the first one's host fails: `./install.sh --replica-dc` in a fresh SMP folder on that host. PCs over the tunnel keep using the first one. See [docs/domain-controller.md](docs/domain-controller.md), "Second domain controller".
 
 The stack also runs the Go DNS sinkhole on **port 53 (UDP/TCP) of this server's LAN
 address** (`SMP_SINKHOLE_IP`): give that address to the school's computers as their

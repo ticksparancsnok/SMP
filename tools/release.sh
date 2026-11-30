@@ -25,7 +25,8 @@
 #   nginx/certs/        the HTTPS certificate. The PC agents pin the self-signed one
 #                       (agent/smp-agent/src/core/tls.rs): a new one would cut off every
 #                       installed agent
-#   backups/            previous files kept by upgrades
+#   secrets/            secret files that are not in .env (the domain Administrator's password)
+#   backups/            previous files kept by upgrades, and the scheduled backups
 #   .smp-manifest       written by smp_apply itself
 #
 # Plan lists (one path per line, relative to TARGET): added, changed, removed (files of
@@ -34,11 +35,11 @@
 
 SMP_MANIFEST=.smp-manifest
 SMP_REQUIRED_FILES=(Version.toml docker-compose.yml install.sh upgrade.sh tools/version.sh tools/release.sh
-    tools/db-backup.sh server/Dockerfile .env.example)
+    tools/db-backup.sh tools/backup.sh server/Dockerfile .env.example)
 
 smp_protected() {
     case $1 in
-        .env | .smp-manifest | nginx/certs/* | backups/*) return 0 ;;
+        .env | .smp-manifest | nginx/certs/* | secrets/* | backups/*) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -66,6 +67,18 @@ smp_plan() {
     local new=$1 target=$2 plan=$3 h p
     mkdir -p "$plan"
     : >"$plan/added"; : >"$plan/changed"; : >"$plan/removed"; : >"$plan/modified"
+
+    # 1.1.x can't be installed over 1.0.x (no migration: readme.md). This file comes with the download, and the
+    # INSTALLED upgrade.sh of every version (1.0.x too) sources it before it changes anything, so this refusal works
+    # whichever upgrade.sh runs, --force included. A fresh folder has no Version.toml and is not affected.
+    local old_server
+    old_server=$(sh "$new/tools/version.sh" server "$target/Version.toml" 2>/dev/null) || old_server=""
+    if [ -n "$old_server" ] && [ "$(sh "$new/tools/version.sh" --compare "$old_server" 1.1.0)" = lt ]; then
+        echo "SMP $(sh "$new/tools/version.sh" server "$new/Version.toml" 2>/dev/null || echo 1.1.x) can't be installed over the installed $old_server:" >&2
+        echo "1.1 adds a Windows domain and changes how computers connect, and there is no upgrade from 1.0.x." >&2
+        echo "Nothing was changed. Set 1.1 up as a new installation in another folder (readme.md)." >&2
+        return 1
+    fi
 
     # Paths must be plain: no newlines (one per line here) and nothing outside the folder.
     if (cd "$new" && find . -path ./.git -prune -o -print0) | tr '\0' '\n' | grep -q -E '(^|/)\.\.(/|$)'; then

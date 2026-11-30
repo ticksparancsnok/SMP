@@ -72,6 +72,7 @@ async def put_module_settings(
     name: str, body: dict[str, Any], ctx: Ctx = Depends(require("core.settings.write"))
 ) -> dict[str, Any]:
     model = _settings_model(ctx, name)
+    await ctx.registry.get(name).validate_settings(ctx.db, ctx.org_id, body)
     try:
         data = model.model_validate(body).model_dump(mode="json")
     except ValidationError as e:

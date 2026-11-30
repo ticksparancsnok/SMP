@@ -4,7 +4,7 @@
 
 // Labels and formatting. Everything here follows the selected UI language, so these
 // are functions (called during render) rather than constant tables.
-import { intlLocale, locale, t, tOr, type Locale } from './i18n'
+import { intlLocale, locale, t, tOr, type Locale, type Params } from './i18n'
 
 /** Roles, most powerful first. */
 export const ROLES = ['admin', 'unit_manager', 'manager', 'teacher', 'student'] as const
@@ -119,6 +119,11 @@ export function describeWindows(windows: { days?: number[]; start?: string; end?
     .map((w) => `${(w.days ?? []).map(dayLabel).join(',')} ${w.start}–${w.end}`)
     .join(' · ')
 }
+
+/** A notice the server attaches to a successful answer ({code, message, params}), in the UI language;
+ *  the server's English message when the code has no translation. */
+export const warningText = (w: { code: string; message: string; params?: Params }) =>
+  tOr(`code.${w.code}`, w.message, w.params ?? {})
 
 /** Mirrors server/smp/core/passwords.py (the server is authoritative). */
 export const passwordRules = () => t('password.rules')

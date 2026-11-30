@@ -1,0 +1,121 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+# A SECOND domain controller (a replica) on ANOTHER Docker host of the school LAN. This file is
+# used ALONE, not as an override: on that host, `.env` holds
+#   COMPOSE_FILE=docker-compose.dc-replica.yml
+# (./install.sh --replica-dc writes it) and nothing else of SMP runs there: no database, no
+# server, no tunnel. It is the same `samba-dc` image as the primary's, started with
+# SMP_DC_ROLE=replica: it JOINS the existing domain instead of provisioning one, and pulls
+# SYSVOL from the primary every minute. docs/domain-controller.md, "Second domain controller".
+#
+# What it is for: LAN PCs keep logging on when the first DC's host is down. Tunnel PCs keep
+# using the first DC only (a replica has no tunnel). The SMP server keeps writing to the first
+# DC only (directory sync, offline joins, passwords): no SMP feature depends on this one.
+#
+# Before the first start:
+#  - on the FIRST DC's host, SMP_DC_PEERS in .env lists THIS host's main LAN address and this
+#    SMP_DC_IP (behind Docker's NAT the replica's packets arrive from the host's main address),
+#    and its samba-dc was recreated;
+#  - ./secrets/ad_admin_password (next to this file, owner root, mode 600) holds the domain
+#    Administrator's CURRENT password: unlike the primary, the replica really uses it, at its
+#    first start (the join);
+#  - SMP_DC_IP is a free address of THIS host's LAN interface, never the tunnel default.
+services:
+  samba-dc:
+    build: ./samba-dc
+    hostname: ${SMP_DC_NAME:-dc2}   # this controller is <SMP_DC_NAME>.<SMP_AD_DOMAIN>; the first one is `dc`
+    init: true
+    environment:
+      SMP_DC_ROLE: replica
+      SMP_DC_NAME: ${SMP_DC_NAME:-dc2}
+      # The first DC's address on the school LAN (never inside SMP_DOCKER_SUBNET): the join and
+      # the SYSVOL pull go there, and the firewall lets it reach every port.
+      SMP_DC_PRIMARY_IP: ${SMP_DC_PRIMARY_IP:?set SMP_DC_PRIMARY_IP in .env (the first domain controller's LAN address)}
+      SMP_AD_DOMAIN: ${SMP_AD_DOMAIN:?set SMP_AD_DOMAIN in .env (the domain of the first controller)}
+      SMP_AD_NETBIOS: ${SMP_AD_NETBIOS:?set SMP_AD_NETBIOS in .env (the domain of the first controller)}
+      SMP_DC_IP: ${SMP_DC_IP:?set SMP_DC_IP in .env}
+      # The first DC's host main address and its SMP_DC_IP; the primary's address is added anyway.
+      SMP_DC_PEERS: ${SMP_DC_PEERS:-}
+      # A replica has no tunnel, so `off` would serve nobody but the other DC: the default is `on`
+      # (a trusted school LAN); `allowlist` with SMP_DC_LAN_ALLOW narrows it.
+      SMP_DC_LAN_ACCESS: ${SMP_DC_LAN_ACCESS:-on}
+      SMP_DC_LAN_ALLOW: ${SMP_DC_LAN_ALLOW:-}
+      SMP_DOCKER_SUBNET: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}
+    # The Administrator's CURRENT password (see the top), at /run/secrets/ad_admin_password.
+    # Only the first start (the join) reads it; compose needs the file to exist whenever
+    # this service is created.
+    secrets:
+      - ad_admin_password
+    # Docker's DNS stays the resolver; names it does not know are asked of Samba's own DNS on
+    # loopback (the entrypoint also writes the replica's own resolv.conf: itself first).
+    dns:
+      - 127.0.0.1
+    volumes:
+      # The whole replica: databases, SYSVOL, smb.conf, TLS certificate. Its own volume, never
+      # the first DC's: a volume keeps its controller name for life.
+      - sambadata:/var/lib/samba
+    # The same ports as docker-compose.dc-lan.yml, on this host's SMP_DC_IP only (never 0.0.0.0).
+    # Who may connect is decided by the DC's own firewall (SMP_DC_LAN_ACCESS, SMP_DC_LAN_ALLOW).
+    ports:
+      # DNS, Kerberos, password change
+      - "${SMP_DC_IP:?set SMP_DC_IP in .env}:53:53/tcp"
+      - "${SMP_DC_IP}:53:53/udp"
+      - "${SMP_DC_IP}:88:88/tcp"
+      - "${SMP_DC_IP}:88:88/udp"
+      - "${SMP_DC_IP}:464:464/tcp"
+      - "${SMP_DC_IP}:464:464/udp"
+      # time (MS-SNTP, signed through Samba)
+      - "${SMP_DC_IP}:123:123/udp"
+      # LDAP (and the DC locator's CLDAP ping on UDP 389), LDAPS, global catalog
+      - "${SMP_DC_IP}:389:389/tcp"
+      - "${SMP_DC_IP}:389:389/udp"
+      - "${SMP_DC_IP}:636:636/tcp"
+      - "${SMP_DC_IP}:3268:3268/tcp"
+      - "${SMP_DC_IP}:3269:3269/tcp"
+      # Windows RPC: the endpoint mapper and the dynamic range (pinned in smb.conf)
+      - "${SMP_DC_IP}:135:135/tcp"
+      - "${SMP_DC_IP}:49152-49200:49152-49200/tcp"
+      # SMB: SYSVOL and NETLOGON (group policy, logon scripts)
+      - "${SMP_DC_IP}:445:445/tcp"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      # The same set as the primary (docker-compose.yml, samba-dc): NET_ADMIN for the extra
+      # address and the nftables firewall; CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID for
+      # Samba's file and Windows-ACL work; NET_BIND_SERVICE because chrony refuses to start
+      # without it. No SYS_ADMIN (SYSVOL's ACLs use user.* attributes).
+      - NET_ADMIN
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - NET_BIND_SERVICE
+    healthcheck:
+      test: ["CMD", "/smp/healthcheck"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 180s   # the first start joins the domain (a few minutes)
+    restart: unless-stopped
+
+networks:
+  default:
+    ipam:
+      config:
+        # Change SMP_DOCKER_SUBNET in .env if it clashes with the school's network. SMP_DC_IP
+        # and SMP_DC_PRIMARY_IP must be outside it.
+        - subnet: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}
+
+volumes:
+  # This replica, and nothing else (profile-less: this file starts nothing but samba-dc).
+  sambadata:
+
+secrets:
+  # The domain Administrator's CURRENT password, a file next to this one (owner root, mode 600).
+  ad_admin_password:
+    file: ./secrets/ad_admin_password

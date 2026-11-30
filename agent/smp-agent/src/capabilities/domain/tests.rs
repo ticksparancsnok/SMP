@@ -1,0 +1,425 @@
+// Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+// License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+// Attribution required in modified versions: see NOTICE
+
+//! The engine and the capability against fake PCs and a fake server: no Windows, no network.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use serde_json::json;
+
+use super::api::ApiFailure;
+use super::backend::{Membership, Trust};
+use super::config::{self, Parsed};
+use super::engine::{Engine, FAIL_MIN, JOIN_GUARD};
+use super::fake::{FakeApi, FakeOs};
+use super::rules::UserSession;
+use super::store::Store;
+use super::{Capability, Domain};
+
+const NAME: &str = "LAB-PC-01";
+
+fn blob() -> Vec<u8> {
+    (0..=199u8).map(|b| b.wrapping_mul(7)).collect()
+}
+
+/// The wire format: base64 of a UTF-16LE savefile with a BOM, holding base64 of the blob.
+fn wire(blob: &[u8]) -> String {
+    let mut file = vec![0xFF, 0xFE];
+    for unit in STANDARD.encode(blob).encode_utf16().chain([0]) {
+        file.extend_from_slice(&unit.to_le_bytes());
+    }
+    STANDARD.encode(file)
+}
+
+fn section(blob_ready: bool) -> serde_json::Value {
+    json!({"enabled": true, "domain": "example.test", "netbios": "EXAMPLE", "state": "x", "blob": blob_ready,
+           "reboot": {"nightly": "02:00"}})
+}
+
+struct Rig {
+    os: FakeOs,
+    api: FakeApi,
+    dir: tempfile::TempDir,
+    engine: Engine,
+    t0: Instant,
+    elapsed: u64,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (os, api) = (FakeOs::new(), FakeApi::new());
+        let engine = Engine::new(Arc::new(api.clone()), os.backend(), Store::new(dir.path()));
+        let mut rig = Self { os, api, dir, engine, t0: Instant::now(), elapsed: 0 };
+        rig.configure(true);
+        rig.api.with(|a| a.blobs = vec![Ok((NAME.into(), wire(&blob())))]);
+        rig
+    }
+
+    fn configure(&mut self, blob_ready: bool) {
+        self.engine.apply(config::parse(Some(&section(blob_ready))));
+    }
+
+    /// Time passes, then the engine looks at the PC once.
+    fn step(&mut self, secs: u64) -> Duration {
+        self.elapsed += secs;
+        self.os.pass(secs);
+        self.engine.tick(self.t0 + Duration::from_secs(self.elapsed))
+    }
+
+    fn locked(minutes_quiet: u64) -> UserSession {
+        UserSession { id: 2, disconnected: false, locked: true, quiet_for: Some(Duration::from_secs(minutes_quiet * 60)) }
+    }
+
+    fn working() -> UserSession {
+        UserSession { id: 1, disconnected: false, locked: false, quiet_for: Some(Duration::ZERO) }
+    }
+
+    fn restarts(&self) -> usize {
+        self.os.with(|o| o.restarts.len())
+    }
+
+    /// A fresh engine on the same disk and PC: the agent restarted.
+    fn restart_agent(&mut self) {
+        self.engine = Engine::new(Arc::new(self.api.clone()), self.os.backend(), Store::new(self.dir.path()));
+        self.configure(true);
+    }
+}
+
+#[test]
+fn nothing_happens_without_join_data() {
+    let mut rig = Rig::new();
+    rig.configure(false);
+    rig.step(1);
+    assert_eq!(rig.api.with(|a| a.fetches), 0);
+    assert!(rig.api.with(|a| a.reports.is_empty()), "waiting is not reported");
+    assert_eq!(rig.restarts(), 0);
+}
+
+#[test]
+fn off_and_unusable_sections_do_nothing_at_all() {
+    let mut rig = Rig::new();
+    rig.engine.apply(Parsed::Off);
+    rig.step(1);
+    rig.engine.apply(config::parse(Some(&json!({"enabled": true, "domain": "bad domain"}))));
+    rig.step(1);
+    assert_eq!(rig.api.with(|a| (a.fetches, a.reports.len())), (0, 0));
+    assert!(rig.os.with(|o| o.joined_with.is_empty()));
+}
+
+#[test]
+fn the_whole_story_join_wait_restart_joined() {
+    let mut rig = Rig::new();
+    // someone is working at 14:00: the join is applied, the restart waits
+    rig.os.with(|o| o.sessions = Ok(vec![Rig::working()]));
+    rig.step(1);
+    assert_eq!(rig.api.with(|a| a.fetches), 1);
+    assert_eq!(rig.os.with(|o| o.joined_with.clone()), vec![blob()], "the decoded blob went to Windows");
+    assert!(rig.os.with(|o| o.wait_for_network_set), "SyncForegroundPolicy");
+    assert_eq!(rig.api.states(), ["joined_pending_reboot"]);
+    for _ in 0..5 {
+        rig.step(30);
+    }
+    assert_eq!(rig.restarts(), 0, "never while someone works");
+    assert_eq!(rig.api.with(|a| a.fetches), 1, "the data is fetched once");
+
+    // the user logs off: restart at once, with a planned-shutdown grace and a message
+    rig.os.with(|o| o.sessions = Ok(vec![]));
+    rig.step(30);
+    assert_eq!(rig.restarts(), 1);
+    let (grace, message) = rig.os.with(|o| o.restarts[0].clone());
+    assert!(grace <= Duration::from_secs(60) && message.contains("restarts"));
+    rig.step(60);
+    assert_eq!(rig.restarts(), 1, "asked for once");
+
+    // Windows restarts: joined, and nothing more is done
+    rig.os.reboot();
+    rig.step(60);
+    assert_eq!(rig.api.states(), ["joined_pending_reboot", "joined"]);
+    assert_eq!(rig.api.with(|a| a.reports[1].domain.clone()), Some("example.test".into()));
+    assert_eq!(rig.api.with(|a| a.reports[1].edition.clone()), Some("Professional".into()));
+    for _ in 0..10 {
+        rig.step(600);
+    }
+    assert_eq!((rig.restarts(), rig.api.with(|a| a.fetches), rig.api.with(|a| a.reports.len())), (1, 1, 2));
+}
+
+#[test]
+fn the_join_data_never_reaches_the_disk_or_the_log_state() {
+    let mut rig = Rig::new();
+    rig.step(1);
+    let mut seen = 0;
+    for entry in std::fs::read_dir(rig.dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        seen += 1;
+        let text = String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap()).to_string();
+        assert!(!text.contains(&wire(&blob())[..40]) && !text.contains(&STANDARD.encode(blob())[..40]));
+    }
+    assert_eq!(seen, 1, "only domainjoin.json");
+}
+
+#[test]
+fn nightly_restart_with_a_locked_session_only() {
+    let mut rig = Rig::new();
+    rig.os.with(|o| o.sessions = Ok(vec![Rig::locked(120)]));
+    rig.step(1);
+    rig.step(30);
+    assert_eq!(rig.restarts(), 0, "locked, but it's afternoon");
+    rig.os.with(|o| o.local_minute = 2 * 60 + 10);
+    rig.os.with(|o| o.sessions = Ok(vec![Rig::working()]));
+    rig.step(30);
+    assert_eq!(rig.restarts(), 0, "in the window, but someone is working");
+    rig.os.with(|o| o.sessions = Ok(vec![Rig::locked(2)]));
+    rig.step(30);
+    assert_eq!(rig.restarts(), 0, "locked a minute ago: someone is still there");
+    rig.os.with(|o| o.sessions = Ok(vec![Rig::locked(120), UserSession { id: 5, disconnected: true, locked: false, quiet_for: Some(Duration::from_secs(3600)) }]));
+    rig.step(30);
+    assert_eq!(rig.restarts(), 1, "every session locked or abandoned, in the window");
+}
+
+#[test]
+fn unreadable_sessions_never_restart() {
+    let mut rig = Rig::new();
+    rig.os.with(|o| o.sessions = Err("wts failed".into()));
+    rig.step(1);
+    for _ in 0..4 {
+        rig.step(30);
+    }
+    assert_eq!(rig.restarts(), 0);
+}
+
+#[test]
+fn a_failed_restart_call_is_retried_later_and_only_asked_once_when_it_works() {
+    let mut rig = Rig::new();
+    rig.os.with(|o| o.restart_fails = true);
+    rig.step(1);
+    rig.step(30);
+    assert_eq!(rig.restarts(), 0);
+    rig.os.with(|o| o.restart_fails = false);
+    rig.step(30);
+    assert_eq!(rig.restarts(), 0, "not before the pause is over");
+    rig.step(300);
+    assert_eq!(rig.restarts(), 1);
+    // the restart never happened (aborted): it is not asked for again
+    for _ in 0..5 {
+        rig.step(900);
+    }
+    assert_eq!(rig.restarts(), 1);
+    assert_eq!(rig.api.states(), ["joined_pending_reboot"]);
+}
+
+#[test]
+fn an_agent_restart_while_waiting_remembers_the_pending_join() {
+    let mut rig = Rig::new();
+    rig.os.with(|o| o.sessions = Ok(vec![Rig::working()]));
+    rig.step(1);
+    rig.restart_agent();
+    rig.step(30);
+    assert_eq!(rig.api.with(|a| a.fetches), 1, "no second fetch: Windows still says workgroup but the join is pending");
+    assert_eq!(rig.api.states(), ["joined_pending_reboot", "joined_pending_reboot"], "reported again after the start");
+    // the user leaves: it restarts
+    rig.os.with(|o| o.sessions = Ok(vec![]));
+    rig.step(30);
+    assert_eq!(rig.restarts(), 1);
+}
+
+#[test]
+fn windows_reporting_the_domain_before_the_restart_is_still_pending() {
+    let mut rig = Rig::new();
+    rig.os.with(|o| o.sessions = Ok(vec![Rig::working()]));
+    rig.step(1);
+    rig.os.with(|o| o.membership = Membership::Domain("EXAMPLE".into()));
+    rig.step(30);
+    assert_eq!(rig.api.states(), ["joined_pending_reboot"]);
+    rig.os.with(|o| o.sessions = Ok(vec![]));
+    rig.step(30);
+    assert_eq!(rig.restarts(), 1);
+    rig.os.reboot();
+    rig.step(30);
+    assert_eq!(rig.api.states(), ["joined_pending_reboot", "joined"]);
+}
+
+#[test]
+fn windows_home_is_reported_and_left_alone() {
+    let mut rig = Rig::new();
+    rig.os.with(|o| o.edition = Some("Core".into()));
+    rig.step(1);
+    assert_eq!(rig.api.states(), ["unsupported_edition"]);
+    assert_eq!(rig.api.with(|a| a.fetches), 0);
+}
+
+#[test]
+fn a_bad_computer_name_is_reported_and_never_changed() {
+    let mut rig = Rig::new();
+    rig.os.with(|o| o.name = "VERY-LONG-COMPUTER-NAME".into());
+    rig.step(1);
+    assert_eq!(rig.api.states(), ["invalid_name"]);
+    assert!(rig.api.with(|a| a.reports[0].error.clone().unwrap().contains("rename")));
+    assert_eq!(rig.api.with(|a| a.fetches), 0);
+    // the user renames the PC: it goes on
+    rig.os.with(|o| o.name = NAME.into());
+    rig.step(1);
+    assert_eq!(rig.api.states(), ["invalid_name", "joined_pending_reboot"]);
+}
+
+#[test]
+fn another_domain_is_left_alone() {
+    let mut rig = Rig::new();
+    rig.os.with(|o| o.membership = Membership::Domain("SCHOOL".into()));
+    rig.step(1);
+    assert_eq!(rig.api.states(), ["joined_other_domain"]);
+    assert_eq!(rig.api.with(|a| a.reports[0].domain.clone()), Some("SCHOOL".into()));
+    assert_eq!((rig.api.with(|a| a.fetches), rig.restarts()), (0, 0));
+}
+
+#[test]
+fn already_joined_is_joined_and_a_broken_trust_is_shown_then_recovers() {
+    let mut rig = Rig::new();
+    rig.os.with(|o| o.membership = Membership::Domain("example.test".into()));
+    rig.step(1);
+    assert_eq!(rig.api.states(), ["joined"]);
+    rig.os.with(|o| o.trust = Trust::Broken);
+    rig.step(60);
+    assert_eq!(rig.api.states(), ["joined"], "the secure channel is looked at every 30 minutes, not every tick");
+    rig.step(30 * 60);
+    assert_eq!(rig.api.states(), ["joined", "trust_broken"]);
+    rig.step(60);
+    assert_eq!(rig.api.states(), ["joined", "trust_broken"], "stays shown between checks");
+    rig.os.with(|o| o.trust = Trust::Unknown);
+    rig.step(30 * 60);
+    assert_eq!(rig.api.states(), ["joined", "trust_broken", "joined"], "unknown is not broken");
+    assert_eq!((rig.api.with(|a| a.fetches), rig.restarts()), (0, 0), "repair is for later");
+}
+
+#[test]
+fn failures_are_reported_in_english_and_retried_with_backoff_never_restarting() {
+    let mut rig = Rig::new();
+    rig.api.with(|a| a.blobs = vec![Err(ApiFailure::Other("can't reach the server: down".into()))]);
+    rig.step(1);
+    assert_eq!(rig.api.states(), ["failed"]);
+    assert!(rig.api.with(|a| a.reports[0].error.clone().unwrap().contains("down")));
+    rig.step(10);
+    assert_eq!(rig.api.with(|a| a.fetches), 1, "waits");
+    rig.step(FAIL_MIN.as_secs());
+    assert_eq!(rig.api.with(|a| a.fetches), 2);
+    rig.step(100);
+    assert_eq!(rig.api.with(|a| a.fetches), 2, "the pause doubled");
+    rig.step(40);
+    assert_eq!(rig.api.with(|a| a.fetches), 3);
+    // the server recovers
+    rig.api.with(|a| a.blobs = vec![Ok((NAME.into(), wire(&blob())))]);
+    rig.step(30 * 60);
+    assert_eq!(rig.api.states(), ["failed", "joined_pending_reboot"]);
+    rig.step(30);
+    assert_eq!((rig.restarts(), rig.os.with(|o| o.joined_with.len())), (1, 1));
+}
+
+#[test]
+fn no_join_data_a_wrong_name_garbage_and_a_refusing_windows_are_failures_without_restart() {
+    for case in 0..4 {
+        let mut rig = Rig::new();
+        match case {
+            0 => rig.api.with(|a| a.blobs = vec![Err(ApiFailure::NotFound)]),
+            1 => rig.api.with(|a| a.blobs = vec![Ok(("OTHER-PC".into(), wire(&blob())))]),
+            2 => rig.api.with(|a| a.blobs = vec![Ok((NAME.into(), STANDARD.encode("SECRETSECRETSECRET not a savefile!")))]),
+            _ => rig.os.with(|o| o.join_result = Err("error 87: a parameter is incorrect".into())),
+        }
+        rig.step(1);
+        assert_eq!(rig.api.states(), ["failed"], "case {case}");
+        let error = rig.api.with(|a| a.reports[0].error.clone().unwrap());
+        assert!(!error.contains("SECRET"), "{error}");
+        for _ in 0..3 {
+            rig.step(30);
+        }
+        assert_eq!(rig.restarts(), 0, "case {case}");
+        assert!(!rig.dir.path().join("domainjoin.json").exists(), "case {case}: nothing pending");
+        assert!(!rig.os.with(|o| o.wait_for_network_set));
+    }
+}
+
+#[test]
+fn a_join_that_did_not_take_is_failed_and_not_repeated_in_a_loop() {
+    let mut rig = Rig::new();
+    rig.step(1);
+    rig.step(30); // restart asked
+    assert_eq!(rig.restarts(), 1);
+    // Windows restarts but the join is gone (membership stays workgroup)
+    rig.os.with(|o| o.join_applied_for = None);
+    rig.os.reboot();
+    rig.step(60);
+    assert_eq!(rig.api.states(), ["joined_pending_reboot", "failed"]);
+    // the server keeps offering data: no new join within the guard time
+    let fetches = rig.api.with(|a| a.fetches);
+    for _ in 0..5 {
+        rig.step(60);
+    }
+    assert_eq!(rig.api.with(|a| a.fetches), fetches);
+    rig.step(JOIN_GUARD.as_secs());
+    assert_eq!(rig.api.with(|a| a.fetches), fetches + 1, "later it may try again");
+}
+
+#[test]
+fn reports_are_sent_on_change_and_retried_when_the_server_is_away() {
+    let mut rig = Rig::new();
+    rig.api.with(|a| a.report_fails = true);
+    rig.os.with(|o| o.sessions = Ok(vec![Rig::working()]));
+    let wait = rig.step(1);
+    assert!(wait <= Duration::from_secs(30), "comes back to report soon, not in 10 minutes: {wait:?}");
+    assert!(rig.api.with(|a| a.reports.is_empty()));
+    rig.api.with(|a| a.report_fails = false);
+    rig.step(40);
+    assert_eq!(rig.api.states(), ["joined_pending_reboot"]);
+    for _ in 0..5 {
+        rig.step(30);
+    }
+    assert_eq!(rig.api.states().len(), 1, "no repeat of an unchanged state");
+}
+
+#[test]
+fn the_servers_own_state_changing_does_not_cut_the_backoff_short() {
+    let mut rig = Rig::new();
+    rig.api.with(|a| a.blobs = vec![Err(ApiFailure::Other("boom".into()))]);
+    rig.step(1);
+    let mut changed = section(true);
+    changed["state"] = json!("failed");
+    rig.engine.apply(config::parse(Some(&changed)));
+    rig.step(1);
+    assert_eq!(rig.api.with(|a| a.fetches), 1);
+    // a real change (the data is ready again after an admin reset) retries at once
+    let mut again = section(true);
+    again["reboot"]["nightly"] = json!("03:00");
+    rig.engine.apply(config::parse(Some(&again)));
+    rig.step(1);
+    assert_eq!(rig.api.with(|a| a.fetches), 2);
+}
+
+#[test]
+fn the_capability_runs_the_engine_on_its_own_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let (os, api) = (FakeOs::new(), FakeApi::new());
+    api.with(|a| a.blobs = vec![Ok((NAME.into(), wire(&blob())))]);
+    let mut domain = Domain::with_parts(Arc::new(api.clone()), os.backend(), dir.path());
+    assert_eq!((domain.name(), domain.section()), ("domain", "domainjoin"));
+    domain.apply_config(Some(&section(true)));
+    let end = Instant::now() + Duration::from_secs(10);
+    while os.with(|o| o.restarts.is_empty()) {
+        assert!(Instant::now() < end, "no restart within 10 s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(api.states(), ["joined_pending_reboot"]);
+    domain.apply_config(None);
+    domain.stop();
+}
+
+#[test]
+fn without_domain_support_nothing_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut domain = Domain::with_parts(Arc::new(FakeApi::new()), Box::new(super::backend::Unsupported), dir.path());
+    domain.apply_config(Some(&section(true)));
+    domain.stop();
+    assert!(domain.worker.is_none());
+}

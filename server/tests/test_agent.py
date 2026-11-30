@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from smp.core.config import get_settings
 from smp.modules.agent.crypto import signed_message
-from tests.conftest import login_as
+from tests.conftest import login_as, login_scoped, make_building
 
 
 def b64url(b: bytes) -> str:
@@ -69,12 +69,15 @@ class FakeAgent:
         return (await self.post("/api/v1/agent/join/status", {})).json()["status"]
 
     async def heartbeat(self, user: str | None = "diak01", wait: bool = False, platform: str | None = None,
-                        capabilities: list[str] | None = None) -> httpx.Response:
+                        capabilities: list[str] | None = None, user_sid: str | None = None,
+                        route: str | None = None) -> httpx.Response:
         r = await self.post("/api/v1/agent/heartbeat", {
             "hostname": self.hostname, "user": user, "agent_version": "0.1.0",
             "config_version": self.config_version, "wait": wait, "platform": platform,
             **({"address": self.address} if self.address else {}),
             **({"capabilities": capabilities} if capabilities is not None else {}),
+            **({"user_sid": user_sid} if user_sid is not None else {}),  # absent from agents before Phase S
+            **({"route": route} if route is not None else {}),  # absent while the agent has no LAN address
         })
         if r.status_code == 200:
             self.config_version = r.json()["config_version"]
@@ -499,3 +502,171 @@ async def test_an_online_pc_isnt_taken_over_by_mistake(app, admin):
     assert r.status_code == 200
     (entry, *_) = (await admin.get("/api/v1/audit", params={"action": "agent.join.approve"})).json()
     assert entry["details"]["replaced_online_agent"] is True
+
+
+# --------------------------------------------------------------------------- hybrid HTTPS (Phase 3)
+
+AGENT_SETTINGS = "/api/v1/modules/agent/settings"
+
+
+async def set_lan(admin, address: str = "", port: int = 443) -> httpx.Response:
+    return await admin.put(AGENT_SETTINGS, json={"lan_address": address, "lan_port": port})
+
+
+async def joined(app, admin, n: int = 1, **approval) -> list[tuple[FakeAgent, str]]:
+    out = []
+    for i in range(n):
+        agent = FakeAgent(app, ip=f"10.20.0.{10 + i}", hostname=f"HYB-PC{i:02}", mac=f"aa:bb:cc:60:00:{i:02x}")
+        await agent.join()
+        out.append((agent, await approve(admin, agent, **approval)))
+    return out
+
+
+@pytest.mark.parametrize("value, stored", [
+    ("", ""), ("  ", ""), ("192.168.1.10", "192.168.1.10"), (" 10.0.0.5 ", "10.0.0.5"), ("172.16.255.254", "172.16.255.254"),
+])
+async def test_lan_address_settings_accept(admin, value, stored):
+    r = await set_lan(admin, value, 8443)
+    assert r.status_code == 200, r.text
+    got = (await admin.get(AGENT_SETTINGS)).json()
+    assert (got["lan_address"], got["lan_port"]) == (stored, 8443)
+
+
+@pytest.mark.parametrize("value", [
+    "smp.school.hu", "192.168.1", "192.168.1.256", "192.168.1.10:443", "https://192.168.1.10", "fd00::5", "[fd00::5]",
+    "0.0.0.0", "127.0.0.1", "224.0.0.1", "169.254.1.1", "255.255.255.255", "192.168.1.0/24", "192.168.001.010",
+])
+async def test_lan_address_settings_reject(admin, value):
+    r = await set_lan(admin, value)  # a validation error (422), never a 500
+    assert r.status_code == 422, (value, r.status_code, r.text)
+    assert (await admin.get(AGENT_SETTINGS)).json()["lan_address"] == ""  # nothing was saved
+
+
+@pytest.mark.parametrize("port, ok", [(1, True), (443, True), (65535, True), (0, False), (65536, False), (-1, False)])
+async def test_lan_port_bounds(admin, port, ok):
+    r = await set_lan(admin, "192.168.1.10", port)
+    assert (r.status_code == 200) is ok, r.text
+    if not ok:
+        assert r.status_code == 422
+
+
+async def test_defaults_leave_hybrid_off(admin):
+    got = (await admin.get(AGENT_SETTINGS)).json()
+    assert (got["lan_address"], got["lan_port"]) == ("", 443)
+    from smp.modules.agent import AgentSettings
+
+    assert "OS-trusted" in AgentSettings.model_fields["lan_address"].description  # the admin is told about the certificate
+
+
+async def test_the_lan_route_is_in_the_config_only_when_set(app, admin):
+    ((agent, _),) = await joined(app, admin)
+    cfg = (await agent.heartbeat()).json()
+    assert "routes" not in cfg["config"]["agent"]  # off by default: public route only
+    off_version = cfg["config_version"]
+
+    assert (await set_lan(admin, "192.168.1.10", 8443)).status_code == 200
+    r = (await agent.heartbeat()).json()
+    assert r["config"]["agent"]["routes"] == {"lan": {"host": "192.168.1.10", "port": 8443}}  # exactly this shape
+    assert r["config_version"] != off_version
+    on_version = r["config_version"]
+    assert (await agent.heartbeat()).json()["config_version"] == on_version  # deterministic
+
+    assert (await set_lan(admin, "192.168.1.10", 8443)).status_code == 200  # saved again: same version
+    assert (await agent.heartbeat()).json()["config_version"] == on_version
+    assert (await set_lan(admin, "192.168.1.11", 8443)).status_code == 200
+    assert (await agent.heartbeat()).json()["config_version"] != on_version
+
+    assert (await set_lan(admin, "")).status_code == 200  # back off: the key is gone, the version is the old one
+    r = (await agent.heartbeat()).json()
+    assert "routes" not in r["config"]["agent"] and r["config_version"] == off_version
+
+
+async def test_changing_the_lan_address_wakes_waiting_agents(app, admin):
+    ((agent, _),) = await joined(app, admin)
+    assert (await agent.heartbeat()).status_code == 200  # learns the version
+    waiting = asyncio.create_task(agent.heartbeat(wait=True))
+    await asyncio.sleep(0.2)
+    assert not waiting.done()
+    assert (await set_lan(admin, "192.168.1.10")).status_code == 200
+    r = await asyncio.wait_for(waiting, 5)
+    assert r.json()["config"]["agent"]["routes"]["lan"]["host"] == "192.168.1.10"
+
+
+async def test_the_reported_route_is_stored(app, admin):
+    ((agent, device_id),) = await joined(app, admin)
+
+    async def route() -> str | None:
+        return (await admin.get(f"/api/v1/devices/{device_id}")).json()["route"]
+
+    assert await route() is None
+    assert (await agent.heartbeat(route="lan")).status_code == 200
+    assert await route() == "lan"
+    assert (await agent.heartbeat(route="public")).status_code == 200
+    assert await route() == "public"
+    assert (await agent.heartbeat()).status_code == 200  # an agent without a LAN address reports none
+    assert await route() is None
+    # Anything else is ignored (treated as none), never rejected.
+    for bad in ("LAN", "wan", "", "x" * 500):
+        await agent.heartbeat(route="lan")
+        r = await agent.post("/api/v1/agent/heartbeat", {"hostname": agent.hostname, "route": bad, "wait": False})
+        assert r.status_code == 200, bad
+        assert await route() is None, bad
+    r = await agent.post("/api/v1/agent/heartbeat", {"hostname": agent.hostname, "route": None})
+    assert r.status_code == 200 and await route() is None
+
+
+async def test_the_route_is_only_written_when_it_changes(app, admin):
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session, attributes
+
+    from smp.core.models import Device
+
+    written: list[str | None] = []
+
+    def watch(session, _ctx, _instances) -> None:  # which route values were flushed as a change
+        for obj in session.dirty:
+            if isinstance(obj, Device) and attributes.get_history(obj, "route").has_changes():
+                written.append(obj.route)
+
+    ((agent, _),) = await joined(app, admin)
+    event.listen(Session, "before_flush", watch)
+    try:
+        for route in ("lan", "lan", "lan", "public", "public", None, None, "lan"):
+            assert (await agent.heartbeat(route=route)).status_code == 200
+    finally:
+        event.remove(Session, "before_flush", watch)
+    assert written == ["lan", "public", None, "lan"]
+
+
+async def test_a_manager_sees_the_route_of_their_buildings_pcs_only(app, admin):
+    b1, (r1,) = await make_building("Main", ["A1"])
+    _, (r2,) = await make_building("Annex", ["B1"])
+    (a1, id1), = await joined(app, admin, room_mode="fixed", room_id=r1)
+    agent2 = FakeAgent(app, ip="10.20.1.10", hostname="HYB-ANNEX", mac="aa:bb:cc:61:00:01")
+    await agent2.join()
+    id2 = await approve(admin, agent2, room_mode="fixed", room_id=r2)
+    await a1.heartbeat(route="lan")
+    await agent2.heartbeat(route="public")
+
+    shown = {d["id"]: d["route"] for d in (await admin.get("/api/v1/devices")).json()["items"]}
+    assert shown == {id1: "lan", id2: "public"}
+    async with login_scoped(app, "manager.hyb", [{"role": "manager", "building_id": b1}]) as manager:
+        shown = {d["id"]: d["route"] for d in (await manager.get("/api/v1/devices")).json()["items"]}
+        assert shown == {id1: "lan"}  # the other building's PC isn't there at all
+        assert (await manager.get(f"/api/v1/devices/{id2}")).status_code in (403, 404)
+        assert (await manager.get(f"/api/v1/devices/{id1}")).json()["route"] == "lan"
+
+
+async def test_the_install_command_names_the_public_host_when_there_is_one(app, admin, monkeypatch):
+    b1, _ = await make_building("Main", ["A1"])
+    r = await admin.get("/api/v1/agent/install-command")
+    assert r.json()["server"] == "http://test" and r.json()["command"] == "smp-agent.exe install --server http://test"
+
+    monkeypatch.setattr(get_settings(), "public_hostname", "smp.school.hu")
+    r = await admin.get("/api/v1/agent/install-command", params={"building_id": b1})
+    assert r.json() == {"command": f"smp-agent.exe install --server https://smp.school.hu --building {b1}",
+                        "building_id": b1, "building_name": "Main", "server": "https://smp.school.hu"}
+    monkeypatch.setattr(get_settings(), "public_hostname", "  SMP.School.hu ")  # a sloppy .env value
+    assert (await admin.get("/api/v1/agent/install-command")).json()["server"] == "https://smp.school.hu"
+    monkeypatch.setattr(get_settings(), "public_hostname", "")
+    assert (await admin.get("/api/v1/agent/install-command")).json()["server"] == "http://test"

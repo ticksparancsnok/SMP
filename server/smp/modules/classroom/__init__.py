@@ -23,16 +23,26 @@ Remote control: a teacher sees one PC's screen live and uses its mouse and keybo
 through a WebSocket between browser and server; the PC sends frames and fetches the
 input with signed HTTP requests (remote.py, api.py). Sessions live in memory and end
 with the WebSocket. A locked PC can't be controlled, and locking ends control.
+
+Staff sessions (Phase S, staff_session.py): with the setting `staff_exemption` on, a PC
+where a staff member is logged in (`device.staff_session`, set from the heartbeat) gets
+no lock, no monitoring and no remote control; room locks skip it and stay stored for
+its other users. Off by default. The decision (step 2) is by the domain SID the agent
+reports, matched with the directory module's users; a role change re-checks the PCs where
+that user is logged in (recheck_staff_sessions).
 """
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from smp.core.events import Event
 from smp.core.module import EventSubject, Module, Permission, UiRoute
 
 
@@ -51,6 +61,11 @@ class ClassroomSettings(BaseModel):
         "", max_length=500,
         description="Suggested text for locked screens (teachers can change it each time). "
         "Empty: a built-in sentence in the block page's language (DNS settings)",
+    )
+    staff_exemption: bool = Field(
+        True,
+        description="While a staff member is logged in at a computer, its screen lock, monitoring and remote control "
+        "are off. Staff are recognised by their domain account: without the school domain nobody is exempt",
     )
 
 
@@ -92,6 +107,14 @@ async def lock_default_text(db: AsyncSession, org_id) -> str:
     row = await db.get(ModuleSetting, (org_id, "classroom"))
     suggested = ClassroomSettings.model_validate(row.data if row else {}).lock_message.strip()
     return suggested or LOCK_DEFAULT_TEXT[await lock_language(db, org_id)]
+
+
+async def staff_exemption_enabled(db: AsyncSession, org_id) -> bool:
+    """The school's switch for staff sessions (setting `staff_exemption`, on by default)."""
+    from smp.core.models import ModuleSetting
+
+    row = await db.get(ModuleSetting, (org_id, "classroom"))
+    return ClassroomSettings.model_validate(row.data if row else {}).staff_exemption
 
 
 async def lock_config(db: AsyncSession, device) -> dict[str, Any] | None:
@@ -146,6 +169,10 @@ class ClassroomModule(Module):
                    room_scoped=True),
         Permission("classroom.screens.control", "Control a room's computers remotely (screen, mouse, keyboard)",
                    ("teacher",), room_scoped=True),
+        # Not a power to use but a property of who is logged in at a PC: while such a user is
+        # (staff_session.decide), the PC is exempt from lock, monitoring and remote control.
+        Permission("classroom.staff_session", "Be exempt from screen locks, monitoring and remote control "
+                   "while logged in at a shared computer", ("teacher",), org_wide=True),
     )
     ui_routes = (UiRoute("/classroom", "Monitoring", "🖥️", "classroom.screens.view", "services"),)
     events = (
@@ -162,19 +189,103 @@ class ClassroomModule(Module):
         self.watches = WatchRegistry()
         self.frames = FrameStore()
         self.remote = RemoteSessions()
+        # device id -> (org id, the domain SID its console user reported in the last heartbeat):
+        # what a role change needs to find the PCs of a user. Not persisted: the agents report
+        # again within one long poll after a restart.
+        self._domain_sessions: dict[uuid.UUID, tuple[uuid.UUID, str]] = {}
+        self._registry: Any = None  # the module registry, from the first heartbeat (the event handler needs it)
 
     def router(self) -> APIRouter:
         from smp.modules.classroom.api import router
 
         return router
 
+    def subscribe(self, bus) -> None:
+        async def user_changed(event: Event) -> None:
+            await self.recheck_staff_sessions(bus, event)
+
+        # A role change (or a disabled or deleted user) can make a logged-in teacher a student or back.
+        for subject in ("core.user.updated", "core.user.deleted"):
+            bus.subscribe(subject, user_changed)
+
     async def agent_config(self, db: AsyncSession, device) -> dict[str, Any] | None:
-        section = await self._screen_config(db, device)
-        if (lock := await lock_config(db, device)) is not None:
-            section["lock"] = lock  # unlocked PCs get no "lock" key at all (older agents: same config as before)
-        if (remote := await self._remote_config(db, device)) is not None:
-            section["remote"] = remote  # likewise: only the one PC being controlled
+        from smp.modules.classroom.staff_session import is_staff
+
+        exemption = await staff_exemption_enabled(db, device.org_id)
+        if is_staff(device, exemption):
+            section: dict[str, Any] = {"active": False}  # a staff member's screen is nobody's to watch, lock or control
+        else:
+            section = await self._screen_config(db, device)
+            if (lock := await lock_config(db, device)) is not None:
+                section["lock"] = lock  # unlocked PCs get no "lock" key at all (older agents: same config as before)
+            if (remote := await self._remote_config(db, device)) is not None:
+                section["remote"] = remote  # likewise: only the one PC being controlled
+        if exemption and device.logged_in_user:
+            section["session_user"] = device.logged_in_user  # whom this config was made for (the agent's session guard)
         return section
+
+    async def update_staff_session(self, db: AsyncSession, registry, device, user_name: str | None,
+                                   user_sid: str | None) -> bool:
+        """Called from the heartbeat after the presence was stored on `device`: decide whether
+        the logged-in user is staff and store it. Returns True when the flag changed (the
+        caller commits and then wakes the waiting agents). A PC that turns staff loses its
+        remote session and pictures at once."""
+        from smp.modules.classroom.staff_session import decide, is_domain_sid
+
+        self._registry = registry
+        if user_name and is_domain_sid(user_sid):
+            assert user_sid is not None
+            self._domain_sessions[device.id] = (device.org_id, user_sid)
+        else:
+            self._domain_sessions.pop(device.id, None)
+        staff = False
+        if user_name and await staff_exemption_enabled(db, device.org_id):
+            staff = await decide(db, registry, device, user_name, user_sid)
+        if staff == device.staff_session:
+            return False
+        device.staff_session = staff
+        if staff:
+            self.remote.end_devices({device.id}, "staff session")
+            self.frames.drop_device(device.id)
+        return True
+
+    async def recheck_staff_sessions(self, bus, event: Event) -> None:
+        """A user's roles, state or existence changed (core.user.updated / deleted): decide again
+        for the PCs where a domain user is logged in and whose SID belongs to that user (or to
+        nobody, for a deleted user), and wake the agents of those whose answer changed. Only PCs
+        with a domain SID are looked at (a local account is never staff), and one lookup serves
+        all PCs of the same SID."""
+        from smp.core import db as database
+        from smp.core.models import Device
+        from smp.modules.classroom.staff_session import _user_by_sid
+
+        by_sid: dict[str, list[uuid.UUID]] = {}
+        for device_id, (org_id, sid) in list(self._domain_sessions.items()):
+            if org_id == event.org_id:
+                by_sid.setdefault(sid, []).append(device_id)
+        if not by_sid or self._registry is None:
+            return
+        changed_user = str(event.payload.get("id", ""))
+        changed: list[uuid.UUID] = []
+        async with database.sessionmaker()() as db:
+            if not await staff_exemption_enabled(db, event.org_id):
+                return
+            for sid, device_ids in by_sid.items():
+                user = await _user_by_sid(db, event.org_id, sid)
+                if user is not None and str(user.id) != changed_user:
+                    continue  # another user's PCs
+                devices = (await db.execute(
+                    select(Device).where(Device.id.in_(device_ids), Device.org_id == event.org_id)
+                )).scalars()
+                for device in devices:
+                    if user is None and not device.staff_session:
+                        continue  # nobody owns this SID (a deleted user): only a staff flag can be stale
+                    if await self.update_staff_session(db, self._registry, device, device.logged_in_user, sid):
+                        changed.append(device.id)
+            await db.commit()
+        if changed:
+            await bus.publish(Event(subject="agent.config.changed", org_id=event.org_id, payload={
+                "device_ids": [str(i) for i in changed], "reason": "staff session changed"}))
 
     async def _remote_config(self, db: AsyncSession, device) -> dict[str, Any] | None:
         """The "remote" entry while a teacher controls this PC (see remote.py and

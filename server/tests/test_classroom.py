@@ -10,11 +10,22 @@ import uuid
 from datetime import timedelta
 
 import httpx
+import pytest
 
 from smp.core.config import get_settings
 from smp.modules.classroom.watch import FrameStore, WatchRegistry
 from tests.conftest import login_as
 from tests.test_agent import FakeAgent, approve
+
+
+@pytest.fixture(autouse=True)
+def _no_staff_exemption(monkeypatch):
+    """These tests are about locking and monitoring; staff sessions (on by default) are tests/test_staff_session.py's."""
+    async def off(db, org_id) -> bool:
+        return False
+
+    monkeypatch.setattr("smp.modules.classroom.staff_exemption_enabled", off)
+    monkeypatch.setattr("smp.modules.classroom.api.staff_exemption_enabled", off)
 
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 200  # starts like a JPEG; content doesn't matter here
 

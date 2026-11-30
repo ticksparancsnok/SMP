@@ -1,0 +1,13 @@
+#!/bin/sh
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+# Container health: Samba and chrony run, SMP_DC_IP is on the interface, and the LDAP
+# server answers an anonymous rootDSE query on loopback. Unhealthy while the entrypoint
+# waits with "NOT STARTED" (no Samba process then).
+set -eu
+pidof samba > /dev/null
+pidof chronyd > /dev/null
+ip -4 addr show | grep -q "inet ${SMP_DC_IP:-10.77.0.2}/"
+timeout 8 ldapsearch -x -H ldap://127.0.0.1 -s base -b '' -o nettimeout=5 -LLL defaultNamingContext > /dev/null 2>&1

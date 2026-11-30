@@ -1,0 +1,143 @@
+#!/bin/sh
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+# Replaces the domain in the volume with the one in a backup made by dc-backup. Reads the
+# backup on STDIN. The domain controller must NOT be running:
+#   docker compose stop samba-dc
+#   docker compose run --rm --no-deps -T --entrypoint /smp/dc-restore samba-dc < dc.tar.bz2
+# The next normal start runs the restored domain: same domain SID, same controller name,
+# same keys. (samba-tool domain backup restore is not used: it insists on a NEW controller
+# name and removes the old one. An offline backup is a copy of the files, so putting the
+# files back is the whole restore.)
+#
+# NOT with a second domain controller (docs/domain-controller.md, "Second domain controller"):
+# this restore keeps the controller's identity (its replication invocation ID), so putting an old
+# copy of the database back while another controller holds newer changes made by this one is a
+# "USN rollback": the controllers disagree for good. It refuses when the volume's database, or
+# the backup's, knows more than one domain controller. A lost replica is re-joined instead
+# (demote it, start a new empty one), and a lost only-surviving primary is rebuilt from a backup
+# with `samba-tool domain backup restore --newservername`, which gives it a new identity.
+#
+# Order: (1) read the stream into a temporary file, (2) check the volume has room, (3)
+# verify every checksum and unpack into a staging directory inside the volume, (4) check
+# the database opens, (5) swap: old files aside, new files in, rebuild SYSVOL's ACLs, (6)
+# keep the old files as /var/lib/samba/.before-restore.sock (replacing the one an earlier
+# restore left there). Any failure up to the end of (4) leaves the volume as it was; a
+# failure in (5) puts the old files back. .before-restore.sock costs disk space until the next
+# restore; Samba never looks at it.
+#
+# Why the names end in ".sock": `samba-tool domain backup offline` walks the whole of
+# /var/lib/samba and would put every file of these directories into the backup (and open
+# their databases). It skips directories named *.sock (its rule for socket directories), so
+# the names keep them out. backup-tool.py refuses an archive that contains them anyway, so
+# a Samba that stops skipping them is noticed instead of making huge backups.
+set -eu
+
+data=/var/lib/samba
+stage=$data/.restore-stage.sock
+old=$data/.restore-old.sock
+keep=$data/.before-restore.sock
+
+say() { echo "smp-dc: $*" >&2; }
+die() { echo "smp-dc: restore failed: $*" >&2; exit 1; }
+
+[ -d "$data" ] && [ -w "$data" ] || die "$data is not the mounted sambadata volume"
+
+# dc_count DB: how many domain controllers (nTDSDSA objects in the configuration) the database knows;
+# fails when it cannot say (no database, unreadable).
+dc_count() {
+    _cfg=$(ldbsearch -H "$1" -s base -b "" configurationNamingContext 2> /dev/null | sed -n 's/^configurationNamingContext: //p')
+    [ -n "$_cfg" ] || return 1
+    ldbsearch -H "$1" -b "$_cfg" "(objectClass=nTDSDSA)" dn 2> /dev/null | grep -c '^dn: ' || true
+}
+refuse_multi() {
+    die "$1 knows $2 domain controllers: a second controller is part of the domain, and restoring one of them from a backup would roll its replication state back (USN rollback) and corrupt the domain on the other. Nothing was changed. Recover a lost replica by re-joining it (demote it, then start a new one on an empty volume); rebuild a lost only-surviving controller from a backup with 'samba-tool domain backup restore --newservername' (see \"Second domain controller\" in docs/domain-controller.md)"
+}
+[ ! -e "$old" ] || die "$old exists: an earlier restore stopped half way. The domain that was in the volume before it is in there; move its contents back into $data (or delete $old) and try again"
+if [ -s "$data/private/sam.ldb" ]; then
+    n=$(dc_count "$data/private/sam.ldb" || echo 0)
+    case $n in '' | *[!0-9]*) n=0 ;; esac
+    [ "$n" -le 1 ] || refuse_multi "the domain in the volume" "$n"
+fi
+[ -t 0 ] && die "no backup on stdin (use: ... < dc.tar.bz2)"
+
+tmp=$(mktemp -d /tmp/dc-restore.XXXXXX)
+trap 'rm -rf "$tmp" "$stage"' EXIT
+
+say "reading the backup ..."
+cat > "$tmp/in" || die "could not read stdin"
+[ -s "$tmp/in" ] || die "the backup on stdin is empty"
+
+# Room in the volume: the unpacked backup (staging) has to fit next to the files in use and
+# the previous .before-restore.sock, which only go at the end. Estimated from the archive, plus
+# 10 percent and 64 MB for rounding and what the rebuild of SYSVOL's permissions adds.
+need=$(python3 -I /smp/backup-tool.py size "$tmp/in") || die "the input is not a valid domain backup; the volume was not changed"
+case $need in '' | *[!0-9]*) die "could not size the backup; the volume was not changed" ;; esac
+need=$((need + need / 10 + 64 * 1024 * 1024))
+free=$(df -Pk "$data" | awk 'NR == 2 { print $4 * 1024 }')
+case $free in '' | *[!0-9]*) die "could not read the free space of $data; the volume was not changed" ;; esac
+if [ "$free" -lt "$need" ]; then
+    hint=''
+    [ ! -e "$keep" ] || hint=" The previous restore's copy $keep ($(du -sk "$keep" 2> /dev/null | awk '{ printf "%d MB", $1 / 1024 }')) can be deleted to make room (it is only a safety copy)."
+    die "not enough free space in the volume: the restore needs about $((need / 1048576)) MB free, $((free / 1048576)) MB are. Nothing was changed.$hint"
+fi
+
+rm -rf "$stage"
+python3 -I /smp/backup-tool.py unpack "$tmp/in" "$stage" >&2 || die "the input is not a valid domain backup; the volume was not changed"
+rm -f "$tmp/in"
+# the database must open and say whose it is
+ldbsearch -H "$stage/private/sam.ldb" -s base -b "" > /dev/null 2>&1 \
+    || die "the backup's sam.ldb cannot be opened; the volume was not changed"
+n=$(dc_count "$stage/private/sam.ldb" || echo 0)
+case $n in '' | *[!0-9]*) n=0 ;; esac
+[ "$n" -le 1 ] || refuse_multi "the backup's domain" "$n"
+mkdir -p "$stage/etc"
+[ -s "$stage/etc/smb.conf" ] || die "the backup has no smb.conf; the volume was not changed"
+testparm -s "$stage/etc/smb.conf" > /dev/null 2>&1 || die "the backup's smb.conf is not valid; the volume was not changed"
+realm=$(testparm -s --parameter-name=realm "$stage/etc/smb.conf" 2> /dev/null || true)
+[ -n "$realm" ] || die "the backup's smb.conf names no realm; the volume was not changed"
+say "backup of domain $realm verified"
+
+# swap
+mkdir "$old"
+swap_back() {
+    say "putting the previous domain back"
+    for f in "$data"/* "$data"/.[!.]*; do
+        [ -e "$f" ] || continue
+        case $f in "$old" | "$stage" | "$keep") continue ;; esac
+        rm -rf "$f"
+    done
+    for f in "$old"/* "$old"/.[!.]*; do
+        [ -e "$f" ] || continue
+        mv "$f" "$data/"
+    done
+    rmdir "$old" 2> /dev/null || true
+}
+for f in "$data"/* "$data"/.[!.]*; do
+    [ -e "$f" ] || continue
+    case $f in "$old" | "$stage" | "$keep") continue ;; esac
+    mv "$f" "$old/" || { swap_back; die "could not move the old files aside; the volume was put back"; }
+done
+for f in "$stage"/* "$stage"/.[!.]*; do
+    [ -e "$f" ] || continue
+    mv "$f" "$data/" || { swap_back; die "could not move the restored files in; the volume was put back"; }
+done
+mkdir -p "$data/etc"
+# SYSVOL's Windows ACLs are rebuilt from the restored database
+if ! samba-tool ntacl sysvolreset > "$tmp/sysvol.log" 2>&1; then
+    cat "$tmp/sysvol.log" >&2
+    swap_back
+    die "could not rebuild SYSVOL's permissions (see above); the volume was put back"
+fi
+# The new state is in place: what it replaced stays as .before-restore.sock (the one before is
+# deleted now). A volume that held nothing leaves nothing to keep.
+if [ -n "$(ls -A "$old")" ]; then
+    rm -rf "$keep"
+    mv "$old" "$keep" || die "the restore worked, but the previous files could not be renamed to $keep; they are still in $old (delete it before the next restore)"
+    say "the previous domain files are kept in $keep inside the volume (until the next restore; see docs/domain-controller.md)"
+else
+    rmdir "$old"
+fi
+say "restored domain $realm: start the controller with: docker compose --profile domain up -d samba-dc"

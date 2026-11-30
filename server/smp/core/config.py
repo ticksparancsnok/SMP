@@ -24,8 +24,9 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://smp:smp@localhost:5432/smp"
     db_echo: bool = False
 
-    # Slug of the org used when a login request does not name one.
-    # Single-school installs never need to think about orgs.
+    # Slug of the school the CLI works on when --org-slug is not given (and only while it is the
+    # sole one: with several units the CLI insists on --org-slug). Requests never use it: the
+    # Host picks the unit (smp/core/orgs.py).
     default_org: str = "default"
 
     session_ttl_hours: int = 12
@@ -43,6 +44,11 @@ class Settings(BaseSettings):
     # Device agents: how long a heartbeat may wait for a config change (long-poll).
     # Below nginx's proxy_read_timeout; agents call again right away.
     agent_longpoll_seconds: float = 25.0
+    # The school's public host name (e.g. smp.school.hu), the one in the certificate. When
+    # set, the install command enrols agents with https://<this name>, which hybrid routing
+    # (Device agents: LAN address first, then the public route) needs. Empty = the address
+    # the browser used. install.sh writes it (SMP_PUBLIC_HOSTNAME).
+    public_hostname: str = ""
     # Folder with the Windows agent (smp-agent.exe + smp-agent.version) offered at
     # /downloads/smp-agent.exe. The Docker image builds it and sets this.
     agent_download_dir: str | None = None
@@ -125,6 +131,25 @@ class Settings(BaseSettings):
     # Go CoreDNS service after the database transaction has committed.
     dns_sinkhole_url: str = "http://127.0.0.1:8080"
     dns_sync_token: str = ""
+    # Where the sinkhole answers the school's computers: its LAN address and port (the
+    # same SMP_SINKHOLE_IP / SMP_DNS_PORT the compose file publishes it on), and its DNS
+    # address inside the docker network, which the agent-DNS module (DNS over HTTPS)
+    # forwards queries to. Defaults for the agentdns module's settings.
+    sinkhole_ip: str = ""
+    dns_port: int = 53
+    dns_upstream: str = "dns-sinkhole:1053"
+    # Several schools (units) on one stack: where each school's own sinkhole token is mounted
+    # (<dir>/<slug>/dns-sync-token, read only; `smp unit compose` mounts it). SMP_DNS_UNITS_DIR.
+    dns_units_dir: str = "/units"
+    # The Windows domain (Samba AD DC, compose profile "domain"; docs/domain-controller.md):
+    # its DNS name and the one address PCs reach the DC at. Both set = agents send the AD
+    # zone to the DC, and tunnel PCs may reach it. install.sh writes them.
+    ad_domain: str = ""
+    dc_ip: str = ""
+    # A second domain controller (a replica on the school LAN, docs/plans/phase11-multiunit-dc2.md
+    # section B): published to the PCs as a second AD server. Single-unit installs only; a unit
+    # with its own dc_ip column has the one DC. Empty = none.
+    dc2_ip: str = ""
 
     def enabled_module_names(self) -> set[str] | None:
         names = {n.strip() for n in self.enabled_modules.split(",") if n.strip()}

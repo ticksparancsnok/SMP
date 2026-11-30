@@ -1316,7 +1316,8 @@ export interface paths {
          * @description Lock the room's computers (or `device_ids`): they show `message` with the school's
          *     logo and block keyboard and mouse until unlocked. Locking a locked one again changes
          *     its message. Stays until someone unlocks it (also across server restarts), while
-         *     the computer is in this room.
+         *     the computer is in this room. Computers with a staff member logged in are skipped
+         *     (counted in `skipped`, and in the audit entry): their lock isn't stored either.
          */
         post: operations["lock_screens_api_v1_classroom_rooms__room_id__lock_post"];
         delete?: never;
@@ -1545,6 +1546,132 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/tunnel/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Tunnel Status */
+        get: operations["tunnel_status_api_v1_tunnel_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tunnel/gateway": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Gateway */
+        get: operations["gateway_api_v1_tunnel_gateway_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agentdns/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Dns Status */
+        get: operations["dns_status_api_v1_agentdns_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/directory/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Directory Status */
+        get: operations["directory_status_api_v1_directory_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/directory/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Directory Sync
+         * @description Sync now (waits for a run that is going on, then runs once more).
+         */
+        post: operations["directory_sync_api_v1_directory_sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/domainjoin/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Join Status */
+        get: operations["join_status_api_v1_domainjoin_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/domainjoin/devices/{device_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Retry
+         * @description Try the join of this computer again now: forgets the failure and the backoff, and asks the domain
+         *     controller again (the account is reused when it exists). Needs the permission for the computer's room.
+         */
+        post: operations["retry_api_v1_domainjoin_devices__device_id__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1755,6 +1882,54 @@ export interface components {
              */
             notes: string;
         };
+        /** DeviceDns */
+        DeviceDns: {
+            /**
+             * Device Id
+             * Format: uuid
+             */
+            device_id: string;
+            /** Enabled */
+            enabled: boolean;
+            /** Failure Mode */
+            failure_mode?: string | null;
+        };
+        /** DeviceJoin */
+        DeviceJoin: {
+            /**
+             * Device Id
+             * Format: uuid
+             */
+            device_id: string;
+            /** Enabled */
+            enabled: boolean;
+            /** State */
+            state?: string | null;
+            /** Machine Name */
+            machine_name?: string | null;
+            /** Error */
+            error?: string | null;
+            /**
+             * Attempts
+             * @default 0
+             */
+            attempts: number;
+            /** Next Attempt At */
+            next_attempt_at?: string | null;
+            /**
+             * Blob Waiting
+             * @default false
+             */
+            blob_waiting: boolean;
+            /** Delivered At */
+            delivered_at?: string | null;
+            /** Reported At */
+            reported_at?: string | null;
+            /** Domain */
+            domain?: string | null;
+            /** Edition */
+            edition?: string | null;
+        };
         /** DeviceOut */
         DeviceOut: {
             /**
@@ -1790,6 +1965,13 @@ export interface components {
             room_mode: string;
             /** Logged In User */
             logged_in_user: string | null;
+            /**
+             * Staff Session
+             * @default false
+             */
+            staff_session: boolean;
+            /** Route */
+            route?: string | null;
             /** Notes */
             notes: string;
         };
@@ -1798,6 +1980,24 @@ export interface components {
          * @enum {string}
          */
         DeviceStatus: "pending" | "active" | "retired";
+        /** DeviceTunnel */
+        DeviceTunnel: {
+            /**
+             * Device Id
+             * Format: uuid
+             */
+            device_id: string;
+            /** Enabled */
+            enabled: boolean;
+            /** Registered */
+            registered: boolean;
+            /** Address */
+            address?: string | null;
+            /** Last Handshake At */
+            last_handshake_at?: string | null;
+            /** Route */
+            route?: string | null;
+        };
         /** DeviceUpdate */
         DeviceUpdate: {
             /** Display Name */
@@ -1811,6 +2011,23 @@ export interface components {
             /** Notes */
             notes?: string | null;
             status?: components["schemas"]["DeviceStatus"] | null;
+        };
+        /**
+         * DirectoryWarning
+         * @description Something worked, but not completely; `code` is stable (the UI translates it).
+         */
+        DirectoryWarning: {
+            /** Code */
+            code: string;
+            /** Message */
+            message: string;
+            /**
+             * Params
+             * @default {}
+             */
+            params: {
+                [key: string]: string | number;
+            };
         };
         /** DownloadInfo */
         DownloadInfo: {
@@ -1897,6 +2114,19 @@ export interface components {
             screen_width: number;
             /** Screen Height */
             screen_height: number;
+        };
+        /** GatewayOut */
+        GatewayOut: {
+            /** Gateway Public Key */
+            gateway_public_key: string | null;
+            /** Peers Total */
+            peers_total: number;
+            /** Peers With Handshake */
+            peers_with_handshake: number;
+            /** Shared Dir Present */
+            shared_dir_present: boolean;
+            /** Problem */
+            problem?: string | null;
         };
         /** GroupIn */
         GroupIn: {
@@ -2055,6 +2285,11 @@ export interface components {
              * @default []
              */
             created: string[];
+            /**
+             * Warnings
+             * @default []
+             */
+            warnings: components["schemas"]["DirectoryWarning"][];
             /**
              * Skipped
              * @default []
@@ -2245,6 +2480,11 @@ export interface components {
         LockOut: {
             /** Locked */
             locked: string[];
+            /**
+             * Skipped
+             * @default 0
+             */
+            skipped: number;
         };
         /** LoginIn */
         LoginIn: {
@@ -2270,6 +2510,39 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+        };
+        /** MappedOut */
+        MappedOut: {
+            /**
+             * Users
+             * @default 0
+             */
+            users: number;
+            /**
+             * Pending Purge
+             * @default 0
+             */
+            pending_purge: number;
+            /**
+             * Groups
+             * @default 0
+             */
+            groups: number;
+            /**
+             * Ous
+             * @default 0
+             */
+            ous: number;
+            /**
+             * Computers
+             * @default 0
+             */
+            computers: number;
+            /**
+             * Computers Pending Purge
+             * @default 0
+             */
+            computers_pending_purge: number;
         };
         /** MeOut */
         MeOut: {
@@ -2353,6 +2626,15 @@ export interface components {
             /** Product Code */
             product_code?: string | null;
         };
+        /** NotManagedUserOut */
+        NotManagedUserOut: {
+            /** Sam */
+            sam: string;
+            /** Dn */
+            dn: string;
+            /** Display Name */
+            display_name: string;
+        };
         /** Page[DeviceOut] */
         Page_DeviceOut_: {
             /** Items */
@@ -2394,6 +2676,11 @@ export interface components {
             one_time_password?: string | null;
             /** Otp Expires At */
             otp_expires_at?: string | null;
+            /**
+             * Warnings
+             * @default []
+             */
+            warnings: components["schemas"]["DirectoryWarning"][];
         };
         /** PasswordSet */
         PasswordSet: {
@@ -2630,6 +2917,36 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /** RunOut */
+        RunOut: {
+            /**
+             * At
+             * Format: date-time
+             */
+            at: string;
+            /** Reason */
+            reason: string;
+            /** Ok */
+            ok: boolean;
+            /** Duration S */
+            duration_s: number;
+            /** Writes */
+            writes: {
+                [key: string]: number;
+            };
+            /** Errors */
+            errors: string[];
+            /** Warnings */
+            warnings: string[];
+            /** Error */
+            error?: string | null;
+            /** Error Code */
+            error_code?: string | null;
+            /** Counts */
+            counts: {
+                [key: string]: number;
+            };
+        };
         /** ScheduleIn */
         ScheduleIn: {
             /** Name */
@@ -2694,6 +3011,11 @@ export interface components {
             can_remote: boolean;
             /** Controlled By */
             controlled_by?: string | null;
+            /**
+             * Staff Session
+             * @default false
+             */
+            staff_session: boolean;
         };
         /** SoftwareAssignmentIn */
         SoftwareAssignmentIn: {
@@ -2967,6 +3289,41 @@ export interface components {
              */
             created_at: string;
         };
+        /** StatusOut */
+        StatusOut: {
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "not_configured" | "dc_not_ready" | "disabled" | "idle" | "ok" | "error";
+            /**
+             * Detail
+             * @default
+             */
+            detail: string;
+            /** Domain */
+            domain?: string | null;
+            /** Sync Enabled */
+            sync_enabled: boolean;
+            /** Reconcile Interval Minutes */
+            reconcile_interval_minutes: number;
+            /** Deleted Retention Days */
+            deleted_retention_days: number;
+            /** Running */
+            running: boolean;
+            last_run?: components["schemas"]["RunOut"] | null;
+            /** Last Success At */
+            last_success_at?: string | null;
+            /** Next Run At */
+            next_run_at?: string | null;
+            mapped: components["schemas"]["MappedOut"];
+            /** Unmanaged */
+            unmanaged: components["schemas"]["UnmanagedOut"][];
+            /** Kept Ous */
+            kept_ous: string[];
+            /** Not Managed Users */
+            not_managed_users: components["schemas"]["NotManagedUserOut"][];
+        };
         /** SyncStatusOut */
         SyncStatusOut: {
             /** Entries */
@@ -3063,6 +3420,13 @@ export interface components {
             /** Device Ids */
             device_ids?: string[] | null;
         };
+        /** UnmanagedOut */
+        UnmanagedOut: {
+            /** Dn */
+            dn: string;
+            /** Kind */
+            kind: string;
+        };
         /** UserCreate */
         UserCreate: {
             /** Username */
@@ -3102,6 +3466,11 @@ export interface components {
             email: string | null;
             /** Auth Source */
             auth_source: string;
+            /**
+             * Local Only
+             * @default false
+             */
+            local_only: boolean;
             /** External Id */
             external_id: string | null;
             /** Disabled */
@@ -3135,6 +3504,11 @@ export interface components {
             can_edit: boolean;
             /** One Time Password */
             one_time_password?: string | null;
+            /**
+             * Warnings
+             * @default []
+             */
+            warnings: components["schemas"]["DirectoryWarning"][];
         };
         /** UserOut */
         UserOut: {
@@ -3151,6 +3525,11 @@ export interface components {
             email: string | null;
             /** Auth Source */
             auth_source: string;
+            /**
+             * Local Only
+             * @default false
+             */
+            local_only: boolean;
             /** External Id */
             external_id: string | null;
             /** Disabled */
@@ -3236,6 +3615,11 @@ export interface components {
             can_remote: boolean;
             /** Controlled By */
             controlled_by?: string | null;
+            /**
+             * Staff Session
+             * @default false
+             */
+            staff_session: boolean;
             thumb: components["schemas"]["FrameInfo"] | null;
             detail: components["schemas"]["FrameInfo"] | null;
         };
@@ -6761,6 +7145,157 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SoftwarePackageStateOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    tunnel_status_api_v1_tunnel_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceTunnel"][];
+                };
+            };
+        };
+    };
+    gateway_api_v1_tunnel_gateway_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayOut"];
+                };
+            };
+        };
+    };
+    dns_status_api_v1_agentdns_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceDns"][];
+                };
+            };
+        };
+    };
+    directory_status_api_v1_directory_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StatusOut"];
+                };
+            };
+        };
+    };
+    directory_sync_api_v1_directory_sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunOut"];
+                };
+            };
+        };
+    };
+    join_status_api_v1_domainjoin_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceJoin"][];
+                };
+            };
+        };
+    };
+    retry_api_v1_domainjoin_devices__device_id__retry_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceJoin"];
                 };
             };
             /** @description Validation Error */

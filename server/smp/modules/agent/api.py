@@ -60,14 +60,16 @@ from smp.core.dashboard import ONLINE_WINDOW
 from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import AuditLog, Building, Device, DeviceStatus, ModuleSetting, Organization, Room
+from smp.core.orgs import require_org, unknown_unit
 from smp.core.policy import emit_policy_changed, room_for_ip
-from smp.modules.agent import crypto, download
+from smp.modules.agent import AgentSettings, crypto, download
 from smp.modules.agent.models import AgentJoinRequest
 
 router = APIRouter()
 public = APIRouter()  # outside /api/v1/agent: the download link
 
 WRITE = "core.devices.write"
+ROUTES = ("lan", "public")  # what an agent may report as the route it connects by (Device.route)
 JOIN_TTL = timedelta(days=7)
 # A rejected machine is remembered (by key and by MAC) this long after it last asked, so
 # it doesn't come back with a new request every few seconds or after an IP change.
@@ -121,13 +123,19 @@ def _server_time() -> str:
     return datetime.now(UTC).isoformat()
 
 
-async def _default_org(s: AsyncSession, slug: str | None) -> Organization:
-    org = (
-        await s.execute(select(Organization).where(Organization.slug == (slug or get_settings().default_org)))
-    ).scalar_one_or_none()
-    if org is None:
-        raise AppError(status.HTTP_503_SERVICE_UNAVAILABLE, "agent.not_ready", "the school isn't set up yet")
-    return org
+async def _host_org(s: AsyncSession, request: Request) -> Organization:
+    """The unit this request's Host belongs to (smp/core/orgs.py): the one school of a single-unit
+    install on any host name; with several, the one whose host name it is, else 404 core.unknown_unit."""
+    return await require_org(
+        s, request.headers.get("host"),
+        none_exist=AppError(status.HTTP_503_SERVICE_UNAVAILABLE, "agent.not_ready", "the school isn't set up yet"),
+    )
+
+
+async def _check_unit(s: AsyncSession, request: Request, device: Device) -> None:
+    """A device only talks on its own unit's host name (401 like any unknown device otherwise)."""
+    if (await _host_org(s, request)).id != device.org_id:
+        raise _unauthorized("unknown device")
 
 
 def _audit(s: AsyncSession, org_id, action: str, request: Request, target: Any = None, details: dict | None = None,
@@ -263,8 +271,14 @@ async def join(request: Request):
     ip = client_ip(request)
     now = datetime.now(UTC)
     async with db.sessionmaker()() as s:
-        org = await _default_org(s, body.org)
-        if (await s.execute(select(Device.id).where(Device.org_id == org.id, Device.agent_id == fp))).first():
+        org = await _host_org(s, request)
+        if body.org and body.org != org.slug:  # no longer how the school is chosen; if sent, it must be this host's
+            raise unknown_unit()
+        owner = (await s.execute(select(Device.org_id).where(Device.agent_id == fp))).scalar_one_or_none()
+        if owner is not None and owner != org.id:  # this PC is enrolled in another unit (a key belongs to one)
+            return JoinOut(status="rejected", fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp),
+                           server_time=_server_time())
+        if owner is not None:
             return JoinOut(status="approved", fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp), server_time=_server_time())
         await s.execute(AgentJoinRequest.__table__.delete().where(AgentJoinRequest.expires_at <= now))
         mac = normalize_mac(body.mac)
@@ -314,12 +328,17 @@ async def join_status(request: Request):
     raw = await request.body()
     fp = request.headers.get("x-smp-key", "")
     async with db.sessionmaker()() as s:
+        org = await _host_org(s, request)
         device = (await s.execute(select(Device).where(Device.agent_id == fp, Device.agent_public_key.is_not(None)))).scalar_one_or_none()
+        if device is not None and device.org_id != org.id:
+            device = None  # another unit's PC: nothing is known about it here (its join then answers "rejected")
         req = None
         if device is None:
             req = (
                 await s.execute(
-                    select(AgentJoinRequest).where(AgentJoinRequest.fingerprint == fp, AgentJoinRequest.expires_at > datetime.now(UTC))
+                    select(AgentJoinRequest).where(
+                        AgentJoinRequest.org_id == org.id, AgentJoinRequest.fingerprint == fp,
+                        AgentJoinRequest.expires_at > datetime.now(UTC))
                 )
             ).scalar_one_or_none()
     key = device.agent_public_key if device else (req.public_key if req else None)
@@ -353,6 +372,7 @@ async def authenticate_agent(request: Request) -> tuple[AgentDevice, bytes]:
         device = (await s.execute(select(Device).where(Device.agent_id == fp, Device.agent_public_key.is_not(None)))).scalar_one_or_none()
         if device is None or device.status == DeviceStatus.RETIRED:
             raise _unauthorized("unknown device")
+        await _check_unit(s, request, device)
         key = device.agent_public_key
         found = AgentDevice(id=device.id, org_id=device.org_id, room_id=device.room_id, hostname=device.hostname)
     await _verify(request, key, raw)
@@ -375,6 +395,14 @@ class HeartbeatIn(BaseModel):
     address: str | None = Field(default=None, max_length=64)
     # What this agent can do (its capabilities' names); None from agents before 1.0.4.
     capabilities: list[Annotated[str, Field(max_length=32)]] | None = Field(default=None, max_length=32)
+    # The console user's Windows SID (Phase S step 2: matched against the directory user's
+    # objectSid, classroom/staff_session.py); None from agents that don't report it. Not stored on
+    # the device: it is decided on again at every heartbeat, and the classroom module keeps the
+    # last one in memory for the re-check after a role change.
+    user_sid: str | None = Field(default=None, max_length=256)
+    # Hybrid HTTPS: which route the agent used for this request, "lan" or "public"; absent
+    # while it has no LAN address. Anything else is ignored (see ROUTES), not rejected.
+    route: str | None = None
 
 
 class HeartbeatOut(BaseModel):
@@ -384,16 +412,17 @@ class HeartbeatOut(BaseModel):
     server_time: str
 
 
-async def update_offer(s: AsyncSession, org_id: uuid.UUID, platform: str | None) -> dict[str, Any] | None:
+async def agent_settings(s: AsyncSession, org_id: uuid.UUID) -> AgentSettings:
+    row = await s.get(ModuleSetting, (org_id, "agent"))
+    return AgentSettings.model_validate(row.data if row else {})
+
+
+async def update_offer(settings: AgentSettings, platform: str | None) -> dict[str, Any] | None:
     """The agent build this server offers for `platform`, if the school wants automatic updates."""
     # TODO(evaluate, issue #17): whatever this returns, every PC installs and runs as
     # SYSTEM within minutes; a compromised server can push anything. Options: offer a new
     # version only after an admin approved it (audited), or to a test room/group first
     # (staged rollout); on the agent: signed builds, a minimum version.
-    from smp.modules.agent import AgentSettings
-
-    row = await s.get(ModuleSetting, (org_id, "agent"))
-    settings = AgentSettings.model_validate(row.data if row else {})
     if not settings.auto_update:
         return None
     build = await run_in_threadpool(download.current_build, platform)
@@ -405,9 +434,12 @@ async def update_offer(s: AsyncSession, org_id: uuid.UUID, platform: str | None)
 
 async def agent_config(registry, s: AsyncSession, device: Device, platform: str | None = None) -> tuple[dict[str, Any], str]:
     """Every module's section of this device's config, and its version (a hash)."""
+    settings = await agent_settings(s, device.org_id)
     config: dict[str, Any] = {"agent": {"heartbeat_wait_s": get_settings().agent_longpoll_seconds}}
-    if (offer := await update_offer(s, device.org_id, platform)) is not None:
+    if (offer := await update_offer(settings, platform)) is not None:
         config["agent"]["update"] = offer
+    if settings.lan_address:  # hybrid HTTPS: the agent tries this first (Phase 3); no key = public route only
+        config["agent"]["routes"] = {"lan": {"host": settings.lan_address, "port": settings.lan_port}}
     for m in registry:
         if (section := await m.agent_config(s, device)) is not None:
             config[m.name] = section
@@ -428,18 +460,26 @@ async def heartbeat(request: Request):
     observed = client_ip(request)
     reported = reported_address(body.address)
     room_changed: tuple[uuid.UUID | None, uuid.UUID | None] | None = None
+    staff_changed = False
 
     async with db.sessionmaker()() as s:
         device = (await s.execute(select(Device).where(Device.agent_id == fp, Device.agent_public_key.is_not(None)))).scalar_one_or_none()
         if device is None or device.status == DeviceStatus.RETIRED:
             raise _unauthorized("unknown device")
+        await _check_unit(s, request, device)
         await _verify(request, device.agent_public_key, raw)
         device.last_seen_at = datetime.now(UTC)
         device.last_ip = reported or observed  # older agents don't report theirs
         device.observed_ip = observed
         device.logged_in_user = body.user or None
+        # Phase S: is the user a staff member (classroom module; skipped when it isn't installed)?
+        if (classroom := registry.get("classroom")) is not None:
+            staff_changed = await classroom.update_staff_session(s, registry, device, device.logged_in_user, body.user_sid)
         if body.capabilities is not None:
             device.agent_capabilities = sorted(set(body.capabilities))
+        route = body.route if body.route in ROUTES else None
+        if device.route != route:
+            device.route = route
         for field in ("hostname", "agent_version", "os_name", "os_version"):
             if (value := getattr(body, field)) is not None:
                 setattr(device, field, value)
@@ -459,6 +499,10 @@ async def heartbeat(request: Request):
             "device_id": str(device_id), "old_room_id": str(room_changed[0]) if room_changed[0] else None,
             "room_id": str(room_changed[1]) if room_changed[1] else None, "reason": "device moved network",
         }))
+
+    if staff_changed:  # the other PCs' long polls wake too; this PC's answer is already the new config
+        await bus.publish(Event(subject="agent.config.changed", org_id=org_id, payload={
+            "device_id": str(device_id), "reason": "staff session changed"}))
 
     deadline = time.monotonic() + get_settings().agent_longpoll_seconds
     while body.wait and version == body.config_version:
@@ -508,7 +552,7 @@ class InstallCommandOut(BaseModel):
     command: str  # for the PC, as administrator
     building_id: uuid.UUID | None  # None: no building preset (school-wide callers only)
     building_name: str | None
-    server: str  # this server's address as the browser reaches it
+    server: str  # the address the command enrols the PC with: the public host name if set, else as the browser reaches it
 
 
 class DownloadInfo(BaseModel):
@@ -605,7 +649,8 @@ async def approve(request_id: uuid.UUID, body: ApproveIn, ctx: Ctx = Depends(req
             raise AppError(status.HTTP_403_FORBIDDEN, "agent.room_out_of_scope",
                            "this computer's network isn't a room of your buildings; choose a room instead",
                            permission=WRITE)
-    taken = (await ctx.db.execute(ctx.select(Device).where(Device.agent_id == req.fingerprint))).scalar_one_or_none()
+    # A key belongs to one device of one unit: also a device of another unit counts.
+    taken = (await ctx.db.execute(select(Device.id).where(Device.agent_id == req.fingerprint))).scalar_one_or_none()
     if taken is not None:
         raise AppError(status.HTTP_409_CONFLICT, "agent.key_in_use", "this key already belongs to a device")
     if body.device_id is not None:
@@ -704,7 +749,10 @@ async def install_command(request: Request, building_id: uuid.UUID | None = None
             (building_id,) = mine
         ctx.check(WRITE, building_id=building_id)
     building = await ctx.get(Building, building_id) if building_id is not None else None
-    server = str(request.base_url).rstrip("/")  # scheme and host as the proxy in front passed them on
+    # The public name when the install has one (hybrid routing needs agents enrolled with it:
+    # the LAN route presents it to TLS); else the address as the proxy in front passed it on.
+    public = get_settings().public_hostname.strip().lower()
+    server = f"https://{public}" if public else str(request.base_url).rstrip("/")
     command = f"smp-agent.exe install --server {server}"
     if building is not None:
         command += f" --building {building.id}"

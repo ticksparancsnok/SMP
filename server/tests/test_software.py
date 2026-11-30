@@ -90,17 +90,17 @@ async def report(agent: FakeAgent, *reports: dict) -> httpx.Response:
 # --------------------------------------------------------------------------- uploads and packages
 
 
-async def test_upload_and_describe_a_package(app, admin, software_dir):
+async def test_upload_and_describe_a_package(app, admin, org, software_dir):
     r = await upload(admin)
     assert r.status_code == 201, r.text
     up = r.json()
     assert up["kind"] == "msi" and up["size"] == len(MSI) and up["sha256"] == hashlib.sha256(MSI).hexdigest()
-    assert (software_dir / "files" / up["sha256"]).read_bytes() == MSI
-    assert list((software_dir / "incoming").iterdir()) == []
+    assert (software_dir / str(org.id) / "files" / up["sha256"]).read_bytes() == MSI
+    assert list((software_dir / str(org.id) / "incoming").iterdir()) == []
     # The same content again: a new upload row, one file.
     again = (await upload(admin, name=r"C:\Users\admin\Downloads\copy.msi")).json()
     assert again["sha256"] == up["sha256"] and again["file_name"] == "copy.msi"
-    assert len(list((software_dir / "files").iterdir())) == 1
+    assert len(list((software_dir / str(org.id) / "files").iterdir())) == 1
 
     r = await admin.post("/api/v1/software/packages", json={
         "upload_id": up["id"], "name": "7-Zip", "version": "24.08", "install_args": "INSTALLDIR=\"C:\\7z\"",
@@ -115,7 +115,7 @@ async def test_upload_and_describe_a_package(app, admin, software_dir):
     assert {"software.upload.create", "software.package.create"} <= actions
 
 
-async def test_only_installers_are_accepted(app, admin, software_dir, monkeypatch):
+async def test_only_installers_are_accepted(app, admin, org, software_dir, monkeypatch):
     for content, name in [(MSI, "setup.zip"), (EXE, "setup.msi"), (MSI, "setup.exe"), (b"", "empty.msi"),
                           (b"PK\x03\x04" + os.urandom(100), "fake.exe")]:
         r = await upload(admin, content, name)
@@ -124,7 +124,7 @@ async def test_only_installers_are_accepted(app, admin, software_dir, monkeypatc
     monkeypatch.setattr(get_settings(), "software_max_upload_bytes", 1000)
     r = await upload(admin)
     assert r.status_code == 413 and r.json()["code"] == "software.too_large"
-    assert list((software_dir / "incoming").iterdir()) == []  # nothing half-written left
+    assert list((software_dir / str(org.id) / "incoming").iterdir()) == []  # nothing half-written left
     monkeypatch.setattr(get_settings(), "software_dir", None)
     assert (await upload(admin)).json()["code"] == "software.no_storage"
 
@@ -401,7 +401,7 @@ async def test_teachers_see_their_rooms_and_change_nothing(app, admin, software_
         assert (await student.get("/api/v1/software/packages")).status_code == 403
 
 
-async def test_deleting_packages_and_cleaning_up_files(app, admin, software_dir):
+async def test_deleting_packages_and_cleaning_up_files(app, admin, org, software_dir):
     package = await make_package(admin)
     r = await assign(admin, package)
     r = await admin.delete(f"/api/v1/software/packages/{package['id']}")
@@ -410,7 +410,7 @@ async def test_deleting_packages_and_cleaning_up_files(app, admin, software_dir)
     await admin.delete(f"/api/v1/software/assignments/{a['id']}")
     assert (await admin.delete(f"/api/v1/software/packages/{package['id']}")).status_code == 204
 
-    file = software_dir / "files" / package["sha256"]
+    file = software_dir / str(org.id) / "files" / package["sha256"]
     async with db.sessionmaker()() as s:
         assert await storage.collect_garbage(s) == 0  # a day's grace: the form may still be open
         assert file.exists()
@@ -420,3 +420,96 @@ async def test_deleting_packages_and_cleaning_up_files(app, admin, software_dir)
         os.utime(file, (time.time() - 7200, time.time() - 7200))
         assert await storage.collect_garbage(s) == 1
     assert not file.exists()
+
+
+# --------------------------------------------------------------------------- schools sharing one stack
+
+
+class _Body:
+    """The part of a Request that storage.receive() uses."""
+
+    def __init__(self, content: bytes) -> None:
+        self.headers = {"content-length": str(len(content))}
+        self._content = content
+
+    async def stream(self):
+        yield self._content
+
+
+async def _other_school(content: bytes):
+    """A second school with an uploaded installer and a package using it: (org, package).
+    With two schools, a request's Host picks one: the test client's "test" stays the first's."""
+    from smp.core.models import Organization
+    from smp.modules.software.models import SoftwarePackage
+
+    async with db.sessionmaker()() as s:
+        await s.execute(update(Organization).values(hostname="test"))
+        b = Organization(slug="school-b", name="School B", hostname="b.test")
+        s.add(b)
+        await s.flush()
+        got = await storage.receive(_Body(content), "b.msi", b.id)
+        up = SoftwareUpload(org_id=b.id, sha256=got.sha256, size=got.size, kind=got.kind, file_name=got.file_name)
+        s.add(up)
+        await s.flush()
+        pkg = SoftwarePackage(org_id=b.id, name="B's 7-Zip", upload_id=up.id)
+        s.add(pkg)
+        await s.commit()
+        return b, pkg.id
+
+
+async def test_the_same_file_in_two_schools_lands_in_two_folders(app, admin, org, software_dir):
+    package = await make_package(admin)
+    b, _ = await _other_school(MSI)
+    a_file = software_dir / str(org.id) / "files" / package["sha256"]
+    b_file = software_dir / str(b.id) / "files" / package["sha256"]
+    assert a_file.read_bytes() == MSI and b_file.read_bytes() == MSI and a_file != b_file
+    assert sorted(p.name for p in software_dir.iterdir()) == sorted([str(org.id), str(b.id)])
+
+
+async def test_deleting_in_one_school_leaves_the_others_file(app, admin, org, software_dir):
+    package = await make_package(admin)
+    assert (await admin.delete(f"/api/v1/software/packages/{package['id']}")).status_code == 204
+    b, _ = await _other_school(MSI)
+    a_file = software_dir / str(org.id) / "files" / package["sha256"]
+    b_file = software_dir / str(b.id) / "files" / package["sha256"]
+    long_ago = datetime.now(UTC) - timedelta(days=2)
+    async with db.sessionmaker()() as s:
+        await s.execute(update(SoftwareUpload).where(SoftwareUpload.org_id == org.id).values(created_at=long_ago))
+        await s.commit()
+        for f in (a_file, b_file):
+            os.utime(f, (time.time() - 7200, time.time() - 7200))
+        assert await storage.collect_garbage(s) == 1
+    assert not a_file.exists() and b_file.read_bytes() == MSI
+    (software_dir / "files").mkdir()  # an old-layout folder is not a school's: left alone
+    (software_dir / "files" / "x").write_bytes(b"x")
+    os.utime(software_dir / "files" / "x", (time.time() - 7200, time.time() - 7200))
+    async with db.sessionmaker()() as s:
+        await storage.collect_garbage(s)
+    assert (software_dir / "files" / "x").exists()
+
+
+async def test_an_agent_cannot_fetch_another_schools_file(app, admin, org, software_dir):
+    a1, _ = await pc(app, admin, "OFFICE-PC01", None, 1)
+    b, b_package = await _other_school(storage.MSI_MAGIC + os.urandom(500))
+    # Not assigned (and not even its school's): the same answer as for a package that doesn't exist.
+    r = await signed(a1, "GET", f"/api/v1/software/agent/packages/{b_package}")
+    assert r.status_code == 404 and r.json()["code"] == "software.not_assigned"
+    # Its own school's package whose file is only in the other school's folder: missing, never served from there.
+    package = await make_package(admin, MSI)
+    await assign(admin, package)
+    (software_dir / str(org.id) / "files" / package["sha256"]).rename(software_dir / "moved")
+    (software_dir / str(b.id) / "files" / package["sha256"]).write_bytes(MSI)
+    r = await signed(a1, "GET", f"/api/v1/software/agent/packages/{package['id']}")
+    assert r.status_code == 404 and r.json()["code"] == "software.file_missing"
+
+
+async def test_a_missing_school_folder_is_not_a_crash(app, admin, org, software_dir):
+    package = await make_package(admin)
+    assert await assign(admin, package)
+    import shutil
+
+    shutil.rmtree(software_dir / str(org.id))
+    a1, _ = await pc(app, admin, "OFFICE-PC02", None, 2)
+    assert (await signed(a1, "GET", f"/api/v1/software/agent/packages/{package['id']}")).json()["code"] == "software.file_missing"
+    async with db.sessionmaker()() as s:
+        assert await storage.collect_garbage(s) == 0

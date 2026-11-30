@@ -19,9 +19,19 @@ services:
       # anything else is a blocked site and gets the block page. ./install.sh fills it.
       SMP_SERVER_NAMES: ${SMP_SERVER_NAMES:-localhost,127.0.0.1}
       SMP_HTTPS_PORT: ${SMP_HTTPS_PORT:-443}
+      # Public access (see .env.example): local | hybrid | online. Only hybrid/online add
+      # a second, PROXY-protocol HTTPS listener for the frpc service (SMP_PROXY_PORT).
+      # It is reachable inside the docker network only and is never published below.
+      SMP_ACCESS_MODE: ${SMP_ACCESS_MODE:-local}
+      SMP_PROXY_PORT: ${SMP_PROXY_PORT:-8443}
+      # Where the PROXY protocol header is trusted from (frpc runs in this network).
+      SMP_DOCKER_SUBNET: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}
+      SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
+      # 1: reload nginx when nginx/certs/fullchain.pem changes (a renewed certificate).
+      SMP_CERT_RELOAD: ${SMP_CERT_RELOAD:-0}
     ports:
-      - "${SMP_HTTP_PORT:-80}:80"
-      - "${SMP_HTTPS_PORT:-443}:443"
+      - "${SMP_BIND_ADDR:-0.0.0.0}:${SMP_HTTP_PORT:-80}:80"
+      - "${SMP_BIND_ADDR:-0.0.0.0}:${SMP_HTTPS_PORT:-443}:443"
     volumes:
       # fullchain.pem + privkey.pem; a self-signed pair is created if empty
       - ./nginx/certs:/etc/nginx/certs
@@ -46,7 +56,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     ports:
-      - "127.0.0.1:5432:5432"  # for local development and tests only
+      - "127.0.0.1:${SMP_DB_PORT:-5432}:5432"  # for local development and tests only
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U smp"]
       interval: 5s
@@ -66,14 +76,38 @@ services:
       SMP_FORWARDED_ALLOW_IPS: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}
       # Encrypts one-time passwords at rest. Required; see .env.example.
       SMP_SECRET_KEY: ${SMP_SECRET_KEY:?set SMP_SECRET_KEY in .env (see .env.example)}
+      # The public host name: the install command enrols agents with it (hybrid routing).
+      SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
       SMP_DNS_SINKHOLE_URL: ${SMP_DNS_SINKHOLE_URL:-http://dns-sinkhole:8080}
+      # The sinkhole's LAN address and port, which agents are told (agentdns module:
+      # "agent DNS everywhere"). The sinkhole's address inside the docker network is
+      # SMP_DNS_UPSTREAM (default dns-sinkhole:1053, set in code).
+      SMP_SINKHOLE_IP: ${SMP_SINKHOLE_IP:-}
+      SMP_DNS_PORT: ${SMP_DNS_PORT:-53}
       SMP_DNS_SYNC_TOKEN: ${SMP_DNS_SYNC_TOKEN:?set SMP_DNS_SYNC_TOKEN in .env (see .env.example)}
       # Software deployment: uploaded installers live on their own volume (not in the
       # database, so database backups stay small; upgrade.sh doesn't back them up).
       SMP_SOFTWARE_DIR: /app/data/software
       SMP_SOFTWARE_MAX_UPLOAD_BYTES: ${SMP_SOFTWARE_MAX_UPLOAD_BYTES:-8589934592}
+      # Device tunnel (compose profile "tunnel"): the server hands the `wg` gateway its peer
+      # list through this shared volume (peers.json) and reads its status (status.json).
+      SMP_WG_SHARED_DIR: /wg-shared
+      # Windows domain (compose profile "domain"): the AD domain's DNS name and the one
+      # address PCs use for the domain controller. Empty = no domain.
+      SMP_AD_DOMAIN: ${SMP_AD_DOMAIN:-}
+      SMP_DC_IP: ${SMP_DC_IP:-}
+      SMP_DC2_IP: ${SMP_DC2_IP:-}  # a second DC on the school LAN (LAN PCs only)
+      # What the DC publishes for the directory sync (read-only volume): ca.pem, info.json
+      # and sync-password. Empty while the domain profile has never run.
+      SMP_AD_SHARE_DIR: /dc-share
+      # The offline-join queue (read-write on both sides, see docs/domain-controller.md):
+      # the server writes requests/<id>.json, the DC answers in results/<id>.json.
+      SMP_AD_JOBS_DIR: /dc-jobs
     volumes:
       - softwaredata:/app/data/software
+      - wgshared:/wg-shared
+      - dcshare:/dc-share:ro
+      - dcjobs:/dc-jobs
     expose:
       - "8000"  # nginx only; not published on the host
     depends_on:
@@ -113,6 +147,237 @@ services:
       - "${SMP_SINKHOLE_IP:?set SMP_SINKHOLE_IP in .env}:${SMP_DNS_PORT:-53}:1053/tcp"
     restart: unless-stopped
 
+  # ---- opt-in services: nothing below starts with a plain `docker compose up -d`.
+  # Enable with `docker compose --profile frp up -d`, `--profile acme up -d`,
+  # `--profile tunnel up -d` and/or `--profile domain up -d` (or
+  # COMPOSE_PROFILES=frp,acme,tunnel,domain in .env). Settings: .env.example.
+
+  # Public route through a VPS running frps: forwards the VPS's HTTPS port to nginx's
+  # PROXY-protocol listener, selected by the TLS name (SNI). TLS stays end to end between
+  # the PC and nginx; the VPS only sees encrypted bytes. The config is rendered from
+  # .env into a tmpfs at start (frpc/entrypoint.sh): the token is never in the image.
+  # No admin/dashboard port. (No fixed IP: the address would have to be derived from
+  # SMP_DOCKER_SUBNET; nginx trusts the whole subnet instead.)
+  frpc:
+    profiles: ["frp"]
+    image: fatedier/frpc:v0.72.0
+    entrypoint: ["/bin/sh", "/smp/entrypoint.sh"]
+    environment:
+      SMP_FRP_SERVER_ADDR: ${SMP_FRP_SERVER_ADDR:-}
+      SMP_FRP_SERVER_PORT: ${SMP_FRP_SERVER_PORT:-7000}
+      SMP_FRP_TOKEN: ${SMP_FRP_TOKEN:-}
+      SMP_FRP_TLS: ${SMP_FRP_TLS:-true}
+      # Check frps's certificate (default false: encrypted but not authenticated). true: against
+      # the CA in SMP_FRP_CA_B64 (base64 of a PEM CA certificate, one line), or the system's CAs
+      # when it is empty. SMP_FRP_TLS_SERVER_NAME: the name in frps's certificate (default: the address).
+      SMP_FRP_TLS_VERIFY: ${SMP_FRP_TLS_VERIFY:-false}
+      SMP_FRP_CA_B64: ${SMP_FRP_CA_B64:-}
+      SMP_FRP_TLS_SERVER_NAME: ${SMP_FRP_TLS_SERVER_NAME:-}
+      SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
+      SMP_FRP_DOMAINS: ${SMP_FRP_DOMAINS:-}  # several units: e.g. *.smp.tools,smp.tools (empty = SMP_PUBLIC_HOSTNAME)
+      SMP_PROXY_PORT: ${SMP_PROXY_PORT:-8443}
+      # Empty: only the HTTPS route. A port: also forward that UDP port of the VPS to the
+      # `wg` gateway (profile "tunnel"), so PCs outside the school can reach the tunnel.
+      SMP_WG_PUBLIC_UDP_PORT: ${SMP_WG_PUBLIC_UDP_PORT:-}
+    volumes:
+      - ./frpc/entrypoint.sh:/smp/entrypoint.sh:ro
+    tmpfs:
+      - /run/frpc:mode=0700
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      nginx:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "pidof", "frpc"]  # fails while the entrypoint reports a configuration error
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+    restart: unless-stopped
+
+  # Let's Encrypt certificate for SMP_PUBLIC_HOSTNAME through Cloudflare DNS-01 (needs no
+  # inbound port), issued on first start and renewed automatically (lego, checked twice a
+  # day). Writes nginx/certs/fullchain.pem + privkey.pem and keeps all ACME state in
+  # nginx/certs/acme/ (never touched by upgrade.sh / release). Only acts when
+  # SMP_CERT_MODE=letsencrypt-cloudflare. See acme/entrypoint.sh.
+  acme:
+    profiles: ["acme"]
+    image: goacme/lego:v4.35.2
+    entrypoint: ["/bin/sh", "/smp/entrypoint.sh"]
+    environment:
+      SMP_CERT_MODE: ${SMP_CERT_MODE:-manual}
+      SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
+      SMP_CERT_NAMES: ${SMP_CERT_NAMES:-}  # several units: e.g. *.smp.tools,smp.tools (empty = SMP_PUBLIC_HOSTNAME)
+      SMP_ACME_EMAIL: ${SMP_ACME_EMAIL:-}
+      SMP_ACME_STAGING: ${SMP_ACME_STAGING:-0}
+      # lego's name for the Cloudflare API token
+      CF_DNS_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+    volumes:
+      - ./acme/entrypoint.sh:/smp/entrypoint.sh:ro
+      - ./nginx/certs:/etc/nginx/certs
+    tmpfs:
+      - /run/acme:mode=0700
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "test", "-f", "/run/acme/ok"]  # the last issue/renew check succeeded
+      interval: 5m
+      timeout: 5s
+      start_period: 10m
+    restart: unless-stopped
+
+  # Device tunnel gateway: ends the WireGuard tunnel (kernel WireGuard, interface wg0) of
+  # approved PCs and firewalls it (nftables): PCs reach only what the server's `allow` list
+  # says, never each other. No NAT. The peer list and the allow list come from the server
+  # through the wgshared volume (peers.json); the gateway reports back in status.json.
+  # The private key lives only in the wgdata volume. See wg/entrypoint.sh and
+  # docs/tunnel-gateway.md. The Docker host needs the `wireguard` kernel module.
+  wg:
+    profiles: ["tunnel"]
+    build: ./wg
+    entrypoint: ["/bin/sh", "/smp/entrypoint.sh"]
+    environment:
+      SMP_WG_PORT: ${SMP_WG_PORT:-51820}
+      # only the gateway's address until the server's peers.json arrives; then the file wins
+      SMP_WG_SUBNET: ${SMP_WG_SUBNET:-10.77.0.0/16}
+      # DNS for the tunnel PCs: their queries to the gateway's address (UDP/TCP 53) go to this
+      # host:port (the sinkhole). Set but EMPTY in .env switches it off (hence "-", not ":-").
+      SMP_WG_DNS_UPSTREAM: ${SMP_WG_DNS_UPSTREAM-dns-sinkhole:1053}
+      # The domain controller (profile "domain"): the gateway routes SMP_DC_IP/32 to the
+      # `samba-dc` container, found by this name through docker's DNS. Empty SMP_DC_IP = no
+      # route (no domain).
+      SMP_DC_IP: ${SMP_DC_IP:-}
+      SMP_WG_DC_HOST: ${SMP_WG_DC_HOST:-samba-dc}
+    ports:
+      - "${SMP_BIND_ADDR:-0.0.0.0}:${SMP_WG_PORT:-51820}:51820/udp"
+    volumes:
+      - ./wg:/smp:ro
+      - wgdata:/data
+      - wgshared:/shared
+    tmpfs:
+      - /run/wg:mode=0700
+    sysctls:
+      # route between wg0 and the docker network (the nftables forward chain decides what passes)
+      net.ipv4.ip_forward: 1
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      # NET_ADMIN: create wg0, set its address and peers, load the nftables rules. That is
+      # all it is for: no privileged mode, no host network.
+      - NET_ADMIN
+      # DAC_OVERRIDE: root in the container (which has no other capability) must still write
+      # status.json into, and read peers.json from, the wgshared volume, which the server
+      # (uid 10001) owns. Only the three mounted volumes are writable (read_only otherwise).
+      - DAC_OVERRIDE
+    healthcheck:
+      # wg0 exists and the gateway wrote status.json within the last 40 seconds
+      test: ["CMD-SHELL", "test -d /sys/class/net/wg0 && test $$(( $$(date +%s) - $$(stat -c %Y /shared/status.json) )) -lt 40"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+    restart: unless-stopped
+
+  # Samba Active Directory domain controller for the school's Windows domain: Kerberos, LDAP
+  # (LDAPS for SMP), SMB (SYSVOL), DNS for the AD zone and a time service (chrony) for the
+  # PCs. The first start provisions the domain from SMP_AD_DOMAIN / SMP_AD_NETBIOS (.env,
+  # written by install.sh) and the Administrator's password (./secrets/ad_admin_password,
+  # written by install.sh too, see `secrets:` at the bottom); later starts never do, and refuse
+  # a changed domain name. The whole DC (databases, SYSVOL, smb.conf, TLS certificate) is
+  # the sambadata volume. See samba-dc/entrypoint.sh and docs/domain-controller.md.
+  # Addressing, no NAT: the PCs reach SMP_DC_IP, an extra address the entrypoint puts on
+  # this container (needs NET_ADMIN); the route back to the tunnel subnet goes through the
+  # `wg` gateway, which holds the reverse route. No port is published here: for the LAN see
+  # docker-compose.dc-lan.yml (SMP_DC_LAN_ACCESS=on|allowlist). Its own nftables firewall
+  # drops everything but the docker network, the tunnel subnet and what the LAN setting lets in.
+  samba-dc:
+    profiles: ["domain"]
+    build: ./samba-dc
+    hostname: dc   # the controller is dc.<SMP_AD_DOMAIN>
+    init: true
+    environment:
+      SMP_AD_DOMAIN: ${SMP_AD_DOMAIN:-}
+      SMP_AD_NETBIOS: ${SMP_AD_NETBIOS:-}
+      SMP_DC_IP: ${SMP_DC_IP:-10.77.0.2}
+      SMP_DC_LAN_ACCESS: ${SMP_DC_LAN_ACCESS:-off}
+      SMP_DC_LAN_ALLOW: ${SMP_DC_LAN_ALLOW:-}
+      SMP_DC_PEERS: ${SMP_DC_PEERS:-}  # a second DC: its host's main address + its SMP_DC_IP
+      SMP_DOCKER_SUBNET: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}
+      SMP_WG_SUBNET: ${SMP_WG_SUBNET:-10.77.0.0/16}
+      # Password lockout: wrong passwords before an account locks (0 = never), and for how
+      # many minutes it stays locked (also the time after which the count restarts).
+      SMP_AD_LOCKOUT_THRESHOLD: ${SMP_AD_LOCKOUT_THRESHOLD:-20}
+      SMP_AD_LOCKOUT_MINUTES: ${SMP_AD_LOCKOUT_MINUTES:-2}
+      # Baseline Group Policy (samba-dc/gpo.py, docs/domain-controller.md "Group Policy baseline"):
+      # minutes idle before a staff Windows session locks (0 = off), logons Windows remembers per PC
+      # (0-50), days before a student's unused profile is deleted from a PC (0 = off), and the
+      # public name PCs download the agent from when it is missing (empty = no repair script).
+      SMP_GPO_STAFF_LOCK_MINUTES: ${SMP_GPO_STAFF_LOCK_MINUTES:-10}
+      SMP_GPO_CACHED_LOGONS: ${SMP_GPO_CACHED_LOGONS:-50}
+      SMP_GPO_PROFILE_MAX_AGE_DAYS: ${SMP_GPO_PROFILE_MAX_AGE_DAYS:-30}
+      SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
+    # The SMP server reaches LDAPS at this name, the one in the DC's TLS certificate
+    # (dc.<domain>), which resolves to the DC's docker address. The fallback only keeps
+    # compose rendering when the variable is empty (then the service is never started).
+    networks:
+      default:
+        aliases:
+          - dc.${SMP_AD_DOMAIN:-domain.invalid}
+    # The Administrator's password, as a file at /run/secrets/ad_admin_password (not an
+    # environment variable, so `docker inspect` does not show it). Only read at the first
+    # start. Compose needs the file to exist whenever this service is created, even for a
+    # later start that does not read it (and for `run` of this service, e.g. dc-restore);
+    # a stack without the `domain` profile never looks at it.
+    secrets:
+      - ad_admin_password
+    # Docker's DNS stays the resolver (it finds `wg`); names it does not know are asked of
+    # Samba's own DNS on loopback, so the container sees its zone (samba_dnsupdate needs it).
+    dns:
+      - 127.0.0.1
+    volumes:
+      - sambadata:/var/lib/samba
+      # Written here at every start (SMP's service account password, the TLS CA, the
+      # domain's names), read-only in the `server` service: see "The service account" in
+      # docs/domain-controller.md.
+      - dcshare:/dc-share
+      # The provisioning queue (offline domain join): requests/ and results/, both owned by
+      # the server's uid and mode 700; only this container and `server` mount it. See
+      # "The provisioning queue" in docs/domain-controller.md.
+      - dcjobs:/dc-jobs
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      # NET_ADMIN: the extra address and the tunnel route, and the nftables firewall.
+      - NET_ADMIN
+      # CHOWN, DAC_OVERRIDE, FOWNER: Samba (root) sets owners and Windows ACLs on SYSVOL and
+      # the databases, and reads files that belong to other (mapped) users. SETUID, SETGID:
+      # Samba switches users for file access, and chrony drops to its own user.
+      # NET_BIND_SERVICE: chrony keeps it to bind UDP 123 (it refuses to start without).
+      # Tested: with none of them provisioning panics, and chrony fails with
+      # "cap_set_proc() failed" without NET_BIND_SERVICE; FSETID is not needed. No
+      # SYS_ADMIN: SYSVOL's ACLs use user.* attributes (acl_xattr:security_acl_name).
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - NET_BIND_SERVICE
+    healthcheck:
+      test: ["CMD", "/smp/healthcheck"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 180s   # the first start provisions the domain
+    restart: unless-stopped
+
 networks:
   default:
     ipam:
@@ -125,3 +390,23 @@ volumes:
   pgdata:
   dnsdata:
   softwaredata:
+  # device tunnel (profile "tunnel"): the gateway's private key / the server-gateway files
+  wgdata:
+  wgshared:
+  # Windows domain (profile "domain"): the whole domain controller (see samba-dc/)
+  sambadata:
+  # What the DC tells the SMP server (profile "domain", read-only in `server`): the
+  # directory-sync account's password, the TLS CA and the domain's names. Rewritten at every
+  # DC start, so it needs no backup; empty without the domain.
+  dcshare:
+  # The offline-join provisioning queue between `server` and `samba-dc` (profile "domain"):
+  # requests/ and results/. Short-lived files only (a result holds a machine password until
+  # the server reads it; the DC deletes unread ones after 15 minutes), so it needs no backup.
+  dcjobs:
+
+secrets:
+  # Domain controller (profile "domain"): the Administrator's initial password, a file next to
+  # .env (owner root, mode 600), written by install.sh when the domain is set up and never
+  # touched by upgrade.sh. Compose only checks the file for services that are started.
+  ad_admin_password:
+    file: ./secrets/ad_admin_password

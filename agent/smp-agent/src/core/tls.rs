@@ -16,7 +16,14 @@
 //! impostor server can't take over an installed agent.
 //!
 //! TLS handshake signatures are always verified, also for pinned certificates.
+//!
+//! Hybrid routing (route.rs): a connection to the server's LAN address uses the
+//! *strict* verifier (`PinningVerifier::strict_view`), which accepts only rule 1: a
+//! certificate the OS trusts for the public hostname. No pin match and no first-use
+//! trust: whatever answers at a LAN address (a rogue device, another school's
+//! server behind the same private address) must prove it is the real server.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -28,27 +35,95 @@ use sha2::{Digest, Sha256};
 
 use crate::core::identity::hex;
 
+/// What the pin says about the certificate that was presented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    /// Nothing pinned yet (first contact).
+    None,
+    /// It is the pinned certificate.
+    Match,
+    /// Something else is pinned.
+    Mismatch,
+}
+
+/// The decision of the rules above, apart from the TLS machinery so it can be tested:
+/// is a certificate accepted, given whether the OS trusts it for the name (`os_trusted`)
+/// and what the pin says? `strict` (the LAN route): only the OS decides.
+pub fn accepts(strict: bool, os_trusted: bool, pin: Pin) -> bool {
+    if os_trusted {
+        return true; // rule 1
+    }
+    if strict {
+        return false;
+    }
+    pin != Pin::Mismatch // rule 2 (match) or rule 3 (no pin yet)
+}
+
 #[derive(Debug)]
 pub struct PinningVerifier {
     pinned: Mutex<Option<String>>,
-    last_seen: Mutex<Option<String>>,
+    /// Shared with the strict view, which clears it (see `strict_view`).
+    last_seen: Arc<Mutex<Option<String>>>,
     system: Option<Arc<WebPkiServerVerifier>>,
     provider: Arc<CryptoProvider>,
+    /// Only rule 1 (see the module comment).
+    strict: bool,
+    /// Strict mode: a certificate was refused since `take_rejection` last asked.
+    rejected: AtomicBool,
 }
 
 impl PinningVerifier {
     pub fn new(pinned: Option<String>) -> Arc<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = RootCertStore::empty();
         for cert in rustls_native_certs::load_native_certs().certs {
             let _ = roots.add(cert); // skip certificates rustls can't parse
         }
+        Self::with_roots(pinned, roots)
+    }
+
+    /// Like `new`, with the trusted CAs given (tests use their own CA).
+    pub(crate) fn with_roots(pinned: Option<String>, roots: RootCertStore) -> Arc<Self> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let system = if roots.is_empty() {
             None
         } else {
             WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build().ok()
         };
-        Arc::new(Self { pinned: Mutex::new(pinned), last_seen: Mutex::new(None), system, provider })
+        Arc::new(Self {
+            pinned: Mutex::new(pinned),
+            last_seen: Arc::new(Mutex::new(None)),
+            system,
+            provider,
+            strict: false,
+            rejected: AtomicBool::new(false),
+        })
+    }
+
+    /// The verifier for connections to the server's LAN address: same trusted CAs, but
+    /// strict (rule 1 only), with no pin of its own. It never records a certificate as
+    /// "seen" (nothing seen on the LAN may be pinned); when it accepts one it clears
+    /// this verifier's last-seen value instead, which may be a refused public
+    /// certificate that must not be pinned after a successful LAN request.
+    pub fn strict_view(&self) -> Arc<Self> {
+        Arc::new(Self {
+            pinned: Mutex::new(None),
+            last_seen: self.last_seen.clone(),
+            system: self.system.clone(),
+            provider: self.provider.clone(),
+            strict: true,
+            rejected: AtomicBool::new(false),
+        })
+    }
+
+    /// Strict mode: was a certificate refused since the last call? (A failed LAN
+    /// request whose cause is this is a route failure, not a network error.)
+    pub fn take_rejection(&self) -> bool {
+        self.rejected.swap(false, Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_seen(&self, fingerprint: &str) {
+        *self.last_seen.lock().unwrap() = Some(fingerprint.to_string());
     }
 
     /// SHA-256 (hex) of the certificate the last connection presented.
@@ -70,20 +145,33 @@ impl ServerCertVerifier for PinningVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
+        let os_trusted = self.system.as_ref().is_some_and(|system| {
+            system.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now).is_ok()
+        });
+        if self.strict {
+            if accepts(true, os_trusted, Pin::None) {
+                *self.last_seen.lock().unwrap() = None;
+                return Ok(ServerCertVerified::assertion());
+            }
+            self.rejected.store(true, Ordering::Relaxed);
+            return Err(TlsError::General(
+                "the server's LAN address doesn't present a certificate this computer trusts for the server's name".into(),
+            ));
+        }
+
         let seen = hex(&Sha256::digest(end_entity.as_ref()));
         *self.last_seen.lock().unwrap() = Some(seen.clone());
-
-        if let Some(system) = &self.system {
-            if system.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now).is_ok() {
-                return Ok(ServerCertVerified::assertion()); // rule 1: a trusted certificate
-            }
-        }
-        match self.pinned.lock().unwrap().as_deref() {
-            Some(pin) if pin == seen => Ok(ServerCertVerified::assertion()), // rule 2
-            None => Ok(ServerCertVerified::assertion()),                     // rule 3: first contact
-            Some(_) => Err(TlsError::General(
+        let pin = match self.pinned.lock().unwrap().as_deref() {
+            Some(pin) if pin == seen => Pin::Match,
+            Some(_) => Pin::Mismatch,
+            None => Pin::None,
+        };
+        if accepts(false, os_trusted, pin) {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(TlsError::General(
                 "the server's certificate changed and isn't trusted by this computer (possible impostor server)".into(),
-            )),
+            ))
         }
     }
 
@@ -120,4 +208,201 @@ pub fn client_config(verifier: Arc<PinningVerifier>) -> Arc<rustls::ClientConfig
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     Arc::new(config)
+}
+
+#[cfg(test)]
+pub(crate) mod testpki {
+    //! A test certificate authority and servers certified by it (ECDSA P-256, valid
+    //! until 2126), so the verifier can be tested with real TLS handshakes on loopback.
+    //! Generated once with `openssl`; the private keys protect nothing.
+    //!   CA_CERT     the root: the tests' only trusted CA
+    //!   GOOD_*      issued by it, valid for the name "localhost"
+    //!   OTHER_*     issued by it, but for "other.example" (a wrong name)
+    //!   SELF_*      self-signed for "localhost" (not issued by the CA)
+
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    use rustls::RootCertStore;
+
+    pub const CA_CERT: &str =
+        "MIIBcjCCARigAwIBAgIUcQPSNdIPUjdsgSnBhT70772IVukwCgYIKoZIzj0EAwIwFjEUMBIGA1UEAwwLU01QIHRlc3QgQ0EwIBcNMjYxMTI4MTMyOTU1WhgPMjEyNjExMDQxMzI5NTVaMBYxFDASBgNVBAMMC1NNUCB0ZXN0IENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEbix6SSEPri4QfFpTRwvw2cxJ19tgED7KU20gKTTeJWvyR9MfG/2q3bMgSWoKKHlwuAWC1sQCFnhthA8MInZTpaNCMEAwHQYDVR0OBBYEFN3Zxh/0Z38gFGxtkh1dpUNs/sPJMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0gAMEUCIEjF3brZbtaS4yf8h/O5iFc52Wx5WpYmQ+laynD+bLnFAiEAx9e2MPogBzTRcdPwDpE2YuxODfYTZTl6kE0tV87mkfQ=";
+    pub const GOOD_CERT: &str =
+        "MIIBbjCCARSgAwIBAgIUYTWQHY7r2wvezWBhjeFqRhHmxSYwCgYIKoZIzj0EAwIwFjEUMBIGA1UEAwwLU01QIHRlc3QgQ0EwIBcNMjYxMTI4MTMyOTU1WhgPMjEyNjExMDQxMzI5NTVaMA8xDTALBgNVBAMMBGdvb2QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAT5ftlBpDUY4oX4U0e0FmpvWclp4d8zta/fPklD+U71ijHGErfxN50OnHfWCfrOIvcBAqppEER4PDMduNf0ThF3o0UwQzAJBgNVHRMEAjAAMAsGA1UdDwQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwIDSAAwRQIgG7jLI7Mg66lITZpqIa2t0CAMdH2ikP7IRlf4Nt36vpwCIQDfsifq0lVgEFFU4pIqePZZZSDxxRB4QOHvCXE9XyU+gQ==";
+    pub const OTHER_CERT: &str =
+        "MIIBcjCCARmgAwIBAgIUYTWQHY7r2wvezWBhjeFqRhHmxScwCgYIKoZIzj0EAwIwFjEUMBIGA1UEAwwLU01QIHRlc3QgQ0EwIBcNMjYxMTI4MTMyOTU1WhgPMjEyNjExMDQxMzI5NTVaMBAxDjAMBgNVBAMMBW90aGVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVsfn3HQH8QG2wgr6XxExtsT6U/xi8HG+3gNrvni4Y+pcBxdoRKOLx2WRu7W8rkIdXEqNvHM8nRR8Lup28tKviaNJMEcwCQYDVR0TBAIwADALBgNVHQ8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGAYDVR0RBBEwD4INb3RoZXIuZXhhbXBsZTAKBggqhkjOPQQDAgNHADBEAiB7UwQoqK93s11feLEznTIoZHS2c/tn4MM72E8aByAtXwIgYB3DPLmgG6sJj0Lv/NuO2gIoElXxlidMjs/Bcw62pK4=";
+    pub const SELF_CERT: &str =
+        "MIIBdTCCARqgAwIBAgIUbazzMK/xkqRm4ahPLL2MO1xMjtQwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTEyODEzMjk1NVoYDzIxMjYxMTA0MTMyOTU1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQNmyPpXGHsXmRptodebh2G+VFLzr4BxIkI7O9V/nRlniLxwjZP7nqdqSul72KJcy/OgCajL1GHxtq1wM42/fpFo0gwRjAdBgNVHQ4EFgQURrYTjmfbtY2T4OeP9yKacOXeMQEwDwYDVR0TAQH/BAUwAwEB/zAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwIDSQAwRgIhAIiqN08aFYk+CLnjoJHIdRdcFgpVlgr3/3dBQZs6Czs0AiEAw/FR06ZR3TKpDB6+60UPUwKUCixnM4cQBv9Yb4+1ojw=";
+    pub const GOOD_KEY: &str =
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQglnwI20TSNAs8H8piaZO41fqh9KDELSyTZdebxk31PsGhRANCAAT5ftlBpDUY4oX4U0e0FmpvWclp4d8zta/fPklD+U71ijHGErfxN50OnHfWCfrOIvcBAqppEER4PDMduNf0ThF3";
+    pub const OTHER_KEY: &str =
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgm0EKROoB+K+0gi7TTpHjdWS96aD0142UbVePXnT36MyhRANCAARWx+fcdAfxAbbCCvpfETG2xPpT/GLwcb7eA2u+eLhj6lwHF2hEo4vHZZG7tbyuQh1cSo28czydFHwu6nby0q+J";
+    pub const SELF_KEY: &str =
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgkkmFN4BxAeIe7R/BEHo5HLSO6BGjCGiehWwTMJsBbqKhRANCAAQNmyPpXGHsXmRptodebh2G+VFLzr4BxIkI7O9V/nRlniLxwjZP7nqdqSul72KJcy/OgCajL1GHxtq1wM42/fpF";
+
+    pub fn der(b64: &str) -> Vec<u8> {
+        STANDARD.decode(b64).unwrap()
+    }
+
+    /// The tests' trusted CAs (what the OS store is in production).
+    pub fn roots() -> RootCertStore {
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(der(CA_CERT))).unwrap();
+        roots
+    }
+
+    /// An HTTPS server on 127.0.0.1 that answers every GET with `body` (JSON) and counts
+    /// the requests it answered (handshakes that failed don't count).
+    pub struct TestServer {
+        pub addr: SocketAddr,
+        pub answered: Arc<AtomicUsize>,
+    }
+
+    impl TestServer {
+        pub fn answered(&self) -> usize {
+            self.answered.load(Ordering::Relaxed)
+        }
+    }
+
+    pub fn serve(cert_b64: &str, key_b64: &str, body: &'static str) -> TestServer {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(der(cert_b64))],
+                PrivatePkcs8KeyDer::from(der(key_b64)).into(),
+            )
+            .unwrap();
+        let config = Arc::new(config);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let answered = Arc::new(AtomicUsize::new(0));
+        let count = answered.clone();
+        std::thread::spawn(move || {
+            for tcp in listener.incoming().flatten() {
+                let (config, count) = (config.clone(), count.clone());
+                std::thread::spawn(move || {
+                    let Ok(conn) = rustls::ServerConnection::new(config) else { return };
+                    let mut tls = rustls::StreamOwned::new(conn, tcp);
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut buf) {
+                            Ok(0) | Err(_) => return, // the client refused our certificate
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if tls.write_all(answer.as_bytes()).is_ok() && tls.flush().is_ok() {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                });
+            }
+        });
+        TestServer { addr, answered }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_decision_table() {
+        use Pin::*;
+        // normal mode: rule 1, or the pin, or first contact; a different pin is refused
+        assert!(accepts(false, true, Mismatch), "OS-trusted beats a stale pin (rule 1)");
+        assert!(accepts(false, true, Match));
+        assert!(accepts(false, true, Pin::None));
+        assert!(accepts(false, false, Match), "rule 2");
+        assert!(accepts(false, false, Pin::None), "rule 3: first contact");
+        assert!(!accepts(false, false, Mismatch));
+        // strict mode (the LAN route): the OS alone decides; the pin and first contact never count
+        assert!(accepts(true, true, Mismatch));
+        assert!(accepts(true, true, Match));
+        assert!(accepts(true, true, Pin::None));
+        assert!(!accepts(true, false, Match), "no pin match on the LAN");
+        assert!(!accepts(true, false, Pin::None), "no trust on first use on the LAN");
+        assert!(!accepts(true, false, Mismatch));
+    }
+
+    /// A real handshake against a loopback server. `name`: what the client believes it
+    /// connects to (the public hostname); returns whether the handshake was accepted.
+    fn handshake(verifier: Arc<PinningVerifier>, cert: &str, key: &str, name: &'static str) -> bool {
+        use std::io::{Read, Write};
+        let server = testpki::serve(cert, key, "{}");
+        let config = client_config(verifier);
+        let conn = rustls::ClientConnection::new(config, ServerName::try_from(name).unwrap()).unwrap();
+        let tcp = std::net::TcpStream::connect(server.addr).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        let sent = tls.write_all(b"GET / HTTP/1.1\r\n\r\n").and_then(|_| tls.flush());
+        let mut first = [0u8; 1];
+        sent.is_ok() && tls.read(&mut first).is_ok()
+    }
+
+    #[test]
+    fn strict_mode_end_to_end() {
+        use testpki::*;
+        let verifier = PinningVerifier::with_roots(None, roots());
+        let strict = verifier.strict_view();
+
+        // a certificate the OS trusts, for the right name: accepted in both modes
+        assert!(handshake(strict.clone(), GOOD_CERT, GOOD_KEY, "localhost"));
+        assert!(!strict.take_rejection());
+        assert!(handshake(verifier.clone(), GOOD_CERT, GOOD_KEY, "localhost"));
+
+        // trusted CA, wrong name: the name check is part of rule 1
+        assert!(!handshake(strict.clone(), OTHER_CERT, OTHER_KEY, "localhost"));
+        assert!(strict.take_rejection(), "a refusal is recorded (a LAN route failure)");
+        assert!(!strict.take_rejection(), "...and read once");
+
+        // untrusted self-signed: strict refuses; the normal verifier trusts it on first use...
+        assert!(!handshake(strict.clone(), SELF_CERT, SELF_KEY, "localhost"));
+        assert!(strict.take_rejection());
+        assert!(handshake(verifier.clone(), SELF_CERT, SELF_KEY, "localhost"));
+        // ...and then by pin (rule 2); strict still refuses the very same, pinned certificate
+        let pinned = verifier.last_seen();
+        assert!(pinned.is_some());
+        verifier.pin(pinned.clone());
+        assert!(handshake(verifier.clone(), SELF_CERT, SELF_KEY, "localhost"));
+        assert!(!handshake(strict.clone(), SELF_CERT, SELF_KEY, "localhost"), "no pin match on the LAN");
+        // a different untrusted certificate than the pinned one: refused in normal mode too
+        assert!(!handshake(verifier.clone(), OTHER_CERT, OTHER_KEY, "localhost"), "another certificate than the pin");
+    }
+
+    #[test]
+    fn strict_mode_never_records_a_certificate_and_clears_a_stale_one() {
+        use testpki::*;
+        let verifier = PinningVerifier::with_roots(None, roots());
+        let strict = verifier.strict_view();
+        assert!(!handshake(strict.clone(), SELF_CERT, SELF_KEY, "localhost"));
+        assert_eq!(verifier.last_seen(), None, "a refused LAN certificate isn't \"seen\"");
+
+        // the public route saw (and refused) something; a good LAN handshake must not leave it to be pinned
+        verifier.pin(Some("0".repeat(64)));
+        assert!(!handshake(verifier.clone(), SELF_CERT, SELF_KEY, "localhost"));
+        assert!(verifier.last_seen().is_some());
+        assert!(handshake(strict, GOOD_CERT, GOOD_KEY, "localhost"));
+        assert_eq!(verifier.last_seen(), None);
+    }
+
+    #[test]
+    fn without_trusted_roots_strict_mode_accepts_nothing() {
+        use testpki::*;
+        let verifier = PinningVerifier::with_roots(None, RootCertStore::empty());
+        assert!(!handshake(verifier.strict_view(), GOOD_CERT, GOOD_KEY, "localhost"));
+        assert!(handshake(verifier, GOOD_CERT, GOOD_KEY, "localhost"), "normal mode: first use");
+    }
 }

@@ -75,6 +75,8 @@ class DeviceOut(ORMModel):
     last_seen_at: datetime | None
     room_mode: str
     logged_in_user: str | None
+    staff_session: bool = False  # a staff member is logged in: lock, monitoring, remote control are off (Phase S)
+    route: str | None = None  # how its agent reaches the server: "lan" / "public" (None: unknown); only meaningful while online
     notes: str
 
 

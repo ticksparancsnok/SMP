@@ -1,0 +1,385 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+"""Agent DNS everywhere (Phase 5, server side): the sinkhole's filtering follows the PC.
+
+The agent runs a small resolver on 127.0.0.1 and sends the PC's lookups to the sinkhole
+(the school's DNS server, CoreDNS in `dns-sinkhole`) by the first route that works:
+
+  lan     the sinkhole's address on the school network, plain DNS over UDP/TCP
+  tunnel  the gateway's address in the tunnel network (only for PCs whose tunnel is on)
+  doh     DNS over HTTPS to this server (api.py), for PCs outside the school and on
+          networks that block UDP. Same signed requests as every agent endpoint.
+
+This module is the control plane for that:
+
+  settings   admin-only: the sinkhole's LAN address and port, the address blocked names
+             resolve to, and the sinkhole's DNS address inside the docker network (where
+             the DoH endpoint forwards to). Each empty/0 = the deployment's environment
+             (SMP_SINKHOLE_IP, SMP_DNS_PORT, SMP_DNS_UPSTREAM; core/config.py)
+  policy     kind "agentdns": the resolver is on for an org, building, room or device, and
+             what the PC does when no route works (fail_open: keep an unfiltered fallback
+             DNS server; fail_closed: none, for exams). No assignment = off.
+             Policy resolution (core/policy.py) lets the highest priority win first and the
+             most specific target only break ties, so an assignment to a room does NOT beat
+             an org assignment of a higher priority (same as the tunnel).
+  agent      the "agentdns" section of the PC's config, only while the policy is on for it,
+             with the school's blocked domains for the browsers' own policies
+             ("browser_blocklist": a blocked HTTPS site can't show the block page through DNS
+             alone; dns/browser.py says what is in the list and how big it may be)
+  doh        POST /api/v1/agentdns/agent/query (api.py, proxy.py): a signed DNS query in,
+             the sinkhole's answer out
+
+Security notes for the DoH endpoint (details in proxy.py): devices are cached in memory for up
+to 60 s, so a retired or switched-off PC can still resolve for up to 60 s (the events that
+change this clear the cache at once); and replays of a signed DNS query are accepted by
+design (the only effect is the same public DNS answer; the replay guard of the other agent
+endpoints is too heavy for a lookup per click). The signature and clock-skew checks stay.
+Query names are logged at DEBUG only and nothing is written to the database per query.
+
+Roadmap: D8, O3, section 9 Phase 5. The DNS lists themselves stay global (the `dns` module);
+this module only moves the PC's lookups to them.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import logging
+import re
+import time
+import uuid
+from typing import Any, Literal
+
+from fastapi import APIRouter
+from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic_core import PydanticCustomError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from smp.core import db as database
+from smp.core.config import get_settings
+from smp.core.events import Event
+from smp.core.models import Device, DeviceStatus, ModuleSetting, Organization
+from smp.core.module import Module
+from smp.core.orgs import unit_of
+from smp.core.policy import effective_policies
+from smp.modules.dns.browser import BROWSER_LIST_MAX, BrowserList, browser_blocklist
+
+log = logging.getLogger(__name__)
+
+KIND = "agentdns"
+DOH_PATH = "/api/v1/agentdns/agent/query"
+# What a unit's own sinkhole (`dns-sinkhole-<slug>`, unit_sinkhole) answers for a blocked name: the unit
+# generator sets that container's SINKHOLE_IP to this. Hosted units have no school-network route and so no
+# block page; 0.0.0.0 fails at once in browsers, and is the address the agent rewrites to anyway.
+UNIT_BLOCK_IP = "0.0.0.0"
+BLOCK_TTL = 60  # seconds: the TTL the sinkhole gives blocked names (Site-blocker's Corefile); the agent caches them as long
+DEFAULT_DNS_PORT = 53
+BROWSER_LIST_TTL = 300  # seconds: safety net for a list change that sent no event; events clear it at once
+
+_HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9_-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9_-]{0,61}[a-z0-9])?)*$")
+
+
+def _invalid(setting: str, reason: str) -> PydanticCustomError:
+    # PydanticCustomError, not ValueError: the settings endpoint puts pydantic's error list in
+    # a JSON response, and a ValueError inside it can't be serialised (a 500).
+    return PydanticCustomError("agentdns_setting", "{reason}", {"reason": reason, "setting": setting})
+
+
+def parse_ipv4(value: str, *, allow_unspecified: bool = False) -> str:
+    """An IPv4 literal as a normalised string, or ValueError saying what is wrong."""
+    try:
+        addr = ipaddress.IPv4Address(value.strip())
+    except ValueError:
+        raise ValueError("expected an IPv4 address such as 192.168.1.10 (not a host name or a port)") from None
+    if addr.is_multicast or addr == ipaddress.IPv4Address("255.255.255.255"):
+        raise ValueError("not a usable address")
+    if addr.is_unspecified and not allow_unspecified:
+        raise ValueError("not a usable address")
+    return str(addr)
+
+
+def parse_host_port(value: str) -> tuple[str, int]:
+    """"host:port" (a host name or IPv4 address, a port 1-65535) as a tuple, or ValueError."""
+    host, sep, port = value.strip().lower().rpartition(":")
+    if not sep or not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535:
+        raise ValueError("expected host:port, e.g. dns-sinkhole:1053")
+    if re.fullmatch(r"[0-9.]+", host):  # looks like an address: it must be a valid one
+        return parse_ipv4(host), int(port)
+    if not _HOSTNAME_RE.match(host):
+        raise ValueError("expected a host name or an IPv4 address before the port")
+    return host, int(port)
+
+
+class AgentDnsSettings(BaseModel):
+    lan_address: str = Field(
+        "", description="The DNS server's (sinkhole's) address on the school network, an IPv4 address, which computers "
+        "in the school ask directly. Empty: the server's SMP_SINKHOLE_IP setting. If both are empty, computers have "
+        "no school-network route and use the tunnel or DNS over HTTPS",
+    )
+    lan_port: int = Field(
+        0, ge=0, le=65535, description="Its port on the school network. 0: the server's SMP_DNS_PORT setting (53)",
+    )
+    block_ip: str = Field(
+        "", description="The address blocked names resolve to (where the block page is served), an IPv4 address. "
+        "Empty: the school-network address above",
+    )
+    upstream: str = Field(
+        "", description="host:port of the sinkhole's DNS inside the docker network, where DNS over HTTPS queries are "
+        "forwarded. Empty: the server's SMP_DNS_UPSTREAM setting (dns-sinkhole:1053)",
+    )
+
+    @field_validator("lan_address")
+    @classmethod
+    def _v_lan_address(cls, v: str) -> str:
+        if not v.strip():
+            return ""
+        try:
+            addr = parse_ipv4(v)
+        except ValueError as e:
+            raise _invalid("lan_address", str(e)) from None
+        if ipaddress.IPv4Address(addr).is_loopback or ipaddress.IPv4Address(addr).is_link_local:
+            raise _invalid("lan_address", "not a usable address for computers on the school network")
+        return addr
+
+    @field_validator("block_ip")
+    @classmethod
+    def _v_block_ip(cls, v: str) -> str:
+        if not v.strip():
+            return ""
+        try:
+            return parse_ipv4(v, allow_unspecified=True)  # 0.0.0.0 is a fine "blocked" answer
+        except ValueError as e:
+            raise _invalid("block_ip", str(e)) from None
+
+    @field_validator("upstream")
+    @classmethod
+    def _v_upstream(cls, v: str) -> str:
+        if not v.strip():
+            return ""
+        try:
+            host, port = parse_host_port(v)
+        except ValueError as e:
+            raise _invalid("upstream", str(e)) from None
+        return f"{host}:{port}"
+
+
+class AgentDnsPolicy(BaseModel):
+    """Per org / building / room / device. `enabled: false` switches the resolver off where a
+    broader assignment of the same or a lower priority switched it on."""
+
+    enabled: bool = Field(True, description="The agent resolves this computer's DNS through the school's sinkhole")
+    failure_mode: Literal["fail_open", "fail_closed"] = Field(
+        "fail_open",
+        description="When no route to the sinkhole works: fail_open keeps an unfiltered fallback DNS server on the "
+        "computer so the internet still works; fail_closed removes it (no internet until a route works), for exams",
+    )
+
+
+def unit_sinkhole(slug: str) -> str | None:
+    """host:port of the unit's own sinkhole container (`dns-sinkhole-<slug>`, same DNS port as the
+    environment's), or None while the unit has none: it has one exactly when its token file exists
+    (modules/dns/api.py `_unit_token`, which the DNS sync uses to decide the same)."""
+    from smp.modules.dns.api import _unit_token  # ruff: ignore[import-outside-top-level]
+
+    if _unit_token(slug) is None:
+        return None
+    try:
+        port = parse_host_port(get_settings().dns_upstream)[1]
+    except ValueError:
+        port = 1053
+    return f"dns-sinkhole-{slug}:{port}"
+
+
+async def load_settings(db: AsyncSession, org_id) -> AgentDnsSettings:
+    """The unit's settings as they take effect: a unit with a sinkhole of its own (unit_sinkhole) and no
+    `upstream` of its own gets that one in `upstream`, so every reader (DoH forwarding) follows it."""
+    row = await db.get(ModuleSetting, (org_id, KIND))
+    settings = AgentDnsSettings.model_validate(row.data if row else {})
+    if not settings.upstream and (org := await db.get(Organization, org_id)) is not None:
+        settings.upstream = unit_sinkhole(org.slug) or ""
+    return settings
+
+
+async def effective_policy(db: AsyncSession, device: Device) -> AgentDnsPolicy | None:
+    """The agentdns policy that applies to this device, or None (no assignment, or invalid data = off)."""
+    effective = await effective_policies(db, device.org_id, device=device, kinds={KIND})
+    if (ep := effective.get(KIND)) is None:
+        return None
+    try:
+        return AgentDnsPolicy.model_validate(ep.policy.data)
+    except ValidationError:
+        log.warning("agentdns: policy %s has invalid data; treated as off", ep.policy.id)
+        return None
+
+
+async def agentdns_enabled(db: AsyncSession, device: Device) -> AgentDnsPolicy | None:
+    """The policy if the resolver is on for this device, else None."""
+    policy = await effective_policy(db, device)
+    return policy if policy is not None and policy.enabled else None
+
+
+def lan_route(settings: AgentDnsSettings) -> tuple[str, int] | None:
+    """The sinkhole's address on the school network: the setting, else the environment, else none."""
+    env = get_settings()
+    host = settings.lan_address
+    if not host:
+        try:
+            host = parse_ipv4(env.sinkhole_ip) if env.sinkhole_ip.strip() else ""
+        except ValueError:
+            log.warning("agentdns: SMP_SINKHOLE_IP %r is not a usable IPv4 address; ignored", env.sinkhole_ip)
+            host = ""
+    if not host:
+        return None
+    return host, settings.lan_port or env.dns_port or DEFAULT_DNS_PORT
+
+
+def upstream_of(settings: AgentDnsSettings) -> tuple[str, int]:
+    """Where the DoH endpoint forwards queries: the setting (load_settings: the unit's own sinkhole when
+    it has one), else the environment."""
+    return parse_host_port(settings.upstream or get_settings().dns_upstream)
+
+
+async def _tunnel_gateway(db: AsyncSession, device: Device) -> str | None:
+    """The gateway's address in the tunnel network if the tunnel is on for this device. The tunnel
+    module's own helpers decide; a build or an install without the module simply has no such route."""
+    enabled = get_settings().enabled_module_names()
+    if enabled is not None and "tunnel" not in enabled:
+        return None
+    try:
+        from smp.modules.tunnel import allocator, effective_subnet, tunnel_enabled
+    except ImportError:
+        return None
+    if not await tunnel_enabled(db, device):
+        return None
+    if (net := await effective_subnet(db, device.org_id)) is None:  # several units, none of its own for this one
+        return None
+    return str(allocator.gateway_address(net))
+
+
+class BrowserListCache:
+    """The browser block list per school. Computing it reads up to ~1000 rows, and every agent's config
+    asks for it (all of them again after each change), so it is kept until a change of the DNS lists
+    (an event, see AgentDnsModule.subscribe) or BROWSER_LIST_TTL."""
+
+    def __init__(self, clock=time.monotonic) -> None:
+        self._clock = clock
+        self._generation: dict[uuid.UUID, int] = {}
+        self._cached: dict[uuid.UUID, tuple[int, float, BrowserList]] = {}
+        self._locks: dict[uuid.UUID, asyncio.Lock] = {}
+
+    def invalidate(self, org_id: uuid.UUID | None = None) -> None:
+        if org_id is None:
+            self._generation.clear()
+            self._cached.clear()
+            return
+        self._generation[org_id] = self._generation.get(org_id, 0) + 1
+        self._cached.pop(org_id, None)
+
+    def _fresh(self, org_id: uuid.UUID) -> BrowserList | None:
+        hit = self._cached.get(org_id)
+        if hit is not None and hit[0] == self._generation.get(org_id, 0) and hit[1] > self._clock():
+            return hit[2]
+        return None
+
+    async def get(self, org_id: uuid.UUID) -> BrowserList:
+        if (hit := self._fresh(org_id)) is not None:
+            return hit
+        async with self._locks.setdefault(org_id, asyncio.Lock()):  # one computation per school at a time
+            if (hit := self._fresh(org_id)) is not None:
+                return hit
+            generation = self._generation.get(org_id, 0)
+            async with database.sessionmaker()() as s:
+                result = await browser_blocklist(s, org_id, BROWSER_LIST_MAX)
+            if result.truncated:
+                log.warning("agentdns: school %s: the DNS block list is too long for the browsers' policies "
+                            "(max %d); sending the hand-added entries only", org_id, BROWSER_LIST_MAX)
+            self._cached[org_id] = (generation, self._clock() + BROWSER_LIST_TTL, result)
+            return result
+
+
+class AgentDnsModule(Module):
+    name = KIND
+    title = "Agent DNS"
+    description = "Site blocking that follows the computer: the agent's DNS resolver, its routes to the sinkhole"
+    # No permissions of its own: the status list follows who may see devices (core.devices.read,
+    # scoped like the devices list); the settings are admin-only (core.settings.read / write).
+    settings_model = AgentDnsSettings
+    policy_model = AgentDnsPolicy
+
+    def __init__(self) -> None:
+        from smp.modules.agentdns.proxy import DohProxy
+
+        self.proxy = DohProxy()
+        self.browser_lists = BrowserListCache()
+
+    def router(self) -> APIRouter:
+        from smp.modules.agentdns.api import router
+
+        return router
+
+    def subscribe(self, bus) -> None:
+        # Whatever can change a PC's right to resolve (the proxy remembers it for a minute).
+        # The same events wake the agents' config (AgentModule.WAKE_ON).
+        for subject in ("core.policy.changed", "core.settings.changed", "core.device.*", "core.room.*", "core.building.*"):
+            bus.subscribe(subject, self.proxy.on_event)
+
+        async def lists_changed(event: Event) -> None:
+            # The block list the browsers get changed: forget the computed one, then wake the agents
+            # (in this order, so that they ask again after it is gone).
+            self.browser_lists.invalidate(event.org_id)
+            await bus.publish(Event(subject="agent.config.changed", org_id=event.org_id,
+                                    payload={"reason": "DNS lists changed"}))
+
+        for subject in ("dns.blocklist.updated", "dns.allowlist.updated"):
+            bus.subscribe(subject, lists_changed)
+
+    async def agent_config(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:
+        """The "agentdns" section: absent unless the policy switches the resolver on for this PC.
+        The same state gives the same section (the agent module hashes the config)."""
+        if device.status != DeviceStatus.ACTIVE or (policy := await agentdns_enabled(db, device)) is None:
+            return None
+        settings = await load_settings(db, device.org_id)
+        section: dict[str, Any] = {"enabled": True, "failure_mode": policy.failure_mode}
+        lan = lan_route(settings)
+        if lan is not None:
+            section["lan"] = {"host": lan[0], "port": lan[1]}
+        if (gateway := await _tunnel_gateway(db, device)) is not None:
+            section["tunnel"] = {"host": gateway, "port": DEFAULT_DNS_PORT}
+        section["doh"] = {"path": DOH_PATH}
+        org = await db.get(Organization, device.org_id)
+        own_sinkhole = org is not None and unit_sinkhole(org.slug) is not None
+        section["block_ip"] = settings.block_ip or (UNIT_BLOCK_IP if own_sinkhole else lan[0] if lan is not None else "")
+        section["block_ttl"] = BLOCK_TTL
+        if org is not None and (rule := ad_rule(org)) is not None:
+            section["rules"] = [rule]
+        browser = await self.browser_lists.get(device.org_id)
+        if browser.entries:
+            section["browser_blocklist"] = list(browser.entries)
+        if browser.truncated:
+            section["browser_blocklist_truncated"] = True
+        return section
+
+
+def ad_rule(org: Organization) -> dict[str, Any] | None:
+    """Names under the unit's AD domain go to its domain controllers (Phase 6), never to the sinkhole.
+    Off unless the domain and at least one DC address are valid. Every valid DC is listed, in order: the
+    agent tries the next when one does not answer (a second DC is the school LAN's failover, section B of
+    docs/plans/phase11-multiunit-dc2.md)."""
+    unit = unit_of(org)
+    domain = unit.ad_domain.strip().lower().rstrip(".")
+    servers: list[str] = []
+    for raw in unit.dc_ips:
+        try:
+            ip = parse_ipv4(raw)
+        except ValueError:
+            continue
+        if not ipaddress.IPv4Address(ip).is_loopback and ip not in servers:
+            servers.append(ip)
+    if "." not in domain or not _HOSTNAME_RE.match(domain) or not servers:
+        if domain and unit.dc_ips:  # both set, but not usable (else the feature is simply off)
+            log.warning("agentdns: unit %s: the AD domain %r / DC address(es) %r are not usable; no rule for the domain",
+                        unit.slug, unit.ad_domain, unit.dc_ips)
+        return None
+    return {"zone": domain, "servers": servers}

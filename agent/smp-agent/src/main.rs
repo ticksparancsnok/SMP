@@ -82,6 +82,10 @@ enum Command {
         #[arg(long)]
         purge: bool,
     },
+    /// Put the PC's DNS settings back as they were before SMP's DNS resolver changed them, and
+    /// remove the browser policy values SMP set (a repair; run as administrator)
+    #[cfg(windows)]
+    DnsRestore,
     /// (Windows' service manager starts the agent with this)
     #[cfg(windows)]
     #[command(hide = true)]
@@ -198,6 +202,11 @@ fn real_main(cli: Cli) -> Result<()> {
         Command::Install { server, building } => platform::service::install(server, building)?,
         #[cfg(windows)]
         Command::Uninstall { purge } => platform::service::uninstall(purge)?,
+        #[cfg(windows)]
+        Command::DnsRestore => {
+            let dir = state_path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+            println!("{}.", platform::dns::restore_all(&dir).map_err(anyhow::Error::msg)?);
+        }
         #[cfg(windows)]
         Command::Service => platform::service::run()?,
         #[cfg(windows)]

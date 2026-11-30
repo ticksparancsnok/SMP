@@ -1,0 +1,531 @@
+# The domain controller (`samba-dc`)
+
+Phase 6 of `docs/plans/domain-tunnel-roadmap.md`. Opt-in: nothing here runs unless the compose profile `domain` is enabled.
+
+## What it is
+
+`samba-dc` is a container that runs a Samba **Active Directory domain controller** for the school's Windows domain. It is one process tree (Samba's `samba` binary) that provides:
+
+- Kerberos (88), password change (464),
+- LDAP (389) and LDAPS (636), plus the global catalog (3268, 3269),
+- SMB (445) for SYSVOL and NETLOGON (group policy, logon scripts),
+- Windows RPC (135 and a pinned range, 49152 to 49200),
+- DNS (53) for the AD zone only, and
+- a time service for the PCs (UDP 123, `chrony`; see "Time").
+
+Everything the domain needs is in **one Docker volume**, `sambadata`, mounted at `/var/lib/samba`: the databases, SYSVOL, `smb.conf`, `krb5.conf` and the TLS certificate. Back up that volume's content (see "Backups") and you have the domain.
+
+Start it with `docker compose --profile domain up -d` (or `COMPOSE_PROFILES=...,domain` in `.env`; settings in `.env.example`, written by `install.sh`). The image is built from `samba-dc/` on first use.
+
+Samba and Debian: the image is Debian 13 ("trixie") with Debian's own Samba packages, **Samba 4.22.11** (`4.22.11+dfsg-0+deb13u1`) when this was written. The base image is pinned by digest in `samba-dc/Dockerfile`; the Samba packages are installed from Debian's archive at build time, so a rebuild later can bring a newer point release (see "Upgrading Samba").
+
+## Host requirements
+
+- A **rootful Docker** engine, as for the rest of SMP. No privileged mode, no host network. The service needs these capabilities and nothing else: `NET_ADMIN` (its second address, the tunnel route and the nftables firewall), `CHOWN`, `DAC_OVERRIDE` and `FOWNER` (Samba sets owners and Windows permissions on SYSVOL and the databases), `SETUID` and `SETGID` (Samba and chrony switch users), `NET_BIND_SERVICE` (chrony refuses to start without it). All others are dropped and `no-new-privileges` is on. There is no `SYS_ADMIN`: see the trade-off below.
+- The Docker host needs `nf_tables` (every current kernel has it) for the container's own firewall.
+- **A file system with extended attributes** under `/var/lib/docker/volumes` (ext4, xfs, btrfs: all fine). SYSVOL stores its Windows permissions in extended attributes.
+- **Time**: the host's clock is the reference. The container never sets its clock (`chronyd -x`). Keep the host synchronised (`timedatectl`).
+- About 500 MB of disk for the image and the empty domain, plus the domain's growth (a few MB per thousand accounts).
+
+### Why `user.NTACL` and no `SYS_ADMIN`
+
+Samba keeps the Windows permissions of SYSVOL files in an extended attribute. By default that is `security.NTACL`, and writing `security.*` attributes needs `CAP_SYS_ADMIN` (without it provisioning fails with `ACCESS_DENIED`). `SYS_ADMIN` is a very broad capability, so the container uses Samba's documented alternative instead, `acl_xattr:security_acl_name = user.NTACL`, which an ordinary root process can write. The trade-off: a `user.*` attribute can be changed by whoever owns the file, with local file access. Nobody has a shell in this container and SMB access still goes through Samba's own permission checks, so this does not widen anything over the network. Two limits: the setting must never change for the life of a volume (the entrypoint writes it into every `smb.conf` it generates), and the volume's file system must support `user.*` attributes on files and directories (all common ones do; some network file systems do not).
+
+## Settings (`.env`)
+
+All are read by `install.sh` and passed through `docker-compose.yml`. The `Administrator`'s password is not a setting in `.env`: see "The Administrator password" below.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SMP_AD_DOMAIN` | none (required) | The AD domain's DNS name, like `ad.iskola.hu`. At least two labels, never `.local`. **It must differ from the SMP web hostname** (the PCs' resolver sends the whole AD zone to the DC, and the web hostname must keep resolving publicly). The realm is the same name in upper case; the DC is `dc.<domain>`. |
+| `SMP_AD_NETBIOS` | none (required) | The NetBIOS domain name: at most 15 characters, `A-Z`, `0-9` and `-`. Not `DC`. |
+| `SMP_DC_IP` | `10.77.0.2` | The one address PCs use for the DC. It is the A record of `dc.<domain>` and the target of every SRV record. In tunnel mode an address inside the tunnel subnet (`.2` to `.15`); in LAN mode a free LAN address of the Docker host. Never inside `SMP_DOCKER_SUBNET`, and not the tunnel gateway's own address. |
+| `SMP_DC_LAN_ACCESS` | `off` | `off`, `allowlist` or `on`: who may reach the DC from the school LAN (below). |
+| `SMP_DC_LAN_ALLOW` | empty | `allowlist` only: comma separated IPv4 addresses or networks (`192.168.1.50,192.168.2.0/24`), prefix 8 to 32, no host bits. |
+| `SMP_AD_LOCKOUT_THRESHOLD` | `20` | Wrong passwords in a row before an account is locked. `0` = never lock. Whole number, 0 to 999. Applied at every start (below). |
+| `SMP_AD_LOCKOUT_MINUTES` | `2` | How long a locked account stays locked, and after how long the count of wrong passwords restarts. Whole number of minutes, 1 to 99999 (never 0: that would lock until an administrator unlocks). |
+| `SMP_GPO_STAFF_LOCK_MINUTES` | `10` | Baseline Group Policy: minutes of idle time before a **staff** user's Windows session locks. `0` = off. Whole number, 0 to 1440. See "Group Policy baseline". |
+| `SMP_GPO_CACHED_LOGONS` | `50` | Baseline Group Policy: how many logons Windows remembers per PC (`CachedLogonsCount`). Whole number, 0 to 50 (Windows' maximum). |
+| `SMP_GPO_PROFILE_MAX_AGE_DAYS` | `30` | Baseline Group Policy: a **student's** local profile unused for this many days is deleted at the PC's next start. `0` = off (no cleanup script). Whole number, 0 to 3650. |
+| `SMP_PUBLIC_HOSTNAME` | empty | The SMP server's public name (the same variable as for the rest of the stack). The agent repair script downloads the agent from `https://<it>/downloads/smp-agent.exe`. Empty = no repair script. |
+| `SMP_DOCKER_SUBNET`, `SMP_WG_SUBNET` | `172.31.255.0/24`, `10.77.0.0/16` | The same values as for the rest of the stack; the firewall trusts these two networks. |
+| `SMP_DC_PEERS` | empty | Only with a second DC: the other DC's host main LAN address and its `SMP_DC_IP`, comma separated. Those addresses may reach every port. See "Second domain controller". |
+| `SMP_DC2_IP` | empty | SMP server only: the replica's `SMP_DC_IP`, handed to LAN PCs as their second DC. |
+| `SMP_DC_ROLE`, `SMP_DC_NAME`, `SMP_DC_PRIMARY_IP` | `primary`, `dc`, none | Only on the replica's host (`docker-compose.dc-replica.yml`): `replica`, its own name (for example `dc2`) and the first DC's `SMP_DC_IP`. |
+
+### The Administrator password
+
+The password of the domain's built-in `Administrator` is a **file**, not an environment variable: `secrets/ad_admin_password` in the install folder (next to `.env`; `install.sh` writes it when the domain is set up: one line, owner root, mode 600, and `upgrade.sh` never touches it). `docker-compose.yml` declares it as a compose secret, so the container sees it as `/run/secrets/ad_admin_password`. Consequences:
+
+- **It is only read at the very first start**, when the domain is created, and must meet AD complexity: at least 8 characters and at least 3 of upper case, lower case, digits, symbols. One trailing newline is ignored. If the file is missing, empty or unreadable at that moment, or the password is too weak, the container prints `NOT STARTED: ...` naming the path; fix the file, then `docker compose --profile domain up -d`.
+- After the domain exists the container does not need its content (a start where the file is empty works). **Compose still needs the file to exist** whenever the `domain` profile is active: without it `docker compose up` and `docker compose run samba-dc ...` (the restore) fail with `bind source path does not exist`. Stacks without the domain never look at it.
+- `docker inspect` and `docker compose config` show the file's path but **not the password** (it is in no environment variable, argument or label of the container). The remaining known limit: **root on the Docker host can read the file**, and also the volume and the domain database (password hashes, Kerberos keys) behind it, so this hides the password from `docker inspect` and from non-root Docker users only. After the first start change the password inside the domain; the file is not used again.
+
+A wrong setting is not a crash. The container prints `smp-dc: NOT STARTED: <what is wrong>` with the fix, reports unhealthy and waits. Fix `.env`, then `docker compose --profile domain up -d`.
+
+### The domain cannot be renamed
+
+The first start creates the domain from `SMP_AD_DOMAIN` and `SMP_AD_NETBIOS`. Later starts never create anything. If `.env` then names a different domain, the container refuses to start (`NOT STARTED: the domain in the volume is ...`) instead of creating a second one next to it or breaking the first. To really start a **new, empty** domain (every account and computer is lost): `docker compose --profile domain down`, remove the `sambadata` volume (`docker volume ls` shows its full name), start again.
+
+## First start: provisioning
+
+With no database in the volume, the entrypoint validates the settings and runs `samba-tool domain provision` (role `dc`, Samba's internal DNS, RFC 2307 attributes on, controller name `dc`). It takes about a minute (the health check allows three). It then writes `smb.conf` and `krb5.conf`, sets the `Administrator`'s password to never expire (it is the break-glass account; nobody logs in to this stack to change it), and starts Samba. If provisioning fails, the half-made state is deleted and the next start tries again.
+
+The `Administrator` password is read from the secret file (see "The Administrator password") and reaches `samba-tool` through the environment of one short-lived process, never on a command line, and is never printed. After the domain exists, change the password inside the domain; the file is not used again.
+
+## Addressing and firewall
+
+No NAT. The design:
+
+- The container has its Docker network address (say `172.31.255.x`) and a **second address, `SMP_DC_IP`**, which the entrypoint adds to its interface (`/32`, needs `NET_ADMIN`). Samba listens on every address (the SMP server will talk LDAPS to `samba-dc` by name) but **registers only `SMP_DC_IP`** in DNS: `dc.<domain>`, the domain's SRV records and the `DomainDnsZones` and `ForestDnsZones` names all point at it, never at the Docker address. (`samba_dnsupdate` ignores the `interfaces` setting, so `smb.conf` runs it as `samba_dnsupdate --current-ip=<SMP_DC_IP>`.) After `SMP_DC_IP` changes, the first start with the new value adds the new record and removes the old one within a minute.
+- **Route to the tunnel.** The container routes the tunnel subnet through the `wg` gateway container (`ip route <SMP_WG_SUBNET> via <wg's address> src <SMP_DC_IP>`), so replies to the PCs go back through the tunnel with the right source address. The gateway's address comes from Docker's DNS (the service name `wg`) at start and **every 10 seconds** after, so a recreated gateway is picked up; when the gateway does not run, the route is removed and the DC keeps running (logged once per change). The gateway holds the reverse route, `SMP_DC_IP/32` via this container (see `docs/tunnel-gateway.md`).
+- **The container's own firewall** (nftables, table `inet smp_dc`, input chain, default drop for everything new). It accepts: loopback; replies of established connections; sources in `SMP_DOCKER_SUBNET` (the SMP server); sources in `SMP_WG_SUBNET` **but only when addressed to `SMP_DC_IP`** (the tunnel PCs; a packet from a spoofed tunnel address aimed at a published LAN port does not match); and, by `SMP_DC_LAN_ACCESS`:
+  - `off`: nothing more. The DC is reachable through the tunnel and from the Docker network only. **No DC port is published on the host.**
+  - `allowlist`: also the `SMP_DC_LAN_ALLOW` addresses and networks.
+  - `on`: any source. Only right where the LAN is trusted (a fully local install): anyone on that LAN can reach Kerberos, LDAP and SMB, and can try passwords. Set the account lockout in the domain.
+
+  A bad entry in `SMP_DC_LAN_ALLOW` stops the start (fewer rights on error, never more). If the firewall cannot be loaded the container does not start at all. Residual risk: the Docker-network rule trusts the source address; the host's reverse-path filtering and Docker's own rules stop foreign packets claiming a Docker address, but the DC does not check that itself.
+
+### LAN mode
+
+With `SMP_DC_LAN_ACCESS=on` or `allowlist`, `install.sh` adds `COMPOSE_FILE=docker-compose.yml:docker-compose.dc-lan.yml` to `.env`. That override **publishes the DC's ports on `SMP_DC_IP` of the Docker host** (never `0.0.0.0`): TCP and UDP 53, 88, 464 and 389; UDP 123; TCP 135, 389, 445, 636, 3268, 3269 and 49152 to 49200. UDP 389 is there because Windows finds a DC with a UDP "CLDAP ping". The RPC range is pinned to 49 ports in `smb.conf` (`rpc server dynamic port range`).
+
+In LAN mode `SMP_DC_IP` must be a **free address of the host's LAN interface** (add it as a second address on the host, or use a reservation), not `10.77.0.2`. The tunnel keeps working: the gateway routes the same address to the container. Port 53 on `SMP_DC_IP` does not clash with the sinkhole, which binds only `SMP_SINKHOLE_IP:53`; keep the two addresses different.
+
+## Time
+
+Kerberos fails if a PC's clock is more than 5 minutes off. Windows domain members take their time from the DC through MS-SNTP, in which Samba signs the answers. The container runs `chronyd -x` next to Samba:
+
+- `-x`: chrony never sets the container's clock (it cannot, and the Docker host keeps the time); it only serves it, as stratum 10 with no upstream (`local stratum 10`, `allow`; who may ask is the firewall's job).
+- `ntpsigndsocket` points at Samba's `ntp_signd` directory (`ntp signd socket directory` in `smb.conf`), so a request from a domain member (a 68-byte packet with the machine's RID as key) is signed by Samba, and a plain NTP request is answered as usual.
+
+PCs only use it once they are domain members; ask for it from a PC with `w32tm /stripchart /computer:<SMP_DC_IP>` once joined.
+
+## LDAPS and the certificate
+
+LDAPS (636) is for SMP's server (the directory sync); Windows PCs use Kerberos and signed LDAP on 389 and never look at this certificate.
+
+**Samba's own certificate is not used.** Samba makes a "temporary autogenerated" certificate (`CN=DC.<domain>`, 3 years) with no `subjectAltName` and no `authorityKeyIdentifier`. Tested with Python 3.13: it is refused even with its CA pinned and the host name check off (`Missing Authority Key Identifier`), and modern Java and Go clients refuse it too. So at every start, before Samba starts, `samba-dc/tls-cert.py` makes (when missing or wrong) and renews:
+
+| File in `/var/lib/samba/private/tls/` | Content |
+|---|---|
+| `smp-ca.key` | the private key of SMP's own CA (mode 600; only ever in this volume) |
+| `ca.pem` | the CA certificate, `CN=SMP domain controller CA (<domain>)`, valid 15 years. **This is the file clients trust.** It is copied to `/dc-share/ca.pem` |
+| `key.pem`, `cert.pem` | the server key and certificate: `CN=dc.<domain>` **and `subjectAltName` = `DNS:dc.<domain>`**, signed by that CA, valid 5 years |
+
+These are the paths Samba reads by default, so `smb.conf` needs no `tls ...` lines. Only the name `dc.<domain>` is in the certificate.
+
+- **How a client verifies it:** connect to `ldaps://dc.<domain>:636` (inside the compose network the alias resolves to the DC; see below), trust only `/dc-share/ca.pem`, and keep the host name check **on**. Tested with Python 3.13's `ssl` and ldap3 `Tls(validate=ssl.CERT_REQUIRED, ca_certs_file="/dc-share/ca.pem")`: it works with full verification, and fails (as it should) when connecting by IP address or without the CA file. Do not connect by IP address.
+- **Renewal:** at every start the certificates are checked and replaced when they are missing, do not fit (another domain name, not signed by the CA, key mismatch, no `subjectAltName`) or have **less than 180 days** left. Only the server certificate is replaced when the CA is fine, so `ca.pem` stays the same for 15 years and clients need no update. A container that stays up for years re-checks once a day and restarts itself when a certificate has less than 30 days left (compose's `restart: unless-stopped` starts it again; this is skipped when the start could not make certificates at all). A client that reads `/dc-share/ca.pem` once and caches it must re-read it when the connection fails verification.
+- **Backups and restore:** the files are part of the volume, so of the domain backups. A restored state that lacks them (an older backup) gets a new CA and certificate at its next start; `ca.pem` in `/dc-share` follows within the same start.
+- If the certificate cannot be made (the start log says `could not set up the LDAPS certificate: ...`), Samba falls back to its own certificate: Windows and plain `ldapsearch` still work, a verifying client refuses it.
+- To look at it: `docker compose --profile domain exec samba-dc python3 -I /smp/tls-cert.py check /var/lib/samba/private/tls <domain> 180` (exit 0 = fine, otherwise it says why); to force a new server certificate delete `cert.pem` in that directory and restart the container.
+
+LDAP over plain 389 stays on (Windows needs it) but Samba requires signing there (`ldap server require strong auth = yes`): a simple bind on 389 is refused with `strongerAuthRequired: BindSimple: Transport encryption required` (tested). Also set by `smb.conf`: SMB signing mandatory, SMB1 off (minimum SMB2), NTLMv1 and LANMAN off.
+
+## Service account and the share with the server
+
+SMP's server manages the school's accounts in the domain (directory sync, Phase 7; passwords, Phase 8) through one service account, **`smp-sync`**, made and kept by the DC's entrypoint. At every start (after the password policy, before Samba starts) it makes sure that this exists, so a restored backup, a changed `.env` or a lost share volume is put right by a restart. A failure here only logs a warning (`smp-dc: ... NOT ready`): the domain and the PCs' logons keep working.
+
+**What `smp-sync` is.** A normal user in `CN=Users` (outside `OU=SMP` on purpose, so SMP's sync can never delete or move its own account), member of no privileged group, password never expires, not lockable (below). Rights, tested over LDAPS:
+
+| Where | Rights |
+|---|---|
+| everything **below** `OU=SMP,<base DN>` (`(A;CIIO;GA;;;<SID>)`, inherited to all child objects at any depth, users and groups included) | full control: create, rename, move, delete OUs, users, groups and computers; write every attribute; the extended right **Reset password** (`unicodePwd`, `pwdLastSet=0`); group membership |
+| `OU=SMP` itself (`(A;;CCDCLCRPLO;;;<SID>)`) | list, read, create and delete children only: it cannot delete, rename, move or re-permission `OU=SMP`, nor link a group policy to it |
+| anything else (Administrator, `CN=Users`, the domain root, built-in groups) | nothing: every change is refused with `insufficientAccessRights` (tested: modify and reset the password of Administrator, create in `CN=Users`, add itself to `Domain Admins`, modify its own account) |
+
+**The share `/dc-share`** (compose volume `dcshare`, **read-write in `samba-dc`, read-only in `server`**), rewritten at every DC start, written atomically (temporary file, then rename):
+
+| File | Mode, owner | Content |
+|---|---|---|
+| `sync-password` | `600`, uid 10001 (the `server` container's user) | `smp-sync`'s password: 40 random letters and digits, no newline. Kept across restarts; **made again** when the file is missing, too short or too weak (then the AD account is set to the new password in the same start). At every start the AD account is set to the file's content, so a password changed in the domain behind its back is put right too |
+| `ca.pem` | `644`, root | the CA certificate to trust for LDAPS (above) |
+| `info.json` | `644`, root | `{"domain": "ad.example.hu", "base_dn": "DC=ad,DC=example,DC=hu", "netbios": "EXAMPLE", "sync_user": "smp-sync", "smp_ou": "OU=SMP,DC=ad,DC=example,DC=hu", "ldap_url": "ldaps://dc.ad.example.hu:636"}` |
+
+The server gets the folder as `SMP_AD_SHARE_DIR=/dc-share`. **`ca.pem` and `info.json` are written before Samba starts** (about 10 seconds after the container starts on a fresh domain, measured), together with the password, so a client that waits for `info.json` finds all three. Re-read the files when a connection fails, not only once at startup (the password is replaced when the file was lost).
+
+**How the server connects.** The service `samba-dc` has the network alias **`dc.${SMP_AD_DOMAIN}`** in the compose network, so the server resolves the name that is in the certificate. Connect to `ldaps://dc.<domain>:636`, bind as **`smp-sync@<domain>`** (the UPN; `TESTNB\smp-sync` works too) with simple authentication and the password from `sync-password`, trust only `ca.pem`, host name check on. Python with ldap3:
+
+```python
+tls = Tls(validate=ssl.CERT_REQUIRED, ca_certs_file="/dc-share/ca.pem")
+conn = Connection(Server("dc.ad.example.hu", port=636, use_ssl=True, tls=tls, get_info=NONE),
+                  user="smp-sync@ad.example.hu", password=open("/dc-share/sync-password").read(),
+                  authentication=SIMPLE, auto_bind=True)
+```
+
+Setting a password: `unicodePwd` takes the password in double quotes, UTF-16LE, over LDAPS only; `userAccountControl` can be set in the same add (`512` = enabled). Both `modify_password` (the extended operation) and a replace of `unicodePwd` work; `pwdLastSet = 0` makes the user change it at the next logon.
+
+**`dcshare` needs no backup.** Everything in it is derived from the domain volume and rewritten at every start; lose it (or restore the domain from a backup) and the next DC start makes a new password and sets it in the domain. Nothing else reads it besides the server.
+
+### Password and lockout policy
+
+Set at every start from `.env` (the table above), so the domain's values cannot drift: complexity **off** (SMP's own password rule is the one users meet; enforcing strong passwords on both sides is a later option), **at least 8 characters**, minimum and maximum password age 0 (**passwords never expire**: schools reset them through SMP), history 0 (SMP sets one-time passwords; a history would refuse a reset to a password used before). **Lockout:** after `SMP_AD_LOCKOUT_THRESHOLD` (default 20) wrong passwords a user is locked for `SMP_AD_LOCKOUT_MINUTES` (default 2); the count restarts after the same time. The threshold is high and the time short on purpose: a whole class sharing one wrong password, or a student guessing at another's account, must not keep anyone locked out for a lesson. `0` turns lockout off. Verified with a threshold of 4: the fifth bind of a user was refused with `data 775` (locked) and the correct password then also failed until the time ran out or an administrator unlocked it.
+
+**`smp-sync` cannot be locked out.** A fine-grained policy (`smp-sync-pso`, precedence 10, threshold 0) applies to it, so wrong passwords sent to the LDAP port by anyone cannot lock the directory sync out (tested: 10 wrong binds, then the right password works).
+
+**Unlocking an account** (it is locked when a bind says `data 775`, or `lockoutTime` is not 0):
+
+```sh
+docker compose --profile domain exec samba-dc samba-tool user unlock <username>
+```
+
+(`samba-tool user show <username> --attributes=lockoutTime,badPwdCount` shows the state.)
+
+## The provisioning queue (offline domain join)
+
+Phase 9. To join a PC to the domain without any connection to the DC at join time, the SMP server needs a **computer account in the PC's room OU** and an **offline-join file** (the `djoin` blob). The server does not talk to Samba's RPC itself: it asks the DC through a small file queue on a second shared volume, like the gateway's `peers.json`. The worker is `samba-dc/dc-jobs.py`, started by the entrypoint next to Samba (in the background; restarted after a minute if it ever stops). It only runs when the volume is mounted.
+
+**The volume `dcjobs`** is mounted **read-write** at **`/dc-jobs`** in `samba-dc` and in `server` (`SMP_AD_JOBS_DIR=/dc-jobs`). The DC creates, at every start:
+
+| Path | Owner, mode | Who writes | Content |
+|---|---|---|---|
+| `/dc-jobs` | root, `711` | (the DC) | only traversable: the server can neither list nor write here |
+| `/dc-jobs/requests/` | uid 10001 (the server), `700` | the server | `<id>.json` request files |
+| `/dc-jobs/results/` | uid 10001, `700` | the DC (the server deletes) | `<id>.json` result files |
+
+**Request**, written by the server **atomically**: a temporary file whose name starts with `.` in `requests/`, then a rename to `requests/<id>.json`. The DC ignores dot files. `<id>` is 32 lower-case hex digits (`[a-f0-9]{32}`, e.g. `uuid4().hex`).
+
+```json
+{"machine_name": "WIN-10-TESTPC",
+ "ou_dn": "OU=Room 101,OU=Main,OU=Computers,OU=SMP,DC=ad,DC=example,DC=hu",
+ "reuse": false}
+```
+
+**Result**, written by the DC atomically (temporary dot file, then rename) to `results/<id>.json`, mode `600`, owner uid 10001:
+
+```json
+{"ok": true, "machine_name": "WIN-10-TESTPC",
+ "dn": "CN=WIN-10-TESTPC,OU=Room 101,OU=Main,OU=Computers,OU=SMP,DC=ad,DC=example,DC=hu",
+ "sid": "S-1-5-21-...-1104",
+ "savefile_b64": "<base64 of the exact bytes of the offline-join file>"}
+{"ok": false, "error": "<one line, English, no secrets>"}
+```
+
+`savefile_b64` is the file `net offlinejoin provision savefile=...` writes, **byte for byte**: UTF-16LE text with a byte-order mark (`FF FE`), and inside it the ODJ blob in base64. That is the file `djoin /requestodj /loadfile` takes (Phase 0 proved it). A caller that wants the raw blob (for `NetRequestOfflineDomainJoin`) decodes the UTF-16 text and then the base64 inside it. The server polls `results/<id>.json` (the DC answers within about 2 to 4 seconds), reads it, **deletes it**, and keeps the blob no longer than the join needs. `machine_name` is echoed as the request wrote it (AD compares names without regard to case; for a reused account the stored upper/lower case stays). `dn` and `sid` are read back from the domain, so they are the account's truth (after a reuse it may be another room than before: see below).
+
+**What the DC does** (a request at a time, in file-name order, polling every 2 seconds; while Samba is not yet answering on port 389, requests wait):
+
+1. Open the file safely (no symlinks, a regular file, at most 4 KiB) and **validate strictly**. Anything wrong gives `ok: false` with a one-line reason and **no account is touched**:
+   - the file name is `<id>.json` with a valid id (a bad id still gets a result, under its own name, when that name is plain letters, digits, `-` and `_`; otherwise the file is only deleted);
+   - JSON object, `machine_name` a **NetBIOS computer name**: 1 to 15 of `A-Z a-z 0-9 -`, not all digits, no leading or trailing `-`; `reuse` absent or a JSON boolean (absent = false);
+   - `ou_dn` parses as a distinguished name and lies **under `OU=Computers,OU=SMP,<base DN>`**, or is that OU itself (computers at unit level). It is compared RDN by RDN from the root, case-insensitive, every extra RDN must be `OU=` (at most 8 levels, values up to 64 characters). Only single-valued RDNs and RFC 4514 escapes are accepted (`\,` for a comma in a room name, `\2c`, ...); control characters, hex-string values, unescaped specials, leading or trailing spaces and bad UTF-8 are refused, so an escaping trick cannot move the account outside the tree. The DC passes Samba its own **canonical re-written form** of the DN, not the text it was sent;
+   - the OU exists (`the organizational unit does not exist` otherwise).
+2. Look the name up in the whole domain (`sAMAccountName=<NAME>$`):
+   - nothing there: provision (a `reuse: true` for a name that does not exist is just a normal join);
+   - **something there, and it is not a computer account below `OU=Computers,OU=SMP`** (the DC itself, an account of another kind, a PC in `CN=Computers`): error, never touched;
+   - a computer account below `OU=Computers,OU=SMP` and `reuse: false`: error (`the computer account already exists ...`);
+   - the same and `reuse: true`: provision with Samba's `reuse` option (re-uses the account and sets a **new machine password**, so a PC that was joined with an older blob can no longer log on with its old secret), then, if the account is in another OU than the request names, **move it into the requested OU** (Samba's `reuse` does not move it).
+3. Run `net offlinejoin provision domain=<REALM> machine_name=<name> machine_account_ou=<OU> dcname=dc.<domain> savefile=<tmp> [reuse] -U smp-sync@<domain>`. **The password is `smp-sync`'s, read from `/dc-share/sync-password`, and goes in through the `PASSWD` environment variable of that one process, never on a command line.** The account is therefore made with `smp-sync`'s rights, not Administrator's. A run longer than 2 minutes is stopped (`provisioning timed out`).
+4. The savefile is written to a mode-700 directory on **tmpfs** (`/dev/shm/smp-dc-jobs`, so the machine password never reaches a disk), read, and **deleted at once**; at DC start leftovers of a crashed run are removed too.
+5. Write the result, then delete the request file (**always**, also for invalid and failed ones).
+6. Results the server never collected are deleted **after 15 minutes**, as are stale dot files in both folders.
+
+**Logging.** One line per request: `smp-dc: jobs: <id> <machine name> ok` or `... error: <reason>` (`-` instead of the name when the request was not valid enough to have one). Never the savefile, the password or the request's content.
+
+**Why this is safe**
+- Only `samba-dc` and `server` mount `dcjobs`. A docker named volume is not reachable from the host network, the LAN or the tunnel; nothing else can place a request or read a result.
+- A compromised server can at worst ask for computer accounts in OUs below `OU=Computers,OU=SMP`: the DC validates every request itself, and `smp-sync`'s rights (full control of `OU=SMP` below the OU itself, nothing elsewhere, see "Service account") limit it again at the domain, whatever the DC's code does. Tested: `net offlinejoin provision` as `smp-sync` into `CN=Computers` or `OU=Domain Controllers` is refused by the domain; into a room OU works.
+- The DC (root) opens request files without following symlinks and only regular files, and writes results through directory file descriptors with exclusive creation, so a file or link the server places cannot make the DC read or write elsewhere.
+- **The result holds a machine password until the server reads it**: the blob is as good as the account until the PC has joined with it or the password is reset again. Hence mode 600, 15-minute expiry, and the server deleting the file on read. The volume needs **no backup** and holds nothing worth keeping.
+- If the DC stops between creating the account and writing the result, the request file is still there at the next start and runs again: the account then exists, and the answer is `the computer account already exists` unless the request asked for `reuse`. The server decides (it may simply ask again with `reuse: true`).
+
+**Tests.** `python3 -I samba-dc/dc-jobs.py selftest` runs the validation offline (no Samba needed). By hand: write a request as the server would and watch the result:
+
+```sh
+docker compose --profile domain exec samba-dc samba-tool ou create "OU=Computers,OU=SMP,<base DN>"   # and the building/room OUs below
+docker compose exec server python -c "
+import json,os,uuid;i=uuid.uuid4().hex;d='/dc-jobs/requests/';open(d+'.'+i,'w').write(json.dumps({'machine_name':'TESTPC','ou_dn':'OU=Computers,OU=SMP,<base DN>','reuse':False}));os.rename(d+'.'+i,d+i+'.json');print(i)"
+docker compose logs samba-dc | grep 'jobs:'
+```
+
+## Group Policy baseline
+
+Phase 10. At every start the DC makes **three SMP-managed Group Policy objects (GPOs)** equal to SMP's baseline and links them to the OUs the SMP server's directory sync makes. The work is `samba-dc/gpo.py` (called by the entrypoint); the scripts the PCs run are `samba-dc/gpo/*.ps1`.
+
+**Windows behaviour is not lab-tested yet.** What is verified (below) is the DC side: the GPOs, their files and permissions in SYSVOL, the links, and that Samba parses the policy files. That a Windows PC then applies them (and the two startup scripts do their job on one) is still to be tested in the lab.
+
+| GPO | Linked to | What it sets |
+|---|---|---|
+| `SMP Baseline - Students` | `OU=Students,OU=Users,OU=SMP` (user policy) | **Only** Control Panel and Settings are blocked: `HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer` `NoControlPanel` = 1. |
+| `SMP Baseline - Staff` | `OU=Staff,OU=Users,OU=SMP` (user policy) | The Windows session locks after `SMP_GPO_STAFF_LOCK_MINUTES` idle minutes: a password-protected screen saver (`HKCU\Software\Policies\Microsoft\Windows\Control Panel\Desktop`: `ScreenSaveActive` `1`, `ScreenSaverIsSecure` `1`, `ScreenSaveTimeOut` in seconds, `SCRNSAVE.EXE` `scrnsave.scr`, all `REG_SZ` as the ADMX says). With `0` the policy is empty. This is what protects a staff session left open on a shared PC (SMP's own lock does not apply to it). |
+| `SMP Baseline - Computers` | `OU=Computers,OU=SMP` (computer policy; the room and building OUs below it inherit) | `CachedLogonsCount` = `SMP_GPO_CACHED_LOGONS` (`HKLM\Software\Microsoft\Windows NT\CurrentVersion\Winlogon`, `REG_SZ`); dynamic DNS registration off (`HKLM\Software\Policies\Microsoft\Windows NT\DNSClient` `RegistrationEnabled` = 0: PCs need not be resolvable by name, and the agent's resolver drops the updates anyway); `SyncForegroundPolicy` = 1 (wait for the network at startup and logon; the agent sets it at join too); the **local administrators** entry; and two **startup scripts**. |
+
+Student restrictions are user policy on the student OU on purpose: on a shared PC a student is restricted and a teacher is not, whatever the computer.
+
+**Local administrators.** `SMP-Admins` and `SMP-UnitManagers` (OU=Roles) become members of the PCs' local `Administrators` group (Restricted Groups, "this group is a member of": `GptTmpl.inf`, security extension). It is **additive**: nobody is removed from the local group, so the PC's own local administrator (break-glass) stays. Building managers and everyone else get no local rights. The groups are named **by SID** (like GPMC writes them), not by name: the PC then needs no name lookup, and the name cannot be ambiguous. The price: the groups must exist when the GPO is built, and they are the directory sync's, so they appear only after its first run. Until both exist the entry is left out and the DC retries in the background (below); if a role group is ever deleted and re-created (new SID), restart the DC to rebuild the entry. The lookup only looks below `OU=Roles,OU=SMP`, so a same-named group elsewhere cannot become a local administrator.
+
+**Startup scripts** (computer GPO; they run as SYSTEM at every boot, one after the other, and write to `C:\ProgramData\SMP\gpo\`). Both are run as `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \\<domain>\SysVol\...` through `scripts.ini` (the Scripts client extension), not `psscripts.ini`: this way the arguments and the execution policy are explicit instead of whatever the PC's policy says. Both always exit 0 and only log, so a failure never blocks a boot.
+- `smp-profile-cleanup.ps1` (`SMP_GPO_PROFILE_MAX_AGE_DAYS`; log `profile-cleanup.log`) deletes local profiles of students that were not used for that many days. A profile is deleted only if it is **not loaded**, not a system profile, its SID is a domain SID that the PC resolves **right then** (as the computer account, over ADSI) to an account **currently below `OU=Students,OU=Users,OU=SMP`**, and the newest sign of use (last use time, profile load and unload time) is older than the limit. Staff, disabled accounts (they are in `OU=Disabled`), local accounts, and every SID that cannot be resolved (no contact with the DC, deleted account) are never touched.
+- `smp-agent-repair.ps1` (needs `SMP_PUBLIC_HOSTNAME`; log `agent-repair.log`): if the `SMPAgent` service is missing, it downloads `https://<SMP_PUBLIC_HOSTNAME>/downloads/smp-agent.exe` (the public download of the SMP server; the TLS certificate is checked as usual, nothing is switched off; the file must be a Windows program of at least 1 MB) and runs `smp-agent.exe install --server https://<SMP_PUBLIC_HOSTNAME>`, which keeps the identity the PC already has when its state folder still exists, otherwise a new join request appears in SMP. If the service exists but is stopped (or disabled), it is set to automatic and started. So an agent that someone uninstalls on purpose comes back at the next boot: remove the PC from `OU=Computers` first if that is what you want.
+
+### How it is kept equal
+
+- The GPOs are **SMP-managed**: every start compares the files in SYSVOL byte for byte with what the baseline needs (Registry.pol, `GptTmpl.inf`, `scripts.ini`, the scripts) and the two extension lists in the directory. Different or extra files are replaced or removed, the part that changed (computer / user) gets its **version raised** (`GPT.INI` and `versionNumber`), so the PCs apply it again, and the SYSVOL permissions are rebuilt (`samba-tool ntacl sysvolreset`). **Nothing differs = nothing is written, no version changes**: a restart with unchanged settings is a no-op (verified). Changing a setting in `.env` and recreating the container raises the version and changes the value.
+- **Do not edit these three GPOs**: an edit (also in GPMC) is overwritten at the next start. Put your own settings in **your own GPOs**. SMP only ever touches GPOs it made itself (they carry the marker `adminDisplayName` = `smp-baseline:<kind>`, so a rename in GPMC is fine; a GPO of someone else that already has one of the three names is left alone, the baseline of that kind is not applied and the log says so). The GPO's status flags and its links' options (disabled, enforced) are not touched.
+- **Linking**: the GPO is added to the OU's `gPLink` when the OU exists and the GPO is not in the list yet; existing links (an admin's own) are never changed. A new link is placed at the **lowest** priority (the same place GPMC puts a new link). The OUs and role groups come from the directory sync, which may run long after the DC starts: the entrypoint retries in the background (30 seconds, five times, then every 2 minutes) until everything is in place; the log says what it waits for (`docker compose --profile domain logs samba-dc | grep 'gpo:'`). The link is only made once per container start: unlinking a baseline GPO lasts until the next start; to switch one off for good, set its link to "Link Enabled: No" in GPMC (kept as it is), or set its knob to the "off" value.
+- The GPOs live in the `sambadata` volume (the directory and SYSVOL), so the domain backup holds them; after a restore the first start brings them back to the baseline.
+- A wrong setting (`SMP_GPO_CACHED_LOGONS=99`) is not applied at all (the existing GPOs stay as they were) and the log says why. A failure in this step only warns: logons keep working.
+
+### Adding your own policy
+
+Install the Group Policy Management tools (RSAT) on a Windows PC in the domain and log on as the domain's `Administrator` (or a member of Domain Admins). In GPMC, create a GPO of your own and link it where it should apply: to `OU=Students` or `OU=Staff` for user settings, or, for a room or a building, to **that room's or building's computer OU** below `OU=Computers,OU=SMP` (a deeper OU always beats a parent, so it overrides the baseline there). Link order on the same OU: your GPO must be above the baseline in the Link Order list to win a conflict (GPMC adds new links at the bottom). SMP builds nothing more for per-room or per-building differences: they are your own GPOs. Without a Windows PC: `samba-tool gpo create "<name>" -U Administrator`, `samba-tool gpo load`, `samba-tool gpo setlink <container DN> <GPO GUID> -U Administrator` inside the container.
+
+Note that `CachedLogonsCount` is not under a `Policies` key: when the GPO stops applying, Windows keeps the last value it wrote (the value does not revert by itself). The `Policies` ones (everything else here) are removed again by the PC when they stop applying.
+
+### Inspecting it
+
+```sh
+docker compose --profile domain logs samba-dc | grep 'gpo:'
+docker compose --profile domain exec samba-dc samba-tool gpo listall            # the GPOs, GUIDs, versions
+docker compose --profile domain exec samba-dc samba-tool gpo show '{GUID}'      # the registry settings, parsed back from Registry.pol
+docker compose --profile domain exec samba-dc samba-tool gpo getlink 'OU=Students,OU=Users,OU=SMP,DC=ad,DC=iskola,DC=hu' -U Administrator
+docker compose --profile domain exec samba-dc find /var/lib/samba/sysvol -path '*Policies*' -type f
+docker compose --profile domain exec samba-dc samba-tool gpo aclcheck -U Administrator
+```
+
+On a PC: `gpresult /r` (or `/h report.html`) shows which GPOs applied. `samba-tool ntacl sysvolcheck` reports `No data available` in this setup even on a fresh domain with no baseline GPO (it reads the extended attribute `security.NTACL`, this DC uses `user.NTACL`, see "Why `user.NTACL`"): use `gpo aclcheck`, or `smbcacls //127.0.0.1/sysvol ad.iskola.hu/Policies/{GUID}/Machine/Registry.pol -U Administrator`.
+
+## Backups and restore
+
+`upgrade.sh` makes a backup before an upgrade and can restore it with `--rollback`; the scripts it uses are in the image at `/smp/dc-backup` and `/smp/dc-restore`.
+
+**Backup** of the running DC, as a tar stream on stdout (messages go to stderr; exit 0 only on success):
+
+```sh
+docker compose --profile domain exec -T samba-dc /smp/dc-backup > dc-backup.tar.bz2
+```
+
+It uses `samba-tool domain backup offline`, which is safe while Samba runs (it holds transactions on the databases), and checks the archive (every checksum) before a single byte leaves the container. **The archive contains every password hash and the Kerberos keys.** Treat it like the password database: encrypt it (`upgrade.sh` does) and keep it off the server.
+
+**Restore**, with the DC **stopped** (restoring under a running Samba would corrupt it), the stream on stdin:
+
+```sh
+docker compose --profile domain stop samba-dc
+docker compose --profile domain run --rm --no-deps -T --entrypoint /smp/dc-restore samba-dc < dc-backup.tar.bz2
+docker compose --profile domain up -d samba-dc
+```
+
+(The `samba-dc` service needs `secrets/ad_admin_password` to exist even for this one-off container, see "The Administrator password"; `install.sh` keeps it there.)
+
+It replaces the content of the `sambadata` volume (also a fresh, empty volume). After it, the next normal start runs **the same domain**: same domain SID, same controller name `dc`, same Kerberos keys and machine secrets. The order is: read the stream, check that the volume has room, check every checksum and unpack into a staging directory, check the database opens, then swap (old files aside, new files in, SYSVOL's permissions rebuilt) and finally keep the old files as `.before-restore.sock` (below). Anything wrong **before the swap** (not a tar, truncated, a changed byte, missing parts, not enough free space) stops with `restore failed: ... the volume was not changed`; a failure during the swap puts the old files back.
+
+### The replaced state is kept: `.before-restore.sock`
+
+A restore does not delete what it replaces. The previous domain files are moved to the directory `/var/lib/samba/.before-restore.sock` inside the `sambadata` volume (the next restore replaces it; a restore into an empty volume leaves none). The name ends in `.sock` on purpose: `samba-tool domain backup offline` walks all of `/var/lib/samba` but skips directories named `*.sock`, which keeps this copy (and the restore's working directories `.restore-stage.sock` and `.restore-old.sock`) out of `dc-backup`'s output; Samba itself and `dbcheck` only look at the live files. `dc-backup` refuses an archive that contains such a directory, so a future Samba that stops skipping them is noticed.
+
+- **It costs disk space until the next restore**: the volume then holds the live domain plus a full copy of the previous one (about twice the size of the domain; the check below asks for room for a third copy). Delete it when you do not need it: `docker compose --profile domain run --rm --no-deps --entrypoint rm samba-dc -rf /var/lib/samba/.before-restore.sock` (DC stopped).
+- **Free space is checked first.** The restore needs about the unpacked size of the backup plus 10 percent and 64 MB free in the volume (the previous `.before-restore.sock` still counts as used until the new restore succeeded). If there is less, it stops with `not enough free space in the volume ... Nothing was changed` and names the previous copy as the thing to delete.
+- **Putting the previous state back by hand** (the restore was a mistake): stop the DC, then swap the live files and `.before-restore.sock` in a one-off container. The state you undo is kept in `.before-restore.sock` again, so this can be repeated:
+
+  ```sh
+  docker compose --profile domain stop samba-dc
+  docker compose --profile domain run --rm --no-deps -T --entrypoint sh samba-dc -c '
+  set -eu
+  cd /var/lib/samba
+  [ -d .before-restore.sock ] || { echo "no .before-restore.sock: nothing to put back"; exit 1; }
+  [ ! -e .swap.sock ] || { echo ".swap.sock exists: remove it first"; exit 1; }
+  mkdir .swap.sock
+  for f in * .[!.]*; do
+    [ -e "$f" ] || continue
+    case $f in .before-restore.sock | .swap.sock) ;; *) mv "$f" .swap.sock/ ;; esac
+  done
+  for f in .before-restore.sock/* .before-restore.sock/.[!.]*; do
+    [ -e "$f" ] && mv "$f" .
+  done
+  rmdir .before-restore.sock
+  mv .swap.sock .before-restore.sock
+  '
+  docker compose --profile domain up -d samba-dc
+  ```
+
+  (If the restore itself stopped half way, `.restore-old.sock` exists and the next restore refuses to run: the old domain is in it; move its files back into `/var/lib/samba` or delete it.)
+
+How it works and why not `samba-tool domain backup restore`: that command always creates a **new** controller name (`--newservername`) and deletes the old one, which would change the DC's name, its DNS records and its machine account. An offline backup is a plain copy of the files, so the restore puts the files back: the databases, the TLS certificate, the SYSVOL tree, and it removes the markers that tell Samba "this database is a backup, do not start". `smb.conf` is regenerated at the next start from `.env`.
+
+Limits to know:
+
+- **Everything since the backup is lost**: accounts created, passwords changed, groups, join state. Windows PCs change their machine password about every 30 days; a PC whose password changed after the backup no longer matches ("trust relationship failed") and must be joined again. After a restore, let SMP re-sync the directory (Phase 7) before anything else.
+- **One controller only.** The restore keeps the DC's identity and does not reset the replication invocation ID, which is right for a single DC. With a second DC ("Second domain controller") `dc-restore` **refuses**, for the volume and for a backup that knew two DCs: the old copy would roll back the replication state and corrupt the domain. A lost replica is re-joined; a total loss is rebuilt with `samba-tool domain backup restore --newservername` (see "Restore with two controllers").
+- **SYSVOL's Windows permissions are rebuilt from the database** (`samba-tool ntacl sysvolreset`) rather than copied, so manual changes to SYSVOL permissions are not kept. The files themselves (group policy, scripts) are.
+- The restore reads the stream into the container's temporary storage first: it needs free space about the size of the backup there, and room for the unpacked backup in the volume (see above).
+- The archive's Samba version should not be newer than the image's (see below).
+
+## Second domain controller
+
+Optional. A **replica**: a second `samba-dc` on **another host of the school LAN**, in the same domain. Same image, started with `SMP_DC_ROLE=replica`. Samba replicates the domain database between the two (every account, group and password change goes both ways). SYSVOL is copied by SMP's own tool (below).
+
+### What it is for
+
+- **LAN PCs keep logging on when the first DC's host is down** (a power cut, a dead disk, a rebuild). Domain PCs find a DC through the SRV records in DNS, which list both.
+- **Tunnel PCs keep the first DC only.** The replica has no tunnel. A PC that is away from the school behaves as before.
+- **SMP keeps writing to the first DC only.** The directory sync, the offline joins and the baseline Group Policy all go to `dc`. Nothing in SMP depends on the replica. While `dc` is down: no new SMP accounts, no new joins, no new SMP changes. PCs that are already joined keep logging on through the replica.
+
+Not for load sharing, and not a backup: a deleted account is deleted on both (see "Backups and restore").
+
+### Names and roles
+
+| | First DC (primary) | Replica |
+|---|---|---|
+| `SMP_DC_ROLE` | `primary` (default) | `replica` |
+| `SMP_DC_NAME` | always `dc` | its own, for example `dc2` (at most 15 characters) |
+| Compose files | `docker-compose.yml` (+ `docker-compose.dc-lan.yml`) | `docker-compose.dc-replica.yml` alone |
+| `SMP_DC_IP` | tunnel address, or a LAN address of its host | a free LAN address of the **replica's** host |
+
+A volume keeps its controller name for life. A primary volume cannot be started as a replica, nor the other way round: the container refuses (`NOT STARTED: the volume holds the domain controller ...`).
+
+### Setup
+
+You need: the first DC running **in LAN mode** (`SMP_DC_LAN_ACCESS=on` or `allowlist`, so that its ports are published on the school LAN: see "LAN mode"), a second host with Docker, and the domain Administrator's **current** password.
+
+1. **On the first DC's host: tell it about the replica.** In `.env` set `SMP_DC_PEERS` to the replica host's **main LAN address and the replica's `SMP_DC_IP`**, comma separated, for example `SMP_DC_PEERS=192.168.1.20,192.168.1.60`. Then recreate the DC: `docker compose --profile domain up -d samba-dc`. Do this **first**: the replica's join fails when the first DC does not let it in. The listed addresses may reach every port, whatever `SMP_DC_LAN_ACCESS` says. The same recreate also starts the SYSVOL stamp (below).
+2. **On the second host: install.** `./install.sh --replica-dc` is the way: it asks for the values below and the Administrator's password, writes `.env` and `secrets/ad_admin_password` and starts the replica. By hand, it is these keys in `.env` next to `docker-compose.dc-replica.yml`:
+
+   ```
+   COMPOSE_FILE=docker-compose.dc-replica.yml
+   SMP_AD_DOMAIN=<same as the first DC>
+   SMP_AD_NETBIOS=<same as the first DC>
+   SMP_DC_ROLE=replica
+   SMP_DC_NAME=dc2
+   SMP_DC_IP=<a free LAN address of THIS host>
+   SMP_DC_PRIMARY_IP=<the first DC's SMP_DC_IP>
+   SMP_DC_PEERS=<the first DC's host main LAN address>,<the first DC's SMP_DC_IP>
+   ```
+
+   and the file `secrets/ad_admin_password` (one line, owner root, mode 600) with the domain Administrator's **current** password. Unlike the first DC, the replica really uses it: at its first start it joins the domain with it. It is not read again. `SMP_DC_LAN_ACCESS` defaults to `on` here (a replica serves nobody else). `SMP_DOCKER_SUBNET` must not clash with the school's network; `SMP_DC_IP` and `SMP_DC_PRIMARY_IP` must be outside it. Start: `docker compose up -d`.
+3. **Wait.** The first start joins the domain and copies the database: a few minutes. `docker compose logs samba-dc` shows `joined <REALM> as dc2 (replica)`. A wrong setting is `NOT STARTED: <what is wrong>` as for the first DC; a failed join deletes what it made, and the next start tries again.
+4. **Check** (inside the replica, `docker compose exec samba-dc ...`):
+   - `samba-tool drs showrepl`: every partition `was successful`, `0 consecutive failure(s)`;
+   - `samba-tool fsmo show`: all roles still belong to `DC`;
+   - `samba-tool user list`: the same accounts as the first DC;
+   - `kinit Administrator@<REALM>`.
+5. **Give the PCs both DCs.** Set `SMP_DC2_IP` in the **SMP server's** `.env` (the replica's `SMP_DC_IP`). LAN PCs then get both DCs as their domain DNS servers; tunnel PCs keep the first one only.
+
+Check the two clocks as well: both hosts must keep the right time (`timedatectl`), or Kerberos fails.
+
+### Behind Docker's NAT
+
+Docker publishes the ports with NAT. A packet from the other DC does **not** arrive from its `SMP_DC_IP`: it arrives from the other **host's main LAN address**. So `SMP_DC_PEERS` on each DC lists the other host's main address **and** its `SMP_DC_IP`. (The replica adds the first DC's `SMP_DC_IP` by itself, from `SMP_DC_PRIMARY_IP`, but not its host's address.) With only the `SMP_DC_IP` in the list, the other DC's firewall drops the packets and the join or the replication times out. A replica that cannot reach the first DC says `NOT STARTED: the primary domain controller at SMP_DC_PRIMARY_IP ... does not answer LDAP`; check `SMP_DC_PEERS` on the first DC.
+
+Each DC's DNS uses **itself first**: the compose files set `dns: 127.0.0.1`, and the replica's entrypoint writes its own `resolv.conf` (itself, then the first DC).
+
+### What the replica does differently
+
+It never makes anything that SMP owns:
+
+- **No provisioning.** It joins; it never creates a domain of its own (a wrong password or no route to the first DC is `NOT STARTED`, not a new domain).
+- **No SMP service account, no share, no provisioning queue, no tunnel route.** These are in the domain or only on the first DC.
+- **No password or lockout policy, no Group Policy.** They are part of the domain and arrive by replication; the baseline GPOs are made by the first DC.
+- **Samba's own self-signed LDAPS certificate**, not SMP's CA. The CA's private key stays on the first DC (a second copy would be a second place to lose it), and the SMP server only talks to the first DC.
+- **SYSVOL is pulled** from the first DC every 60 seconds (`samba-dc/sysvol_sync.py`). Samba does not replicate SYSVOL by itself. The first DC writes a stamp file (a checksum of SYSVOL) once its content has been still for 30 seconds, and after every Group Policy change. The replica copies SYSVOL as its own machine account, accepts the copy only if it matches the stamp (before and after), waits until the GPOs it needs are in its own database, replaces its files and rebuilds the Windows permissions (`samba-tool ntacl sysvolreset`). On any failure it changes nothing and logs it once per change. The stamp only runs when `SMP_DC_PEERS` is set on the first DC.
+- **Administer Group Policy on the first DC only.** A change made on the replica is overwritten by the next pull.
+
+### Failover and its limits
+
+- **First DC down:** LAN PCs log on through the replica (Kerberos, LDAP, DNS, time, SMB). **SYSVOL is frozen** at the last pull: PCs keep the policy they had. No new SMP writes (accounts, joins, password resets from SMP). A password changed on the replica during the outage is replicated to the first DC when it returns.
+- **Tunnel PCs** do not use the replica. The tunnel normally runs on the first DC's host, so it is down too: those PCs rely on cached logons (`SMP_GPO_CACHED_LOGONS`).
+- **Replica down:** nothing changes for the SMP side; LAN PCs use the first DC.
+- **The first DC returns:** nothing to do; Samba replicates what each side missed. Do not restore the first DC from an old backup meanwhile (see "Restore with two controllers").
+- Not tested: Windows clients (the failover was tested with Samba's own tools), a real two-host LAN, a lockout counter across the two DCs (it is per DC), and a one-time password used on one DC before replication reaches the other.
+
+### The first DC is gone for good: seize and clean up
+
+Only when the first DC will **never come back** (its host and volume are lost). If it may return, start it again instead: two DCs that both believe they hold the roles corrupt the domain.
+
+On the replica (`docker compose exec samba-dc ...`):
+
+```sh
+samba-tool fsmo seize --role=all         # takes the seven roles; each first tries a transfer, so it waits a bit
+samba-tool fsmo show                     # all seven now say CN=DC2
+samba-tool domain demote --remove-other-dead-server=DC    # removes the dead DC's objects, DNS records and SYSVOL entries
+samba-tool drs kcc                       # drops the dead DC from the replication partners
+samba-tool dbcheck --cross-ncs --fix --yes    # cleans the last references to it
+samba-tool drs showrepl                  # no inbound neighbours left
+samba-tool dbcheck --cross-ncs           # 0 errors
+```
+
+Tested on two containers: after the sequence `fsmo show` lists only DC2, `drs showrepl` has no neighbours, `dbcheck` says `0 errors` (it shows 2 errors about the dead DC before the `--fix`), the dead DC's DNS records are gone and `kinit` works for the Administrator and for a user created before.
+
+What this leaves:
+
+- **The domain works on the replica alone** (LAN PCs log on). The replica is now the only DC; do not start a second container with the old name.
+- **SMP's side is down.** The SMP server reaches `dc.<domain>`, which is gone: no directory sync, joins or baseline GPO changes. A new first DC cannot be joined (a joined DC is always a replica with its own name). Two ways:
+  - **Add more replicas** for redundancy: new empty volume, a new name (`dc3`), the setup above with `SMP_DC_PRIMARY_IP` pointing at the surviving DC. This does not bring SMP's side back.
+  - **Rebuild a DC called `dc`** from a backup (below). It takes over the domain again.
+- **Re-adding the same name** (`dc2` again after losing it): first remove the old one from the survivor (`samba-tool domain demote --remove-other-dead-server=DC2`), then start the new replica on an **empty volume**.
+
+### Restore with two controllers
+
+`dc-restore` **refuses** when the volume's database or the backup's database has more than one DC (`nTDSDSA`). Putting an old copy of one DC back while the other holds newer changes is a "USN rollback": the two disagree for good. `upgrade.sh --rollback` will stop at this guard in a two-DC domain, by design.
+
+- **A broken replica:** do not restore it. Stop it, delete its volume, then on the first DC remove its old objects (`samba-tool domain demote --remove-other-dead-server=DC2`) and start a new replica on an empty volume. It copies everything again.
+- **The first DC's volume is lost, the replica lives:** seize (above), then rebuild from a backup.
+- **Total loss** (both hosts): rebuild a DC from the latest backup with Samba's own tool. `dc-backup` works on either DC.
+  - A backup that knew **one** DC restores with `dc-restore`, as in "Backups and restore".
+  - A backup of a **two-DC** domain: `samba-tool domain backup restore --backup-file=<file> --newservername=dc --targetdir=<dir>`. It gives the new DC a new identity, removes the old DCs from the database and names it `dc`. The archive's `etc/smb.conf` is a link that points outside the archive, and the tool stops on it: replace it with a copy of the archive's `state/etc/smb.conf` first. Then the result in `<dir>` has to be put into a new `sambadata` volume. **There is no script for that last step yet**, and it has not been tested end to end (only the `samba-tool` step).
+- Either way the PCs must trust the rebuilt DC: machine passwords changed since the backup do not match ("trust relationship failed", see "Backups and restore").
+
+### Upgrading
+
+Upgrade the **first DC** first (`upgrade.sh`, see "Upgrading Samba"). Check `samba-tool dbcheck --cross-ncs` there (`0 errors`). Then upgrade the replica: update its copy of the SMP files, then `docker compose build samba-dc && docker compose up -d samba-dc`, and check `dbcheck` and `drs showrepl` there too. `upgrade.sh` works on the host it runs on and makes no backup of the replica; the first DC's backup is the one to keep.
+
+### Security
+
+- **The replica holds every password hash and Kerberos key** of the domain, just as the first DC does. Anyone with root on its host (or its volume, or a backup) owns the whole domain. Put it on a **trusted host on the school LAN, never on the shared VPS** that hosts the SMP server for other schools.
+- Its ports are open to the school LAN (`SMP_DC_LAN_ACCESS=on` by default there); use `allowlist` and `SMP_DC_LAN_ALLOW` to narrow them, and set the account lockout (see "Password and lockout policy").
+- `SMP_DC_PEERS` entries may reach **every** port of the DC. List only the other DC's addresses.
+- The Administrator's password sits in `secrets/ad_admin_password` on the second host. After the first start the file is not used again: empty it, or keep it as protected as the first DC's.
+- The SMP server's trust is in the first DC's CA only. A replica never gets the CA key.
+
+## Upgrading Samba
+
+The Samba version is whatever the image was built with. It changes when the base image digest in `samba-dc/Dockerfile` changes, or when the image is rebuilt after Debian published a newer point release of the packages (`docker compose build samba-dc`, which `upgrade.sh` runs).
+
+What happens when the version changes:
+
+- On its next start the new Samba opens the same volume. A newer Samba can **change the database format** on its first start and apply domain updates (Samba has done this between releases before). That is one-way: an older Samba may not be able to open the converted database.
+- **There is no downgrade of the volume.** The rollback is the backup `upgrade.sh` made *before* the upgrade: rebuild the old image, stop the DC, restore the backup (above) into the volume, start. `upgrade.sh --rollback` does this together with the database and the code. Never restore a backup taken with a newer Samba into an older image.
+- After a Samba upgrade, check the databases: `docker compose --profile domain exec samba-dc samba-tool dbcheck --cross-ncs` (it reports `0 errors` when clean).
+
+Major Samba changes (a new Debian release) deserve a test on a copy first: restore the latest backup into a throwaway project (`docker compose -p test ...` with another `SMP_DOCKER_SUBNET`), start it with the new image and run `dbcheck` and `kinit`.
+
+## Inspecting it
+
+```sh
+docker compose --profile domain ps samba-dc                 # healthy?
+docker compose --profile domain logs samba-dc               # start-up, firewall, gateway route, Samba
+docker compose --profile domain exec samba-dc samba-tool domain info 127.0.0.1
+docker compose --profile domain exec samba-dc samba-tool user list
+docker compose --profile domain exec samba-dc host -t SRV _ldap._tcp.<domain> 127.0.0.1
+docker compose --profile domain exec samba-dc host -t A dc.<domain> 127.0.0.1    # one address: SMP_DC_IP
+docker compose --profile domain exec samba-dc smbclient -L //127.0.0.1 -N         # sysvol, netlogon
+docker compose --profile domain exec samba-dc samba-tool dbcheck --cross-ncs
+docker compose --profile domain exec samba-dc nft list table inet smp_dc          # the firewall
+docker compose --profile domain exec samba-dc ip route                           # route to the tunnel
+docker compose --profile domain exec samba-dc chronyc -h /run/chrony/chronyd.sock serverstats
+```
+
+A Kerberos test from inside: `kinit Administrator@<REALM>` (the container's `krb5.conf` points at its own KDC).
+
+## Troubleshooting
+
+- **`NOT STARTED: ...`**: the message says what is wrong and the fix; then `docker compose --profile domain up -d` recreates the container.
+  - *the domain in the volume is X but .env says Y*: see "The domain cannot be renamed".
+  - *the Administrator's password file /run/secrets/ad_admin_password is missing, empty or unreadable* or *the password in ... does not meet the AD password rules*: write a (stronger) password into `secrets/ad_admin_password` in the install folder; it is only needed for the first start.
+  - *`bind source path does not exist ... secrets/ad_admin_password`* (from `docker compose up` or `run`, no container started): the file must exist whenever the `domain` profile is active, even though a later start does not read it; create it (it may be empty once the domain exists).
+  - *cannot add ... (the service needs the NET_ADMIN capability)*: the service was started without its compose settings.
+  - *the firewall rules are not accepted by nftables*: `sudo modprobe nf_tables` on the host.
+  - *SMP_DC_IP ... is inside SMP_DOCKER_SUBNET*: give the DC an address of its own (tunnel mode: `10.77.0.2`).
+  - *chronyd did not start*: the log lines above it say why (usually a missing capability).
+  - *provisioning the domain failed*: the lines above show Samba's error; nothing was kept.
+- **Unhealthy right after the first start**: provisioning takes about a minute; the health check waits 3 minutes. After that: `docker compose ... logs samba-dc`.
+- **A tunnel PC cannot reach the DC**: check, in order, `ip route` in the DC (a route to the tunnel subnet via the gateway; the log says `tunnel gateway 'wg' does not resolve` when the gateway is not running), the gateway's `dc_route` in `/shared/status.json` (`docs/tunnel-gateway.md`), and `nft list table inet smp_dc` for the rule `ip saddr <tunnel subnet> ip daddr <SMP_DC_IP> accept`.
+- **LAN PCs cannot reach the DC** (LAN mode): `docker port <container>` must list the ports on `SMP_DC_IP`; `SMP_DC_IP` must be an address of the host; the firewall mode must be `on` or the PC listed in `SMP_DC_LAN_ALLOW`.
+- **`host -t A dc.<domain>` shows two addresses**: an old `SMP_DC_IP` left after a change. The next start's DNS update removes it; run `samba_dnsupdate --verbose --current-ip=<SMP_DC_IP>` inside the container to do it at once.
+- **The log shows `samba_dnsupdate ... Failed`**: Samba's DNS self-update. The service sets `dns: 127.0.0.1` in `docker-compose.yml` so that the container asks Samba's DNS for the AD zone and Docker's DNS for everything else; check that line if the entries `Record already exists` flood the log.
+- **Windows says the time is wrong or Kerberos fails**: check the PC's clock against the server; check the host's own time.
+- **`samba-tool domain backup restore` instead of `dc-restore`**: do not; see "Backups and restore".
+
+## Not covered here
+
+SMP's side of the offline join (the `domainjoin` module and the agent, Phase 9; only the DC's queue is here), SMP's side of the directory sync (the `directory` module, Phase 7; only the account and its share are here), passwords through LDAP (Phase 8), the agent resolver sending the AD zone to the DC, and Windows clients in general (the DC has been tested with Samba's own tools, not with a Windows PC).

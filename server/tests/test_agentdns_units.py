@@ -1,0 +1,102 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+"""Agent DNS per unit (phase 11, wave 2b): the AD rule from the unit's own domain and DC list (both DCs of a
+single-unit install, DC2 only on the school LAN), and a unit's own sinkhole: the DoH upstream and the
+address its blocked names get."""
+
+import uuid
+
+import pytest
+from sqlalchemy import select
+
+from smp.core import db
+from smp.core.config import get_settings
+from smp.core.models import Organization
+from smp.modules.agentdns import UNIT_BLOCK_IP, ad_rule, load_settings, unit_sinkhole, upstream_of
+from tests.test_agentdns import configure, fresh_proxy, pc, section, settle, switch  # noqa: F401
+
+
+def unit(**kw) -> Organization:
+    return Organization(id=uuid.uuid4(), slug=kw.pop("slug", "b"), name="B", **kw)
+
+
+def test_the_rule_lists_both_dcs_of_a_single_unit_install(monkeypatch):
+    s = get_settings()
+    monkeypatch.setattr(s, "ad_domain", "AD.School.hu.")
+    monkeypatch.setattr(s, "dc_ip", "10.77.0.2")
+    monkeypatch.setattr(s, "dc2_ip", "")
+    assert ad_rule(unit()) == {"zone": "ad.school.hu", "servers": ["10.77.0.2"]}
+    monkeypatch.setattr(s, "dc2_ip", "192.168.1.9")
+    assert ad_rule(unit()) == {"zone": "ad.school.hu", "servers": ["10.77.0.2", "192.168.1.9"]}
+    monkeypatch.setattr(s, "dc2_ip", "10.77.0.2")  # the same twice: once
+    assert ad_rule(unit())["servers"] == ["10.77.0.2"]
+    monkeypatch.setattr(s, "dc2_ip", "not an ip")  # a bad one is dropped, the good one stays
+    assert ad_rule(unit())["servers"] == ["10.77.0.2"]
+    monkeypatch.setattr(s, "dc_ip", "")  # only the second: still a rule
+    monkeypatch.setattr(s, "dc2_ip", "192.168.1.9")
+    assert ad_rule(unit())["servers"] == ["192.168.1.9"]
+
+
+def test_a_unit_has_its_own_domain_and_one_dc(monkeypatch):
+    s = get_settings()
+    monkeypatch.setattr(s, "ad_domain", "ad.school.hu")
+    monkeypatch.setattr(s, "dc_ip", "10.77.0.2")
+    monkeypatch.setattr(s, "dc2_ip", "192.168.1.9")  # the install's second DC is not the unit's
+    b = unit(ad_domain="ad.b.smp.tools", dc_ip="10.77.2.2")
+    assert ad_rule(b) == {"zone": "ad.b.smp.tools", "servers": ["10.77.2.2"]}
+    assert ad_rule(unit(ad_domain="ad.c.smp.tools")) == {"zone": "ad.c.smp.tools", "servers": ["10.77.0.2", "192.168.1.9"]}
+
+
+def test_no_usable_domain_or_dc_means_no_rule(monkeypatch):
+    s = get_settings()
+    monkeypatch.setattr(s, "dc2_ip", "")
+    for domain, ip in (("", "10.77.0.2"), ("ad.school.hu", ""), ("local", "10.77.0.2"), ("a..b", "10.77.0.2"),
+                       ("ad.school.hu", "127.0.0.1"), ("ad.school.hu", "dc")):
+        monkeypatch.setattr(s, "ad_domain", domain)
+        monkeypatch.setattr(s, "dc_ip", ip)
+        assert ad_rule(unit()) is None, (domain, ip)
+
+
+@pytest.fixture
+def units_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(get_settings(), "dns_units_dir", str(tmp_path))
+    return tmp_path
+
+
+def give_sinkhole(units_dir, slug: str) -> None:
+    (units_dir / slug).mkdir(exist_ok=True)
+    (units_dir / slug / "dns-sync-token").write_text("secret\n")
+
+
+def test_unit_sinkhole_exists_with_its_token_file(units_dir):
+    assert unit_sinkhole("default") is None
+    give_sinkhole(units_dir, "default")
+    assert unit_sinkhole("default") == "dns-sinkhole-default:1053"  # the port of SMP_DNS_UPSTREAM
+    assert unit_sinkhole("../etc") is None  # not a slug
+
+
+async def test_the_doh_upstream_follows_the_units_sinkhole(app, admin, units_dir):
+    async with db.sessionmaker()() as s:
+        org_id = (await s.execute(select(Organization.id))).scalar_one()
+        assert upstream_of(await load_settings(s, org_id)) == ("dns-sinkhole", 1053)  # no token file: the environment's
+        give_sinkhole(units_dir, "default")
+        assert upstream_of(await load_settings(s, org_id)) == ("dns-sinkhole-default", 1053)
+    await configure(admin, upstream="10.9.9.9:5353")  # the school's own setting wins
+    async with db.sessionmaker()() as s:
+        assert upstream_of(await load_settings(s, org_id)) == ("10.9.9.9", 5353)
+    assert (await admin.get("/api/v1/modules/agentdns/settings")).json()["upstream"] == "10.9.9.9:5353"
+
+
+async def test_a_unit_with_its_own_sinkhole_blocks_to_the_documented_address(app, admin, units_dir):
+    agent, _ = await pc(app, admin)
+    await switch(admin, "org")
+    assert (await section(app, agent))["block_ip"] == ""  # as before: no sinkhole of its own, no LAN address
+    give_sinkhole(units_dir, "default")
+    assert UNIT_BLOCK_IP == "0.0.0.0"
+    assert (await section(app, agent))["block_ip"] == UNIT_BLOCK_IP
+    await configure(admin, block_ip="10.1.2.99")  # an explicit setting still wins
+    assert (await section(app, agent))["block_ip"] == "10.1.2.99"
+    # the settings API shows what the admin set, not the unit's default
+    assert (await admin.get("/api/v1/modules/agentdns/settings")).json()["upstream"] == ""

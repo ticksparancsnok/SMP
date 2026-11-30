@@ -15,13 +15,15 @@ Viewers:  GET  /rooms                       rooms the caller may watch
           GET  /devices/{id}/frame          the latest JPEG (thumb | detail)
 Editors:  PUT  /rooms/{id}/layout           auto order or seating-plan grid
 Lockers:  POST /rooms/{id}/lock             lock all / some PCs of a room, with a message
+                                            (PCs in a staff session are skipped and counted)
           POST /rooms/{id}/unlock           unlock all / some
 Control:  WS   /devices/{id}/remote         remote control of one PC (see remote.py)
 Admins:   GET|POST|DELETE /lock-logo        the school's logo on locked screens (PNG)
           GET  /lock-logo/info              its size and fingerprint, or null
 
 Every viewing session is audited (start, stop or time-out, which PC was enlarged),
-and so is every lock, unlock, logo change and remote control session.
+and so is every lock, unlock, logo change and remote control session. A PC with a staff
+member logged in (staff_session.py) sends no pictures, can't be locked or controlled.
 """
 
 from __future__ import annotations
@@ -50,9 +52,10 @@ from smp.core.events import Event
 from smp.core.models import AuditLog, Device, Room
 from smp.core.uploads import read_limited
 from smp.modules.agent.api import authenticate_agent
-from smp.modules.classroom import ClassroomSettings, lock_default_text, screen_params
+from smp.modules.classroom import ClassroomSettings, lock_default_text, screen_params, staff_exemption_enabled
 from smp.modules.classroom.models import ClassroomLayout, ClassroomLock, ClassroomLockLogo
 from smp.modules.classroom.remote import RemoteFrame, RemoteSession, RemoteSessions, clean_events
+from smp.modules.classroom.staff_session import device_in_staff_session, is_staff
 from smp.modules.classroom.watch import Frame
 
 router = APIRouter()
@@ -116,6 +119,11 @@ def _ensure_pruner(request: Request) -> None:
 # --------------------------------------------------------------------------- agents: frames
 
 
+async def _in_staff_session(org_id: uuid.UUID, device_id: uuid.UUID) -> bool:
+    async with db.sessionmaker()() as s:
+        return await device_in_staff_session(s, org_id, device_id)
+
+
 @router.put("/frames", status_code=204, include_in_schema=False)
 async def put_frame(request: Request):
     """An agent's latest screen. Accepted only while its room is watched (and, for a
@@ -125,6 +133,8 @@ async def put_frame(request: Request):
     kind = request.headers.get("x-smp-frame-kind", "thumb")
     if kind not in ("thumb", "detail"):
         raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "classroom.bad_frame", "unknown frame kind")
+    if await _in_staff_session(device.org_id, device.id):  # its config says "inactive": a stale or foreign upload
+        raise AppError(status.HTTP_409_CONFLICT, "classroom.staff_session", "a staff member is logged in at this computer")
     if not mod.watches.is_watched(device.room_id) or (kind == "detail" and device.id not in mod.watches.detail_devices(device.room_id)):
         raise AppError(status.HTTP_409_CONFLICT, "classroom.not_watched", "nobody is watching this screen")
     if request.headers.get("x-smp-frame-unchanged") == "1":
@@ -192,6 +202,7 @@ class ScreenDevice(BaseModel):
     locked: bool = False  # screen lock on (the PC shows it once it gets the config)
     can_remote: bool = False  # its agent can be remote controlled (reports the "remote" capability)
     controlled_by: str | None = None  # who controls it right now
+    staff_session: bool = False  # a staff member is logged in (online PCs only): no lock, pictures or remote control
 
 
 class RoomView(BaseModel):
@@ -227,12 +238,14 @@ async def _locked(ctx: Ctx, room_id: uuid.UUID) -> set[uuid.UUID]:
     )).scalars())
 
 
-def _screen_device(d: Device, locked: set[uuid.UUID], controllers: dict[uuid.UUID, str]) -> ScreenDevice:
+def _screen_device(d: Device, locked: set[uuid.UUID], controllers: dict[uuid.UUID, str],
+                   staff_exemption: bool = False) -> ScreenDevice:
     online = d.last_seen_at is not None and d.last_seen_at >= datetime.now(UTC) - ONLINE_WINDOW
     # The last reported user only means something while the PC still reports.
     return ScreenDevice(id=d.id, hostname=d.hostname, display_name=d.display_name,
                         user=d.logged_in_user if online else None, online=online, locked=d.id in locked,
-                        can_remote="remote" in (d.agent_capabilities or []), controlled_by=controllers.get(d.id))
+                        can_remote="remote" in (d.agent_capabilities or []), controlled_by=controllers.get(d.id),
+                        staff_session=online and is_staff(d, staff_exemption))
 
 
 @router.get("/rooms/{room_id}", response_model=RoomView)
@@ -246,7 +259,8 @@ async def get_room(room_id: uuid.UUID, ctx: Ctx = Depends(require(VIEW, any_room
     assert isinstance(settings, ClassroomSettings)
     return RoomView(
         id=room.id, name=room.name, layout=layout,
-        devices=[_screen_device(d, locked, _mod(ctx.request).remote.controllers()) for d in await _devices(ctx, room.id)],
+        devices=[_screen_device(d, locked, _mod(ctx.request).remote.controllers(), settings.staff_exemption)
+                 for d in await _devices(ctx, room.id)],
         can_edit_layout=ctx.principal.can(EDIT, room.id),
         can_lock=ctx.principal.can(LOCK, room.id),
         can_control=ctx.principal.can(CONTROL, room.id),
@@ -312,8 +326,9 @@ async def watch(room_id: uuid.UUID, body: WatchIn, request: Request, ctx: Ctx = 
         await _config_changed(request, ctx.org_id, "watching changed")
     params = await screen_params(ctx.db, ctx.org_id, room_id=room.id)
     locked = await _locked(ctx, room.id)
+    exemption = await staff_exemption_enabled(ctx.db, ctx.org_id)
     return WatchOut(
-        devices=[WatchDevice(**_screen_device(d, locked, mod.remote.controllers()).model_dump(),
+        devices=[WatchDevice(**_screen_device(d, locked, mod.remote.controllers(), exemption).model_dump(),
                              thumb=_info(mod.frames.get(d.id, "thumb")), detail=_info(mod.frames.get(d.id, "detail")))
                  for d in devices],
         enabled=params["enabled"], interval_s=params["interval_s"], detail_interval_s=params["detail_interval_s"],
@@ -386,6 +401,7 @@ class UnlockIn(BaseModel):
 
 class LockOut(BaseModel):
     locked: list[uuid.UUID]  # the room's locked computers now
+    skipped: int = 0  # asked for, but not locked: a staff member is logged in at them
 
 
 def _chosen(devices: list[Device], ids: list[uuid.UUID] | None) -> list[Device]:
@@ -397,8 +413,10 @@ def _chosen(devices: list[Device], ids: list[uuid.UUID] | None) -> list[Device]:
     return [by_id[i] for i in dict.fromkeys(ids)]
 
 
-def _lock_details(devices: list[Device], **extra) -> dict:
-    return {"count": len(devices), "hostnames": [d.hostname for d in devices][:100], **extra}
+def _lock_details(devices: list[Device], skipped: int = 0, **extra) -> dict:
+    """Audit details of a lock/unlock. `skipped` (staff sessions) appears only when there were some."""
+    return {"count": len(devices), "hostnames": [d.hostname for d in devices][:100],
+            **({"skipped": skipped, "skipped_reason": "staff session"} if skipped else {}), **extra}
 
 
 @router.post("/rooms/{room_id}/lock", response_model=LockOut)
@@ -407,9 +425,13 @@ async def lock_screens(room_id: uuid.UUID, body: LockIn, request: Request,
     """Lock the room's computers (or `device_ids`): they show `message` with the school's
     logo and block keyboard and mouse until unlocked. Locking a locked one again changes
     its message. Stays until someone unlocks it (also across server restarts), while
-    the computer is in this room."""
+    the computer is in this room. Computers with a staff member logged in are skipped
+    (counted in `skipped`, and in the audit entry): their lock isn't stored either."""
     room = await _room(ctx, room_id, LOCK)
-    devices = _chosen(await _devices(ctx, room.id), body.device_ids)
+    chosen = _chosen(await _devices(ctx, room.id), body.device_ids)
+    exemption = await staff_exemption_enabled(ctx.db, ctx.org_id)
+    devices = [d for d in chosen if not is_staff(d, exemption)]
+    skipped = len(chosen) - len(devices)
     message = body.message.replace("\r\n", "\n").strip()
     if devices:
         stmt = insert(ClassroomLock).values([
@@ -423,13 +445,14 @@ async def lock_screens(room_id: uuid.UUID, body: LockIn, request: Request,
             set_={"room_id": stmt.excluded.room_id, "message": stmt.excluded.message,
                   "locked_by": stmt.excluded.locked_by, "updated_at": func.now()},
         ))
-        ctx.audit("classroom.lock", room, _lock_details(devices, message=message))
+    if chosen:
+        ctx.audit("classroom.lock", room, _lock_details(devices, skipped, message=message))
     await ctx.commit()
     if devices:
         # A locked PC's input is blocked anyway: end remote control instead of fighting it.
         _mod(request).remote.end_devices({d.id for d in devices}, "locked")
         await _config_changed(request, ctx.org_id, "screens locked")
-    return LockOut(locked=sorted(await _locked(ctx, room.id)))
+    return LockOut(locked=sorted(await _locked(ctx, room.id)), skipped=skipped)
 
 
 @router.post("/rooms/{room_id}/unlock", response_model=LockOut)
@@ -575,6 +598,8 @@ async def remote_control(websocket: WebSocket, device_id: uuid.UUID):
             return await _refuse(websocket, WS_FORBIDDEN, "permission.missing")
         if "remote" not in (device.agent_capabilities or []):
             return await _refuse(websocket, WS_UNSUPPORTED, "classroom.remote_unsupported")
+        if is_staff(device, await staff_exemption_enabled(s, ctx.org_id)):
+            return await _refuse(websocket, WS_CONFLICT, "classroom.remote_staff_session")
         locked = await s.scalar(select(func.count()).where(ClassroomLock.device_id == device.id,
                                                             ClassroomLock.room_id == device.room_id))
         if locked:

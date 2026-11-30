@@ -21,20 +21,29 @@
 //!   wts.rs       Windows sessions: which one is active, who is logged in, starting
 //!                a process in it.
 //!   security.rs  DPAPI for the key file, and file permissions (SYSTEM + admins only).
+//!   tunnel.rs    the device tunnel's network adapter (Wintun, loaded at run time).
+//!   dns.rs       the DNS resolver's sockets, the adapters' DNS servers (with a snapshot to
+//!                restore) and the browsers' secure-DNS policies; registry.rs: small helpers.
+//!   domain.rs    joining the domain (capabilities/domain): NetRequestOfflineDomainJoin in memory,
+//!                sessions for the restart decision, InitiateShutdownW, the secure channel's status.
 //!   software.rs  installing software for capabilities/software: msiexec, detection
 //!                rules (Windows Installer, registry), restarts (shutdown.exe).
 
 mod capture;
+pub mod dns;
+mod domain;
 pub mod helper;
 mod input_block;
 mod input_inject;
 mod lock_window;
+mod registry;
 mod security;
 mod session;
 mod software;
 pub mod service;
 mod tray;
 mod tray_visibility;
+mod tunnel;
 pub mod update;
 mod wts;
 
@@ -133,6 +142,28 @@ pub fn console_user() -> Option<String> {
     wts::interactive_session().and_then(wts::session_user)
 }
 
+/// The user at the computer and their SID, for the heartbeat. The main loop asks every
+/// second, so the SID (a token lookup) is remembered per (session, user name) and only
+/// looked up again when one of them changes. A failed lookup isn't remembered: the token
+/// may not be ready yet during a logon, and asking again is cheap.
+pub fn console_account() -> (Option<String>, Option<String>) {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(u32, String, String)>> = Mutex::new(None);
+
+    let session = wts::interactive_session();
+    let user = session.and_then(wts::session_user);
+    let (Some(session), Some(name)) = (session, user.as_deref()) else { return (user, None) };
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((s, u, sid)) = cache.as_ref() {
+        if *s == session && u == name {
+            return (user, Some(sid.clone()));
+        }
+    }
+    let sid = wts::session_user_sid(session);
+    *cache = sid.clone().map(|sid| (session, name.to_string(), sid));
+    (user, sid)
+}
+
 /// Screen pictures come from the session helper (started here, once). Starting it
 /// also puts the tray icon on the screen, whether or not anyone ever watches.
 pub fn screen_source() -> Box<dyn ScreenSource> {
@@ -158,6 +189,21 @@ pub fn remote_screen() -> Box<dyn crate::capabilities::remote::RemoteScreen> {
 
 pub fn input_sink() -> Box<dyn crate::capabilities::remote::InputSink> {
     Box::new(session::start())
+}
+
+/// The device tunnel's network adapter (capabilities/tunnel): Wintun, from the service.
+pub fn tun_backend() -> Box<dyn crate::capabilities::tunnel::tun::TunBackend> {
+    Box::new(tunnel::WintunBackend::new(state_dir()))
+}
+
+/// The DNS resolver's sockets, adapters and browser policies (capabilities/dns).
+pub fn dns_backend(state_dir: PathBuf) -> Box<dyn crate::capabilities::dns::backend::DnsBackend> {
+    Box::new(dns::WindowsDnsBackend::new(state_dir))
+}
+
+/// Joining the school's domain (capabilities/domain): the Windows side.
+pub fn domain_backend() -> Box<dyn crate::capabilities::domain::backend::DomainBackend> {
+    Box::new(domain::WindowsDomain)
 }
 
 /// Is Windows' display language Hungarian? (The tray tooltip is Hungarian or English;

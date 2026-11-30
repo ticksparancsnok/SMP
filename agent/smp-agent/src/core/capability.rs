@@ -28,6 +28,14 @@ pub trait Capability: Send {
     /// sends nothing for this capability (it should then stop / stay idle).
     fn apply_config(&mut self, section: Option<&Value>);
 
+    /// The server doesn't accept this device (removed, or its identity was reset), so its
+    /// answer says nothing about this capability: stop what depends on the server. By
+    /// default the same as "no section"; a capability that keeps a saved copy of its
+    /// config (dns) must not treat this as the server withdrawing the feature.
+    fn suspend(&mut self) {
+        self.apply_config(None);
+    }
+
     /// The agent is shutting down: stop worker threads.
     fn stop(&mut self) {}
 }
@@ -44,6 +52,13 @@ impl Registry {
     pub fn apply(&mut self, config: &Value) {
         for cap in &mut self.capabilities {
             cap.apply_config(config.get(cap.section()));
+        }
+    }
+
+    /// The server rejected this device: every capability stops (see `Capability::suspend`).
+    pub fn suspend(&mut self) {
+        for cap in &mut self.capabilities {
+            cap.suspend();
         }
     }
 

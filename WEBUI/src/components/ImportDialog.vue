@@ -9,6 +9,7 @@
 import { computed, ref, watch } from 'vue'
 import { api, ApiError, errorText } from '../api/client'
 import type { Building, ImportResult } from '../api/types'
+import { warningText } from '../format'
 import { locale, t, tOr } from '../i18n'
 import { can } from '../session'
 import Modal from './Modal.vue'
@@ -169,6 +170,7 @@ function sample() {
         <div class="alert ok">
           {{ t('import.done', { created: done.created.length, groups: done.groups_created.join(', ') }) }}
         </div>
+        <div v-for="(w, i) in done.warnings" :key="i" class="alert warn">{{ warningText(w) }}</div>
         <div class="modal-foot">
           <button type="button" class="ghost" @click="downloadCredentials">{{ t('import.download_credentials') }}</button>
           <button @click="emit('close')">{{ t('common.close') }}</button>

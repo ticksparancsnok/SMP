@@ -6,14 +6,15 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, shallowRef } from 'vue'
 import { api, errorText } from '../api/client'
-import type { Token, TokenCreated } from '../api/types'
+import type { Token, TokenCreated, TunnelGateway } from '../api/types'
+import DirectoryStatus from '../components/DirectoryStatus.vue'
 import LockLogoSettings from '../components/LockLogoSettings.vue'
 import Pager from '../components/Pager.vue'
 import SchemaForm from '../components/SchemaForm.vue'
 import { fmtDate, fmtRelative, fromLocalInput, moduleTitle } from '../format'
 import { t, tOr } from '../i18n'
 import { usePage } from '../paging'
-import { can, session } from '../session'
+import { can, hasModule, session } from '../session'
 
 const canWrite = computed(() => can('core.settings.write'))
 const withSettings = computed(() => session.modules.filter((m) => m.settings_schema))
@@ -31,13 +32,32 @@ onMounted(async () => {
     }
   }
   if (can('core.tokens.manage')) loadTokens()
+  if (hasModule('tunnel')) {
+    await loadGateway()
+    // Several units and none of its own: the form would show the default network, which another unit may
+    // take. Leave the field empty so the admin has to choose one.
+    if (gateway.value?.problem === 'no_subnet' && values.tunnel) values.tunnel.subnet = ''
+  }
 })
+
+// Read-only status of the tunnel gateway, shown with the tunnel settings (absent when unreachable).
+const gateway = ref<TunnelGateway | null>(null)
+const loadGateway = async () => {
+  gateway.value = await api.get<TunnelGateway>('/tunnel/gateway').catch(() => null)
+}
+// A problem only exists in an install with several units: there each unit must name its tunnel network.
+const tunnelRequired = computed(() => (gateway.value?.problem ? ['subnet'] : []))
+
+// Bumped when the directory settings were saved, so its status block looks again.
+const directoryReload = ref(0)
 
 async function saveSettings(name: string) {
   status[name] = undefined
   try {
     values[name] = await api.put<Record<string, unknown>>(`/modules/${name}/settings`, values[name])
     status[name] = { ok: true, text: t('common.saved') }
+    if (name === 'directory') directoryReload.value++
+    if (name === 'tunnel') await loadGateway()
   } catch (e) {
     status[name] = { ok: false, text: errorText(e) }
   }
@@ -94,10 +114,26 @@ async function revoke(token: Token) {
     <form v-for="m in withSettings" :key="m.name" class="card stack" @submit.prevent="saveSettings(m.name)">
       <h2>{{ moduleTitle(m) }} <span class="badge mono">{{ m.name }}</span></h2>
       <div v-if="status[m.name]" class="alert" :class="status[m.name]!.ok ? 'ok' : 'err'">{{ status[m.name]!.text }}</div>
-      <SchemaForm v-if="values[m.name]" v-model="values[m.name]!" :schema="m.settings_schema!" :disabled="!canWrite" :i18n-prefix="`settings.${m.name}`" />
+      <div v-if="m.name === 'tunnel' && gateway?.problem" class="alert err">{{ tOr(`settings.tunnel.problem.${gateway.problem}`, gateway.problem) }}</div>
+      <SchemaForm v-if="values[m.name]" v-model="values[m.name]!" :schema="m.settings_schema!" :disabled="!canWrite" :i18n-prefix="`settings.${m.name}`" :required="m.name === 'tunnel' ? tunnelRequired : []" />
       <div v-if="canWrite"><button>{{ t('common.save') }}</button></div>
       <!-- not a setting field: its own upload, saved at once (the buttons don't submit this form) -->
       <LockLogoSettings v-if="m.name === 'classroom'" :disabled="!canWrite" />
+      <DirectoryStatus v-if="m.name === 'directory' && can('directory.manage')" :reload="directoryReload" />
+      <div v-if="m.name === 'tunnel' && gateway" class="stack">
+        <h3>{{ t('settings.tunnel.gateway') }}</h3>
+        <p v-if="!gateway.shared_dir_present" class="muted small">{{ t('settings.tunnel.gateway_none') }}</p>
+        <template v-else>
+          <div class="small">
+            {{ t('settings.tunnel.gateway_key') }}:
+            <span v-if="gateway.gateway_public_key" class="mono">{{ gateway.gateway_public_key }}</span>
+            <span v-else class="muted">{{ t('settings.tunnel.gateway_no_key') }}</span>
+          </div>
+          <div class="small">
+            {{ t('settings.tunnel.gateway_peers', { connected: gateway.peers_with_handshake, total: gateway.peers_total }) }}
+          </div>
+        </template>
+      </div>
     </form>
   </div>
 

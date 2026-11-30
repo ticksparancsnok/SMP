@@ -7,7 +7,7 @@
    "name": "AGPL-3.0-or-later",
    "identifier": "AGPL-3.0-or-later"
   },
-  "version": "1.0.4 B"
+  "version": "1.0.5 A"
  },
  "paths": {
   "/api/v1/auth/login": {
@@ -4444,7 +4444,7 @@
      "classroom"
     ],
     "summary": "Lock Screens",
-    "description": "Lock the room's computers (or `device_ids`): they show `message` with the school's\nlogo and block keyboard and mouse until unlocked. Locking a locked one again changes\nits message. Stays until someone unlocks it (also across server restarts), while\nthe computer is in this room.",
+    "description": "Lock the room's computers (or `device_ids`): they show `message` with the school's\nlogo and block keyboard and mouse until unlocked. Locking a locked one again changes\nits message. Stays until someone unlocks it (also across server restarts), while\nthe computer is in this room. Computers with a staff member logged in are skipped\n(counted in `skipped`, and in the audit entry): their lock isn't stored either.",
     "operationId": "lock_screens_api_v1_classroom_rooms__room_id__lock_post",
     "parameters": [
      {
@@ -5149,6 +5149,189 @@
      }
     }
    }
+  },
+  "/api/v1/tunnel/status": {
+   "get": {
+    "tags": [
+     "tunnel"
+    ],
+    "summary": "Tunnel Status",
+    "operationId": "tunnel_status_api_v1_tunnel_status_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "$ref": "#/components/schemas/DeviceTunnel"
+         },
+         "type": "array",
+         "title": "Response Tunnel Status Api V1 Tunnel Status Get"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/tunnel/gateway": {
+   "get": {
+    "tags": [
+     "tunnel"
+    ],
+    "summary": "Gateway",
+    "operationId": "gateway_api_v1_tunnel_gateway_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/GatewayOut"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/agentdns/status": {
+   "get": {
+    "tags": [
+     "agentdns"
+    ],
+    "summary": "Dns Status",
+    "operationId": "dns_status_api_v1_agentdns_status_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "$ref": "#/components/schemas/DeviceDns"
+         },
+         "type": "array",
+         "title": "Response Dns Status Api V1 Agentdns Status Get"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/directory/status": {
+   "get": {
+    "tags": [
+     "directory"
+    ],
+    "summary": "Directory Status",
+    "operationId": "directory_status_api_v1_directory_status_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/StatusOut"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/directory/sync": {
+   "post": {
+    "tags": [
+     "directory"
+    ],
+    "summary": "Directory Sync",
+    "description": "Sync now (waits for a run that is going on, then runs once more).",
+    "operationId": "directory_sync_api_v1_directory_sync_post",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RunOut"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/domainjoin/status": {
+   "get": {
+    "tags": [
+     "domainjoin"
+    ],
+    "summary": "Join Status",
+    "operationId": "join_status_api_v1_domainjoin_status_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "$ref": "#/components/schemas/DeviceJoin"
+         },
+         "type": "array",
+         "title": "Response Join Status Api V1 Domainjoin Status Get"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/domainjoin/devices/{device_id}/retry": {
+   "post": {
+    "tags": [
+     "domainjoin"
+    ],
+    "summary": "Retry",
+    "description": "Try the join of this computer again now: forgets the failure and the backoff, and asks the domain\ncontroller again (the account is reused when it exists). Needs the permission for the computer's room.",
+    "operationId": "retry_api_v1_domainjoin_devices__device_id__retry_post",
+    "parameters": [
+     {
+      "name": "device_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Device Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DeviceJoin"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
   }
  },
  "components": {
@@ -5703,6 +5886,156 @@
     ],
     "title": "DeviceCreate"
    },
+   "DeviceDns": {
+    "properties": {
+     "device_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Device Id"
+     },
+     "enabled": {
+      "type": "boolean",
+      "title": "Enabled"
+     },
+     "failure_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Failure Mode"
+     }
+    },
+    "type": "object",
+    "required": [
+     "device_id",
+     "enabled"
+    ],
+    "title": "DeviceDns"
+   },
+   "DeviceJoin": {
+    "properties": {
+     "device_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Device Id"
+     },
+     "enabled": {
+      "type": "boolean",
+      "title": "Enabled"
+     },
+     "state": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "State"
+     },
+     "machine_name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Machine Name"
+     },
+     "error": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Error"
+     },
+     "attempts": {
+      "type": "integer",
+      "title": "Attempts",
+      "default": 0
+     },
+     "next_attempt_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Next Attempt At"
+     },
+     "blob_waiting": {
+      "type": "boolean",
+      "title": "Blob Waiting",
+      "default": false
+     },
+     "delivered_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Delivered At"
+     },
+     "reported_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Reported At"
+     },
+     "domain": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Domain"
+     },
+     "edition": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Edition"
+     }
+    },
+    "type": "object",
+    "required": [
+     "device_id",
+     "enabled"
+    ],
+    "title": "DeviceJoin"
+   },
    "DeviceOut": {
     "properties": {
      "id": {
@@ -5838,6 +6171,22 @@
       ],
       "title": "Logged In User"
      },
+     "staff_session": {
+      "type": "boolean",
+      "title": "Staff Session",
+      "default": false
+     },
+     "route": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Route"
+     },
      "notes": {
       "type": "string",
       "title": "Notes"
@@ -5871,6 +6220,64 @@
      "retired"
     ],
     "title": "DeviceStatus"
+   },
+   "DeviceTunnel": {
+    "properties": {
+     "device_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Device Id"
+     },
+     "enabled": {
+      "type": "boolean",
+      "title": "Enabled"
+     },
+     "registered": {
+      "type": "boolean",
+      "title": "Registered"
+     },
+     "address": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Address"
+     },
+     "last_handshake_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Last Handshake At"
+     },
+     "route": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Route"
+     }
+    },
+    "type": "object",
+    "required": [
+     "device_id",
+     "enabled",
+     "registered"
+    ],
+    "title": "DeviceTunnel"
    },
    "DeviceUpdate": {
     "properties": {
@@ -5947,6 +6354,40 @@
     },
     "type": "object",
     "title": "DeviceUpdate"
+   },
+   "DirectoryWarning": {
+    "properties": {
+     "code": {
+      "type": "string",
+      "title": "Code"
+     },
+     "message": {
+      "type": "string",
+      "title": "Message"
+     },
+     "params": {
+      "additionalProperties": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "integer"
+        }
+       ]
+      },
+      "type": "object",
+      "title": "Params",
+      "default": {}
+     }
+    },
+    "type": "object",
+    "required": [
+     "code",
+     "message"
+    ],
+    "title": "DirectoryWarning",
+    "description": "Something worked, but not completely; `code` is stable (the UI translates it)."
    },
    "DownloadInfo": {
     "properties": {
@@ -6166,6 +6607,52 @@
      "screen_height"
     ],
     "title": "FrameInfo"
+   },
+   "GatewayOut": {
+    "properties": {
+     "gateway_public_key": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Gateway Public Key"
+     },
+     "peers_total": {
+      "type": "integer",
+      "title": "Peers Total"
+     },
+     "peers_with_handshake": {
+      "type": "integer",
+      "title": "Peers With Handshake"
+     },
+     "shared_dir_present": {
+      "type": "boolean",
+      "title": "Shared Dir Present"
+     },
+     "problem": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Problem"
+     }
+    },
+    "type": "object",
+    "required": [
+     "gateway_public_key",
+     "peers_total",
+     "peers_with_handshake",
+     "shared_dir_present"
+    ],
+    "title": "GatewayOut"
    },
    "GroupIn": {
     "properties": {
@@ -6561,6 +7048,14 @@
       },
       "type": "array",
       "title": "Created",
+      "default": []
+     },
+     "warnings": {
+      "items": {
+       "$ref": "#/components/schemas/DirectoryWarning"
+      },
+      "type": "array",
+      "title": "Warnings",
       "default": []
      },
      "skipped": {
@@ -7102,6 +7597,11 @@
       },
       "type": "array",
       "title": "Locked"
+     },
+     "skipped": {
+      "type": "integer",
+      "title": "Skipped",
+      "default": 0
      }
     },
     "type": "object",
@@ -7176,6 +7676,42 @@
      "updated_at"
     ],
     "title": "LogoInfo"
+   },
+   "MappedOut": {
+    "properties": {
+     "users": {
+      "type": "integer",
+      "title": "Users",
+      "default": 0
+     },
+     "pending_purge": {
+      "type": "integer",
+      "title": "Pending Purge",
+      "default": 0
+     },
+     "groups": {
+      "type": "integer",
+      "title": "Groups",
+      "default": 0
+     },
+     "ous": {
+      "type": "integer",
+      "title": "Ous",
+      "default": 0
+     },
+     "computers": {
+      "type": "integer",
+      "title": "Computers",
+      "default": 0
+     },
+     "computers_pending_purge": {
+      "type": "integer",
+      "title": "Computers Pending Purge",
+      "default": 0
+     }
+    },
+    "type": "object",
+    "title": "MappedOut"
    },
    "MeOut": {
     "properties": {
@@ -7335,6 +7871,29 @@
     "title": "MsiDetection",
     "description": "Installed = Windows Installer knows the product code. Without one, the agent\nreads it from the .msi file itself. Only for .msi packages."
    },
+   "NotManagedUserOut": {
+    "properties": {
+     "sam": {
+      "type": "string",
+      "title": "Sam"
+     },
+     "dn": {
+      "type": "string",
+      "title": "Dn"
+     },
+     "display_name": {
+      "type": "string",
+      "title": "Display Name"
+     }
+    },
+    "type": "object",
+    "required": [
+     "sam",
+     "dn",
+     "display_name"
+    ],
+    "title": "NotManagedUserOut"
+   },
    "Page_DeviceOut_": {
     "properties": {
      "items": {
@@ -7463,6 +8022,14 @@
        }
       ],
       "title": "Otp Expires At"
+     },
+     "warnings": {
+      "items": {
+       "$ref": "#/components/schemas/DirectoryWarning"
+      },
+      "type": "array",
+      "title": "Warnings",
+      "default": []
      }
     },
     "type": "object",
@@ -8095,6 +8662,89 @@
     ],
     "title": "RoomView"
    },
+   "RunOut": {
+    "properties": {
+     "at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "At"
+     },
+     "reason": {
+      "type": "string",
+      "title": "Reason"
+     },
+     "ok": {
+      "type": "boolean",
+      "title": "Ok"
+     },
+     "duration_s": {
+      "type": "number",
+      "title": "Duration S"
+     },
+     "writes": {
+      "additionalProperties": {
+       "type": "integer"
+      },
+      "type": "object",
+      "title": "Writes"
+     },
+     "errors": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Errors"
+     },
+     "warnings": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Warnings"
+     },
+     "error": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Error"
+     },
+     "error_code": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Error Code"
+     },
+     "counts": {
+      "additionalProperties": {
+       "type": "integer"
+      },
+      "type": "object",
+      "title": "Counts"
+     }
+    },
+    "type": "object",
+    "required": [
+     "at",
+     "reason",
+     "ok",
+     "duration_s",
+     "writes",
+     "errors",
+     "warnings",
+     "counts"
+    ],
+    "title": "RunOut"
+   },
    "ScheduleIn": {
     "properties": {
      "name": {
@@ -8232,6 +8882,11 @@
        }
       ],
       "title": "Controlled By"
+     },
+     "staff_session": {
+      "type": "boolean",
+      "title": "Staff Session",
+      "default": false
      }
     },
     "type": "object",
@@ -8982,6 +9637,125 @@
     ],
     "title": "SoftwareUploadOut"
    },
+   "StatusOut": {
+    "properties": {
+     "state": {
+      "type": "string",
+      "enum": [
+       "not_configured",
+       "dc_not_ready",
+       "disabled",
+       "idle",
+       "ok",
+       "error"
+      ],
+      "title": "State"
+     },
+     "detail": {
+      "type": "string",
+      "title": "Detail",
+      "default": ""
+     },
+     "domain": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Domain"
+     },
+     "sync_enabled": {
+      "type": "boolean",
+      "title": "Sync Enabled"
+     },
+     "reconcile_interval_minutes": {
+      "type": "integer",
+      "title": "Reconcile Interval Minutes"
+     },
+     "deleted_retention_days": {
+      "type": "integer",
+      "title": "Deleted Retention Days"
+     },
+     "running": {
+      "type": "boolean",
+      "title": "Running"
+     },
+     "last_run": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/RunOut"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "last_success_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Last Success At"
+     },
+     "next_run_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Next Run At"
+     },
+     "mapped": {
+      "$ref": "#/components/schemas/MappedOut"
+     },
+     "unmanaged": {
+      "items": {
+       "$ref": "#/components/schemas/UnmanagedOut"
+      },
+      "type": "array",
+      "title": "Unmanaged"
+     },
+     "kept_ous": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Kept Ous"
+     },
+     "not_managed_users": {
+      "items": {
+       "$ref": "#/components/schemas/NotManagedUserOut"
+      },
+      "type": "array",
+      "title": "Not Managed Users"
+     }
+    },
+    "type": "object",
+    "required": [
+     "state",
+     "sync_enabled",
+     "reconcile_interval_minutes",
+     "deleted_retention_days",
+     "running",
+     "mapped",
+     "unmanaged",
+     "kept_ous",
+     "not_managed_users"
+    ],
+    "title": "StatusOut"
+   },
    "SyncStatusOut": {
     "properties": {
      "entries": {
@@ -9254,13 +10028,28 @@
     "type": "object",
     "title": "UnlockIn"
    },
+   "UnmanagedOut": {
+    "properties": {
+     "dn": {
+      "type": "string",
+      "title": "Dn"
+     },
+     "kind": {
+      "type": "string",
+      "title": "Kind"
+     }
+    },
+    "type": "object",
+    "required": [
+     "dn",
+     "kind"
+    ],
+    "title": "UnmanagedOut"
+   },
    "UserCreate": {
     "properties": {
      "username": {
       "type": "string",
-      "maxLength": 128,
-      "minLength": 1,
-      "pattern": "^[A-Za-z0-9._@-]+$",
       "title": "Username"
      },
      "display_name": {
@@ -9345,6 +10134,11 @@
      "auth_source": {
       "type": "string",
       "title": "Auth Source"
+     },
+     "local_only": {
+      "type": "boolean",
+      "title": "Local Only",
+      "default": false
      },
      "external_id": {
       "anyOf": [
@@ -9446,6 +10240,14 @@
        }
       ],
       "title": "One Time Password"
+     },
+     "warnings": {
+      "items": {
+       "$ref": "#/components/schemas/DirectoryWarning"
+      },
+      "type": "array",
+      "title": "Warnings",
+      "default": []
      }
     },
     "type": "object",
@@ -9493,6 +10295,11 @@
      "auth_source": {
       "type": "string",
       "title": "Auth Source"
+     },
+     "local_only": {
+      "type": "boolean",
+      "title": "Local Only",
+      "default": false
      },
      "external_id": {
       "anyOf": [
@@ -9731,6 +10538,11 @@
        }
       ],
       "title": "Controlled By"
+     },
+     "staff_session": {
+      "type": "boolean",
+      "title": "Staff Session",
+      "default": false
      },
      "thumb": {
       "anyOf": [

@@ -5,14 +5,17 @@
 -->
 <script setup lang="ts">
 // Renders a form for a module's settings from its JSON schema (pydantic model).
-// Supports the field types settings typically use: string, integer, number,
-// boolean, list of strings, and Optional[...] of those.
+// Supports the field types settings typically use: string, string enum (a select),
+// integer, number, boolean, list of strings, and Optional[...] of those.
 // Labels: `<i18nPrefix>.<field>` and `<i18nPrefix>.<field>.help` when translated,
-// otherwise the schema's (English) title and description.
+// otherwise the schema's (English) title and description. Enum option labels:
+// `<i18nPrefix>.<field>.<value>`, otherwise the raw value.
 import type { JsonSchema } from '../api/types'
 import { t, tOr } from '../i18n'
 
-const props = defineProps<{ schema: JsonSchema; disabled?: boolean; i18nPrefix?: string }>()
+// `required`: keys of fields the form must have filled in beyond what the schema says (e.g. a field that is
+// only mandatory in some installs); such a field gets the browser's required check and no "optional" tag.
+const props = defineProps<{ schema: JsonSchema; disabled?: boolean; i18nPrefix?: string; required?: string[] }>()
 const model = defineModel<Record<string, unknown>>({ required: true })
 
 interface Field {
@@ -21,6 +24,9 @@ interface Field {
   description: string
   type: string
   nullable: boolean
+  /** Allowed values of a string enum: shown as a select. */
+  options: { value: string; label: string }[] | null
+  default: unknown
 }
 
 function fields(): Field[] {
@@ -30,12 +36,17 @@ function fields(): Field[] {
     const type = main.type === 'array' ? `array:${main.items?.type ?? 'string'}` : (main.type ?? 'string')
     const title = s.title ?? key
     const description = s.description ?? ''
+    const values = main.type === 'string' && main.enum?.every((v) => typeof v === 'string') ? (main.enum as string[]) : null
     return {
       key,
       title: props.i18nPrefix ? tOr(`${props.i18nPrefix}.${key}`, title) : title,
       description: props.i18nPrefix ? tOr(`${props.i18nPrefix}.${key}.help`, description) : description,
       type,
       nullable: variants.some((v) => v.type === 'null'),
+      options: values?.length
+        ? values.map((value) => ({ value, label: props.i18nPrefix ? tOr(`${props.i18nPrefix}.${key}.${value}`, value) : value }))
+        : null,
+      default: s.default,
     }
   })
 }
@@ -81,10 +92,20 @@ function setText(f: Field, raw: string) {
           :disabled="props.disabled"
           @input="setList(f, ($event.target as HTMLTextAreaElement).value)"
         ></textarea>
+        <select
+          v-else-if="f.options"
+          :value="(f.key in model ? model[f.key] : f.default) ?? ''"
+          :disabled="props.disabled"
+          @change="setText(f, ($event.target as HTMLSelectElement).value)"
+        >
+          <option v-if="f.nullable" value="">–</option>
+          <option v-for="o in f.options" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
         <input
           v-else
           :value="model[f.key] ?? ''"
           :disabled="props.disabled"
+          :required="props.required?.includes(f.key)"
           @input="setText(f, ($event.target as HTMLInputElement).value)"
         />
       </template>

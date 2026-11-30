@@ -20,6 +20,7 @@ dependencies = [
     "httpx>=0.27",  # dns module: pushes the blocklist to the Go sinkhole
     "tldextract>=5.1",  # dns module: Public Suffix List (bundled snapshot, used offline)
     "pillow>=13.0.0",
+    "ldap3>=2.9",  # directory module: SMP -> Samba AD over LDAPS
 ]
 
 [project.optional-dependencies]

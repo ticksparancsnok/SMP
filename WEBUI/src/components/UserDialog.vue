@@ -6,8 +6,8 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue'
 import { api, errorText } from '../api/client'
-import type { Building, Group, Role, Room, User } from '../api/types'
-import { groupKindLabel, passwordRules, roleLabel, ROLE_TABLE, ROLES } from '../format'
+import type { Building, DirectoryWarning, Group, PasswordReset, Role, Room, User, UserCreated } from '../api/types'
+import { groupKindLabel, passwordRules, roleLabel, ROLE_TABLE, ROLES, warningText } from '../format'
 import { t } from '../i18n'
 import { can, canAnywhere, grantableRoles } from '../session'
 import Modal from './Modal.vue'
@@ -24,6 +24,11 @@ const isNew = !props.user
 const passwordMode = ref<'otp' | 'custom'>('otp')
 // A freshly generated one-time password, shown once (also exportable until used).
 const issued = ref<{ username: string; otp: string; until: string | null } | null>(null)
+// Notices from the server about something that worked only partly (the domain account of the
+// user could not be set up right now). A result page, not just a line, when a typed password
+// leaves nothing else to show: `finished`.
+const warnings = ref<DirectoryWarning[]>([])
+const finished = ref(false)
 const form = reactive({
   username: props.user?.username ?? '',
   display_name: props.user?.display_name ?? '',
@@ -94,6 +99,7 @@ const busy = ref(false)
 async function save() {
   busy.value = true
   error.value = ''
+  warnings.value = []
   const roleBody = roles.value.map((r) => ({
     role: r.role,
     room_id: r.scope.startsWith('r:') ? r.scope.slice(2) : null,
@@ -101,7 +107,7 @@ async function save() {
   }))
   try {
     if (isNew) {
-      const created = await api.post<{ one_time_password: string | null; otp_expires_at: string | null }>('/users', {
+      const created = await api.post<UserCreated>('/users', {
         username: form.username,
         display_name: form.display_name,
         email: form.email || null,
@@ -110,9 +116,16 @@ async function save() {
         roles: roleBody,
         group_ids: canEditGroups ? [...groupIds.value] : [],
       })
+      warnings.value = created.warnings
       if (created.one_time_password) {
         // keep the dialog open to show it; the list refreshes behind it
-        issued.value = { username: form.username, otp: created.one_time_password, until: created.otp_expires_at }
+        issued.value = { username: form.username, otp: created.one_time_password, until: created.otp_expires_at ?? null }
+        emit('changed')
+        return
+      }
+      if (created.warnings.length) {
+        // nothing to show but the notice: keep the dialog open until it was read
+        finished.value = true
         emit('changed')
         return
       }
@@ -141,17 +154,19 @@ async function save() {
 
 async function resetPassword(generate: boolean) {
   error.value = info.value = ''
+  warnings.value = []
   if (!generate && newPassword.value.length < 8) {
     error.value = t('userdlg.reset_too_short')
     return
   }
   try {
-    const r = await api.post<{ one_time_password: string | null; otp_expires_at: string | null }>(
+    const r = await api.post<PasswordReset>(
       `/users/${props.user!.id}/password`,
       generate ? {} : { password: newPassword.value },
     )
+    warnings.value = r.warnings
     if (r.one_time_password) {
-      issued.value = { username: props.user!.username, otp: r.one_time_password, until: r.otp_expires_at }
+      issued.value = { username: props.user!.username, otp: r.one_time_password, until: r.otp_expires_at ?? null }
     } else {
       info.value = t('userdlg.reset_done')
     }
@@ -164,9 +179,10 @@ async function resetPassword(generate: boolean) {
 </script>
 
 <template>
-  <Modal :title="isNew ? t('userdlg.new_title') : t('userdlg.edit_title', { username: props.user!.username })" @close="issued ? emit('saved') : emit('close')">
-    <div v-if="issued" class="stack">
-      <OtpDisplay :username="issued.username" :otp="issued.otp" :until="issued.until" show-export-hint />
+  <Modal :title="isNew ? t('userdlg.new_title') : t('userdlg.edit_title', { username: props.user!.username })" @close="issued || finished ? emit('saved') : emit('close')">
+    <div v-if="issued || finished" class="stack">
+      <div v-for="(w, i) in warnings" :key="i" class="alert warn">{{ warningText(w) }}</div>
+      <OtpDisplay v-if="issued" :username="issued.username" :otp="issued.otp" :until="issued.until" show-export-hint />
       <div class="modal-foot">
         <button type="button" @click="emit('saved')">{{ t('common.done') }}</button>
       </div>
@@ -174,11 +190,19 @@ async function resetPassword(generate: boolean) {
     <form v-else class="stack" @submit.prevent="save">
       <div v-if="error" class="alert err">{{ error }}</div>
       <div v-if="info" class="alert ok">{{ info }}</div>
+      <div v-for="(w, i) in warnings" :key="i" class="alert warn">{{ warningText(w) }}</div>
       <div v-if="!mayEdit" class="alert err">{{ t('code.users.not_editable') }}</div>
       <div class="row">
         <div class="field">
           <label>{{ t('common.username') }}</label>
-          <input v-model="form.username" :disabled="!isNew" required pattern="[A-Za-z0-9._@\-]+" />
+          <input
+            v-model="form.username"
+            :disabled="!isNew"
+            required
+            maxlength="64"
+            pattern="(?!\.)(?!.*\.\.)[A-Za-z0-9._\-]+(?<!\.)"
+            :title="t('userdlg.username_hint')"
+          />
         </div>
         <div class="field">
           <label>{{ t('common.display_name') }}</label>
@@ -268,7 +292,7 @@ async function resetPassword(generate: boolean) {
     </form>
 
     <form
-      v-if="!issued && !isNew && mayEdit && props.user!.auth_source === 'local'"
+      v-if="!issued && !isNew && mayEdit && (props.user!.auth_source === 'local' || props.user!.auth_source === 'ldap')"
       class="row"
       style="margin-top: 16px"
       @submit.prevent="resetPassword(false)"

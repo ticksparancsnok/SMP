@@ -15,16 +15,34 @@
 #    with it. Not in a git checkout (its files are used as they are), and not where SMP
 #    is already installed (there it only says if ./upgrade.sh has something newer).
 # 1. creates .env with random secrets (or checks the existing one), and works out
-#    SMP's addresses (for nginx and its certificate) and the DNS sinkhole address
+#    SMP's addresses (for nginx and its certificate) and the DNS sinkhole address.
+#    A new .env also asks how SMP is reached: school network only (local, the default),
+#    or also over the internet through a VPS running frps (hybrid / online)
+#    It also offers (default no) a Samba AD domain controller for Windows logon: the domain
+#    name, who may reach it, and its address; the Administrator password is generated
+#    into the file secrets/ad_admin_password (not .env). The DC creates the domain by
+#    itself on its first start; the installer waits until it is healthy
+#    It also asks how often to back up (off, hourly, daily or weekly; default daily) and
+#    for how many days to keep the backups (default 14); see tools/backup.sh
 # 2. builds and starts the containers (nginx in front, HTTPS with a self-signed
 #    certificate unless nginx/certs/ holds a real one) and waits until all is up.
 #    The server image also compiles the Windows agent, offered at
 #    https://<smp>/downloads/smp-agent.exe
 # 3. on first setup: asks for the school name and the admin username, creates them,
 #    and prints the admin's one-time password (changed at first sign-in)
+# 4. installs (or refreshes, from .env) the timer that makes the scheduled backups:
+#    tools/backup.sh --install-timer. A timer that can't be installed is only a warning.
+#
+# `bash install.sh --replica-dc` is another job: it sets up a SECOND domain controller on another host of
+# the school's network (docker-compose.dc-replica.yml), in a folder with no .env yet. See --help.
 #
 # Answers can also be piped in (one per line), e.g. for automated test installs
 # (`bash install.sh < answers`, not `curl ... | bash`: the script itself would be stdin).
+#
+# Fully unattended (hosting many schools, tools/new-school.sh): `bash install.sh --answers FILE`.
+# FILE holds KEY=VALUE lines (# comments), the same keys the installer writes into .env, and every
+# question of a NEW .env is answered from it (see --help); nothing is read from stdin. A required
+# answer that is missing, or one that is invalid, stops the installer and names the key.
 set -euo pipefail
 
 if [ -t 1 ]; then B=$'\e[1m' R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' N=$'\e[0m'; else B="" R="" G="" Y="" N=""; fi
@@ -33,7 +51,58 @@ step() { printf '\n%s==> %s%s\n' "$B" "$*" "$N"; }
 warn() { printf '%s%s%s\n' "$Y" "$*" "$N"; }
 die()  { printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
 
+# --answers FILE: the questions below are answered from the file instead of the keyboard. ANS holds
+# its KEY=VALUE lines; ANS_KEYS says which key answers which question (by the variable the answer
+# goes to). Questions with an answer key of their own that is missing: the default, or an error
+# naming the key. Asking the same question twice (a loop after a refused answer) is an error too,
+# or the loop would never end.
+ANSWERS=""
+declare -A ANS=() ANS_ASKED=()
+declare -A ANS_KEYS=(
+    [ACC_MODE]=SMP_ACCESS_MODE [ACC_HOST]=SMP_PUBLIC_HOSTNAME [ACC_FRP_ADDR]=SMP_FRP_SERVER_ADDR
+    [ACC_FRP_PORT]=SMP_FRP_SERVER_PORT [ACC_FRP_TOKEN]=SMP_FRP_TOKEN [ca_path]=SMP_FRP_CA_FILE
+    [ACC_FRP_TLS_NAME]=SMP_FRP_TLS_SERVER_NAME [ACC_CERT_MODE]=SMP_CERT_MODE [ACC_EMAIL]=SMP_ACME_EMAIL
+    [ACC_CF_TOKEN]=CLOUDFLARE_API_TOKEN [DC_DOMAIN]=SMP_AD_DOMAIN [DC_NETBIOS]=SMP_AD_NETBIOS
+    [DC_LAN]=SMP_DC_LAN_ACCESS [DC_ALLOW]=SMP_DC_LAN_ALLOW [DC_IP]=SMP_DC_IP
+    [BK_INTERVAL]=SMP_BACKUP_INTERVAL [BK_KEEP]=SMP_BACKUP_KEEP_DAYS
+    [extra]=SMP_EXTRA_SERVER_NAMES [sinkhole]=SMP_SINKHOLE_IP [school]=SMP_SCHOOL_NAME [admin]=SMP_ADMIN_USERNAME
+    [UNITS_BASE]=SMP_UNITS_BASE
+    [RD_NAME]=SMP_DC_NAME [RD_PRIMARY]=SMP_DC_PRIMARY_IP [RD_PRIMARY_HOST]=SMP_DC_PRIMARY_HOST [RD_HOST]=SMP_DC_HOST_ADDR
+    [RD_PASS]=SMP_AD_ADMIN_PASSWORD
+)
+ANS_OPTIONAL=" ca_path ACC_FRP_TLS_NAME "  # questions an empty answer is fine for: no key = empty
+# Not questions: settings of the stack that are written into .env as they are (checked when loaded)
+ANS_SETTINGS=(SMP_DOCKER_SUBNET SMP_HTTP_PORT SMP_HTTPS_PORT SMP_DNS_PORT SMP_WG_PORT SMP_WG_SUBNET SMP_WG_PUBLIC_UDP_PORT SMP_DB_PORT SMP_BIND_ADDR SMP_ACME_STAGING)
+ANS_YESNO=(SMP_FRP_TLS_VERIFY SMP_UNITS)  # the yes/no questions that have a key (the domain controller's is SMP_AD_DOMAIN)
+
+ans_ask() {  # ans_ask VAR "question" [default] [secret]: the same contract as ask
+    local key=${ANS_KEYS[$1]:-} v
+    [ -n "$key" ] || die "the question \"$2\" can't be answered with --answers"
+    [ -z "${ANS_ASKED[$1]:-}" ] || die "--answers: the answer for $key was refused (see above): correct it in $ANSWERS"
+    ANS_ASKED[$1]=1
+    if [[ -v ANS[$key] ]]; then
+        v=${ANS[$key]:-${3:-}}
+    elif [ -n "${3:-}" ] || [[ $ANS_OPTIONAL == *" $1 "* ]]; then
+        v=${3:-}
+    else
+        die "--answers: $key is missing (it answers: $2)"
+    fi
+    printf -v "$1" '%s' "$v"
+    if [ -n "${4:-}" ]; then say "  $2: (from $key, not shown)"; else say "  $2: $v"; fi
+}
+ans_yesno() {  # ans_yesno KEY DEFAULT(y|n) -> exit status 0 for yes
+    local v=""
+    [[ ! -v ANS[$1] ]] || v=${ANS[$1],,}
+    case $v in
+        true | yes | y | 1) return 0 ;;
+        false | no | n | 0) return 1 ;;
+        "") [ "$2" = y ] ;;
+        *) die "--answers: $1 must be yes or no (got \"${ANS[$1]}\")" ;;
+    esac
+}
+
 ask() {  # ask VAR "question" [default]; dies if input ends with no default (no endless loops)
+    [ -z "$ANSWERS" ] || { ans_ask "$@"; return; }
     local reply=""
     if ! read -r -p "$2${3:+ [$3]}: " reply && [ -z "$reply" ] && [ -z "${3:-}" ]; then
         printf '\n' >&2
@@ -42,7 +111,8 @@ ask() {  # ask VAR "question" [default]; dies if input ends with no default (no 
     printf -v "$1" '%s' "${reply:-${3:-}}"
 }
 dc() { docker compose "$@" </dev/null; }  # docker must never eat the answers on stdin
-yesno() {  # yesno "question" y|n   -> exit status 0 for yes
+yesno() {  # yesno "question" y|n [ANSWERS_KEY]  -> exit status 0 for yes (with --answers: from the file, else the default)
+    [ -z "$ANSWERS" ] || { ans_yesno "${3:-NONE}" "$2"; return; }
     local reply="" hint="y/N"
     [ "$2" = y ] && hint="Y/n"
     read -r -p "$1 [$hint]: " reply || true
@@ -60,6 +130,591 @@ is_name() { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; }
 add_name() {  # add_name LIST NAME -> LIST with NAME appended once (comma separated)
     case ",$1," in *",$2,"*) printf '%s' "$1" ;; *) printf '%s' "${1:+$1,}$2" ;; esac
 }
+
+# ------------------------------------------------------------------ access mode
+# local = the school network only; hybrid / online = also a public route (frp through a VPS).
+# Asked once, on a FRESH .env only; an existing .env is never asked anything new.
+env_nl() { [ ! -s .env ] || [ -z "$(tail -c 1 .env)" ] || printf '\n' >> .env; }  # end the last line before appending
+ask_secret() {  # ask_secret VAR "question": like ask, without echo; dies if input ends
+    [ -z "$ANSWERS" ] || { ans_ask "$1" "$2" "" secret; return; }
+    local reply=""
+    if ! read -r -s -p "$2: " reply && [ -z "$reply" ]; then
+        printf '\n' >&2
+        die "no answer to \"$2\" (input ended)"
+    fi
+    [ ! -t 0 ] || printf '\n' >&2  # the typed answer wasn't echoed, so end the line here
+    printf -v "$1" '%s' "$reply"
+}
+is_public_name() { is_name "$1" && ! is_ipv4 "$1" && [[ $1 == *.* ]]; }
+is_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -le 65535 ]; }
+is_secret() { [[ $1 =~ ^[A-Za-z0-9._~:@/+=-]+$ ]]; }  # what .env, sed and docker compose pass through unchanged
+trim() {  # trim "  text \r" -> text: leading and trailing whitespace, a pasted CR included
+    local s=$1
+    s=${s#"${s%%[![:space:]]*}"}
+    printf '%s' "${s%"${s##*[![:space:]]}"}"
+}
+# ca_to_b64 FILE: the PEM CA certificate in FILE as one line of base64 in ACC_FRP_CA_B64; else says why not.
+# It lands in .env: a certificate is public, a private key must never get there.
+ca_to_b64() {
+    local f=$1
+    if [ ! -f "$f" ] || [ ! -r "$f" ]; then warn "cannot read the file: $f"; return 1; fi
+    if [ "$(wc -c < "$f")" -gt 65536 ]; then warn "that file is too large for a certificate: $f"; return 1; fi
+    if grep -q 'PRIVATE KEY' "$f"; then warn "$f holds a private key: give the CA CERTIFICATE (ca.crt), never a key"; return 1; fi
+    if command -v openssl >/dev/null 2>&1; then
+        openssl x509 -in "$f" -noout >/dev/null 2>&1 || { warn "not a PEM certificate: $f"; return 1; }
+    else
+        grep -q -e '-----BEGIN CERTIFICATE-----' "$f" || { warn "not a PEM certificate (no BEGIN CERTIFICATE line): $f"; return 1; }
+    fi
+    ACC_FRP_CA_B64=$(base64 < "$f" | tr -d '\n\r')
+}
+is_email() { [[ $1 =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; }
+
+# access_ask: asks the access questions, answers in ACC_* (nothing is written yet)
+access_ask() {
+    ACC_MODE=local ACC_HOST="" ACC_FRP_ADDR="" ACC_FRP_PORT=7000 ACC_FRP_TOKEN=""
+    ACC_FRP_VERIFY=false ACC_FRP_CA_B64="" ACC_FRP_TLS_NAME=""
+    local ca_path=""
+    ACC_CERT_MODE=manual ACC_EMAIL="" ACC_CF_TOKEN=""
+    say ""
+    say "How will people reach SMP?"
+    say "  local   the school network only (nothing is exposed to the internet)"
+    say "  hybrid  the school network first, with a public route over the internet as the fallback"
+    say "  online  the public route over the internet"
+    say "hybrid and online need a VPS running frps (frp's server); see the docs."
+    while :; do
+        ask ACC_MODE "Access mode (local, hybrid or online)" local
+        ACC_MODE=${ACC_MODE,,}
+        case $ACC_MODE in local | hybrid | online) break ;; esac
+        warn "type local, hybrid or online"
+    done
+    [ "$ACC_MODE" != local ] || return 0
+
+    while :; do
+        ask ACC_HOST "Public hostname people use from outside, e.g. smp.iskola.hu"
+        ACC_HOST=${ACC_HOST,,}
+        is_public_name "$ACC_HOST" && break
+        warn "not a valid public hostname: $ACC_HOST (a DNS name like smp.iskola.hu: no address, no https://)"
+    done
+    while :; do
+        ask ACC_FRP_ADDR "frp server address (the VPS: its hostname or IP address)"
+        is_name "$ACC_FRP_ADDR" && break
+        warn "not a valid hostname or IP address: $ACC_FRP_ADDR"
+    done
+    while :; do
+        ask ACC_FRP_PORT "frp server port" 7000
+        is_port "$ACC_FRP_PORT" && break
+        warn "not a port number (1-65535): $ACC_FRP_PORT"
+    done
+    while :; do
+        ask_secret ACC_FRP_TOKEN "Paste the frp auth token you set as auth.token in frps.toml on the VPS (not shown, kept in .env)"
+        ACC_FRP_TOKEN=$(trim "$ACC_FRP_TOKEN")
+        is_secret "$ACC_FRP_TOKEN" && break
+        warn "use letters, digits and . _ ~ : @ / + = - only (e.g. one made with: openssl rand -hex 32)"
+    done
+
+    say ""
+    say "frpc encrypts the link to frps either way; checking frps's certificate also proves it is YOUR frps"
+    say "(see docs/frps-vps.md, section 3, to give frps a certificate). It can be switched on later in .env."
+    if yesno "Verify the frps certificate? (recommended once frps has a certificate you can name; default n)" n SMP_FRP_TLS_VERIFY; then
+        ACC_FRP_VERIFY=true
+        while :; do
+            ask ca_path "CA certificate file (PEM) that signed frps's certificate, e.g. ca.crt; empty = the system's trusted CAs (a public certificate)"
+            ca_path=$(trim "$ca_path")
+            ca_path=${ca_path/#\~\//$HOME/}
+            [ -n "$ca_path" ] || break
+            ca_to_b64 "$ca_path" && break
+        done
+        if is_ipv4 "$ACC_FRP_ADDR"; then
+            while :; do
+                ask ACC_FRP_TLS_NAME "Name in frps's certificate (empty = the address $ACC_FRP_ADDR itself, which must then be in the certificate)"
+                ACC_FRP_TLS_NAME=$(trim "$ACC_FRP_TLS_NAME")
+                [ -z "$ACC_FRP_TLS_NAME" ] || is_name "$ACC_FRP_TLS_NAME" && break
+                warn "not a valid host name: $ACC_FRP_TLS_NAME"
+            done
+        fi
+    fi
+
+    say ""
+    say "The certificate for $ACC_HOST must be one browsers and the PCs trust (self-signed won't do):"
+    say "  manual      you put fullchain.pem and privkey.pem into nginx/certs/ yourself"
+    say "  letsencrypt Let's Encrypt issues and renews it automatically (DNS challenge through Cloudflare:"
+    say "              the domain's DNS must be at Cloudflare)"
+    while :; do
+        ask ACC_CERT_MODE "Certificate (manual or letsencrypt)" manual
+        ACC_CERT_MODE=${ACC_CERT_MODE,,}
+        case $ACC_CERT_MODE in
+            manual) break ;;
+            letsencrypt | letsencrypt-cloudflare) ACC_CERT_MODE=letsencrypt-cloudflare; break ;;
+        esac
+        warn "type manual or letsencrypt"
+    done
+    [ "$ACC_CERT_MODE" = letsencrypt-cloudflare ] || return 0
+
+    say ""
+    say "Let's Encrypt needs an e-mail address (expiry notices) and a Cloudflare API token."
+    say "Create the token in Cloudflare (My Profile -> API Tokens) with ONE permission only: Zone - DNS - Edit,"
+    say "limited to the single zone of $ACC_HOST. Don't use the Global API Key or a broader token: it is"
+    say "stored in this server's .env (chmod 600)."
+    while :; do
+        ask ACC_EMAIL "E-mail address for Let's Encrypt"
+        is_email "$ACC_EMAIL" && break
+        warn "not a valid e-mail address: $ACC_EMAIL"
+    done
+    while :; do
+        ask_secret ACC_CF_TOKEN "Cloudflare API token (not shown, kept in .env)"
+        is_secret "$ACC_CF_TOKEN" && break
+        warn "that doesn't look like a Cloudflare API token (letters, digits and . _ ~ : @ / + = - only)"
+    done
+}
+
+# access_save: writes the answers of access_ask into .env (which is chmod 600 by then).
+# COMPOSE_PROFILES makes `docker compose up -d` start frpc (and acme) by itself; local leaves it alone.
+access_save() {
+    local profiles=frp
+    env_nl
+    env_set SMP_ACCESS_MODE "$ACC_MODE"
+    [ "$ACC_MODE" != local ] || return 0
+    env_set SMP_PUBLIC_HOSTNAME "$ACC_HOST"
+    env_set SMP_FRP_SERVER_ADDR "$ACC_FRP_ADDR"
+    env_set SMP_FRP_SERVER_PORT "$ACC_FRP_PORT"
+    env_set SMP_FRP_TOKEN "$ACC_FRP_TOKEN"
+    if [ "$ACC_FRP_VERIFY" = true ]; then
+        env_set SMP_FRP_TLS_VERIFY true
+        [ -z "$ACC_FRP_CA_B64" ] || env_set SMP_FRP_CA_B64 "$ACC_FRP_CA_B64"
+        [ -z "$ACC_FRP_TLS_NAME" ] || env_set SMP_FRP_TLS_SERVER_NAME "$ACC_FRP_TLS_NAME"
+    fi
+    env_set SMP_CERT_MODE "$ACC_CERT_MODE"
+    if [ "$ACC_CERT_MODE" = letsencrypt-cloudflare ]; then
+        env_set SMP_ACME_EMAIL "$ACC_EMAIL"
+        env_set CLOUDFLARE_API_TOKEN "$ACC_CF_TOKEN"
+        env_set SMP_CERT_RELOAD 1
+        profiles=frp,acme
+    fi
+    env_set COMPOSE_PROFILES "$profiles"
+}
+
+# access_existing_env: an .env from before access modes (no SMP_ACCESS_MODE line) is local, as it
+# always was: that one line is written, silently, and nothing is asked or changed.
+access_existing_env() {
+    if ! grep -q '^SMP_ACCESS_MODE=' .env; then
+        env_nl
+        env_set SMP_ACCESS_MODE local
+    fi
+}
+
+# ------------------------------------------------------------------ several schools on one stack
+# Asked once, on a FRESH .env of an online install only (default no): this install is the base of several schools,
+# each at <name>.<base domain>. It writes the wildcard names; tools/units.sh adds docker-compose.units.yml to
+# COMPOSE_FILE when the first extra unit is added, not this installer.
+# units_ask: the question, answer in UNITS_BASE (empty = no; nothing is written yet). Needs ACC_* from access_ask.
+units_ask() {
+    UNITS_BASE=""
+    [ "${ACC_MODE:-local}" = online ] || return 0
+    say ""
+    say "This install can be the base of several schools (units on one stack), each at <name>.<base domain>."
+    yesno "Is this install the base of several schools?" n SMP_UNITS || return 0
+    # a wildcard certificate can only be made with the DNS challenge
+    [ "$ACC_CERT_MODE" = letsencrypt-cloudflare ] \
+        || die "several schools need a wildcard certificate, and only Let's Encrypt through Cloudflare (the DNS challenge) can make one: choose letsencrypt for the certificate, or answer no here"
+    while :; do
+        ask UNITS_BASE "Base domain of the schools, e.g. smp.tools (each school is <name>.smp.tools)"
+        UNITS_BASE=$(trim "${UNITS_BASE,,}")
+        if ! is_public_name "$UNITS_BASE"; then warn "not a valid domain name: $UNITS_BASE (e.g. smp.tools)"; continue; fi
+        # the public hostname must be on the certificate: the base itself, or one label under it (what *.base covers)
+        if [ "$ACC_HOST" = "$UNITS_BASE" ] || { [[ $ACC_HOST == *."$UNITS_BASE" ]] && [[ ${ACC_HOST%."$UNITS_BASE"} != *.* ]]; }; then break; fi
+        warn "the public hostname $ACC_HOST is not $UNITS_BASE or <name>.$UNITS_BASE: the wildcard certificate would not cover it"
+    done
+}
+
+# units_save: writes the answer of units_ask into .env (after access_save); SMP_SERVER_NAMES gets the same names below
+units_save() {
+    [ -n "${UNITS_BASE:-}" ] || return 0
+    env_nl
+    env_set SMP_CERT_NAMES "*.$UNITS_BASE,$UNITS_BASE"
+    env_set SMP_FRP_DOMAINS "*.$UNITS_BASE,$UNITS_BASE"
+    env_set SMP_WG_DNS_UPSTREAM ""  # one sinkhole per unit: tools/units.sh sets them up; the default one would serve all
+}
+
+# ------------------------------------------------------------------ Windows domain controller
+# An optional Samba AD domain controller (compose service samba-dc, profile "domain"). Asked once,
+# on a FRESH .env only, like the access mode; an existing .env's DC keys are never asked or changed.
+# The container provisions the domain by itself on its first start, from the keys written here.
+is_ad_domain() {  # a DNS name of at least 2 labels (each 1-63 of a-z 0-9 -), at most 253 characters, no trailing dot, not .local
+    local d=$1 l
+    [ ${#d} -le 253 ] && [[ $d == *.* ]] && [[ $d != *. ]] || return 1
+    [[ $d != *.local ]] || return 1  # .local is mDNS's: it breaks Kerberos and DNS on Windows and Linux
+    local IFS=.
+    # shellcheck disable=SC2086  # (splitting on the dots is the point)
+    for l in $d; do
+        [[ $l =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || return 1
+    done
+    [[ ${d##*.} =~ ^[0-9]+$ ]] && return 1  # an address, not a name
+    return 0
+}
+is_netbios() { [[ $1 =~ ^[A-Z0-9]([A-Z0-9-]{0,13}[A-Z0-9])?$ ]] && [[ ! $1 =~ ^[0-9]+$ ]]; }  # 1-15, upper case, not all digits
+netbios_from() {  # netbios_from AD_DOMAIN -> a NetBIOS name from its first useful label (ad.smp.iskola.hu -> ISKOLA)
+    local l n labels=() i=0
+    IFS=. read -ra labels <<<"$1"
+    l=${labels[0]}
+    # "ad" and "smp" are only the usual prefixes; the school's own name follows (the last label, the TLD, never counts)
+    while [ $i -lt $((${#labels[@]} - 2)) ] && { [ "$l" = ad ] || [ "$l" = smp ]; }; do i=$((i + 1)); l=${labels[$i]}; done
+    n=$(printf '%s' "${l^^}" | tr -cd 'A-Z0-9-')
+    n=${n:0:15}
+    n=${n#"${n%%[!-]*}"}; n=${n%"${n##*[!-]}"}  # no hyphen at either end
+    if [ -z "$n" ] || [[ $n =~ ^[0-9]+$ ]]; then n=SCHOOL${n:0:9}; fi
+    printf '%s' "$n"
+}
+gen_ad_password() {  # 24 random letters and digits, with at least one upper case, lower case and digit (AD complexity)
+    local p
+    while :; do
+        # (the whole stream is read first: cutting a pipe short would fail under pipefail)
+        p=$(head -c 512 /dev/urandom | tr -dc 'A-Za-z0-9')
+        p=${p:0:24}
+        if [ ${#p} = 24 ] && [[ $p =~ [A-Z] ]] && [[ $p =~ [a-z] ]] && [[ $p =~ [0-9] ]]; then printf '%s' "$p"; return 0; fi
+    done
+}
+ip_to_int() {  # ip_to_int A.B.C.D -> the address as a number; fails for a bad address
+    local a b c d
+    is_ipv4 "$1" || return 1
+    IFS=. read -r a b c d <<<"$1"
+    [ $((10#$a)) -le 255 ] && [ $((10#$b)) -le 255 ] && [ $((10#$c)) -le 255 ] && [ $((10#$d)) -le 255 ] || return 1
+    printf '%s' $(((10#$a << 24) + (10#$b << 16) + (10#$c << 8) + 10#$d))
+}
+is_cidr() { [[ $1 =~ ^[0-9.]+/[0-9]{1,2}$ ]] && ip_to_int "${1%/*}" >/dev/null && [ "${1#*/}" -le 32 ]; }
+ip_in_cidr() {  # ip_in_cidr IP CIDR
+    local ip net bits mask
+    ip=$(ip_to_int "$1") && net=$(ip_to_int "${2%/*}") || return 1
+    bits=${2#*/}
+    mask=$(((0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF))
+    [ $((ip & mask)) = $((net & mask)) ]
+}
+dc_ip_default() {  # dc_ip_default CIDR -> the second address after the network's own: 10.77.0.0/16 -> 10.77.0.2 (the gateway has .1)
+    local net bits mask n
+    is_cidr "$1" || return 1
+    bits=${1#*/}
+    [ "$bits" -le 29 ] || return 1
+    net=$(ip_to_int "${1%/*}")
+    mask=$(((0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF))
+    n=$(((net & mask) + 2))
+    printf '%d.%d.%d.%d' $((n >> 24 & 255)) $((n >> 16 & 255)) $((n >> 8 & 255)) $((n & 255))
+}
+is_ip_list() {  # comma separated IPv4 addresses / CIDRs, at least one
+    local x any=no
+    [[ $1 != ,* && $1 != *, && $1 != *,,* ]] || return 1
+    for x in ${1//,/ }; do
+        if [[ $x == */* ]]; then is_cidr "$x" || return 1; else ip_to_int "$x" >/dev/null || return 1; fi
+        any=yes
+    done
+    [ $any = yes ]
+}
+dc_env_or() {  # dc_env_or KEY DEFAULT: the .env value, or DEFAULT (a fresh .env doesn't exist yet: its values are the defaults)
+    local v=""
+    if [ -f .env ]; then v=$(env_get "$1"); elif [ -n "$ANSWERS" ] && [[ -v ANS[$1] ]]; then v=${ANS[$1]}; fi
+    printf '%s' "${v:-$2}"
+}
+# dc_ask_ip EXCLUDE: asks for the DC's extra LAN address (answer in DC_IP); not EXCLUDE (this server's own address
+# or the sinkhole's: both would be on port 53), and not inside the docker network
+dc_ask_ip() {
+    local exclude=$1 addrs
+    while :; do
+        ask DC_IP "The domain controller's own LAN IPv4 address (an extra address of this server)"
+        if ! ip_to_int "$DC_IP" >/dev/null; then warn "not an IPv4 address: $DC_IP"; continue; fi
+        if [ "$DC_IP" = "$exclude" ]; then warn "$DC_IP is this server's own address (DNS sinkhole): the DC needs a different one"; continue; fi
+        if ip_in_cidr "$DC_IP" "$(dc_env_or SMP_DOCKER_SUBNET 172.31.255.0/24)"; then warn "$DC_IP is inside SMP's docker network (SMP_DOCKER_SUBNET)"; continue; fi
+        break
+    done
+    if command -v ip >/dev/null 2>&1; then
+        addrs=$(ip -4 -o addr show 2>/dev/null || true)
+        if ! grep -qE "inet ${DC_IP//./\\.}/" <<<"$addrs"; then
+            warn "$DC_IP is not an address of this server yet (ip -4 addr doesn't show it). Add it to the network interface"
+            warn "permanently (e.g. in /etc/network/interfaces or netplan), or the DC can't start; SMP_DC_IP in .env."
+        fi
+    fi
+}
+
+# dc_ask: the questions, answers in DC_* (nothing is written yet). Needs ACC_MODE / ACC_HOST from access_ask.
+dc_ask() {
+    DC_ON=no DC_DOMAIN="" DC_NETBIOS="" DC_IP="" DC_LAN=off DC_ALLOW=""
+    local def="" subnet d
+    say ""
+    say "SMP can run a Windows domain controller (Samba AD) for the school's PCs: domain accounts and logon."
+    if [ -n "$ANSWERS" ]; then  # --answers: the domain controller is wanted when SMP_AD_DOMAIN is given
+        [ -n "${ANS[SMP_AD_DOMAIN]:-}" ] || return 0
+    else
+        yesno "Set up the Windows domain controller (Samba AD)?" n || return 0
+    fi
+    DC_ON=yes
+    say ""
+    say "The domain name must be a subdomain of a name the school owns (e.g. ad.iskola.hu), never .local,"
+    say "and different from the name people use to open SMP (the PCs send the whole domain to the DC)."
+    [ -z "${ACC_HOST:-}" ] || def=ad.$ACC_HOST
+    while :; do
+        ask DC_DOMAIN "AD domain name" "$def"
+        DC_DOMAIN=$(trim "${DC_DOMAIN,,}")
+        if ! is_ad_domain "$DC_DOMAIN"; then
+            warn "not a valid domain name: $DC_DOMAIN (2 or more labels of letters, digits and -, e.g. ad.iskola.hu; not .local)"
+            continue
+        fi
+        if [ "$DC_DOMAIN" = "${ACC_HOST:-}" ] || [ "$DC_DOMAIN" = "${host_fqdn:-}" ]; then
+            warn "that is the name of SMP / this server itself: the domain needs its own, e.g. ad.$DC_DOMAIN"
+            continue
+        fi
+        break
+    done
+    def=$(netbios_from "$DC_DOMAIN")
+    while :; do
+        ask DC_NETBIOS "NetBIOS (short) domain name, up to 15 letters/digits/-" "$def"
+        DC_NETBIOS=$(trim "${DC_NETBIOS^^}")
+        is_netbios "$DC_NETBIOS" && break
+        warn "not valid: $DC_NETBIOS (1-15 characters A-Z 0-9 -, not only digits)"
+    done
+
+    say ""
+    say "Who on the school network may reach the DC? (PCs outside it always use the tunnel.)"
+    say "  off        only through the tunnel; nothing on the LAN can reach it (the default with a public route)"
+    say "  allowlist  also the addresses you list (printers, Linux machines, admin tests), never a student or guest network"
+    say "  on         everything on the school network (the default for a school-network-only install: the LAN must be trusted)"
+    def=off
+    [ "$ACC_MODE" != local ] || def=on
+    while :; do
+        ask DC_LAN "LAN access to the DC (off, allowlist or on)" "$def"
+        DC_LAN=${DC_LAN,,}
+        case $DC_LAN in off | allowlist | on) break ;; esac
+        warn "type off, allowlist or on"
+    done
+    if [ "$DC_LAN" = allowlist ]; then
+        while :; do
+            ask DC_ALLOW "Addresses allowed to reach the DC (IPv4 addresses or CIDR ranges, comma separated)"
+            DC_ALLOW=$(trim "${DC_ALLOW// /}")
+            is_ip_list "$DC_ALLOW" && break
+            warn "not a list of IPv4 addresses / ranges like 192.168.1.50,192.168.2.0/24: $DC_ALLOW"
+        done
+    fi
+    if [ "$DC_LAN" = off ]; then
+        # Inside the tunnel's network (the gateway has the first address); read from .env so a customised subnet is respected.
+        subnet=$(dc_env_or SMP_WG_SUBNET 10.77.0.0/16)
+        DC_IP=$(dc_ip_default "$subnet") || die "SMP_WG_SUBNET ($subnet) is not a usable IPv4 range (e.g. 10.77.0.0/16)"
+        d=$(dc_env_or SMP_DOCKER_SUBNET 172.31.255.0/24)
+        ! ip_in_cidr "$DC_IP" "$d" || die "the DC's tunnel address $DC_IP is inside SMP_DOCKER_SUBNET ($d): change SMP_WG_SUBNET or SMP_DOCKER_SUBNET"
+    else
+        say ""
+        say "On the LAN the DC needs an address of its own: an EXTRA IPv4 address of this server (not ${lan:-its main one}, which"
+        say "the DNS sinkhole uses). Add it to the server's network interface permanently (e.g. in /etc/network/interfaces or netplan)."
+        dc_ask_ip "${lan:-}"
+    fi
+}
+
+write_secret() {  # write_secret NAME VALUE -> secrets/NAME (the folder mode 700, the file 600, no newline at the end)
+    mkdir -p secrets && chmod 700 secrets
+    if ! { (umask 077 && printf '%s' "$2" >"secrets/$1") && chmod 600 "secrets/$1"; }; then die "can't write secrets/$1"; fi
+}
+
+# dc_save: writes the answers of dc_ask into .env (and the Administrator password into secrets/) (after access_save: COMPOSE_PROFILES keeps its profiles).
+dc_save() {
+    [ "$DC_ON" = yes ] || return 0
+    local profiles
+    env_nl
+    env_set SMP_AD_DOMAIN "$DC_DOMAIN"
+    env_set SMP_AD_NETBIOS "$DC_NETBIOS"
+    # Generated, never asked: only the DC's first provisioning uses it. A file (compose passes it as a secret), not
+    # .env and not an environment variable: `docker inspect` doesn't show it. upgrade.sh never touches secrets/.
+    write_secret ad_admin_password "$(gen_ad_password)"
+    env_set SMP_DC_IP "$DC_IP"
+    env_set SMP_DC_LAN_ACCESS "$DC_LAN"
+    [ "$DC_LAN" != allowlist ] || env_set SMP_DC_LAN_ALLOW "$DC_ALLOW"
+    profiles=$(add_name "$(env_get COMPOSE_PROFILES)" domain)
+    # Off: the DC is only reachable through the tunnel, so the gateway must run. On / allowlist: the DC gets its LAN
+    # address from the extra compose file (compose reads COMPOSE_FILE from .env: every docker compose call runs in this folder).
+    if [ "$DC_LAN" = off ]; then
+        profiles=$(add_name "$profiles" tunnel)
+    else
+        env_set COMPOSE_FILE docker-compose.yml:docker-compose.dc-lan.yml
+    fi
+    env_set COMPOSE_PROFILES "$profiles"
+}
+
+# dc_wait: waits (up to 5 minutes) for the samba-dc container to run healthy; dc_ok = yes / no, state = the last one seen
+dc_wait() {
+    local cid
+    dc_ok=no state=""
+    for _ in $(seq 1 150); do
+        cid=$(dc ps -q samba-dc 2>/dev/null || true)
+        state=""
+        [ -z "$cid" ] || state=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" 2>/dev/null </dev/null || true)
+        case $state in
+            "running healthy" | "running none") dc_ok=yes; break ;;
+            exited* | dead*) break ;;  # (a restarting one is waited for until the end)
+        esac
+        sleep 2
+    done
+}
+
+# ------------------------------------------------------------------ second domain controller (--replica-dc)
+# A replica of the school's domain controller on ANOTHER host of its network, from docker-compose.dc-replica.yml, in
+# a folder with no .env (a copy of SMP: nothing but the replica runs there). Asked like the questions above.
+is_dc_name() { [[ $1 =~ ^[a-z0-9]([a-z0-9-]{0,13}[a-z0-9])?$ ]] && [ "$1" != dc ]; }  # the computer name; "dc" is the first DC's
+replica_dc_install() {  # replica_dc_install THIS_HOSTS_MAIN_ADDRESS
+    local lan_main=$1 def access allow subnet
+    step "Second domain controller (replica)"
+    [ ! -e .env ] || die "$PWD/.env exists: a replica is set up in a folder of its own (a copy of SMP with no .env on the replica's host), not where SMP runs"
+    [ -f docker-compose.dc-replica.yml ] || die "docker-compose.dc-replica.yml is missing in $PWD (this SMP has no replica support)"
+    say "The replica joins the school's existing domain: it needs the first domain controller's address and the"
+    say "domain Administrator's CURRENT password (secrets/ad_admin_password there, if it was not changed in the domain)."
+    while :; do
+        ask DC_DOMAIN "AD domain name (the existing domain, e.g. ad.iskola.hu)"
+        DC_DOMAIN=$(trim "${DC_DOMAIN,,}")
+        is_ad_domain "$DC_DOMAIN" && break
+        warn "not a valid domain name: $DC_DOMAIN (2 or more labels of letters, digits and -, e.g. ad.iskola.hu; not .local)"
+    done
+    def=$(netbios_from "$DC_DOMAIN")
+    while :; do
+        ask DC_NETBIOS "NetBIOS (short) domain name, as in the domain" "$def"
+        DC_NETBIOS=$(trim "${DC_NETBIOS^^}")
+        is_netbios "$DC_NETBIOS" && break
+        warn "not valid: $DC_NETBIOS (1-15 characters A-Z 0-9 -, not only digits)"
+    done
+    while :; do
+        ask RD_HOST "This host's main LAN IPv4 address (the one its packets leave with)" "$lan_main"
+        RD_HOST=$(trim "$RD_HOST")
+        ip_to_int "$RD_HOST" >/dev/null && break
+        warn "not an IPv4 address: $RD_HOST"
+    done
+    say "The replica needs an address of its own on the school network: an EXTRA IPv4 address of this host (not $RD_HOST)."
+    dc_ask_ip "$RD_HOST"
+    while :; do
+        ask RD_NAME "The replica's computer name (not dc: that is the first one's)" dc2
+        RD_NAME=$(trim "${RD_NAME,,}")
+        is_dc_name "$RD_NAME" && break
+        warn "not valid: $RD_NAME (1-15 characters a-z 0-9 -, not dc)"
+    done
+    while :; do
+        ask RD_PRIMARY "The first domain controller's own LAN IPv4 address (SMP_DC_IP in the first host's .env)"
+        RD_PRIMARY=$(trim "$RD_PRIMARY")
+        if ! ip_to_int "$RD_PRIMARY" >/dev/null; then warn "not an IPv4 address: $RD_PRIMARY"; continue; fi
+        [ "$RD_PRIMARY" != "$DC_IP" ] && break
+        warn "that is this replica's own address"
+    done
+    while :; do
+        ask RD_PRIMARY_HOST "The first domain controller's HOST: its main LAN IPv4 address (behind Docker's NAT its packets come from it)"
+        RD_PRIMARY_HOST=$(trim "$RD_PRIMARY_HOST")
+        if ! ip_to_int "$RD_PRIMARY_HOST" >/dev/null; then warn "not an IPv4 address: $RD_PRIMARY_HOST"; continue; fi
+        [ "$RD_PRIMARY_HOST" != "$RD_HOST" ] && break
+        warn "that is this host's own address"
+    done
+    while :; do
+        ask_secret RD_PASS "The domain Administrator's current password (not shown, kept in secrets/ad_admin_password)"
+        [ -n "$RD_PASS" ] && break
+        warn "the password is empty"
+    done
+    # Who on the LAN may reach it: on, unless --answers says allowlist (no question: the first DC's choice is the usual one)
+    access=${ANS[SMP_DC_LAN_ACCESS]:-on} allow=${ANS[SMP_DC_LAN_ALLOW]:-} subnet=${ANS[SMP_DOCKER_SUBNET]:-}
+    case $access in on) ;; allowlist) is_ip_list "$allow" || die "--answers: SMP_DC_LAN_ALLOW is not a list of IPv4 addresses / ranges: $allow" ;; *) die "--answers: SMP_DC_LAN_ACCESS must be on or allowlist for a replica (got \"$access\")" ;; esac
+
+    printf '# the second domain controller (written by install.sh --replica-dc)\n' >.env
+    chmod 600 .env
+    env_set SMP_DC_ROLE replica
+    env_set SMP_DC_NAME "$RD_NAME"
+    env_set SMP_AD_DOMAIN "$DC_DOMAIN"
+    env_set SMP_AD_NETBIOS "$DC_NETBIOS"
+    env_set SMP_DC_IP "$DC_IP"
+    env_set SMP_DC_PRIMARY_IP "$RD_PRIMARY"
+    env_set SMP_DC_PEERS "$RD_PRIMARY_HOST,$RD_PRIMARY"
+    env_set SMP_DC_LAN_ACCESS "$access"
+    [ "$access" != allowlist ] || env_set SMP_DC_LAN_ALLOW "$allow"
+    [ -z "$subnet" ] || env_set SMP_DOCKER_SUBNET "$subnet"
+    env_set COMPOSE_FILE docker-compose.dc-replica.yml
+    write_secret ad_admin_password "$RD_PASS"
+    say "created .env and secrets/ad_admin_password (mode 600)"
+
+    step "Building and starting the replica (it joins the domain: allow a few minutes)"
+    dc up -d --build || die "building / starting the replica failed (see above); fix the cause, then run: docker compose up -d --build"
+    dc_wait
+    if [ $dc_ok != yes ]; then
+        warn "The replica did not become healthy (state: ${state:-not created})."
+        dc logs --no-log-prefix --tail 30 samba-dc 2>/dev/null || true
+        die "see: docker compose logs samba-dc (is the first DC reachable at $RD_PRIMARY, and the password right?), then run: docker compose up -d"
+    fi
+    say "${G}the replica $RD_NAME is up${N} at $DC_IP (domain $DC_DOMAIN)"
+    step "Now, on the first domain controller's host ($RD_PRIMARY_HOST)"
+    say "1. in its .env set (add both addresses to the list if it has one already):"
+    say "     SMP_DC_PEERS=$RD_HOST,$DC_IP"
+    say "   and recreate its domain controller:  docker compose up -d samba-dc"
+    say "2. in the .env of the SMP server (the stack with the web portal; the same host, if it is the one) set:"
+    say "     SMP_DC2_IP=$DC_IP"
+    say "   and recreate the server:  docker compose up -d server"
+    say "The school's PCs on the LAN then get $DC_IP as their second domain DNS server."
+}
+
+# ------------------------------------------------------------------ scheduled backups
+# Asked once, on a FRESH .env only, like the questions above. An .env without these keys means daily / 14 days
+# (tools/backup.sh). They are applied by tools/backup.sh --install-timer, which every run of this installer does.
+is_backup_interval() { case $1 in off | hourly | daily | weekly) return 0 ;; *) return 1 ;; esac; }
+is_days() { [[ $1 =~ ^[1-9][0-9]{0,3}$ ]]; }
+
+# backup_ask: the questions, answers in BK_INTERVAL / BK_KEEP (nothing is written yet)
+backup_ask() {
+    BK_INTERVAL=daily BK_KEEP=14
+    say ""
+    say "SMP can back itself up on a schedule (encrypted, into backups/scheduled/ in this folder):"
+    say "the database, and the domain controller if you set one up."
+    while :; do
+        ask BK_INTERVAL "Scheduled backups (off, hourly, daily or weekly)" daily
+        BK_INTERVAL=${BK_INTERVAL,,}
+        is_backup_interval "$BK_INTERVAL" && break
+        warn "type off, hourly, daily or weekly"
+    done
+    [ "$BK_INTERVAL" != off ] || return 0
+    while :; do
+        ask BK_KEEP "Keep the backups for how many days (the newest one is always kept)" 14
+        is_days "$BK_KEEP" && break
+        warn "not a number of days (a whole number, 1 or more): $BK_KEEP"
+    done
+}
+
+backup_save() {
+    env_nl
+    env_set SMP_BACKUP_INTERVAL "$BK_INTERVAL"
+    env_set SMP_BACKUP_KEEP_DAYS "$BK_KEEP"
+}
+
+# ------------------------------------------------------------------ --answers: the file and the plain settings
+# answers_load FILE: reads the KEY=VALUE lines into ANS (never sourced). Dies on anything it doesn't
+# understand: a mistyped key would otherwise silently fall back to a default.
+answers_load() {
+    local f=$1 line key val k known
+    [ -f "$f" ] && [ -r "$f" ] || die "--answers: can't read $f"
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=$(trim "$line")
+        case $line in '' | '#'*) continue ;; esac
+        [[ $line == *=* ]] || die "--answers: not a KEY=VALUE line: $line"
+        key=$(trim "${line%%=*}")
+        val=$(trim "${line#*=}")
+        known=no
+        for k in "${ANS_KEYS[@]}" "${ANS_SETTINGS[@]}" "${ANS_YESNO[@]}"; do [ "$k" != "$key" ] || known=yes; done
+        [ $known = yes ] || die "--answers: unknown key $key in $f (the keys: $(printf '%s ' "${ANS_KEYS[@]}" "${ANS_SETTINGS[@]}" "${ANS_YESNO[@]}" | tr ' ' '\n' | sort -u | tr '\n' ' '))"
+        case $key in
+            SMP_DOCKER_SUBNET | SMP_WG_SUBNET) is_cidr "$val" || die "--answers: $key is not an IPv4 range like 172.31.255.0/24: $val" ;;
+            SMP_HTTP_PORT | SMP_HTTPS_PORT | SMP_DNS_PORT | SMP_WG_PORT | SMP_DB_PORT) is_port "$val" || die "--answers: $key is not a port number: $val" ;;
+            SMP_WG_PUBLIC_UDP_PORT) [ -z "$val" ] || is_port "$val" || die "--answers: $key is not a port number: $val" ;;
+            SMP_BIND_ADDR) is_ipv4 "$val" || die "--answers: $key is not an IPv4 address: $val" ;;
+            SMP_ACME_STAGING) [[ $val =~ ^[01]$ ]] || die "--answers: $key must be 0 or 1: $val" ;;
+        esac
+        ANS[$key]=$val
+    done <"$f"
+}
+
+# answers_save: the settings of the stack that are no questions (ports, subnets) into .env
+answers_save() {
+    local k
+    [ -n "$ANSWERS" ] || return 0
+    env_nl
+    for k in "${ANS_SETTINGS[@]}"; do
+        if [[ -v ANS[$k] ]] && [ -n "${ANS[$k]}" ]; then env_set "$k" "${ANS[$k]}"; fi
+    done
+}
+
+# Sourced (the tests do that): only the helpers above are wanted, not an installation.
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 
 # ------------------------------------------------------------------ getting SMP
 # Where SMP is downloaded from. A modified SMP served elsewhere: --download-url, or change
@@ -86,20 +741,45 @@ without the check: ./install.sh --local.
   --sha256 HASH        refuse the download unless its SHA-256 is HASH
   --local              don't download: install the SMP files already in the folder
   --fetch DIR          only download and unpack SMP into DIR (used by upgrade.sh)
+  --replica-dc         set up a SECOND domain controller (a replica of the school's) on this host, which must
+                       be another host of the school's network, in a folder with no .env (docs/domain-controller.md);
+                       asks for the domain, this host's addresses, the first DC's addresses and the domain
+                       Administrator's password, then prints what to change on the first DC's host
+  --answers FILE       unattended: answer every question of a NEW .env from FILE (nothing is read
+                       from stdin). KEY=VALUE lines, # comments; the keys are .env's. Missing
+                       required answers or invalid ones stop the installer, naming the key.
   -h, --help           this help
+
+--answers keys (those marked * are required when the question is asked):
+  SMP_ACCESS_MODE (local)  SMP_PUBLIC_HOSTNAME*  SMP_FRP_SERVER_ADDR*  SMP_FRP_SERVER_PORT (7000)
+  SMP_FRP_TOKEN*  SMP_FRP_TLS_VERIFY (no)  SMP_FRP_CA_FILE  SMP_FRP_TLS_SERVER_NAME
+  SMP_CERT_MODE (manual)  SMP_ACME_EMAIL*  CLOUDFLARE_API_TOKEN*     (the public route: hybrid, online)
+  SMP_AD_DOMAIN (the domain controller is set up when it is given)  SMP_AD_NETBIOS  SMP_DC_LAN_ACCESS
+  SMP_DC_LAN_ALLOW*  SMP_DC_IP*                            (the domain controller; * where that applies)
+  SMP_UNITS (no: the base of several schools, online with letsencrypt only)  SMP_UNITS_BASE*  (e.g. smp.tools)
+  with --replica-dc: SMP_AD_DOMAIN*  SMP_AD_NETBIOS  SMP_DC_HOST_ADDR (this host's main address)  SMP_DC_IP*  SMP_DC_NAME (dc2)
+  SMP_DC_PRIMARY_IP*  SMP_DC_PRIMARY_HOST*  SMP_AD_ADMIN_PASSWORD*  SMP_DC_LAN_ACCESS (on)  SMP_DC_LAN_ALLOW  SMP_DOCKER_SUBNET
+  SMP_BACKUP_INTERVAL (daily)  SMP_BACKUP_KEEP_DAYS (14)  SMP_EXTRA_SERVER_NAMES  SMP_SINKHOLE_IP
+  SMP_SCHOOL_NAME*  SMP_ADMIN_USERNAME (admin)             (the first-time setup)
+  written into .env as given: $(printf '%s ' "${ANS_SETTINGS[@]}")
+The generated secrets (database, secret key, backup key, the domain's Administrator password) are
+generated as always. An existing .env is never changed by it.
 EOF
 }
 
 local_files=no
 target=""
+answers_file=""
 ref=$SMP_DEFAULT_REF
 download_url=""
 sha256=""
 fetch_to=""
+replica_dc=""
 while [ $# -gt 0 ]; do
     case $1 in
         --local) local_files=yes ;;
-        --dir | --ref | --download-url | --sha256 | --fetch)
+        --replica-dc) replica_dc=yes ;;
+        --dir | --ref | --download-url | --sha256 | --fetch | --answers)
             [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value (see --help)"
             case $1 in
                 --dir) target=$2 ;;
@@ -107,6 +787,7 @@ while [ $# -gt 0 ]; do
                 --download-url) download_url=$2 ;;
                 --sha256) sha256=$2 ;;
                 --fetch) fetch_to=$2 ;;
+                --answers) answers_file=$2 ;;
             esac
             shift
             ;;
@@ -117,6 +798,15 @@ while [ $# -gt 0 ]; do
 done
 here=$(cd "$(dirname "$0")" && pwd)
 target=${target:-$here}
+if [ -n "$answers_file" ]; then
+    # (absolute: the installer changes folders and starts itself again from the unpacked release)
+    case $answers_file in /*) ;; *) answers_file=$PWD/$answers_file ;; esac
+    [ -z "$fetch_to" ] || die "--answers does not go with --fetch"
+    ANSWERS=$answers_file
+    answers_load "$ANSWERS"
+    exec </dev/null  # nothing below may wait for the keyboard
+fi
+[ -z "$replica_dc" ] || [ -z "$fetch_to" ] || die "--replica-dc does not go with --fetch"
 url=${download_url:-$SMP_REPO_URL/archive/$ref.tar.gz}
 
 # fetch_release DEST: downloads SMP and unpacks it into DEST (which must not exist yet).
@@ -207,7 +897,7 @@ if [ $local_files = no ]; then
         rm -rf "$work"
     fi
     # Continue with the installer of the files being installed (maybe newer than this one).
-    exec bash "$target/install.sh" --local --dir "$target"
+    exec bash "$target/install.sh" --local --dir "$target" ${ANSWERS:+--answers "$ANSWERS"} ${replica_dc:+--replica-dc}
 fi
 [ -f "$target/docker-compose.yml" ] && [ -f "$target/.env.example" ] || die "$target has no SMP files (run without --local to download them)"
 cd "$target"
@@ -228,6 +918,7 @@ lan=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 host_short=$(hostname 2>/dev/null || true)
 host_fqdn=$(hostname -f 2>/dev/null || true)
 say "docker OK; database volume $volume: $([ $db_exists = yes ] && echo exists || echo "not created yet"); LAN address: ${lan:-unknown}"
+if [ -n "$replica_dc" ]; then replica_dc_install "$lan"; exit 0; fi
 
 # ------------------------------------------------------------------ .env: secrets
 step "Configuration (.env)"
@@ -239,6 +930,7 @@ if [ ! -f .env ]; then
         say  "  - restore your old .env next to install.sh and run ./install.sh again, or"
         say  "  - start over: this DELETES ALL SMP DATA (users, settings, audit log)."
         answer=""
+        [ -z "$ANSWERS" ] || die "stopped: --answers never deletes an existing database; restore the .env, or remove the database yourself (docker volume rm $volume)"
         ask answer "Type DELETE to start over, or press Enter to stop"
         [ "$answer" = DELETE ] || die "stopped; restore your .env and run ./install.sh again"
         ids=$(docker ps -aq --filter "volume=$volume" </dev/null)
@@ -247,16 +939,35 @@ if [ ! -f .env ]; then
         db_exists=no
         say "old database removed"
     fi
+    # Asked before .env exists: if this is interrupted, the next run asks again.
+    access_ask
+    units_ask
+    dc_ask
+    backup_ask
     cp .env.example .env
-    chmod 600 .env
+    chmod 600 .env  # holds the secrets (and the frp / Cloudflare tokens): readable by its owner only
     env_set SMP_DB_PASSWORD "$(secret)"
     env_set SMP_SECRET_KEY "$(secret)"
     env_set SMP_DNS_SYNC_TOKEN "$(secret)"
     env_set SMP_BACKUP_KEY "$(secret)"
     env_set SMP_DNS_SINKHOLE_URL "http://dns-sinkhole:8080"
+    access_save
+    units_save
+    dc_save
+    backup_save
+    answers_save
     say "created .env with new random secrets (keep a copy away from this server: without it the database and its backups can't be opened)"
+    [ "${DC_ON:-no}" != yes ] || say "the domain's Administrator password is in secrets/ad_admin_password (keep a copy away from this server too)"
 else
     say "using the existing .env"
+    access_existing_env
+    # With the domain on, compose needs secrets/ad_admin_password to exist (an empty file is fine once
+    # the DC is provisioned). Builds before it kept the password in .env: move it into the file.
+    if [[ ,$(env_get COMPOSE_PROFILES), == *,domain,* ]] && [ ! -f secrets/ad_admin_password ]; then
+        write_secret ad_admin_password "$(env_get SMP_AD_ADMIN_PASSWORD)"
+        sed -i '/^SMP_AD_ADMIN_PASSWORD=/d' .env
+        say "the domain's Administrator password file is secrets/ad_admin_password"
+    fi
     if ! key_ok "$(env_get SMP_SECRET_KEY)"; then
         warn "SMP_SECRET_KEY in .env is missing, too short or a placeholder (the server refuses to start with it)."
         yesno "Generate a new random one?" y || die "set SMP_SECRET_KEY in .env (at least 32 random characters) and run again"
@@ -293,6 +1004,13 @@ if [ -z "$names" ]; then
     for n in "$host_short" "$host_fqdn" "$lan"; do
         [ -n "$n" ] && is_name "$n" && names=$(add_name "$names" "$n")
     done
+    # the public hostname (hybrid / online) is one of SMP's own names too
+    public_host=$(env_get SMP_PUBLIC_HOSTNAME)
+    if [ "$(env_get SMP_ACCESS_MODE)" != local ] && [ -n "$public_host" ]; then
+        names=$(add_name "$names" "$public_host")
+    fi
+    # several schools: any <name>.<base domain>, and the base itself (a wildcard does not cover it)
+    if [ -n "${UNITS_BASE:-}" ]; then names=$(add_name "$(add_name "$names" "*.$UNITS_BASE")" "$UNITS_BASE"); fi
     say "SMP will answer to: ${names//,/, }"
     say "Requests for any other name are treated as blocked sites (they get the block page)."
     while :; do
@@ -321,6 +1039,12 @@ if [ -z "$sinkhole" ]; then
         warn "not an IPv4 address: $sinkhole"
     done
     env_set SMP_SINKHOLE_IP "$sinkhole"
+    # A new DC's LAN address must not be the sinkhole's (both answer on port 53); the sinkhole is only known now.
+    if [ "${DC_ON:-no}" = yes ] && [ "$DC_LAN" != off ] && [ "$DC_IP" = "$sinkhole" ]; then
+        warn "The DC's address $DC_IP is the DNS sinkhole's address: the DC needs a different one."
+        dc_ask_ip "$sinkhole"
+        env_set SMP_DC_IP "$DC_IP"
+    fi
 else
     say "DNS / block page address (SMP_SINKHOLE_IP in .env): $sinkhole"
 fi
@@ -439,25 +1163,63 @@ else
     warn "couldn't send the DNS lists to the sinkhole yet; they go out with the next blocklist change ($sync)"
 fi
 
+# ------------------------------------------------------------------ domain controller
+# Waited for last: its first start creates the domain (a minute or two) while the questions above are answered.
+# Not a reason to stop here: SMP itself is up, and the first-time admin password is shown below only once.
+dc_on=no dc_ok=yes
+services=$(dc config --services 2>/dev/null || true)
+if grep -qx samba-dc <<<"$services"; then
+    dc_on=yes dc_ok=no
+    step "Waiting for the domain controller (the first start creates the domain: allow a few minutes)"
+    dc_wait
+    if [ $dc_ok = yes ]; then
+        say "${G}domain controller is up${N}"
+    else
+        warn "The domain controller did not become healthy (state: ${state:-not created}). The rest of SMP is up."
+        dc logs --no-log-prefix --tail 30 samba-dc 2>/dev/null || true
+        warn "See: docker compose logs samba-dc   (fix the cause, then run ./install.sh again)"
+    fi
+fi
+
+# ------------------------------------------------------------------ scheduled backups
+# (Re)applies SMP_BACKUP_INTERVAL from .env: the systemd timer, or a cron file. Not a reason to stop: SMP itself is up.
+backups_ok=yes
+if [ -f tools/backup.sh ]; then
+    step "Scheduled backups"
+    bash tools/backup.sh --install-timer || { backups_ok=no; warn "The scheduled backups are NOT set up (see above). SMP works; fix it, then run ./install.sh again or: tools/backup.sh --install-timer (as root)."; }
+else
+    backups_ok=no
+fi
+
 # ------------------------------------------------------------------ summary
 https_port=$(env_get SMP_HTTPS_PORT)
 https_port=${https_port:-443}
-suffix=""
-[ "$https_port" = 443 ] || suffix=":$https_port"
+access_mode=$(env_get SMP_ACCESS_MODE)
+public_host=$(env_get SMP_PUBLIC_HOSTNAME)
+bind_addr=$(env_get SMP_BIND_ADDR)
+# SMP_HTTPS_PORT is the port published on THIS host. The public name is reached through frp on 443, whatever it is; and a
+# stack bound to 127.x (tools/new-school.sh) answers on this host only, not on the host's own names and addresses.
+url_port() {  # url_port NAME -> ":port" (or nothing) to put after NAME; status 1 if NAME can't be reached that way
+    if [ "$access_mode" != local ] && [ "$1" = "$public_host" ]; then return 0; fi
+    case $1 in *'*'*) return 1 ;; esac  # a wildcard (several schools) is no address
+    case $bind_addr in 127.*) case $1 in localhost|127.0.0.1) ;; *) return 1 ;; esac ;; esac
+    [ "$https_port" = 443 ] || printf ':%s' "$https_port"
+}
 step "Done"
 say "School:      $school"
 say "Version:     SMP $(sh tools/version.sh release)"
-say "Open SMP:    https://localhost$suffix/"
+say "Open SMP:    https://localhost$(url_port localhost)/"
+first_name=localhost first_port=$(url_port localhost)
 for n in ${names//,/ }; do
-    case $n in localhost|127.0.0.1) ;; *) say "             https://$n$suffix/" ;; esac
-done
-first_name=localhost
-for n in ${names//,/ }; do
-    case $n in localhost|127.0.0.1) ;; *) first_name=$n; break ;; esac
+    case $n in localhost|127.0.0.1) continue ;; esac
+    if p=$(url_port "$n"); then
+        say "             https://$n$p/"
+        [ "$first_name" != localhost ] || first_name=$n first_port=$p
+    fi
 done
 say ""
-say "PC agent:    https://$first_name$suffix/downloads/smp-agent.exe   (Windows 10/11; built with this server)"
-say "             on each PC, as administrator: smp-agent.exe install --server $first_name$suffix"
+say "PC agent:    https://$first_name$first_port/downloads/smp-agent.exe   (Windows 10/11; built with this server)"
+say "             on each PC, as administrator: smp-agent.exe install --server $first_name$first_port"
 say "             (also in SMP: Devices -> Agent for Windows)"
 say ""
 if [ "$dns_port" = 53 ]; then
@@ -468,7 +1230,55 @@ if [ "$dns_port" = 53 ]; then
 else
     warn "DNS server:  $sinkhole port $dns_port (test setting: clients need port 53; set SMP_DNS_PORT=53 in .env)"
 fi
-if grep -qs "SMP self-signed" <(dc exec -T nginx openssl x509 -in /etc/nginx/certs/fullchain.pem -noout -subject 2>/dev/null); then
+cert_mode=$(env_get SMP_CERT_MODE)
+if [ "$access_mode" = hybrid ] || [ "$access_mode" = online ]; then
+    say ""
+    say "Public route ($access_mode): https://$public_host/"
+    say "             online PCs: smp-agent.exe install --server $public_host"
+    say "             frpc (container) connects this server to frps at $(env_get SMP_FRP_SERVER_ADDR):$(env_get SMP_FRP_SERVER_PORT)"
+    say "             check there: docker compose logs frpc   (\"login to server success\" / \"start proxy success\")"
+    say "             on the VPS: frps is running with the same token, its port $(env_get SMP_FRP_SERVER_PORT) and TCP 443 are open"
+    say "             in the firewall, and the DNS name $public_host points to the VPS"
+    if [ "$cert_mode" = letsencrypt-cloudflare ]; then
+        say "             the certificate is issued and renewed by the acme container (a minute or two after the start);"
+        say "             follow it with: docker compose logs -f acme"
+    else
+        say "             the certificate for $public_host: put a trusted one (not self-signed) into nginx/certs/"
+    fi
+fi
+if [[ $(env_get SMP_CERT_NAMES) == '*.'* ]]; then
+    say ""
+    say "Schools:     this install is the base of $(env_get SMP_CERT_NAMES) (several schools on one stack)"
+    say "             add one with: docker compose exec server smp unit add ...   (--help lists its options)"
+    say "             then run tools/units.sh: it sets the unit up and adds docker-compose.units.yml to COMPOSE_FILE"
+    say "             with the first extra unit (this installer does not)"
+fi
+if [ $dc_on = yes ]; then
+    dc_ip=$(env_get SMP_DC_IP)
+    wg_port=$(env_get SMP_WG_PORT)
+    say ""
+    say "Domain:      $(env_get SMP_AD_DOMAIN) (NetBIOS $(env_get SMP_AD_NETBIOS)), domain controller at $dc_ip"
+    say "             Administrator password: in the file secrets/ad_admin_password (the domain's Administrator: a break-glass"
+    say "             account for emergencies, not for daily use; keep a copy away from this server)"
+    case $(env_get SMP_DC_LAN_ACCESS) in
+        on) say "             PCs on the school network reach it directly at $dc_ip; PCs elsewhere through the tunnel" ;;
+        allowlist) say "             only through the tunnel, and from the LAN addresses in SMP_DC_LAN_ALLOW: $(env_get SMP_DC_LAN_ALLOW)" ;;
+        *) say "             PCs reach it only through the tunnel (WireGuard gateway, UDP port ${wg_port:-51820}); nothing on the LAN can" ;;
+    esac
+fi
+bk_interval=$(env_get SMP_BACKUP_INTERVAL)
+bk_keep=$(env_get SMP_BACKUP_KEEP_DAYS)
+say ""
+if [ "${bk_interval:-daily}" = off ]; then
+    say "Backups:     off (SMP_BACKUP_INTERVAL=off in .env; set hourly, daily or weekly and run ./install.sh to switch them on)"
+elif [ $backups_ok = yes ]; then
+    say "Backups:     ${bk_interval:-daily}, kept ${bk_keep:-14} days, encrypted, in $PWD/backups/scheduled/"
+    say "             list: tools/backup.sh --list   restore: tools/backup.sh --restore backups/scheduled/<time>"
+    say "             keep .env and secrets/ safe away from this server: a backup only opens with the SMP_BACKUP_KEY in .env"
+else
+    warn "Backups:     NOT scheduled (see the warning above)"
+fi
+if [ "$cert_mode" != letsencrypt-cloudflare ] && grep -qs "SMP self-signed" <(dc exec -T nginx openssl x509 -in /etc/nginx/certs/fullchain.pem -noout -subject 2>/dev/null); then
     say ""
     warn "The certificate is self-signed: browsers warn once per device; accept it to continue."
     say  "For a real one, put fullchain.pem + privkey.pem into nginx/certs/ and run: docker compose restart nginx"
@@ -481,3 +1291,4 @@ if [ $created = yes ]; then
     say "Sign in with these; SMP then asks you to choose your own password."
     say "The one-time password is shown only here (and in Users -> Export -> Login details until it's used)."
 fi
+[ $dc_ok = yes ] || exit 1  # the summary is out; a DC that did not start is still a failed install (upgrade.sh goes back)

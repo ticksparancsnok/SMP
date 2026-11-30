@@ -16,6 +16,7 @@ from smp.core import roles as role_table
 from smp.core.api import ORMModel, Page
 from smp.core.context import Ctx, Principal, get_ctx, require
 from smp.core.errors import AppError
+from smp.core.identity import LDAP_SOURCE, password_directory
 from smp.core.models import (
     AuthSession,
     AuthSource,
@@ -36,6 +37,7 @@ from smp.core.policy import emit_policy_changed, remove_assignments_for
 from smp.core.security import hash_password_async, require_secret_key
 from smp.core.tokens import delete_tokens_of
 from smp.core.uploads import read_limited
+from smp.core.usernames import check_username
 from smp.core.xlsx_users import (
     DATETIME_FORMATS,
     FILE_NAMES,
@@ -82,7 +84,8 @@ class UserOut(ORMModel):
     username: str
     display_name: str
     email: str | None
-    auth_source: str
+    auth_source: str  # local | ldap (a domain account) | ...
+    local_only: bool = False  # never in the domain: works without the domain controller
     external_id: str | None
     disabled: bool
     roles: list[RoleOut]
@@ -101,17 +104,27 @@ class UserOut(ORMModel):
     can_edit: bool = False
 
 
+class DirectoryWarning(BaseModel):
+    """Something worked, but not completely; `code` is stable (the UI translates it)."""
+
+    code: str
+    message: str
+    params: dict[str, str | int] = {}
+
+
 class UserCreated(UserOut):
     one_time_password: str | None = None  # shown once; also in the credentials export until used
+    warnings: list[DirectoryWarning] = []
 
 
 class PasswordResetOut(BaseModel):
     one_time_password: str | None = None  # set when an OTP was generated
     otp_expires_at: datetime | None = None
+    warnings: list[DirectoryWarning] = []
 
 
 class UserCreate(BaseModel):
-    username: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._@-]+$")
+    username: str  # the rule (smp/core/usernames.py) is checked in create_user, with a code the UI can translate
     display_name: str = ""
     email: EmailStr | None = None
     # Omitted: a one-time password is generated (returned once, exportable until used).
@@ -133,6 +146,34 @@ class PasswordSet(BaseModel):
 def _check_admin_password(password: str, username: str) -> None:
     if problem := password_problem(password, username):
         raise AppError.from_problem(status.HTTP_422_UNPROCESSABLE_CONTENT, problem)
+
+
+async def _to_domain(ctx: Ctx, accounts: list[tuple[User, str]], *, typed: bool = False) -> list[DirectoryWarning]:
+    """While the domain directory is in use, put these local users' passwords (one-time or typed, each "must change at
+    first logon") into the domain, so they work at the PCs too, and make them domain users (local_only users stay local).
+
+    The domain being down is no reason to fail: whoever can't be switched stays local, with their password in SMP, and the
+    warning says so (the next reset or one-time password switches them). A typed password the domain's policy refuses is an
+    error, as the person who typed it can fix it. Nothing is committed here."""
+    directory = password_directory(ctx.request.app)
+    todo = [(u, p) for u, p in accounts if u.auth_source == AuthSource.LOCAL and not u.local_only]
+    if directory is None or directory.directory_state(await ctx.get_org()) == "not_configured" or not todo:
+        return []
+    failures = await directory.adopt(ctx.db, todo)
+    if typed:
+        for _, error in failures:
+            if error.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT:
+                raise error
+    if not failures:
+        return []
+    return [
+        DirectoryWarning(
+            code="directory.account_pending",
+            message="The domain account could not be set up right now; it will be set up with the next password reset or "
+            "one-time password. Until then the account only works in the portal.",
+            params={"count": len(failures)},
+        )
+    ]
 
 
 RESET_CLASS = "core.users.reset_class_password"
@@ -271,7 +312,7 @@ class _Access:
         return not outside and buildings <= self.write_b
 
     def may_reset(self, user: User) -> bool:
-        if user.auth_source != AuthSource.LOCAL:
+        if user.auth_source not in (AuthSource.LOCAL, LDAP_SOURCE):  # not one whose password is managed elsewhere
             return False
         if self.may_edit(user):
             return True
@@ -488,6 +529,12 @@ async def create_user(body: UserCreate, ctx: Ctx = Depends(require(USERS_WRITE, 
 
     A manager (limited to buildings) may only create teachers and students; a role
     without a scope goes to every building they manage."""
+    try:
+        check_username(body.username)
+    except ValueError as e:
+        raise AppError(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "users.invalid_username", f"invalid username: {e}", username=body.username
+        ) from e
     acc = await _access(ctx)
     if not body.roles and not acc.org_wide_write:
         raise AppError(
@@ -516,6 +563,9 @@ async def create_user(body: UserCreate, ctx: Ctx = Depends(require(USERS_WRITE, 
     ctx.db.add(user)
     await ctx.db.flush()
     await _set_groups(ctx, user, set(body.group_ids))
+    secret = body.password if body.password is not None else otp
+    assert secret is not None  # ruff: ignore[assert]
+    warnings = await _to_domain(ctx, [(user, secret)], typed=body.password is not None)
     ctx.audit(
         "core.user.create",
         user,
@@ -524,13 +574,14 @@ async def create_user(body: UserCreate, ctx: Ctx = Depends(require(USERS_WRITE, 
             "roles": [{"role": r, "room_id": str(rm) if rm else None, "building_id": str(b) if b else None} for r, rm, b in assignments],
             "group_ids": sorted(map(str, body.group_ids)),
             "one_time_password": otp is not None,  # never the value itself
+            "directory": user.auth_source == LDAP_SOURCE,  # the account and password are in the domain
         },
         building_ids=_building_ids(acc.user_buildings(user)),
     )
     ctx.emit("core.user.created", _event(user))
     await ctx.commit()
     await ctx.db.refresh(user, ["groups"])
-    return _out(acc, user, UserCreated, one_time_password=otp)
+    return _out(acc, user, UserCreated, one_time_password=otp, warnings=warnings)
 
 
 def _check_groups_anywhere(ctx: Ctx) -> None:
@@ -687,6 +738,7 @@ class ImportIssue(BaseModel):
 class ImportResult(BaseModel):
     dry_run: bool
     created: list[str] = []  # usernames
+    warnings: list[DirectoryWarning] = []
     skipped: list[str] = []  # usernames that already exist (left untouched)
     groups_created: list[str] = []
     errors: list[ImportIssue] = []
@@ -798,9 +850,10 @@ async def import_users(
         )
         for r in new_rows
     ]
-    await issue_otps(ctx, users)  # an individual one-time password each
+    otps = await issue_otps(ctx, users)  # an individual one-time password each
     ctx.db.add_all(users)
     await ctx.db.flush()
+    result.warnings = await _to_domain(ctx, list(zip(users, otps, strict=True)))
     touched_groups: set[uuid.UUID] = set()
     for r, u in zip(new_rows, users, strict=True):
         for c in r.classes:
@@ -821,6 +874,7 @@ async def import_users(
             "skipped": result.skipped,
             "groups_created": missing_groups,
             "building_ids": sorted(map(str, chosen)),
+            "directory": sum(u.auth_source == LDAP_SOURCE for u in users),  # accounts and passwords made in the domain
         },
         building_ids=_building_ids(chosen),
     )
@@ -935,7 +989,7 @@ async def set_password(user_id: uuid.UUID, body: PasswordSet, ctx: Ctx = Depends
         )
     user = await ctx.get(User, user_id)
     await acc.load_users([user])
-    if user.auth_source != AuthSource.LOCAL:
+    if user.auth_source not in (AuthSource.LOCAL, LDAP_SOURCE):
         raise AppError(status.HTTP_400_BAD_REQUEST, "auth.external_password", "password is managed by an external directory")
     is_editor = acc.may_edit(user)
     if body.password is not None and not is_editor:
@@ -951,22 +1005,45 @@ async def set_password(user_id: uuid.UUID, body: PasswordSet, ctx: Ctx = Depends
             status.HTTP_403_FORBIDDEN, "users.reset_own_students_only", "you can only reset students of groups you teach"
         )
     otp = None
+    domain = user.auth_source == LDAP_SOURCE  # the password is in the domain, and set there
+    directory = password_directory(ctx.request.app)
     if body.password is not None:
         _check_admin_password(body.password, user.username)
-        user.password_hash = await hash_password_async(body.password)
+    if domain and (directory is None or directory.directory_state(await ctx.get_org()) != "ok"):
+        raise AppError(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "directory.unavailable",
+            "The domain controller cannot be reached right now, so the password was not changed. Try again in a moment.",
+        )
+    if body.password is not None:
+        secret = body.password
         user.must_change_password = True
         clear_otp(user)
+        if not domain:
+            user.password_hash = await hash_password_async(secret)
     else:
         (otp,) = await issue_otps(ctx, [user])
+        secret = otp
+    warnings: list[DirectoryWarning] = []
+    if domain:
+        assert directory is not None  # ruff: ignore[assert]
+        await directory.set_password(ctx.db, user, secret, must_change=True)
+    else:
+        # A user from before the domain, or while it is down: switched now if possible (see _to_domain).
+        warnings = await _to_domain(ctx, [(user, secret)], typed=body.password is not None)
     await ctx.db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
     ctx.audit(
         "core.user.password_reset",
         user,
-        {"one_time_password": otp is not None, "as": "admin" if is_editor else "class_teacher"},
+        {
+            "one_time_password": otp is not None,
+            "as": "admin" if is_editor else "class_teacher",
+            "directory": user.auth_source == LDAP_SOURCE,  # set in the domain
+        },
         building_ids=_building_ids(acc.user_buildings(user)),
     )
     await ctx.commit()
-    return PasswordResetOut(one_time_password=otp, otp_expires_at=user.otp_expires_at)
+    return PasswordResetOut(one_time_password=otp, otp_expires_at=user.otp_expires_at, warnings=warnings)
 
 
 @router.delete("/{user_id}", status_code=204)

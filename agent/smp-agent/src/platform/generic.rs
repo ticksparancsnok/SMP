@@ -111,6 +111,14 @@ pub fn console_user() -> Option<String> {
     std::env::var("SMP_AGENT_USER").or_else(|_| std::env::var("USER")).ok().filter(|u| !u.is_empty())
 }
 
+/// The console user and their "SID". There are no SIDs here: tests and demo PCs can
+/// make one up with SMP_AGENT_SID (unset or empty: none).
+pub fn console_account() -> (Option<String>, Option<String>) {
+    let user = console_user();
+    let sid = user.as_ref().and_then(|_| std::env::var("SMP_AGENT_SID").ok()).filter(|s| !s.is_empty());
+    (user, sid)
+}
+
 /// No real screen capture here. SMP_AGENT_FAKE_SCREEN=1920x1080 gives a generated test
 /// picture of that size (development, and demo "PCs" in containers).
 pub fn screen_source() -> Box<dyn crate::capabilities::screen::source::ScreenSource> {
@@ -162,6 +170,18 @@ fn fake_pointer() -> std::sync::Arc<std::sync::Mutex<(u16, u16)>> {
     use std::sync::{Arc, Mutex, OnceLock};
     static SHARED: OnceLock<Arc<Mutex<(u16, u16)>>> = OnceLock::new();
     SHARED.get_or_init(|| Arc::new(Mutex::new((32768, 32768)))).clone()
+}
+
+/// No network adapter here: the tunnel runs with a fake one (nothing reaches an operating
+/// system), enough to complete the handshake with the gateway on a Linux test PC.
+pub fn tun_backend() -> Box<dyn crate::capabilities::tunnel::tun::TunBackend> {
+    Box::new(crate::capabilities::tunnel::tun::fake::FakeBackend::default())
+}
+
+/// No adapters or browser policies to change here: a fake that records what it was asked
+/// (the resolver itself runs for real, on the port the config names: 53 needs root).
+pub fn dns_backend(_state_dir: std::path::PathBuf) -> Box<dyn crate::capabilities::dns::backend::DnsBackend> {
+    Box::new(crate::capabilities::dns::backend::fake::FakeBackend::default())
 }
 
 /// The lock state the fake screen and the lock share (one per process).

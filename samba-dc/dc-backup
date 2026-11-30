@@ -1,0 +1,25 @@
+#!/bin/sh
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+# A consistent backup of the RUNNING domain controller, as a tar stream on STDOUT and
+# nothing else on stdout (every message goes to stderr). Exit 0 only on success:
+#   docker compose exec -T samba-dc /smp/dc-backup > dc.tar.bz2
+# `samba-tool domain backup offline` is safe while Samba runs (it locks the databases
+# with transactions and copies them with tdbbackup/ldb), and it includes SYSVOL's ACLs.
+# The archive holds every account's password hashes and the Kerberos keys: treat it like
+# a password database (upgrade.sh encrypts it). Restore: dc-restore.
+set -eu
+
+tmp=$(mktemp -d /tmp/dc-backup.XXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+
+echo "smp-dc: backing up the domain ..." >&2
+samba-tool domain backup offline --targetdir="$tmp" >&2 \
+    || { echo "smp-dc: backup failed: samba-tool domain backup offline returned an error (see above)" >&2; exit 1; }
+set -- "$tmp"/samba-backup-*.tar.*
+[ $# -eq 1 ] && [ -f "$1" ] || { echo "smp-dc: backup failed: samba-tool made no archive" >&2; exit 1; }
+# only a archive that checks out leaves the container
+python3 -I /smp/backup-tool.py check "$1" >&2 || { echo "smp-dc: backup failed: the archive did not verify" >&2; exit 1; }
+cat "$1"

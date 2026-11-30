@@ -6,6 +6,10 @@
 //! place SMP's versions are written): `env!("SMP_AGENT_VERSION")` = `[agent] version`.
 //! SMP_VERSION_FILE overrides where the file is.
 //!
+//! It also sets the `smp_wintun` cfg when `vendor/wintun/wintun.dll` exists (put there by
+//! tools/fetch-wintun.sh, never committed): platform/win/tunnel.rs then embeds it with
+//! include_bytes!. Without the file the agent builds as before, minus the tunnel's adapter.
+//!
 //! Cargo.toml has no version of its own (Cargo then uses 0.0.0 internally; the crate is
 //! never published). Line-based reading, like tools/version.sh, so no TOML crate is needed:
 //! keep `version = "..."` on one line under `[agent]`.
@@ -38,6 +42,16 @@ fn main() {
         path.display()
     );
     println!("cargo:rustc-env=SMP_AGENT_VERSION={version}");
+
+    // The prebuilt Wintun driver DLL (see the header above, and THIRD-PARTY.md).
+    println!("cargo:rustc-check-cfg=cfg(smp_wintun)");
+    let wintun = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo")).join("vendor/wintun/wintun.dll");
+    println!("cargo:rerun-if-changed={}", wintun.display());
+    if wintun.is_file() {
+        println!("cargo:rustc-cfg=smp_wintun");
+    } else if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows") {
+        println!("cargo:warning=vendor/wintun/wintun.dll not found: this agent has no tunnel adapter (run tools/fetch-wintun.sh first)");
+    }
 }
 
 /// `version = "..."` of the `[agent]` section; a comment may follow the header.

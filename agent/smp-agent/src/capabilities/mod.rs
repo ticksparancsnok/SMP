@@ -4,10 +4,13 @@
 
 //! Everything the agent can do, each in its own module (see core/capability.rs).
 
+pub mod dns;
+pub mod domain;
 pub mod lock;
 pub mod remote;
 pub mod screen;
 pub mod software;
+pub mod tunnel;
 pub mod update;
 
 use std::path::PathBuf;
@@ -23,6 +26,21 @@ pub fn all(client: Arc<Client>, state_dir: PathBuf) -> Vec<Box<dyn Capability>> 
         Box::new(lock::Lock::new(client.clone(), crate::platform::lock_target())),
         Box::new(remote::Remote::new(client.clone(), crate::platform::remote_screen(), crate::platform::input_sink())),
         Box::new(software::Software::new(client.clone(), state_dir.clone(), crate::platform::software_installer())),
+        Box::new(tunnel::Tunnel::new(client.clone(), &state_dir, crate::platform::tun_backend())),
+        Box::new(dns::Dns::new(client.clone(), &state_dir, crate::platform::dns_backend(state_dir.clone()))),
+        Box::new(domain::Domain::new(client.clone(), &state_dir, domain_backend())),
         Box::new(update::Updater::new(client, state_dir)),
     ]
+}
+
+/// Windows: the real thing (platform/win/domain.rs). Elsewhere there are no domains to join:
+/// the capability stays idle.
+#[cfg(windows)]
+fn domain_backend() -> Box<dyn domain::backend::DomainBackend> {
+    crate::platform::domain_backend()
+}
+
+#[cfg(not(windows))]
+fn domain_backend() -> Box<dyn domain::backend::DomainBackend> {
+    Box::new(domain::backend::Unsupported)
 }

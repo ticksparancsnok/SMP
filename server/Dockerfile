@@ -40,6 +40,18 @@ COPY agent/smp-agent/Cargo.toml ./smp-agent/
 RUN mkdir smp-agent/src && echo 'fn main() {}' > smp-agent/src/main.rs \
  && cargo build --release --locked --target x86_64-pc-windows-gnu \
  && rm -r smp-agent/src
+# 1b) The prebuilt Wintun driver DLL for the agent's device tunnel: downloaded from
+#     wintun.net at the pinned version, checked against the pinned SHA-256 and embedded
+#     unmodified (tools/fetch-wintun.sh, THIRD-PARTY.md). Not committed to the repository.
+#     If curl/unzip can't be installed or the download or the check fails (no internet,
+#     wintun.net down), the build goes on WITHOUT it: the agent then runs as ever and
+#     its tunnel reports "wintun not available" and stays off.
+COPY tools/fetch-wintun.sh /fetch-wintun.sh
+RUN { apt-get update \
+      && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+      && sh /fetch-wintun.sh /agent/smp-agent/vendor/wintun; } \
+    || echo "WARNING: wintun.dll could not be fetched: this agent is built WITHOUT the device tunnel (see tools/fetch-wintun.sh)" >&2; \
+    rm -rf /var/lib/apt/lists/*
 # 2) The agent itself. Its version is [agent] of Version.toml: build.rs reads
 #    ../../Version.toml (here: /Version.toml, only the [agent] section), and the Devices
 #    page shows the same value from smp-agent.version.
@@ -66,8 +78,9 @@ COPY server/smp ./smp
 # smp/version.py reads [server] (and the others) from here, when installing and at runtime
 ENV SMP_VERSION_FILE=/app/Version.toml
 RUN pip install --quiet . && useradd --no-create-home --shell /usr/sbin/nologin --uid 10001 smp \
- && mkdir -p /app/data/software && chown smp:smp /app/data/software
-# ^ software installers (a volume in docker-compose.yml): a new volume takes this folder's owner
+ && mkdir -p /app/data/software /wg-shared && chown smp:smp /app/data/software /wg-shared
+# ^ software installers (a volume in docker-compose.yml): a new volume takes this folder's owner.
+#   /wg-shared: the volume shared with the `wg` gateway (peers.json, status.json; profile `tunnel`)
 COPY --from=ui /ui/dist /app/ui
 COPY --from=agent /out /app/downloads
 ENV SMP_UI_DIR=/app/ui SMP_AGENT_DOWNLOAD_DIR=/app/downloads

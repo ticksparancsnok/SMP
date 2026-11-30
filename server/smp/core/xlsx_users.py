@@ -27,6 +27,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font
 
 from smp.core.errors import Problem
+from smp.core.usernames import check_username
 
 Lang = Literal["en", "hu"]
 
@@ -50,7 +51,6 @@ DATETIME_FORMATS: dict[Lang, str] = {"en": "%Y-%m-%d %H:%M", "hu": "%Y.%m.%d. %H
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 MAX_ROWS = 5000
 MAX_TEXT = 200  # name and class name length
-USERNAME_RE = re.compile(r"^[A-Za-z0-9._@-]+$")
 
 SAMPLE_ROWS = [
     ("Kiss Péter", "kiss.peter", "9.A"),
@@ -150,10 +150,12 @@ def read_users(data: bytes) -> ParseResult:
             if not username:
                 result.errors.append((idx, Problem("import.missing_username", "the username is missing")))
                 continue
-            if len(username) > 128 or not USERNAME_RE.match(username):
+            try:
+                check_username(username)
+            except ValueError as e:
                 result.errors.append((idx, Problem(
                     "import.invalid_username",
-                    f"invalid username: {username!r} (only letters, digits and . _ @ -, without accents)",
+                    f"invalid username: {username!r} ({e})",
                     {"username": username},
                 )))
                 continue

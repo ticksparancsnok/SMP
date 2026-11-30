@@ -1,0 +1,228 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+"""Passwords of domain users (Phase 8): SMP sets them in Samba AD through its service account.
+
+A domain user's password lives only in the domain (User.auth_source == "ldap", password_hash empty). SMP
+never sees the NT hash: it sends the new password over LDAPS as `unicodePwd` (a "reset" by the service
+account, which has that right on OU=SMP), and checks passwords by binding as the user (ldapconn.user_bind).
+
+    set_password     an admin reset, a one-time password: the account is unlocked, and `pwdLastSet` is 0
+                     ("must change at next logon") when `must_change`
+    change_password  the user's own change: the old password is checked by a bind first
+    adopt_users      new users and users that were local until now: account made, password set, made domain users
+
+Everything blocking runs in a thread. Problems are DirectoryErrors; the identity provider (identity.py)
+turns them into the API's AppErrors.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Sequence
+
+from ldap3 import MODIFY_REPLACE
+from ldap3.core.exceptions import LDAPException
+
+from smp.core.identity import LDAP_SOURCE
+from smp.core.models import User
+from smp.core.orgs import Unit
+from smp.modules.directory import ldapconn
+from smp.modules.directory.ldapconn import DirectoryError, encode_password
+from smp.modules.directory.lookup import dn_of_user, unit_of_org_id, upn_of
+from smp.modules.directory.service import ensure_users
+
+log = logging.getLogger(__name__)
+
+RC_NO_SUCH_OBJECT = 32
+RC_INSUFFICIENT_ACCESS = 50
+RC_UNWILLING = 53  # what Samba and AD answer to a password that breaks the policy
+RC_CONSTRAINT = 19
+
+PASSWORD_RULES_HINT = (
+    "The domain's password rules were not met (for example: at least 8 characters). Choose another password."
+)
+
+
+class PasswordRejected(DirectoryError):
+    """The domain's password policy refused the password (complexity, length, history). `reason`: what AD said."""
+
+    def __init__(self, reason: str = "") -> None:
+        super().__init__("directory.password_rejected", PASSWORD_RULES_HINT, 422)
+        self.reason = reason
+
+
+class WrongPassword(DirectoryError):
+    def __init__(self) -> None:
+        super().__init__("auth.wrong_current_password", "The current password is incorrect.", 400)
+
+
+class AccountLocked(DirectoryError):
+    def __init__(self) -> None:
+        super().__init__(
+            "auth.account_locked", "This account is locked for a few minutes after too many wrong passwords.", 423
+        )
+
+
+class _NoSuchObject(DirectoryError):
+    def __init__(self) -> None:
+        super().__init__("directory.unavailable", "the account does not exist (any more) in the directory")
+
+
+# --------------------------------------------------------------------------- blocking part
+
+
+def _result_text(conn) -> str:
+    r = conn.result or {}
+    return str(r.get("message") or r.get("description") or "").strip()
+
+
+def _fail(conn, what: str) -> DirectoryError:
+    """The error for a modify that was refused."""
+    code = (conn.result or {}).get("result")
+    text = _result_text(conn)
+    if code == RC_NO_SUCH_OBJECT:
+        return _NoSuchObject()
+    if code in (RC_UNWILLING, RC_CONSTRAINT):
+        return PasswordRejected(text)
+    return DirectoryError("directory.unavailable", f"the domain controller refused {what}: {text or code}")
+
+
+def _modify(conn, dn: str, changes: dict, what: str) -> None:
+    try:
+        ok = conn.modify(dn, changes)
+    except LDAPException as e:
+        raise DirectoryError("directory.unavailable", f"cannot reach the domain controller: {e}") from e
+    if not ok:
+        raise _fail(conn, what)
+
+
+def _reset(conn, dn: str, password: str, *, must_change: bool, unlock: bool) -> None:
+    """Reset-Password: unicodePwd replace, then the "must change" flag, and the unlock."""
+    if "\x00" in password:
+        raise PasswordRejected("the password contains a NUL character")
+    _modify(conn, dn, {"unicodePwd": [(MODIFY_REPLACE, [encode_password(password)])]}, "the password")
+    flags: dict = {"pwdLastSet": [(MODIFY_REPLACE, ["0" if must_change else "-1"])]}
+    if unlock:
+        flags["lockoutTime"] = [(MODIFY_REPLACE, ["0"])]
+    _modify(conn, dn, flags, "the password flags")
+
+
+def _reset_one(unit: Unit, dn: str, password: str, *, must_change: bool, unlock: bool) -> None:
+    with ldapconn.service_connection(unit) as conn:
+        _reset(conn, dn, password, must_change=must_change, unlock=unlock)
+
+
+def _reset_many(unit: Unit, items: list[tuple[str, str]]) -> list[DirectoryError | None]:
+    """One connection (to the unit's DC) for many accounts (an import): None where it worked, the error where it didn't."""
+    out: list[DirectoryError | None] = []
+    with ldapconn.service_connection(unit) as conn:
+        for dn, password in items:
+            try:
+                _reset(conn, dn, password, must_change=True, unlock=True)
+                out.append(None)
+            except DirectoryError as e:
+                out.append(e)
+    return out
+
+
+# --------------------------------------------------------------------------- the account
+
+
+def _check_domain_user(user: User) -> None:
+    if user.local_only:
+        raise DirectoryError("directory.local_only", f"{user.username}: this user is not part of the domain (local only)", 409)
+
+
+def _become_domain_user(user: User) -> None:
+    """The password is in the domain now: nothing of it stays in SMP (a one-time password's encrypted copy does,
+    for the login slips)."""
+    user.auth_source = LDAP_SOURCE
+    user.password_hash = None
+
+
+async def _dn(db, user: User, *, refresh: bool = False) -> str:
+    """The DN of the user's account: as the last sync knew it, or (no account yet, or `refresh`) after making sure
+    the account exists and is where it should be."""
+    if not refresh and (dn := await dn_of_user(db, user)) is not None:
+        return dn
+    return (await ensure_users(db, [user]))[user.id]
+
+
+async def _reset_account(db, user: User, password: str, *, must_change: bool, unlock: bool) -> None:
+    dn = await _dn(db, user)
+    unit = await unit_of_org_id(user.org_id, db)
+    try:
+        await asyncio.to_thread(_reset_one, unit, dn, password, must_change=must_change, unlock=unlock)
+    except _NoSuchObject:
+        # The remembered DN is stale (the account moved, or was removed by hand): find or make it again.
+        dn = await _dn(db, user, refresh=True)
+        await asyncio.to_thread(_reset_one, unit, dn, password, must_change=must_change, unlock=unlock)
+
+
+async def set_password(db, user: User, password: str, *, must_change: bool) -> None:
+    """Set the user's domain password through the service account (an admin reset or a one-time password), unlock the
+    account, and make the user a domain user. Makes the account first when it is not there yet. The caller commits.
+
+    Raises PasswordRejected (the domain's policy said no) or another DirectoryError (the directory can't be used)."""
+    _check_domain_user(user)
+    await _reset_account(db, user, password, must_change=must_change, unlock=True)
+    _become_domain_user(user)
+
+
+async def change_password(db, user: User, old: str, new: str) -> None:
+    """The user's own change: the old password is checked by a bind (a right one that "must change" is fine: that is
+    the forced change after a one-time password), then the new one is set. The caller commits.
+
+    Raises WrongPassword, AccountLocked, PasswordRejected, or another DirectoryError."""
+    _check_domain_user(user)
+    unit = await unit_of_org_id(user.org_id, db)
+    match await ldapconn.user_bind_async(upn_of(user, unit), old, unit):
+        case ldapconn.BIND_OK | ldapconn.BIND_MUST_CHANGE:
+            pass
+        case ldapconn.BIND_LOCKED:
+            raise AccountLocked()
+        case ldapconn.BIND_UNAVAILABLE:
+            raise DirectoryError("directory.unavailable", "cannot reach the domain controller")
+        case _:  # bad, disabled
+            raise WrongPassword
+    await _reset_account(db, user, new, must_change=False, unlock=False)
+    _become_domain_user(user)
+
+
+async def adopt_users(db, accounts: Sequence[tuple[User, str]]) -> list[tuple[User, DirectoryError]]:
+    """New users, or users that were local so far: make sure each has its account, set each one's password
+    ("must change at next logon", the one-time password) and make them domain users. One directory read and one
+    connection for all of them. A user that can't be switched stays as it was; the returned list says which and why."""
+    todo = [(u, p) for u, p in accounts if not u.local_only]
+    if not todo:
+        return []
+    failed: list[tuple[User, DirectoryError]] = []
+    try:
+        dns = await ensure_users(db, [u for u, _ in todo])
+    except DirectoryError as e:
+        if e.code != "directory.sync_failed" or len(todo) == 1:
+            return [(u, e) for u, _ in todo]
+        # One account could not be made: the others were (and are remembered). Find out which, one by one.
+        dns = {}
+        for user, _ in todo:
+            try:
+                dns[user.id] = await _dn(db, user)
+            except DirectoryError as e2:
+                failed.append((user, e2))
+    todo = [(u, p) for u, p in todo if u.id in dns]
+    if not todo:
+        return failed
+    try:
+        unit = await unit_of_org_id(todo[0][0].org_id, db)
+        results = await asyncio.to_thread(_reset_many, unit, [(dns[u.id], p) for u, p in todo])
+    except DirectoryError as e:
+        return failed + [(u, e) for u, _ in todo]
+    for (user, _), error in zip(todo, results, strict=True):
+        if error is None:
+            _become_domain_user(user)
+        else:
+            failed.append((user, error))
+    return failed

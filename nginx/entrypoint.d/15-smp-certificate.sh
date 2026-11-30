@@ -6,8 +6,11 @@
 # A self-signed certificate for SMP's names, so HTTPS works out of the box.
 #  - nginx/certs/ (mounted at /etc/nginx/certs) holds fullchain.pem + privkey.pem.
 #  - A certificate someone put there (issuer != subject) is never touched.
-#  - Our own self-signed one is regenerated when SMP_SERVER_NAMES changes.
+#  - Our own self-signed one is regenerated when SMP_SERVER_NAMES changes. A wildcard name
+#    (*.example.org, several units on one stack) goes into the certificate as it is; it does
+#    not cover example.org itself, so list that name too if it is used.
 set -eu
+set -f  # a name may be a wildcard (*.example.org): never let the shell expand it as a file pattern
 dir=/etc/nginx/certs
 crt=$dir/fullchain.pem
 key=$dir/privkey.pem

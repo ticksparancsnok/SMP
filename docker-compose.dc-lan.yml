@@ -1,0 +1,38 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+# Override for the domain controller (compose profile "domain"): publishes its ports on the
+# LAN address SMP_DC_IP of this Docker host, so PCs on the school LAN (and Linux machines,
+# printers, ...) reach the DC directly. install.sh turns it on by putting
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.dc-lan.yml
+# in .env when SMP_DC_LAN_ACCESS is `on` or `allowlist`. Without it (`off`, the default)
+# no DC port is published at all and the DC is reachable through the tunnel only.
+#
+# SMP_DC_IP must then be a free address of THIS HOST's LAN interface (not the tunnel
+# default 10.77.0.2). Only that address is bound, never 0.0.0.0, so nothing here collides
+# with the sinkhole's port 53 on SMP_SINKHOLE_IP. Who may connect is decided by the DC's
+# own firewall (SMP_DC_LAN_ACCESS, SMP_DC_LAN_ALLOW), not by Docker. docs/domain-controller.md.
+services:
+  samba-dc:
+    ports:
+      # DNS, Kerberos, password change
+      - "${SMP_DC_IP:?set SMP_DC_IP in .env}:53:53/tcp"
+      - "${SMP_DC_IP}:53:53/udp"
+      - "${SMP_DC_IP}:88:88/tcp"
+      - "${SMP_DC_IP}:88:88/udp"
+      - "${SMP_DC_IP}:464:464/tcp"
+      - "${SMP_DC_IP}:464:464/udp"
+      # time (MS-SNTP, signed through Samba)
+      - "${SMP_DC_IP}:123:123/udp"
+      # LDAP (and the DC locator's CLDAP ping on UDP 389), LDAPS, global catalog
+      - "${SMP_DC_IP}:389:389/tcp"
+      - "${SMP_DC_IP}:389:389/udp"
+      - "${SMP_DC_IP}:636:636/tcp"
+      - "${SMP_DC_IP}:3268:3268/tcp"
+      - "${SMP_DC_IP}:3269:3269/tcp"
+      # Windows RPC: the endpoint mapper and the dynamic range (pinned in smb.conf)
+      - "${SMP_DC_IP}:135:135/tcp"
+      - "${SMP_DC_IP}:49152-49200:49152-49200/tcp"
+      # SMB: SYSVOL and NETLOGON (group policy, logon scripts)
+      - "${SMP_DC_IP}:445:445/tcp"

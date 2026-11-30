@@ -13,6 +13,11 @@ export type Me = S['MeOut']
 export type PreferencesPatch = S['PreferencesPatch']
 export type User = S['UserOut']
 export type UserCreate = S['UserCreate']
+export type UserCreated = S['UserCreated']
+export type PasswordReset = S['PasswordResetOut']
+export type DirectoryWarning = S['DirectoryWarning']
+export type DirectoryStatus = S['StatusOut']
+export type DirectoryRun = S['RunOut']
 export type RoleIn = S['RoleIn']
 export type Role = S['Role']
 export type RoleOut = S['RoleOut']
@@ -22,6 +27,9 @@ export type Member = S['MemberOut']
 export type Room = S['RoomOut']
 export type Device = S['DeviceOut']
 export type DeviceStatus = S['DeviceStatus']
+export type DeviceTunnel = S['DeviceTunnel']
+export type DeviceJoin = S['DeviceJoin']
+export type TunnelGateway = S['GatewayOut']
 export type JoinRequest = S['JoinRequestOut']
 export type ApproveIn = S['ApproveIn']
 export type InstallCommand = S['InstallCommandOut']
@@ -78,6 +86,7 @@ export interface JsonSchema {
   title?: string
   description?: string
   default?: unknown
+  enum?: unknown[]
   minimum?: number
   maximum?: number
   items?: JsonSchema

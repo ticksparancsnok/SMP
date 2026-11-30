@@ -11,9 +11,11 @@ import type { Assignment, Building, Device, Group, Page, Policy, Room, Schedule,
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
 import RemotePicker from '../components/RemotePicker.vue'
+import SchemaForm from '../components/SchemaForm.vue'
 import { DAY_INDEXES, dayLabel, describeWindows, fmtDate, fromLocalInput, moduleTitle, TARGET_TYPES, targetTypeLabel } from '../format'
-import { t } from '../i18n'
+import { t, tOr } from '../i18n'
 import { usePage } from '../paging'
+import { dataFitsSchema, extraKeys, isSimpleSchema, schemaDefaults } from '../policySchema'
 import { can, canAnywhere, canInBuilding, session } from '../session'
 
 const route = useRoute()
@@ -153,31 +155,108 @@ async function del(path: string, what: string) {
 
 // ---------------------------------------------------------------- policy dialog
 const policyDlg = ref<{ policy: Policy | null } | null>(null)
-const pForm = reactive({ kind: '', name: '', description: '', data: '{}', building_id: '' })
+type PolicyData = Record<string, unknown>
+const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) // data is JSON; also safe on reactive proxies
+// `data` is the raw JSON text (JSON mode); `fields` is the same data as an object (form
+// mode, edited by SchemaForm). `mode` says which of the two is current.
+const pForm = reactive({
+  kind: '',
+  name: '',
+  description: '',
+  data: '{}',
+  building_id: '',
+  mode: 'json' as 'form' | 'json',
+  fields: {} as PolicyData,
+})
 const pError = ref('')
+/** The data as it was stored (or last parsed from the JSON text), and the form fields built from it. */
+let pOriginal: PolicyData = {}
+let pInitial = ''
+/** Per-kind explanation under the type selector (policies.kind_help.<kind>), when there is one. */
+const kindHelp = computed(() => tOr(`policies.kind_help.${pForm.kind}`, ''))
+/** The selected kind's policy schema; a form is offered only when SchemaForm can render all of it. */
+const kindSchema = computed(() => kinds.value.find((k) => k.name === pForm.kind)?.policy_schema ?? null)
+const formPossible = computed(() => isSimpleSchema(kindSchema.value))
+const formExtras = computed(() => (pForm.mode === 'form' ? extraKeys(kindSchema.value, pForm.fields) : []))
 
 /** A new policy or schedule: school-wide for school-wide writers, else the manager's only building. */
 const defaultOwner = () => (!orgWide.value && ownerBuildings.value.length === 1 ? ownerBuildings.value[0]!.id : '')
+
+/** Show `stored` in the form when the kind has one and the data fits it, else as JSON.
+ *  The form starts from the schema's defaults under the stored values, so a missing key
+ *  shows what the module will use. Keys the schema doesn't know stay in the data. */
+function loadData(stored: PolicyData) {
+  pOriginal = stored
+  pForm.data = JSON.stringify(stored, null, 2)
+  if (formPossible.value && dataFitsSchema(kindSchema.value, stored)) {
+    pForm.fields = { ...schemaDefaults(kindSchema.value), ...clone(stored) }
+    pInitial = JSON.stringify(pForm.fields)
+    pForm.mode = 'form'
+  } else {
+    pForm.fields = {}
+    pForm.mode = 'json'
+  }
+}
+
+/** What to save from the form: the stored data itself while no field was touched, so
+ *  opening and saving a policy never rewrites it. */
+function currentFormData(): PolicyData {
+  return JSON.stringify(pForm.fields) === pInitial ? pOriginal : pForm.fields
+}
+
+function setMode(to: 'form' | 'json') {
+  if (to === pForm.mode) return
+  pError.value = ''
+  if (to === 'json') {
+    pForm.data = JSON.stringify(currentFormData(), null, 2)
+    pForm.mode = 'json'
+    return
+  }
+  // Back to the form: the JSON text must parse and fit, otherwise stay (nothing is lost).
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(pForm.data)
+  } catch {
+    pError.value = t('policies.invalid_json')
+    return
+  }
+  if (!dataFitsSchema(kindSchema.value, parsed)) {
+    pError.value = t('policies.json_not_form')
+    return
+  }
+  loadData(parsed as PolicyData)
+}
+
+/** The user picked another kind of a new policy: start from that kind's defaults. */
+function onKindChange(kind: string) {
+  pForm.kind = kind
+  pError.value = ''
+  loadData({})
+}
 
 function openPolicy(p: Policy | null) {
   Object.assign(pForm, {
     kind: p?.kind ?? kinds.value[0]?.name ?? '',
     name: p?.name ?? '',
     description: p?.description ?? '',
-    data: JSON.stringify(p?.data ?? {}, null, 2),
     building_id: p ? (p.building_id ?? '') : defaultOwner(),
   })
+  loadData((p?.data ?? {}) as PolicyData)
   pError.value = ''
   policyDlg.value = { policy: p }
 }
 
 async function savePolicy() {
   let data: unknown
-  try {
-    data = JSON.parse(pForm.data)
-  } catch {
-    pError.value = t('policies.invalid_json')
-    return
+  if (pForm.mode === 'form') {
+    data = currentFormData()
+  } else {
+    try {
+      data = JSON.parse(pForm.data)
+    } catch {
+      pError.value = t('policies.invalid_json')
+      return
+    }
   }
   try {
     const p = policyDlg.value!.policy
@@ -244,6 +323,8 @@ const aForm = reactive({
   label: '',
 })
 const aError = ref('')
+/** Per-kind note by the priority field (policies.assign_help.<kind>): priority beats specificity. */
+const assignHelp = computed(() => tOr(`policies.assign_help.${policyOf(aForm.policy_id)?.kind ?? ''}`, ''))
 
 // Rooms and groups: a plain select. Devices and users can number in the thousands:
 // RemotePicker searches them on the server (also limited to what we may read there).
@@ -490,9 +571,10 @@ async function saveAssign() {
       <div class="row">
         <div class="field">
           <label>{{ t('policies.kind') }}</label>
-          <select v-model="pForm.kind" :disabled="!!policyDlg.policy">
+          <select v-model="pForm.kind" :disabled="!!policyDlg.policy" @change="onKindChange(($event.target as HTMLSelectElement).value)">
             <option v-for="k in kinds" :key="k.name" :value="k.name">{{ moduleTitle(k) }} ({{ k.name }})</option>
           </select>
+          <span v-if="kindHelp" class="muted small">{{ kindHelp }}</span>
         </div>
         <div class="field">
           <label>{{ t('common.name') }}</label>
@@ -512,9 +594,23 @@ async function saveAssign() {
         </select>
         <span class="muted small">{{ orgWide ? t('policies.owner_hint_org') : t('policies.owner_hint_manager') }}</span>
       </div>
-      <div class="field">
-        <label>{{ t('policies.data') }}</label>
-        <textarea v-model="pForm.data" class="mono" style="min-height: 180px"></textarea>
+      <div class="stack" style="gap: 8px">
+        <div class="row" style="justify-content: space-between; align-items: center">
+          <label class="muted small">{{ pForm.mode === 'form' ? t('policies.data_form') : t('policies.data') }}</label>
+          <button
+            v-if="formPossible"
+            type="button"
+            class="ghost small"
+            @click="setMode(pForm.mode === 'form' ? 'json' : 'form')"
+          >
+            {{ pForm.mode === 'form' ? t('policies.edit_json') : t('policies.edit_form') }}
+          </button>
+        </div>
+        <template v-if="pForm.mode === 'form' && kindSchema">
+          <SchemaForm v-model="pForm.fields" :schema="kindSchema" :i18n-prefix="`policies.field.${pForm.kind}`" />
+          <span v-if="formExtras.length" class="muted small">{{ t('policies.extra_keys', { keys: formExtras.join(', ') }) }}</span>
+        </template>
+        <textarea v-else v-model="pForm.data" class="mono" style="min-height: 180px"></textarea>
       </div>
       <div class="modal-foot">
         <button type="button" class="ghost" @click="policyDlg = null">{{ t('common.cancel') }}</button>
@@ -629,6 +725,7 @@ async function saveAssign() {
         <div class="field">
           <label>{{ t('policies.priority') }}</label>
           <input v-model.number="aForm.priority" type="number" min="-1000" max="1000" />
+          <span v-if="assignHelp" class="muted small">{{ assignHelp }}</span>
         </div>
       </div>
       <div class="row">
