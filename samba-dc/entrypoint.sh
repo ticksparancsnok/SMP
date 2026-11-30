@@ -19,9 +19,20 @@
 #     tls-cert.py), sets the domain's password and lockout policy, makes sure SMP's directory-sync
 #     account (OU=SMP, smp-sync) exists with the right limits, and publishes what the SMP
 #     server needs to use it in the shared volume /dc-share (see "The service account");
-#  7. starts chrony (time for the PCs, MS-SNTP), the provisioning-queue worker (dc-jobs.py,
+#  7. makes SMP's baseline Group Policy (three SMP-managed GPOs, see gpo.py and "Group Policy
+#     baseline" in docs/domain-controller.md) equal to the settings from .env, and links
+#     them to the OUs the SMP server's directory sync makes; a background loop retries the
+#     parts that are not possible yet (the OUs and role groups appear after the first sync);
+#  8. starts chrony (time for the PCs, MS-SNTP), the provisioning-queue worker (dc-jobs.py,
 #     offline domain join: see "The provisioning queue") and then Samba itself (exec, so
 #     Samba is the container's main process and a Samba crash restarts the container).
+#
+# SMP_DC_ROLE=replica (second domain controller of the same school, on a second host: see
+# "Second domain controller" in docs/domain-controller.md) runs the same image in another
+# role. The steps it skips are listed there; in short it JOINS the domain instead of
+# provisioning it, never writes anything SMP owns (policy, directory-sync account, share,
+# group policy, provisioning queue, CA), and pulls SYSVOL from the primary every 60 seconds
+# (sysvol_sync.py). The primary (the default) runs exactly the steps above.
 #
 # Everything the domain needs is in the one volume /var/lib/samba (databases, SYSVOL,
 # smb.conf, krb5.conf, the TLS certificate): /etc/samba/smb.conf and /etc/krb5.conf are
@@ -54,7 +65,6 @@ here=$(dirname "$0")
 data=/var/lib/samba
 etc=$data/etc
 smbconf=$etc/smb.conf
-dc_name=dc
 wg_host=wg            # the gateway's service name (docker's DNS resolves it)
 pw_file=/run/secrets/ad_admin_password   # compose secret; read at the first start only
 share=/dc-share       # volume dcshare: read-write here, read-only in the SMP server
@@ -77,6 +87,22 @@ misconfigured() {
 }
 
 # ---- settings (.env) ---------------------------------------------------------------
+
+# ---- role (SMP_DC_ROLE) ------------------------------------------------------------
+
+# primary (the default): this container owns the domain and everything SMP writes into it.
+# replica: a second domain controller of the same domain, joined to the primary (see above).
+role=${SMP_DC_ROLE:-primary}
+case $role in primary | replica) ;; *) misconfigured "SMP_DC_ROLE '$role' is not one of: primary, replica" ;; esac
+dc_name=$(printf '%s' "${SMP_DC_NAME:-dc}" | tr '[:upper:]' '[:lower:]')
+case $dc_name in '' | *[!a-z0-9-]* | -* | *-) misconfigured "SMP_DC_NAME '$dc_name' may only contain letters, digits and '-', and not start or end with '-'" ;; esac
+[ "${#dc_name}" -le 15 ] || misconfigured "SMP_DC_NAME '$dc_name' is longer than 15 characters (the NetBIOS limit)"
+primary_name=dc   # the primary is always dc.<domain>: the SMP server, its certificate and the compose alias use that name
+if [ "$role" = primary ]; then
+    [ "$dc_name" = "$primary_name" ] || misconfigured "SMP_DC_NAME '$dc_name': the primary domain controller is always called '$primary_name' (the SMP server reaches it as $primary_name.<domain>); a second controller is SMP_DC_ROLE=replica with its own name"
+else
+    [ "$dc_name" != "$primary_name" ] || misconfigured "SMP_DC_ROLE=replica needs SMP_DC_NAME of its own (like dc2): '$primary_name' is the primary's name"
+fi
 
 domain=$(printf '%s' "${SMP_AD_DOMAIN:-}" | tr '[:upper:]' '[:lower:]')
 [ -n "$domain" ] || misconfigured "SMP_AD_DOMAIN is empty (the AD domain's DNS name, like ad.iskola.hu; it must differ from the SMP web hostname)"
@@ -130,6 +156,30 @@ if [ "$lan_mode" = allowlist ]; then
     [ -n "$lan_allow" ] || warn "SMP_DC_LAN_ACCESS=allowlist but SMP_DC_LAN_ALLOW is empty: nothing from the LAN is let through (same as off)"
 fi
 
+# The other domain controllers of this domain (both roles): SMP_DC_PEERS lists their addresses
+# (comma separated IPv4). The firewall below lets them reach every port whatever SMP_DC_LAN_ACCESS
+# says, because replication needs RPC, LDAP, Kerberos and SMB between the controllers. The address
+# that counts is the one the peer's packets ARRIVE from: behind Docker's NAT that is the peer
+# HOST's main address, so list that too when it differs from the peer's SMP_DC_IP. A replica also
+# needs the primary's address (SMP_DC_PRIMARY_IP): the join and the SYSVOL pull go there.
+primary_ip=${SMP_DC_PRIMARY_IP:-}
+peers=''
+list=$(printf '%s' "${SMP_DC_PEERS:-}" | tr -d ' \t' | tr ',' ' ')
+for e in $list; do
+    v4 "$e" || misconfigured "SMP_DC_PEERS entry '$e' is not an IPv4 address (a comma separated list of the other domain controllers' addresses)"
+    case $e in 0.* | 127.* | 22[4-9].* | 2[3-5][0-9].*) misconfigured "SMP_DC_PEERS entry '$e' is not a usable unicast address" ;; esac
+    [ "$e" != "$dc_ip" ] || misconfigured "SMP_DC_PEERS lists this controller's own address $e: list the OTHER controllers"
+    peers="${peers:+$peers, }$e"
+done
+if [ "$role" = replica ]; then
+    [ -n "$primary_ip" ] || misconfigured "SMP_DC_PRIMARY_IP is empty (the primary domain controller's address on the school network: the replica joins through it and pulls SYSVOL from it)"
+    v4 "$primary_ip" || misconfigured "SMP_DC_PRIMARY_IP '$primary_ip' is not an IPv4 address"
+    case $primary_ip in 0.* | 127.* | 22[4-9].* | 2[3-5][0-9].*) misconfigured "SMP_DC_PRIMARY_IP '$primary_ip' is not a usable unicast address" ;; esac
+    [ "$primary_ip" != "$dc_ip" ] || misconfigured "SMP_DC_PRIMARY_IP $primary_ip is this controller's own SMP_DC_IP"
+    in_net "$primary_ip" "$dk_int" "$dk_mask" && misconfigured "SMP_DC_PRIMARY_IP $primary_ip is inside SMP_DOCKER_SUBNET $docker_subnet: it must be the primary's address on the school network"
+    case ", $peers, " in *", $primary_ip, "*) ;; *) peers="$primary_ip${peers:+, $peers}" ;; esac
+fi
+
 # Account lockout (roadmap Phase 8): after THRESHOLD wrong passwords an account is locked for
 # MINUTES (and the count restarts after MINUTES). A short lock and a high threshold, so that
 # guessing cannot keep a whole class locked out. Threshold 0 = no lockout.
@@ -153,9 +203,15 @@ if [ -e "$data/private/sam.ldb" ]; then
     [ -s "$smbconf" ] || misconfigured "the volume holds a domain database but $smbconf is missing: restore it from a backup (docs/domain-controller.md)"
     have_realm=$(testparm -s --parameter-name=realm "$smbconf" 2> /dev/null || true)
     have_netbios=$(testparm -s --parameter-name=workgroup "$smbconf" 2> /dev/null || true)
+    have_name=$(testparm -s --parameter-name='netbios name' "$smbconf" 2> /dev/null | tr '[:upper:]' '[:lower:]' || true)
     [ -n "$have_realm" ] && [ -n "$have_netbios" ] || misconfigured "cannot read the realm and workgroup from $smbconf"
     if [ "$have_realm" != "$realm" ] || [ "$have_netbios" != "$netbios" ]; then
         misconfigured "the domain in the volume is $have_realm (NetBIOS $have_netbios) but .env says $realm (NetBIOS $netbios). A domain cannot be renamed: set SMP_AD_DOMAIN and SMP_AD_NETBIOS back, or, to start a NEW empty domain (every account is lost), run 'docker compose --profile domain down' and remove the sambadata volume"
+    fi
+    # A volume is one controller for life: a replica's volume never becomes the primary or the
+    # other way round (that would give two controllers the same identity, or none the roles).
+    if [ -n "$have_name" ] && [ "$have_name" != "$dc_name" ]; then
+        misconfigured "the volume holds the domain controller '$have_name' but this container is '$dc_name' (SMP_DC_ROLE=$role). A controller keeps its name for life: start it with the settings it was made with (the primary is SMP_DC_ROLE=primary, a replica SMP_DC_ROLE=replica with its SMP_DC_NAME), or use an empty volume for a new replica"
     fi
 fi
 
@@ -167,7 +223,7 @@ if ! ip -4 addr show dev "$dev" | grep -q "inet $dc_ip/"; then
     ip addr add "$dc_ip/32" dev "$dev" 2> /dev/null \
         || misconfigured "cannot add $dc_ip to $dev (the service needs the NET_ADMIN capability, as docker-compose.yml gives it)"
 fi
-say "address $dc_ip is on $dev (this is the one address registered in DNS for dc.$domain)"
+say "address $dc_ip is on $dev (this is the one address registered in DNS for $dc_name.$domain)"
 
 # Route to the tunnel subnet through the gateway container, so replies to the PCs go back
 # through the tunnel (no NAT, by design). The gateway has the reverse route. Its address
@@ -195,18 +251,23 @@ route_sync() {
         ip route del "$wg_subnet" 2> /dev/null || true
     fi
 }
-route_sync
+[ "$role" != primary ] || route_sync
 
 # ---- firewall ----------------------------------------------------------------------
 
 # Default drop for everything new. Let in: loopback; replies; this compose network (the SMP
 # server); the tunnel subnet, but only when it is addressed to SMP_DC_IP (so a spoofed
 # tunnel source cannot reach the published LAN ports, which are DNATed to the docker
-# address); and, as SMP_DC_LAN_ACCESS says, anyone ("on") or the allow list.
+# address); the other domain controllers (SMP_DC_PEERS), on every port; and, as
+# SMP_DC_LAN_ACCESS says, anyone ("on") or the allow list. A replica has no tunnel (it serves
+# the school LAN only), so it has no tunnel rule.
 nft_rules() {
     echo "table inet smp_dc {"
     if [ "$lan_mode" = allowlist ] && [ -n "$lan_allow" ]; then
         echo "  set lan_allow { type ipv4_addr; flags interval; elements = { $lan_allow } }"
+    fi
+    if [ -n "$peers" ]; then
+        echo "  set dc_peers { type ipv4_addr; elements = { $peers } }"
     fi
     echo "  chain input {"
     echo "    type filter hook input priority 0; policy drop;"
@@ -214,7 +275,10 @@ nft_rules() {
     echo "    ct state invalid drop"
     echo "    ct state established,related accept"
     echo "    ip saddr $docker_subnet accept"
-    echo "    ip saddr $wg_subnet ip daddr $dc_ip accept"
+    [ "$role" != primary ] || echo "    ip saddr $wg_subnet ip daddr $dc_ip accept"
+    if [ -n "$peers" ]; then
+        echo "    ip saddr @dc_peers accept"
+    fi
     echo "    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept"
     case $lan_mode in
         on) echo "    accept" ;;
@@ -231,8 +295,15 @@ printf '%s\n' "$rules" | nft -f - || misconfigured "the firewall could not be lo
 case $lan_mode in
     on) say "firewall: the LAN may reach the DC (SMP_DC_LAN_ACCESS=on)" ;;
     allowlist) say "firewall: from the LAN only ${lan_allow:-nobody} (SMP_DC_LAN_ACCESS=allowlist)" ;;
-    off) say "firewall: only the docker network $docker_subnet and the tunnel subnet $wg_subnet (SMP_DC_LAN_ACCESS=off)" ;;
+    off)
+        if [ "$role" = primary ]; then
+            say "firewall: only the docker network $docker_subnet and the tunnel subnet $wg_subnet (SMP_DC_LAN_ACCESS=off)"
+        else
+            warn "firewall: SMP_DC_LAN_ACCESS=off: this replica serves nobody but the other domain controllers; set on or allowlist for the school LAN"
+        fi
+        ;;
 esac
+[ -z "$peers" ] || say "firewall: the other domain controller(s) $peers may reach every port (SMP_DC_PEERS${primary_ip:+, SMP_DC_PRIMARY_IP})"
 
 # ---- first start: provision the domain -----------------------------------------------
 
@@ -243,7 +314,84 @@ wipe_state() {
     mkdir -p "$etc"
 }
 
-if [ "$provisioned" = 0 ]; then
+# write_hosts: this container resolves its own name to SMP_DC_IP, whatever DNS still says: after
+# SMP_DC_IP changed, the zone briefly names the OLD address, and Samba's own tools (samba_dnsupdate
+# first of all, which fixes the zone) would hang trying to reach the controller there. A replica
+# also pins the primary's name to SMP_DC_PRIMARY_IP: the join and the SYSVOL pull must work
+# whatever DNS says (or when it is not up yet). (/etc/hosts is docker's; a container restart
+# keeps it, so drop our previous lines first.)
+write_hosts() {
+    [ -w /etc/hosts ] || return 0
+    grep -v -e " $dc_name\.$domain\$" -e " $primary_name\.$domain\$" /etc/hosts > /tmp/hosts.new || true
+    echo "$dc_ip $dc_name.$domain" >> /tmp/hosts.new
+    [ "$role" != replica ] || echo "$primary_ip $primary_name.$domain" >> /tmp/hosts.new
+    cat /tmp/hosts.new > /etc/hosts
+    rm -f /tmp/hosts.new
+}
+
+# join_replica: the replica's first start. Joins the existing domain through the primary
+# (SMP_DC_PRIMARY_IP) with the Administrator's password from the compose secret. It never
+# provisions: a replica that cannot join waits with NOT STARTED and never creates a domain of its own.
+join_replica() {
+    nl='
+'
+    pw=''
+    if [ -f "$pw_file" ] && [ -r "$pw_file" ]; then
+        pw=$(cat "$pw_file" 2> /dev/null && echo x) || pw=''
+        pw=${pw%x}
+        pw=${pw%"$nl"}
+    fi
+    [ -n "$pw" ] || misconfigured "the Administrator's password file $pw_file is missing, empty or unreadable. The replica joins the domain with the domain Administrator's CURRENT password (only the first start reads it). Write the password (one line) to ./secrets/ad_admin_password next to docker-compose.dc-replica.yml (owner root, mode 600)"
+    write_hosts
+    # Until Samba's own DNS runs here, names are asked of the primary (the AD zone lives there).
+    if [ -w /etc/resolv.conf ]; then
+        printf 'search %s\nnameserver 127.0.0.1\nnameserver %s\n' "$domain" "$primary_ip" > /etc/resolv.conf
+    else
+        warn "/etc/resolv.conf is not writable: the join relies on the container's own DNS settings"
+    fi
+    # The primary must be up and be the domain we are told (never join something else).
+    want_dn=DC=$(printf '%s' "$domain" | sed 's/\./,DC=/g')
+    tries=0
+    while :; do
+        got=$(timeout 10 ldapsearch -x -H "ldap://$primary_ip" -s base -b '' -o nettimeout=5 -LLL defaultNamingContext 2> /dev/null | sed -n 's/^defaultNamingContext: //p') || got=''
+        [ -z "$got" ] || break
+        tries=$((tries + 1))
+        [ "$tries" -lt 60 ] || misconfigured "the primary domain controller at SMP_DC_PRIMARY_IP $primary_ip does not answer LDAP. Check that it runs, that its SMP_DC_PEERS lists this host's address as the primary sees it (the replica's host address behind Docker's NAT), and the network between the two hosts"
+        [ "$tries" -ne 1 ] || warn "waiting for the primary domain controller at $primary_ip (LDAP)"
+        sleep 5
+    done
+    [ "$(printf '%s' "$got" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$want_dn" | tr '[:upper:]' '[:lower:]')" ] \
+        || misconfigured "the domain controller at SMP_DC_PRIMARY_IP $primary_ip serves the domain '$got', not $realm (SMP_AD_DOMAIN). A replica joins the domain of its primary only"
+    say "no domain in the volume yet: joining $realm (NetBIOS $netbios) as the replica controller $dc_name through the primary at $primary_ip. This takes a few minutes."
+    rm -f "$smbconf"
+    out=$(mktemp)
+    # The password goes in through the environment of this one process, not argv.
+    if ! SMP_PROV_PW=$pw timeout 900 python3 -I -c '
+import os, sys
+from samba.netcmd.main import samba_tool
+pw = os.environ.pop("SMP_PROV_PW")
+sys.exit(samba_tool("domain", "join", sys.argv[1], "DC", "--server=" + sys.argv[2],
+                    "--dns-backend=SAMBA_INTERNAL",
+                    "--option=netbios name=" + sys.argv[3].upper(),
+                    "--option=interfaces=127.0.0.1 " + sys.argv[4],
+                    "--option=bind interfaces only=no",
+                    "--option=acl_xattr:security_acl_name=user.NTACL",
+                    "--username=Administrator", "--password=" + pw))
+' "$domain" "$primary_name.$domain" "$dc_name" "$dc_ip" > "$out" 2>&1; then
+        grep -v -F -e "$pw" "$out" | tail -n 25 >&2
+        rm -f "$out"
+        wipe_state
+        misconfigured "joining the domain failed (see above; nothing was kept, the next start tries again). A wrong Administrator password, a blocked port between the hosts (the primary's SMP_DC_PEERS) or a controller name that is already in the domain are the usual causes"
+    fi
+    rm -f "$out"
+    unset pw
+    say "joined $realm as $dc_name (replica); the domain is replicated from $primary_name.$domain"
+}
+
+if [ "$provisioned" = 0 ] && [ "$role" = replica ]; then
+    join_replica
+    first_start=0
+elif [ "$provisioned" = 0 ]; then
     # The password comes from the compose secret file, not from the environment. One
     # trailing newline is dropped (an editor or `echo` adds it). The `x` keeps $(...) from
     # eating newlines that belong to the password.
@@ -339,15 +487,12 @@ smbconf_new=$etc/smb.conf.new
 mv "$smbconf_new" "$smbconf"
 testparm -s "$smbconf" > /dev/null 2>&1 || misconfigured "the generated $smbconf is not accepted by Samba (testparm); this is a bug in samba-dc/entrypoint.sh"
 
-# This container resolves its own name to SMP_DC_IP, whatever DNS still says: after SMP_DC_IP
-# changed, the zone briefly names the OLD address, and Samba's own tools (samba_dnsupdate
-# first of all, which fixes the zone) would hang trying to reach the controller there.
-# (/etc/hosts is docker's; a container restart keeps it, so drop our previous line first.)
-if [ -w /etc/hosts ]; then
-    grep -v " dc\.$domain\$" /etc/hosts > /tmp/hosts.new || true
-    echo "$dc_ip dc.$domain" >> /tmp/hosts.new
-    cat /tmp/hosts.new > /etc/hosts
-    rm -f /tmp/hosts.new
+# This container resolves its own name to SMP_DC_IP, whatever DNS still says (write_hosts above).
+write_hosts
+
+# A replica's resolver: its own DNS first, the primary's when its own is not answering yet.
+if [ "$role" = replica ] && [ -w /etc/resolv.conf ]; then
+    printf 'search %s\nnameserver 127.0.0.1\nnameserver %s\n' "$domain" "$primary_ip" > /etc/resolv.conf
 fi
 
 # Kerberos inside the container: the KDC is Samba, on this container's loopback. (The
@@ -367,6 +512,11 @@ cat > "$etc/krb5.conf" << EOF
 		kpasswd_server = 127.0.0.1
 	}
 EOF
+# A replica asks the primary's KDC when its own is not up (every controller has the keys).
+if [ "$role" = replica ]; then
+    tab=$(printf '\t')
+    sed -i "s/^${tab}${tab}kdc = 127.0.0.1\$/&\\n${tab}${tab}kdc = $primary_ip/" "$etc/krb5.conf"
+fi
 
 mkdir -p "$data/bind-dns" "$data/ntp_signd" "$data/private"
 chmod 0750 "$data/bind-dns"
@@ -385,8 +535,15 @@ fi
 # into the files Samba reads by default, before Samba starts, and renews them when they have
 # less than 180 days left. Offline, like everything below. A failure only warns: Samba then
 # uses (or makes) its own certificate, which Windows and `ldapsearch -x` still accept.
+#
+# A replica does not make one: the CA's private key stays on the primary alone (a second copy
+# would make every controller a CA), and the SMP server only ever talks to the primary. The
+# replica's LDAPS (636) therefore uses Samba's own self-signed certificate, which Windows (Kerberos
+# and signed LDAP on 389) never looks at; see docs/domain-controller.md.
 tls_ok=0
-if tls_out=$(python3 -I /smp/tls-cert.py ensure "$data/private/tls" "$domain" 180 2>&1); then
+if [ "$role" = replica ]; then
+    say "LDAPS certificate: Samba's own (a replica has no SMP CA; the SMP server talks to the primary)"
+elif tls_out=$(python3 -I /smp/tls-cert.py ensure "$data/private/tls" "$domain" 180 2>&1); then
     tls_ok=1
     say "LDAPS certificate for dc.$domain: $tls_out"
 else
@@ -412,7 +569,10 @@ domain_policy() {
         --account-lockout-duration="$lockout_minutes" \
         --reset-account-lockout-after="$lockout_minutes" > /dev/null 2>&1
 }
-if domain_policy; then
+# (A replica never sets it: the policy is part of the domain and replicates from the primary.)
+if [ "$role" = replica ]; then
+    :
+elif domain_policy; then
     if [ "$lockout_threshold" -eq 0 ]; then
         say "password policy: complexity off, at least 8 characters, no expiry, no history, no account lockout"
     else
@@ -543,8 +703,26 @@ sync_setup() {
         | share_put info.json 644 0:0 || { warn "cannot write $share/info.json"; return 1; }
     say "$sync_user is ready: full control of OU=SMP,$base_dn only; password and domain details in $share (read-only for the SMP server)"
 }
-sync_setup || warn "SMP's directory-sync account is NOT ready (see above); the domain itself runs. Fix it, then restart this container"
-share_ca || true
+if [ "$role" = primary ]; then
+    sync_setup || warn "SMP's directory-sync account is NOT ready (see above); the domain itself runs. Fix it, then restart this container"
+    share_ca || true
+fi
+
+# ---- baseline Group Policy ----------------------------------------------------------
+
+# gpo.py (roadmap Phase 10) works on the database and SYSVOL directly, like everything above:
+# it makes the SMP-managed GPOs equal to the baseline (nothing is written when they already
+# are) and links them to their OUs. The OUs and the SMP-Admins / SMP-UnitManagers groups are
+# the SMP server's, made by its directory sync, which may run long after this start: exit
+# code 3 = something is still missing, so a background loop (below, next to Samba) asks again.
+# 2 = a wrong setting or a foreign GPO in the way (do not retry). Anything else only warns: logons matter more.
+gpo_rc=0
+[ "$role" != primary ] || python3 -I /smp/gpo.py settle "$domain" || gpo_rc=$?
+case $gpo_rc in
+    0 | 3) ;;
+    2) warn "the baseline Group Policy was NOT (fully) applied (see above); fix what it says, then restart this container" ;;
+    *) warn "the baseline Group Policy could not be set up (see above); trying again in the background" ;;
+esac
 
 # chrony: the PCs take their time from the DC (Kerberos needs the clocks within 5
 # minutes; MS-SNTP signs the replies through Samba's ntp_signd socket). -x: chrony never
@@ -577,7 +755,9 @@ sleep 1
 # stops (it should not), it is started again after a minute. See "The provisioning queue" in
 # docs/domain-controller.md.
 jobs=/dc-jobs
-if [ -d "$jobs" ]; then
+if [ "$role" = replica ]; then
+    :   # a replica never serves the queue: the SMP server writes to the primary only
+elif [ -d "$jobs" ]; then
     (
         while :; do
             python3 -I /smp/dc-jobs.py serve "$domain" "$netbios" || true
@@ -588,10 +768,57 @@ else
     warn "$jobs is missing (docker-compose.yml mounts the dcjobs volume there): offline domain joins are not served"
 fi
 
+# The baseline Group Policy, until it is complete (gpo.py settle says 0): every 30 seconds at
+# first, then every 2 minutes. Only what changed is logged. A wrong setting (2) ends it.
+if [ "$gpo_rc" != 0 ] && [ "$gpo_rc" != 2 ]; then
+    (
+        n=0
+        last=''
+        while :; do
+            if [ "$n" -lt 5 ]; then
+                n=$((n + 1))
+                sleep 30
+            else
+                sleep 120
+            fi
+            rc=0
+            out=$(python3 -I /smp/gpo.py settle "$domain" 2>&1) || rc=$?
+            if [ "$out" != "$last" ]; then
+                printf '%s\n' "$out"
+                last=$out
+            fi
+            case $rc in 0 | 2) break ;; esac
+        done
+    ) &
+fi
+
+# SYSVOL between the controllers (sysvol_sync.py; "Second domain controller" in the docs):
+# - primary, only when SMP_DC_PEERS says there is another controller: a stamp file in SYSVOL, rewritten
+#   (after the content has been still for a moment) whenever SYSVOL's content changed; the group policy
+#   tool above writes it right after a change too. Silent unless the stamp changes.
+# - replica: every 60 seconds, pulls SYSVOL from the primary when the stamp says it is complete,
+#   and only then. Waits for its own Samba first. If it stops it starts again after a minute.
+if [ "$role" = replica ]; then
+    (
+        while :; do
+            python3 -I /smp/sysvol_sync.py pull-loop "$domain" "$primary_name.$domain" || true
+            sleep 60
+        done
+    ) &
+elif [ -n "$peers" ]; then
+    (
+        while :; do
+            python3 -I /smp/sysvol_sync.py stamp-loop "$domain" || true
+            sleep 60
+        done
+    ) &
+fi
+
 # While Samba runs: re-check the gateway's address, and publish the TLS CA certificate again
 # if it did not work before (it normally already did, above). Every 2 seconds at first, then
-# every 10.
+# every 10. (A replica has neither a tunnel gateway nor a CA to publish.)
 (
+    [ "$role" = primary ] || exit 0
     n=0
     day=0
     while :; do

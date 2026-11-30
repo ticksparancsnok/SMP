@@ -1,0 +1,49 @@
+# Config of tools/monitor.sh. Copy it to /etc/smp-monitor.conf (or anywhere, and pass --config FILE), keep only
+# what applies to THIS machine, then:
+#   tools/monitor.sh --test-alert              does the alert channel work?
+#   tools/monitor.sh -v                        run the checks once and show every result
+#   tools/monitor.sh --install-timer           run them every `interval` minutes (needs root)
+# The file is read line by line, never executed. One setting or check per line, "#" starts a comment, words are
+# separated by spaces (so no spaces inside names, paths or URLs).
+
+# ---- settings
+# Shown in every alert, to tell the machines apart (default: the host name).
+#host            vps-1
+# Where the state of the checks is kept (it is what makes alerts come on a CHANGE only). Default /var/lib/smp-monitor.
+#state_dir       /var/lib/smp-monitor
+# Minutes between runs, 1-59 (used by --install-timer). Default 2.
+#interval        2
+# A check must fail this many runs in a row before the alert goes out (1 = at once; 2 ignores a single blip). Default 1.
+#confirm         2
+
+# ---- alerts: a webhook and/or e-mail (leave out what you don't use). A failure and its recovery are one
+# message each, sent once; a message that could not be delivered is tried again at the next run.
+# Webhook: an HTTPS POST. webhook_field is the JSON field that carries the text: "text" (the default) for
+# Slack and many others, "content" for Discord, "message" ...; the word "plain" sends the text as the plain body
+# (ntfy: https://ntfy.sh/<your-secret-topic>). webhook_header adds one header, e.g. an access token.
+#webhook_url     https://ntfy.sh/CHANGE-ME-a-long-random-topic
+#webhook_field   plain
+#webhook_header  Authorization: Bearer CHANGE-ME
+# E-mail through the local `sendmail` (postfix, msmtp, ...) when the host has one.
+#email_to        ops@example.org
+#email_from      smp-monitor@vps-1.example.org
+
+# ---- checks: TYPE NAME arguments (NAME: letters, digits . _ -, used once)
+
+# On the VPS running frps
+# service  frps            frps                          # the systemd unit is active
+# process  frps-process    frps                          # (or: a process of exactly this name runs)
+# tcp      frps-control    127.0.0.1 7000                # frps accepts frpc connections
+# disk     vps-root        /          15                 # at least 15 % free
+# The school's WireGuard UDP port: only a hint (a UDP port never answers; "port unreachable" means nobody listens)
+# udp      school-iskola-wg  127.0.0.1 7002
+
+# Every school, seen from outside, through the VPS and frp (run this from the VPS or any machine elsewhere)
+# url      school-iskola   https://smp.iskola.hu/healthz           # HTTP 200, certificate verified
+# cert     school-iskola   smp.iskola.hu 443 14                    # at least 14 days of certificate left
+
+# On a school host: one `stack` per school folder, and its backups
+# stack    school-iskola   /opt/smp-iskola                         # all containers running and healthy
+# backup   school-iskola   /opt/smp-iskola 36                      # newest scheduled backup at most 36 hours old (daily + slack)
+# disk     host-root       /          15
+# disk     host-docker     /var/lib/docker 15

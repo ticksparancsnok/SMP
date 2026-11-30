@@ -85,7 +85,7 @@ def routes(entries: list[str]) -> list[str]:
 
 
 def with_domain_controller(entries: list[str], dc_ip: str) -> list[str]:
-    """`entries` plus the domain controller's address (SMP_DC_IP, Phase 6): tunnel PCs always
+    """`entries` plus the domain controller's address (the unit's first DC, Phase 6): tunnel PCs always
     reach it when it is set, and the DC's own firewall decides which ports answer. A value that
     isn't one IPv4 address is left out (fewer rights, never more)."""
     dc = dc_ip.strip()

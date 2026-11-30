@@ -62,11 +62,15 @@ A restart is the only way Windows finishes a join. The agent never interrupts so
 
 The domain join makes the account; the **directory module** keeps it in place afterwards. A device moved to another room (or a room to another building, or either renamed) moves the account to the matching OU, as the same object, so the PC does not lose its trust. A device **deleted** in SMP has its account disabled at once and removed after the retention period. Switching the policy off, resetting a join or retiring a device removes nothing. See `docs/directory.md`, "Computer accounts". The directory status in Settings shows how many computer accounts SMP manages and how many wait for removal.
 
+## Several units
+
+An install that hosts several schools (units, `docs/plans/phase11-multiunit-dc2.md`) has one DC and one job queue per unit. A unit with its own `ad_domain` column uses `<SMP_AD_JOBS_DIR>/<slug>` (so `/dc-jobs/<slug>`, made by that unit's DC) and `<SMP_AD_SHARE_DIR>/<slug>`; a unit without the column uses `/dc-jobs` and `/dc-share` themselves, exactly as a single-school install. A join request goes only to the queue of the PC's own unit, with the computer OU of that unit's directory; the `domain` and `netbios` a PC is told are those of its unit's DC. A pass works through the units side by side, so a unit whose DC is down or silent (a request waits up to a minute) does not hold up the others: its PCs show the usual "waiting for the domain controller" and are retried.
+
 ## Limits
 
 - **Trust repair** (rejoining a PC whose machine password no longer matches) comes later (P9-4): a broken trust is only shown.
 - **Old agents.** A PC whose agent does not report the `domain` capability (an agent from before this feature) is skipped: nothing is requested for it, and it shows "Waiting for the domain controller" until it has updated itself (agents update automatically).
-- One domain, one DC; joining is for approved PCs that have an agent.
+- One domain and one DC per unit; joining is for approved PCs that have an agent.
 - SMP never removes a PC from a domain, never renames a PC and never touches a PC that is already in another domain.
 - The reason text of a failure is English (it comes from the DC or the agent).
 

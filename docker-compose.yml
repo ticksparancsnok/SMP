@@ -30,8 +30,8 @@ services:
       # 1: reload nginx when nginx/certs/fullchain.pem changes (a renewed certificate).
       SMP_CERT_RELOAD: ${SMP_CERT_RELOAD:-0}
     ports:
-      - "${SMP_HTTP_PORT:-80}:80"
-      - "${SMP_HTTPS_PORT:-443}:443"
+      - "${SMP_BIND_ADDR:-0.0.0.0}:${SMP_HTTP_PORT:-80}:80"
+      - "${SMP_BIND_ADDR:-0.0.0.0}:${SMP_HTTPS_PORT:-443}:443"
     volumes:
       # fullchain.pem + privkey.pem; a self-signed pair is created if empty
       - ./nginx/certs:/etc/nginx/certs
@@ -56,7 +56,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     ports:
-      - "127.0.0.1:5432:5432"  # for local development and tests only
+      - "127.0.0.1:${SMP_DB_PORT:-5432}:5432"  # for local development and tests only
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U smp"]
       interval: 5s
@@ -173,6 +173,7 @@ services:
       SMP_FRP_CA_B64: ${SMP_FRP_CA_B64:-}
       SMP_FRP_TLS_SERVER_NAME: ${SMP_FRP_TLS_SERVER_NAME:-}
       SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
+      SMP_FRP_DOMAINS: ${SMP_FRP_DOMAINS:-}  # several units: e.g. *.smp.tools,smp.tools (empty = SMP_PUBLIC_HOSTNAME)
       SMP_PROXY_PORT: ${SMP_PROXY_PORT:-8443}
       # Empty: only the HTTPS route. A port: also forward that UDP port of the VPS to the
       # `wg` gateway (profile "tunnel"), so PCs outside the school can reach the tunnel.
@@ -208,6 +209,7 @@ services:
     environment:
       SMP_CERT_MODE: ${SMP_CERT_MODE:-manual}
       SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
+      SMP_CERT_NAMES: ${SMP_CERT_NAMES:-}  # several units: e.g. *.smp.tools,smp.tools (empty = SMP_PUBLIC_HOSTNAME)
       SMP_ACME_EMAIL: ${SMP_ACME_EMAIL:-}
       SMP_ACME_STAGING: ${SMP_ACME_STAGING:-0}
       # lego's name for the Cloudflare API token
@@ -250,7 +252,7 @@ services:
       SMP_DC_IP: ${SMP_DC_IP:-}
       SMP_WG_DC_HOST: ${SMP_WG_DC_HOST:-samba-dc}
     ports:
-      - "${SMP_WG_PORT:-51820}:51820/udp"
+      - "${SMP_BIND_ADDR:-0.0.0.0}:${SMP_WG_PORT:-51820}:51820/udp"
     volumes:
       - ./wg:/smp:ro
       - wgdata:/data
@@ -310,6 +312,14 @@ services:
       # many minutes it stays locked (also the time after which the count restarts).
       SMP_AD_LOCKOUT_THRESHOLD: ${SMP_AD_LOCKOUT_THRESHOLD:-20}
       SMP_AD_LOCKOUT_MINUTES: ${SMP_AD_LOCKOUT_MINUTES:-2}
+      # Baseline Group Policy (samba-dc/gpo.py, docs/domain-controller.md "Group Policy baseline"):
+      # minutes idle before a staff Windows session locks (0 = off), logons Windows remembers per PC
+      # (0-50), days before a student's unused profile is deleted from a PC (0 = off), and the
+      # public name PCs download the agent from when it is missing (empty = no repair script).
+      SMP_GPO_STAFF_LOCK_MINUTES: ${SMP_GPO_STAFF_LOCK_MINUTES:-10}
+      SMP_GPO_CACHED_LOGONS: ${SMP_GPO_CACHED_LOGONS:-50}
+      SMP_GPO_PROFILE_MAX_AGE_DAYS: ${SMP_GPO_PROFILE_MAX_AGE_DAYS:-30}
+      SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
     # The SMP server reaches LDAPS at this name, the one in the DC's TLS certificate
     # (dc.<domain>), which resolves to the DC's docker address. The fallback only keeps
     # compose rendering when the variable is empty (then the service is never started).

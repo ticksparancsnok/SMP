@@ -162,6 +162,7 @@ const en = {
   'code.not_found': 'Not found.',
   'code.permission.missing': 'You do not have permission for this action. ({permission})',
   'code.otp.secret_key_missing': 'The server is not configured for one-time passwords (SMP_SECRET_KEY is missing).',
+  'code.core.unknown_unit': "This address isn't set up for any school on this server.",
   'code.auth.not_authenticated': 'You are not signed in.',
   'code.auth.password_change_required': 'You need to change your password first.',
   'code.auth.invalid_credentials': 'Wrong username or password.',

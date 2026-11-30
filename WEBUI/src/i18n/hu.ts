@@ -157,6 +157,7 @@ const hu: Dictionary = {
   'code.not_found': 'Nem található.',
   'code.permission.missing': 'Nincs jogosultságod ehhez a művelethez. ({permission})',
   'code.otp.secret_key_missing': 'A szerver nincs beállítva egyszeri jelszavakhoz (hiányzik az SMP_SECRET_KEY).',
+  'code.core.unknown_unit': 'Ez a cím nem tartozik egyetlen, ezen a szerveren üzemelő iskolához sem.',
   'code.auth.not_authenticated': 'Nincs bejelentkezve.',
   'code.auth.password_change_required': 'Előbb meg kell változtatnod a jelszavadat.',
   'code.auth.invalid_credentials': 'Hibás felhasználónév vagy jelszó.',

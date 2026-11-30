@@ -4,7 +4,10 @@
 
 """The file queue to the domain controller's provisioning helper (docs/plans/domain-tunnel-roadmap.md, Phase 9).
 
-A volume shared with the DC (env SMP_AD_JOBS_DIR, default /dc-jobs; the DC mounts it read-write, the server too):
+A volume shared with the DC (env SMP_AD_JOBS_DIR, default /dc-jobs; the DC mounts it read-write, the server too).
+With several units (schools) each unit has its own DC and its own sub-folder, <SMP_AD_JOBS_DIR>/<slug>
+(core/orgs.py `unit_of(org).jobs_dir`): every function below takes that unit's folder, so a request never lands in
+another school's queue. `None`: the install-wide folder (a single-unit install, the tests). The layout of a folder:
 
     requests/<id>.json   written by the server: {"machine_name", "ou_dn", "reuse"}. <id> is 32 hex characters.
                          Written to a dot-file and renamed, so the DC never sees half a file.
@@ -30,6 +33,8 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from smp.core.orgs import Unit
 
 log = logging.getLogger(__name__)
 
@@ -60,18 +65,19 @@ class JobResult:
     savefile_b64: str
 
 
-def jobs_dir() -> Path:
-    return Path(os.environ.get(JOBS_DIR_ENV) or DEFAULT_JOBS_DIR)
+def jobs_dir(unit: Unit | None = None) -> Path:
+    """The unit's queue folder (None: the install-wide SMP_AD_JOBS_DIR)."""
+    return unit.jobs_dir if unit is not None else Path(os.environ.get(JOBS_DIR_ENV) or DEFAULT_JOBS_DIR)
 
 
-def dir_present() -> bool:
+def dir_present(unit: Unit | None = None) -> bool:
     """False: no DC queue (no `domain` profile, or the DC has not started: it makes requests/ and results/ at
     each start, and the server can't make them): nothing is provisioned."""
-    return (jobs_dir() / "requests").is_dir()
+    return (jobs_dir(unit) / "requests").is_dir()
 
 
-def _write_request(job_id: str, machine_name: str, ou_dn: str, reuse: bool) -> None:
-    d = jobs_dir() / "requests"
+def _write_request(jobs: Path, job_id: str, machine_name: str, ou_dn: str, reuse: bool) -> None:
+    d = jobs / "requests"
     tmp = d / f".{job_id}.tmp"
     tmp.write_text(json.dumps({"machine_name": machine_name, "ou_dn": ou_dn, "reuse": reuse}), encoding="utf-8")
     os.replace(tmp, d / f"{job_id}.json")
@@ -86,10 +92,10 @@ def _remove(path: Path) -> None:
         log.warning("domainjoin: cannot delete %s", path)
 
 
-def _take_result(job_id: str) -> dict[str, Any] | None:
+def _take_result(jobs: Path, job_id: str) -> dict[str, Any] | None:
     """The result if the DC has written it (and delete it at once), else None. A file that is not
     (yet) valid JSON is left for the next poll."""
-    path = jobs_dir() / "results" / f"{job_id}.json"
+    path = jobs / "results" / f"{job_id}.json"
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -102,10 +108,10 @@ def _take_result(job_id: str) -> dict[str, Any] | None:
     return doc if isinstance(doc, dict) else {"ok": False, "error": "the domain controller's answer is not an object"}
 
 
-def _sweep(keep: frozenset[str], older_than_s: float) -> int:
+def _sweep(jobs: Path, keep: frozenset[str], older_than_s: float) -> int:
     """Delete results nobody is waiting for any more (the server restarted, or gave up on the
     request before the DC answered). Returns how many."""
-    d = jobs_dir() / "results"
+    d = jobs / "results"
     removed = 0
     try:
         files = list(d.glob("*.json"))
@@ -123,8 +129,9 @@ def _sweep(keep: frozenset[str], older_than_s: float) -> int:
     return removed
 
 
-async def sweep_results(keep: set[str], older_than_s: float = 600.0) -> int:
-    return await asyncio.to_thread(_sweep, frozenset(keep), older_than_s)
+async def sweep_results(keep: set[str], older_than_s: float = 600.0, unit: Unit | None = None) -> int:
+    """`keep`: the ids being waited for (all units' ids are fine: they are uuids)."""
+    return await asyncio.to_thread(_sweep, jobs_dir(unit), frozenset(keep), older_than_s)
 
 
 def _parse(doc: dict[str, Any], machine_name: str) -> JobResult:
@@ -145,26 +152,27 @@ def _parse(doc: dict[str, Any], machine_name: str) -> JobResult:
     )
 
 
-async def run_job(machine_name: str, ou_dn: str, reuse: bool, inflight: set[str]) -> JobResult:
-    """Queue one request and wait for its result. `inflight` holds the ids being waited for (so
+async def run_job(machine_name: str, ou_dn: str, reuse: bool, inflight: set[str], unit: Unit | None = None) -> JobResult:
+    """Queue one request in the unit's queue and wait for its result there. `inflight` holds the ids being waited for (so
     the sweep leaves their results alone). Raises JobFailed, JobTimeout or JobUnavailable."""
     job_id = uuid.uuid4().hex
+    jobs = jobs_dir(unit)  # fixed now: the request and its answer are in the same folder
     inflight.add(job_id)
     try:
         try:
-            await asyncio.to_thread(_write_request, job_id, machine_name, ou_dn, reuse)
+            await asyncio.to_thread(_write_request, jobs, job_id, machine_name, ou_dn, reuse)
         except OSError as e:
             raise JobUnavailable(f"cannot write the request for the domain controller: {e.strerror or e}") from None
         deadline = time.monotonic() + TIMEOUT_S
         while True:
             try:
-                doc = await asyncio.to_thread(_take_result, job_id)
+                doc = await asyncio.to_thread(_take_result, jobs, job_id)
             except OSError as e:
                 raise JobUnavailable(f"cannot read the domain controller's answer: {e.strerror or e}") from None
             if doc is not None:
                 return _parse(doc, machine_name)
             if time.monotonic() >= deadline:
-                await asyncio.to_thread(_remove, jobs_dir() / "requests" / f"{job_id}.json")  # not picked up: don't let it run late
+                await asyncio.to_thread(_remove, jobs / "requests" / f"{job_id}.json")  # not picked up: don't let it run late
                 raise JobTimeout("the domain controller did not answer in time")
             await asyncio.sleep(POLL_S)
     finally:

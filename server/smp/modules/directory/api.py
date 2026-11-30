@@ -24,6 +24,7 @@ from sqlalchemy import func, select
 
 from smp.core.context import Ctx, require
 from smp.core.errors import AppError
+from smp.core.orgs import unit_of
 from smp.modules.directory import MANAGE
 from smp.modules.directory.ldapconn import DirectoryError, readiness
 from smp.modules.directory.models import (
@@ -102,7 +103,7 @@ def _run_out(r: RunInfo) -> RunOut:
 @router.get("/status", response_model=StatusOut)
 async def directory_status(ctx: Ctx = Depends(require(MANAGE))) -> StatusOut:
     settings = await load_settings(ctx.db, ctx.org_id)
-    ready = readiness()
+    ready = readiness(unit_of(await ctx.get_org()))  # this unit's domain and DC
     st = service.state(ctx.org_id)
     counts = MappedOut()
     for kind, state, n in (await ctx.db.execute(

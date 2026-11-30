@@ -1,0 +1,136 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+"""Units (schools): which one a request belongs to, and each one's own facts.
+
+Several units (= `Organization` rows) can share one SMP stack, one host name each
+(a.smp.tools, b.smp.tools; docs/plans/phase11-multiunit-dc2.md). This is the one place that
+decides, so no caller reads `default_org` or the install-wide domain settings itself:
+
+  * `resolve_org(db, host)`: the unit of a request's Host header.
+      - a unit whose `hostname` equals the host (port stripped, case-insensitive) wins;
+      - no match and exactly ONE unit exists: that unit (a single-unit install answers on any
+        name: its LAN address, localhost, ...);
+      - no match and several units exist: None. Callers answer 404 `core.unknown_unit`
+        (`require_org` does), never a silent default. With no unit at all: None too.
+  * `iter_orgs(db)` for the background loops that work through every unit.
+  * `unit_of(org)`: the unit's host name, domain, DC addresses and the folders it shares with
+    its DC. Every column is optional and falls back to today's install-wide settings
+    (SMP_PUBLIC_HOSTNAME, SMP_AD_DOMAIN, SMP_DC_IP, SMP_AD_SHARE_DIR, SMP_AD_JOBS_DIR), so a
+    single-unit install behaves exactly as before.
+
+No cache: the organizations table has a handful of rows, and a cache would only answer wrongly
+right after `smp unit add`.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+from fastapi import status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from smp.core.config import get_settings
+from smp.core.errors import AppError
+from smp.core.models import Organization
+
+# The folders the server shares with the DC (a volume each); modules/directory/ldapconn.py and
+# modules/domainjoin/dcqueue.py read the same variables for a single-unit install.
+SHARE_DIR_ENV, DEFAULT_SHARE_DIR = "SMP_AD_SHARE_DIR", "/dc-share"
+JOBS_DIR_ENV, DEFAULT_JOBS_DIR = "SMP_AD_JOBS_DIR", "/dc-jobs"
+
+_PATH_UNSAFE = re.compile(r"[^a-z0-9._-]+")
+
+
+def unknown_unit() -> AppError:
+    """No unit answers on this host name (the same everywhere, D-M11)."""
+    return AppError(status.HTTP_404_NOT_FOUND, "core.unknown_unit", "no school is served on this host name")
+
+
+def host_name(host: str | None) -> str:
+    """A Host header as a bare lower-case name: no port, no brackets, no trailing dot."""
+    h = (host or "").strip().lower()
+    if h.startswith("["):  # [::1]:8000
+        h = h[1:].split("]", 1)[0]
+    elif h.count(":") == 1:  # name:port (a bare IPv6 address has several colons)
+        h = h.split(":", 1)[0]
+    return h.rstrip(".")
+
+
+def match_org(orgs: list[Organization], host: str | None) -> Organization | None:
+    """`resolve_org`'s rules on an already loaded list of units."""
+    name = host_name(host)
+    if name:
+        for o in orgs:
+            if o.hostname and o.hostname.lower() == name:
+                return o
+    return orgs[0] if len(orgs) == 1 else None
+
+
+async def iter_orgs(db: AsyncSession) -> list[Organization]:
+    """Every unit, oldest first (for the background loops)."""
+    return list((await db.execute(select(Organization).order_by(Organization.created_at, Organization.slug))).scalars())
+
+
+async def resolve_org(db: AsyncSession, host: str | None) -> Organization | None:
+    """The unit a request for `host` belongs to; None if there is none (see the module docstring)."""
+    return match_org(await iter_orgs(db), host)
+
+
+async def require_org(db: AsyncSession, host: str | None, *, none_exist: Exception) -> Organization:
+    """`resolve_org`, or an error: `none_exist` (raised) when no unit is set up at all (each caller has its
+    own answer for that), 404 `core.unknown_unit` when there are several and none is this host's."""
+    orgs = await iter_orgs(db)
+    if (org := match_org(orgs, host)) is not None:
+        return org
+    raise unknown_unit() if orgs else none_exist
+
+
+@dataclass(frozen=True, slots=True)
+class Unit:
+    """One unit's infrastructure facts (empty string / list: not set)."""
+
+    org_id: uuid.UUID
+    slug: str
+    hostname: str
+    ad_domain: str
+    ad_netbios: str
+    dc_ips: list[str]
+    # The folders shared with this unit's DC. A unit with its own domain (the ad_domain column)
+    # has a sub-folder of each by its slug; the install-wide folders are the single unit's.
+    share_dir: Path
+    jobs_dir: Path
+
+
+def _folder_name(slug: str) -> str:
+    return _PATH_UNSAFE.sub("-", slug.lower()).strip(".-") or "unit"
+
+
+def unit_of(org: Organization) -> Unit:
+    """The unit's facts: its columns, else the install-wide settings (second DC: single-unit only)."""
+    settings = get_settings()
+    own_domain = bool(org.ad_domain)
+    if org.dc_ip:
+        dcs = [org.dc_ip]
+    else:
+        dcs = [ip for ip in (settings.dc_ip, settings.dc2_ip) if ip]
+    share = Path(os.environ.get(SHARE_DIR_ENV) or DEFAULT_SHARE_DIR)
+    jobs = Path(os.environ.get(JOBS_DIR_ENV) or DEFAULT_JOBS_DIR)
+    if own_domain:
+        share, jobs = share / _folder_name(org.slug), jobs / _folder_name(org.slug)
+    return Unit(
+        org_id=org.id,
+        slug=org.slug,
+        hostname=org.hostname or host_name(settings.public_hostname),
+        ad_domain=org.ad_domain or settings.ad_domain,
+        ad_netbios=org.ad_netbios or "",
+        dc_ips=dcs,
+        share_dir=share,
+        jobs_dir=jobs,
+    )

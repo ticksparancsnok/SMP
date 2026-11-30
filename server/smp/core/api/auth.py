@@ -41,6 +41,7 @@ from smp.core.models import (
     Organization,
     User,
 )
+from smp.core.orgs import iter_orgs, match_org, unknown_unit
 from smp.core.otp import clear_otp
 from smp.core.passwords import password_problem
 from smp.core.security import (
@@ -59,7 +60,9 @@ log = logging.getLogger(__name__)
 class LoginIn(BaseModel):  # ruff: ignore[undocumented-public-class]
     username: str = Field(min_length=1, max_length=128)
     password: str = Field(min_length=1, max_length=1024)
-    org: str | None = None  # org slug; defaults to SMP_DEFAULT_ORG
+    # Kept for compatibility, and no longer how the school is chosen: that is the Host of the
+    # request (smp/core/orgs.py). If given, it must be the slug of that school.
+    org: str | None = None
 
 
 # The rows-per-page choices the UI offers (WEBUI/src/paging.ts PAGE_SIZES).
@@ -185,25 +188,31 @@ LOGIN_PENALTY_SECONDS: float = 1.0
 async def login(body: LoginIn, request: Request, response: Response, db: Annotated[AsyncSession, Depends(get_session)]) -> MeOut:  # ruff: ignore[line-too-long, undocumented-public-function]
     deadline = time.perf_counter() + LOGIN_PENALTY_SECONDS
 
-    settings = get_settings()
     registry = request.app.state.registry
     throttle: LoginThrottle = request.app.state.login_throttle
     bad = AppError(status.HTTP_401_UNAUTHORIZED, "auth.invalid_credentials", "invalid username or password")  # ruff: ignore[line-too-long]
     ip = client_ip(request) or "unknown"
 
-    # Checked before any DB work or hashing, and identical for existing and unknown  # ruff: ignore[line-too-long]
+    # The school is the one this host name belongs to (several schools can share a server).
+    # Cheap, and before the throttle because the account counters are per school.
+    orgs = await iter_orgs(db)
+    org = match_org(orgs, request.headers.get("host"))
+
+    # Checked before any hashing, and identical for existing and unknown  # ruff: ignore[line-too-long]
     # usernames, so it's no enumeration oracle. A locked account refuses even the  # ruff: ignore[line-too-long]
     # right password (see smp/core/throttle.py for the lockout trade-off).
-    if not throttle.allowed(ip, body.username):
+    if not throttle.allowed(ip, body.username, org.id if org else None):
         await asyncio.sleep(deadline - time.perf_counter())
         raise AppError(status.HTTP_429_TOO_MANY_REQUESTS, "auth.too_many_attempts", "too many login attempts, try again later")  # ruff: ignore[line-too-long]
     throttle.record_attempt(ip)
 
-    org = (
-        await db.execute(select(Organization).where(Organization.slug == (body.org or settings.default_org)))
-    ).scalar_one_or_none()
     if org is None:
-        throttle.record_failure(body.username)
+        if orgs:  # several schools and none is this host's (the host name says nothing about any account)
+            raise unknown_unit()
+        await asyncio.sleep(deadline - time.perf_counter())
+        raise bad
+    if body.org and body.org != org.slug:  # a client that still names the school must name this host's
+        throttle.record_failure(body.username, org=org.id)
         await asyncio.sleep(deadline - time.perf_counter())
         raise bad
     user = (
@@ -227,7 +236,7 @@ async def login(body: LoginIn, request: Request, response: Response, db: Annotat
 
     if not ok:
         if refused is None or refused.status_code == status.HTTP_423_LOCKED:  # an unreachable domain is no guess
-            throttle.record_failure(body.username)
+            throttle.record_failure(body.username, org=org.id)
         _audit_login(db, request, org.id, user, body.username, False, reason)
         try:
             await db.commit()
@@ -241,7 +250,7 @@ async def login(body: LoginIn, request: Request, response: Response, db: Annotat
 
     # This should be the case :D
     assert user is not None  # ruff: ignore[assert]
-    throttle.record_success(body.username)
+    throttle.record_success(body.username, org=org.id)
 
     user.last_login_at = now
     if (
@@ -312,14 +321,14 @@ async def change_password(body: PasswordChangeIn, response: Response, ctx: Ctx =
     # session (a teacher's unlocked PC) can't be used to guess the account's password.
     throttle: LoginThrottle = ctx.request.app.state.login_throttle
     ip = client_ip(ctx.request) or "unknown"
-    if not throttle.allowed(ip, user.username):
+    if not throttle.allowed(ip, user.username, user.org_id):
         raise AppError(status.HTTP_429_TOO_MANY_REQUESTS, "auth.too_many_attempts", "too many attempts, try again later")
     throttle.record_attempt(ip)
 
     async def wrong_current() -> NoReturn:
-        throttle.record_failure(user.username)
+        throttle.record_failure(user.username, org=user.org_id)
         ctx.audit("core.auth.password_change_failed", user, {"reason": "wrong current password"})
-        if throttle.locked(user.username):
+        if throttle.locked(user.username, user.org_id):
             # Locked like after failed logins; and whoever is guessing loses the session.
             await ctx.db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
             ctx.audit("core.auth.sessions_ended", user, {"reason": "too many wrong current passwords"})
@@ -331,7 +340,7 @@ async def change_password(body: PasswordChangeIn, response: Response, ctx: Ctx =
     if not domain:
         if not await verify_password_async(user.password_hash, body.current_password):
             await wrong_current()
-        throttle.record_success(user.username)
+        throttle.record_success(user.username, org=user.org_id)
     if body.new_password == body.current_password:
         raise AppError(
             status.HTTP_400_BAD_REQUEST, "auth.password_unchanged", "The new password must be different from the current one."
@@ -347,9 +356,9 @@ async def change_password(body: PasswordChangeIn, response: Response, ctx: Ctx =
             if e.code == "auth.wrong_current_password":
                 await wrong_current()
             if e.code == "directory.password_rejected":
-                throttle.record_success(user.username)  # the current one was right
+                throttle.record_success(user.username, org=user.org_id)  # the current one was right
             raise
-        throttle.record_success(user.username)
+        throttle.record_success(user.username, org=user.org_id)
     else:
         user.password_hash = await hash_password_async(body.new_password)
     was_forced = user.must_change_password

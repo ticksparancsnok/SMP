@@ -44,6 +44,10 @@ All are read by `install.sh` and passed through `docker-compose.yml`. The `Admin
 | `SMP_DC_LAN_ALLOW` | empty | `allowlist` only: comma separated IPv4 addresses or networks (`192.168.1.50,192.168.2.0/24`), prefix 8 to 32, no host bits. |
 | `SMP_AD_LOCKOUT_THRESHOLD` | `20` | Wrong passwords in a row before an account is locked. `0` = never lock. Whole number, 0 to 999. Applied at every start (below). |
 | `SMP_AD_LOCKOUT_MINUTES` | `2` | How long a locked account stays locked, and after how long the count of wrong passwords restarts. Whole number of minutes, 1 to 99999 (never 0: that would lock until an administrator unlocks). |
+| `SMP_GPO_STAFF_LOCK_MINUTES` | `10` | Baseline Group Policy: minutes of idle time before a **staff** user's Windows session locks. `0` = off. Whole number, 0 to 1440. See "Group Policy baseline". |
+| `SMP_GPO_CACHED_LOGONS` | `50` | Baseline Group Policy: how many logons Windows remembers per PC (`CachedLogonsCount`). Whole number, 0 to 50 (Windows' maximum). |
+| `SMP_GPO_PROFILE_MAX_AGE_DAYS` | `30` | Baseline Group Policy: a **student's** local profile unused for this many days is deleted at the PC's next start. `0` = off (no cleanup script). Whole number, 0 to 3650. |
+| `SMP_PUBLIC_HOSTNAME` | empty | The SMP server's public name (the same variable as for the rest of the stack). The agent repair script downloads the agent from `https://<it>/downloads/smp-agent.exe`. Empty = no repair script. |
 | `SMP_DOCKER_SUBNET`, `SMP_WG_SUBNET` | `172.31.255.0/24`, `10.77.0.0/16` | The same values as for the rest of the stack; the firewall trusts these two networks. |
 
 ### The Administrator password
@@ -232,6 +236,53 @@ import json,os,uuid;i=uuid.uuid4().hex;d='/dc-jobs/requests/';open(d+'.'+i,'w').
 docker compose logs samba-dc | grep 'jobs:'
 ```
 
+## Group Policy baseline
+
+Phase 10. At every start the DC makes **three SMP-managed Group Policy objects (GPOs)** equal to SMP's baseline and links them to the OUs the SMP server's directory sync makes. The work is `samba-dc/gpo.py` (called by the entrypoint); the scripts the PCs run are `samba-dc/gpo/*.ps1`.
+
+**Windows behaviour is not lab-tested yet.** What is verified (below) is the DC side: the GPOs, their files and permissions in SYSVOL, the links, and that Samba parses the policy files. That a Windows PC then applies them (and the two startup scripts do their job on one) is still to be tested in the lab.
+
+| GPO | Linked to | What it sets |
+|---|---|---|
+| `SMP Baseline - Students` | `OU=Students,OU=Users,OU=SMP` (user policy) | **Only** Control Panel and Settings are blocked: `HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer` `NoControlPanel` = 1. |
+| `SMP Baseline - Staff` | `OU=Staff,OU=Users,OU=SMP` (user policy) | The Windows session locks after `SMP_GPO_STAFF_LOCK_MINUTES` idle minutes: a password-protected screen saver (`HKCU\Software\Policies\Microsoft\Windows\Control Panel\Desktop`: `ScreenSaveActive` `1`, `ScreenSaverIsSecure` `1`, `ScreenSaveTimeOut` in seconds, `SCRNSAVE.EXE` `scrnsave.scr`, all `REG_SZ` as the ADMX says). With `0` the policy is empty. This is what protects a staff session left open on a shared PC (SMP's own lock does not apply to it). |
+| `SMP Baseline - Computers` | `OU=Computers,OU=SMP` (computer policy; the room and building OUs below it inherit) | `CachedLogonsCount` = `SMP_GPO_CACHED_LOGONS` (`HKLM\Software\Microsoft\Windows NT\CurrentVersion\Winlogon`, `REG_SZ`); dynamic DNS registration off (`HKLM\Software\Policies\Microsoft\Windows NT\DNSClient` `RegistrationEnabled` = 0: PCs need not be resolvable by name, and the agent's resolver drops the updates anyway); `SyncForegroundPolicy` = 1 (wait for the network at startup and logon; the agent sets it at join too); the **local administrators** entry; and two **startup scripts**. |
+
+Student restrictions are user policy on the student OU on purpose: on a shared PC a student is restricted and a teacher is not, whatever the computer.
+
+**Local administrators.** `SMP-Admins` and `SMP-UnitManagers` (OU=Roles) become members of the PCs' local `Administrators` group (Restricted Groups, "this group is a member of": `GptTmpl.inf`, security extension). It is **additive**: nobody is removed from the local group, so the PC's own local administrator (break-glass) stays. Building managers and everyone else get no local rights. The groups are named **by SID** (like GPMC writes them), not by name: the PC then needs no name lookup, and the name cannot be ambiguous. The price: the groups must exist when the GPO is built, and they are the directory sync's, so they appear only after its first run. Until both exist the entry is left out and the DC retries in the background (below); if a role group is ever deleted and re-created (new SID), restart the DC to rebuild the entry. The lookup only looks below `OU=Roles,OU=SMP`, so a same-named group elsewhere cannot become a local administrator.
+
+**Startup scripts** (computer GPO; they run as SYSTEM at every boot, one after the other, and write to `C:\ProgramData\SMP\gpo\`). Both are run as `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \\<domain>\SysVol\...` through `scripts.ini` (the Scripts client extension), not `psscripts.ini`: this way the arguments and the execution policy are explicit instead of whatever the PC's policy says. Both always exit 0 and only log, so a failure never blocks a boot.
+- `smp-profile-cleanup.ps1` (`SMP_GPO_PROFILE_MAX_AGE_DAYS`; log `profile-cleanup.log`) deletes local profiles of students that were not used for that many days. A profile is deleted only if it is **not loaded**, not a system profile, its SID is a domain SID that the PC resolves **right then** (as the computer account, over ADSI) to an account **currently below `OU=Students,OU=Users,OU=SMP`**, and the newest sign of use (last use time, profile load and unload time) is older than the limit. Staff, disabled accounts (they are in `OU=Disabled`), local accounts, and every SID that cannot be resolved (no contact with the DC, deleted account) are never touched.
+- `smp-agent-repair.ps1` (needs `SMP_PUBLIC_HOSTNAME`; log `agent-repair.log`): if the `SMPAgent` service is missing, it downloads `https://<SMP_PUBLIC_HOSTNAME>/downloads/smp-agent.exe` (the public download of the SMP server; the TLS certificate is checked as usual, nothing is switched off; the file must be a Windows program of at least 1 MB) and runs `smp-agent.exe install --server https://<SMP_PUBLIC_HOSTNAME>`, which keeps the identity the PC already has when its state folder still exists, otherwise a new join request appears in SMP. If the service exists but is stopped (or disabled), it is set to automatic and started. So an agent that someone uninstalls on purpose comes back at the next boot: remove the PC from `OU=Computers` first if that is what you want.
+
+### How it is kept equal
+
+- The GPOs are **SMP-managed**: every start compares the files in SYSVOL byte for byte with what the baseline needs (Registry.pol, `GptTmpl.inf`, `scripts.ini`, the scripts) and the two extension lists in the directory. Different or extra files are replaced or removed, the part that changed (computer / user) gets its **version raised** (`GPT.INI` and `versionNumber`), so the PCs apply it again, and the SYSVOL permissions are rebuilt (`samba-tool ntacl sysvolreset`). **Nothing differs = nothing is written, no version changes**: a restart with unchanged settings is a no-op (verified). Changing a setting in `.env` and recreating the container raises the version and changes the value.
+- **Do not edit these three GPOs**: an edit (also in GPMC) is overwritten at the next start. Put your own settings in **your own GPOs**. SMP only ever touches GPOs it made itself (they carry the marker `adminDisplayName` = `smp-baseline:<kind>`, so a rename in GPMC is fine; a GPO of someone else that already has one of the three names is left alone, the baseline of that kind is not applied and the log says so). The GPO's status flags and its links' options (disabled, enforced) are not touched.
+- **Linking**: the GPO is added to the OU's `gPLink` when the OU exists and the GPO is not in the list yet; existing links (an admin's own) are never changed. A new link is placed at the **lowest** priority (the same place GPMC puts a new link). The OUs and role groups come from the directory sync, which may run long after the DC starts: the entrypoint retries in the background (30 seconds, five times, then every 2 minutes) until everything is in place; the log says what it waits for (`docker compose --profile domain logs samba-dc | grep 'gpo:'`). The link is only made once per container start: unlinking a baseline GPO lasts until the next start; to switch one off for good, set its link to "Link Enabled: No" in GPMC (kept as it is), or set its knob to the "off" value.
+- The GPOs live in the `sambadata` volume (the directory and SYSVOL), so the domain backup holds them; after a restore the first start brings them back to the baseline.
+- A wrong setting (`SMP_GPO_CACHED_LOGONS=99`) is not applied at all (the existing GPOs stay as they were) and the log says why. A failure in this step only warns: logons keep working.
+
+### Adding your own policy
+
+Install the Group Policy Management tools (RSAT) on a Windows PC in the domain and log on as the domain's `Administrator` (or a member of Domain Admins). In GPMC, create a GPO of your own and link it where it should apply: to `OU=Students` or `OU=Staff` for user settings, or, for a room or a building, to **that room's or building's computer OU** below `OU=Computers,OU=SMP` (a deeper OU always beats a parent, so it overrides the baseline there). Link order on the same OU: your GPO must be above the baseline in the Link Order list to win a conflict (GPMC adds new links at the bottom). SMP builds nothing more for per-room or per-building differences: they are your own GPOs. Without a Windows PC: `samba-tool gpo create "<name>" -U Administrator`, `samba-tool gpo load`, `samba-tool gpo setlink <container DN> <GPO GUID> -U Administrator` inside the container.
+
+Note that `CachedLogonsCount` is not under a `Policies` key: when the GPO stops applying, Windows keeps the last value it wrote (the value does not revert by itself). The `Policies` ones (everything else here) are removed again by the PC when they stop applying.
+
+### Inspecting it
+
+```sh
+docker compose --profile domain logs samba-dc | grep 'gpo:'
+docker compose --profile domain exec samba-dc samba-tool gpo listall            # the GPOs, GUIDs, versions
+docker compose --profile domain exec samba-dc samba-tool gpo show '{GUID}'      # the registry settings, parsed back from Registry.pol
+docker compose --profile domain exec samba-dc samba-tool gpo getlink 'OU=Students,OU=Users,OU=SMP,DC=ad,DC=iskola,DC=hu' -U Administrator
+docker compose --profile domain exec samba-dc find /var/lib/samba/sysvol -path '*Policies*' -type f
+docker compose --profile domain exec samba-dc samba-tool gpo aclcheck -U Administrator
+```
+
+On a PC: `gpresult /r` (or `/h report.html`) shows which GPOs applied. `samba-tool ntacl sysvolcheck` reports `No data available` in this setup even on a fresh domain with no baseline GPO (it reads the extended attribute `security.NTACL`, this DC uses `user.NTACL`, see "Why `user.NTACL`"): use `gpo aclcheck`, or `smbcacls //127.0.0.1/sysvol ad.iskola.hu/Policies/{GUID}/Machine/Registry.pol -U Administrator`.
+
 ## Backups and restore
 
 `upgrade.sh` makes a backup before an upgrade and can restore it with `--rollback`; the scripts it uses are in the image at `/smp/dc-backup` and `/smp/dc-restore`.
@@ -348,4 +399,4 @@ A Kerberos test from inside: `kinit Administrator@<REALM>` (the container's `krb
 
 ## Not covered here
 
-SMP's side of the offline join (the `domainjoin` module and the agent, Phase 9; only the DC's queue is here), SMP's side of the directory sync (the `directory` module, Phase 7; only the account and its share are here), passwords through LDAP (Phase 8), group policy (Phase 10), the agent resolver sending the AD zone to the DC, and Windows clients in general (the DC has been tested with Samba's own tools, not with a Windows PC).
+SMP's side of the offline join (the `domainjoin` module and the agent, Phase 9; only the DC's queue is here), SMP's side of the directory sync (the `directory` module, Phase 7; only the account and its share are here), passwords through LDAP (Phase 8), the agent resolver sending the AD zone to the DC, and Windows clients in general (the DC has been tested with Samba's own tools, not with a Windows PC).

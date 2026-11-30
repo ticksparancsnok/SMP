@@ -22,9 +22,16 @@
 #    challenge, and reports success or failure, but NEVER installs it: a staging certificate
 #    is untrusted, and PCs that are already enrolled would refuse the server (they pin the
 #    certificate they saw and trust OS-trusted ones, nothing else). Set it to 0 for the real one.
+#  - Several units on one stack (hosted, `*.smp.tools`): SMP_CERT_NAMES lists the names the
+#    certificate covers, comma or space separated, e.g. `*.smp.tools,smp.tools`. A wildcard
+#    (`*.base.tld`, one label deep; it does not cover `base.tld` itself) works because this
+#    service only uses the DNS-01 challenge. Empty (the default): just SMP_PUBLIC_HOSTNAME,
+#    exactly as before. The first name is the certificate's main name and names its files in
+#    nginx/certs/acme/certificates/ (`*` becomes `_`). Changing the list issues a new certificate.
 #  - Tests/troubleshooting: SMP_ACME_ONCE=1 does one cycle and exits (its exit status is
 #    the result); SMP_ACME_LEGO overrides the lego binary.
 set -eu
+set -f  # names may hold `*`: never let the shell expand it as a file pattern
 
 certs=/etc/nginx/certs
 lego=${SMP_ACME_LEGO:-/lego}
@@ -45,19 +52,35 @@ misconfigured() {
 
 mode=${SMP_CERT_MODE:-manual}
 host=${SMP_PUBLIC_HOSTNAME:-}
+names=$(printf '%s' "${SMP_CERT_NAMES:-}" | tr ',' ' ' | tr -s ' \t' ' ' | sed 's/^ //; s/ $//')
 email=${SMP_ACME_EMAIL:-}
 staging=${SMP_ACME_STAGING:-0}
 
 [ "$mode" = letsencrypt-cloudflare ] \
     || misconfigured "SMP_CERT_MODE is '$mode', not 'letsencrypt-cloudflare': leaving the certificates in nginx/certs/ alone"
-[ -n "$host" ] || misconfigured "SMP_PUBLIC_HOSTNAME (the name to get a certificate for) is not set"
+[ -n "$host$names" ] || misconfigured "SMP_PUBLIC_HOSTNAME (the name to get a certificate for) is not set"
 [ -n "$email" ] || misconfigured "SMP_ACME_EMAIL (Let's Encrypt's contact address) is not set"
 [ -n "${CF_DNS_API_TOKEN:-}" ] || misconfigured "CLOUDFLARE_API_TOKEN (DNS edit rights on the zone) is not set"
-case $host in
-    *[!A-Za-z0-9.-]* | .* | *. | *..*) misconfigured "SMP_PUBLIC_HOSTNAME must be one plain host name (no wildcard, no spaces)" ;;
-    *.*) ;;
-    *) misconfigured "SMP_PUBLIC_HOSTNAME '$host' is not a full domain name" ;;
-esac
+# The names on the certificate: SMP_CERT_NAMES, else the one SMP_PUBLIC_HOSTNAME.
+if [ -z "$names" ]; then
+    case $host in
+        *[!A-Za-z0-9.-]* | .* | *. | *..*) misconfigured "SMP_PUBLIC_HOSTNAME must be one plain host name (no wildcard, no spaces; for a wildcard use SMP_CERT_NAMES)" ;;
+        *.*) ;;
+        *) misconfigured "SMP_PUBLIC_HOSTNAME '$host' is not a full domain name" ;;
+    esac
+    names=$host
+fi
+domain_args=""
+for n in $names; do
+    plain=${n#\*.}  # a wildcard is `*.` + a plain name, nothing else
+    case $plain in
+        *[!A-Za-z0-9.-]* | .* | *. | *..* | -*) misconfigured "SMP_CERT_NAMES: '$n' is not a host name or a wildcard like *.example.org" ;;
+        *.*) ;;
+        *) misconfigured "SMP_CERT_NAMES: '$n' is not a full domain name (a wildcard needs a base of at least two labels, *.example.org)" ;;
+    esac
+    domain_args="$domain_args --domains $n"
+done
+main=${names%% *}
 case $email in
     *[!A-Za-z0-9.@_+-]* | @* | *@ | *@*@*) misconfigured "SMP_ACME_EMAIL '$email' is not an e-mail address" ;;
     *@*.*) ;;
@@ -75,13 +98,16 @@ else
 fi
 mkdir -p "$state" /run/acme
 chmod 700 "$state"
-lineage=$state/certificates/$host
+# lego names the files after the main name, with `*` written as `_`.
+lineage=$state/certificates/$(printf '%s' "$main" | sed 's/\*/_/g')
+namesfile=$state/names  # the names the lineage was issued for (a lineage without it: the main name only)
 
 # lego with the common options. Runs in the background so SIGTERM (docker stop) works.
 trap 'say "stopping"; exit 0' TERM INT
 run_lego() {
+    # shellcheck disable=SC2086  # $domain_args is split on purpose (globbing is off: set -f)
     "$lego" --path "$state" --server "$server" --email "$email" --accept-tos \
-        --domains "$host" --dns cloudflare --key-type ec256 "$@" &
+        $domain_args --dns cloudflare --key-type ec256 "$@" &
     wait $!
 }
 
@@ -100,16 +126,23 @@ install_cert() {
             && mv -f "$certs/.privkey.pem.new" "$certs/privkey.pem" \
             && mv -f "$certs/.fullchain.pem.new" "$certs/fullchain.pem"
     } || { say "could not write nginx/certs/ (permissions?)"; return 1; }
-    say "installed the certificate for $host as nginx/certs/fullchain.pem + privkey.pem"
+    say "installed the certificate for $names as nginx/certs/fullchain.pem + privkey.pem"
 }
 
 cycle() {
-    if [ -s "$lineage.crt" ] && [ -s "$lineage.key" ]; then
-        say "checking whether the certificate for $host needs renewing"
+    stored=$main
+    [ ! -s "$namesfile" ] || stored=$(cat "$namesfile")
+    if [ -s "$lineage.crt" ] && [ -s "$lineage.key" ] && [ "$stored" != "$names" ]; then
+        say "SMP_CERT_NAMES changed ($stored -> $names): requesting a new certificate"
+        run_lego run || return 1
+        printf '%s' "$names" > "$namesfile"
+    elif [ -s "$lineage.crt" ] && [ -s "$lineage.key" ]; then
+        say "checking whether the certificate for $names needs renewing"
         run_lego renew --days 30 || return 1
     else
-        say "no certificate for $host yet: requesting one from Let's Encrypt (DNS-01 via Cloudflare, this takes a minute or two)"
+        say "no certificate for $names yet: requesting one from Let's Encrypt (DNS-01 via Cloudflare, this takes a minute or two)"
         run_lego run || return 1
+        printf '%s' "$names" > "$namesfile"
     fi
     [ -s "$lineage.crt" ] && [ -s "$lineage.key" ] || { say "lego produced no certificate"; return 1; }
     if [ "$staging" = 1 ]; then
@@ -119,7 +152,7 @@ cycle() {
     install_cert
 }
 
-say "certificate for $host, CA: $server, state: nginx/certs/$(basename "$state")/"
+say "certificate for $names, CA: $server, state: nginx/certs/$(basename "$state")/"
 while :; do
     rm -f "$okfile"
     if cycle; then

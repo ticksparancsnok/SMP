@@ -157,7 +157,7 @@ async def _to_domain(ctx: Ctx, accounts: list[tuple[User, str]], *, typed: bool 
     error, as the person who typed it can fix it. Nothing is committed here."""
     directory = password_directory(ctx.request.app)
     todo = [(u, p) for u, p in accounts if u.auth_source == AuthSource.LOCAL and not u.local_only]
-    if directory is None or directory.directory_state() == "not_configured" or not todo:
+    if directory is None or directory.directory_state(await ctx.get_org()) == "not_configured" or not todo:
         return []
     failures = await directory.adopt(ctx.db, todo)
     if typed:
@@ -1009,7 +1009,7 @@ async def set_password(user_id: uuid.UUID, body: PasswordSet, ctx: Ctx = Depends
     directory = password_directory(ctx.request.app)
     if body.password is not None:
         _check_admin_password(body.password, user.username)
-    if domain and (directory is None or directory.directory_state() != "ok"):
+    if domain and (directory is None or directory.directory_state(await ctx.get_org()) != "ok"):
         raise AppError(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "directory.unavailable",

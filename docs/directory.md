@@ -143,10 +143,19 @@ Audit actions written by the module (all actor "system", name "directory"): `dir
 | A joined PC's account is not in its room's OU | The account is not below `OU=SMP` (a PC joined by hand lands in `CN=Computers`): the sync never adopts those. Re-join it through SMP, or move it into the room OU by hand once; it is adopted by name and kept there. |
 | An object you made by hand under `OU=SMP` | Listed as unmanaged and left alone; but it will be taken over if it has the logon name SMP wants for a user or group. Put hand-made things outside `OU=SMP`. |
 
+## Several units
+
+An install that hosts several schools (units, `docs/plans/phase11-multiunit-dc2.md`) has one domain and one DC per unit, and the sync works per unit:
+
+- A unit with its own `ad_domain` column reads what its DC publishes in `<SMP_AD_SHARE_DIR>/<slug>` (so `/dc-share/<slug>`: `info.json`, `ca.pem`, `sync-password`); the DC's `info.json` must name that domain. A unit without the column uses `SMP_AD_DOMAIN` and `/dc-share` itself, exactly as a single-school install.
+- A run, a password reset or change, and a logon check only ever read the folder and open the connection of the unit of the user concerned, and the user principal name is `username@<that unit's domain>`. Nothing is shared between units: the sync account, the CA and the password are read from the unit's own folder on every connection.
+- The timer works through all units that have a domain, side by side. A unit's DC being down is that unit's `error` status (and audit entry) only; the others sync as usual. Each unit has its own status and its own schedule, and `GET /status` answers for the unit of the caller.
+- A unit that has no domain (no `ad_domain`, and no `SMP_AD_DOMAIN` for the install) shows `not_configured` and is skipped.
+
 ## Limits
 
-- One school (organization) per run; the module syncs the default organization's directory on the timer and the organization of whoever calls the API.
-- One DC; a user's OU is one of Staff/Students/Disabled; no per-user or per-group exceptions.
+- One school (unit) per run; the timer works through every unit that has a domain (see "Several units"), the API acts on the unit of whoever calls it.
+- One DC per unit; a user's OU is one of Staff/Students/Disabled; no per-user or per-group exceptions.
 - Passwords are not synced by this module (Phase 8); new accounts cannot be used until a password is set.
 - Computer accounts are only kept in place (location, disabled flag, description of a removed device), never made or changed otherwise; group policy and DNS of the domain are not touched here.
 - A computer account made by the join for a device that is deleted before the first sync adopted it is not known to the mapping: it stays where it is (and keeps its room OU alive, `kept_ous`) until someone removes it.

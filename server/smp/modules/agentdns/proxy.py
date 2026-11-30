@@ -13,6 +13,8 @@ because a PC may send hundreds of lookups a minute:
     (10). A device retired, removed or switched off is therefore refused up to 60 s late;
     the events that change this (policy, settings, devices, rooms) clear the cache at once
     in this process (AgentDnsModule.subscribe), so in practice it is seconds.
+  * The host name is remembered too (host -> unit, `ttl`): a device may only use the host name of
+    its own unit (several units can share a server, smp/core/orgs.py).
   * No replay guard. A replayed query only gets the same public DNS answer back; the guard
     keeps every signature for 10 minutes and gets slow above ~10 000 entries, which one
     school's lookups would reach in a minute. The signature and the clock-skew check stay.
@@ -38,6 +40,7 @@ from smp.core import db
 from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import Device, DeviceStatus
+from smp.core.orgs import host_name, resolve_org
 from smp.modules.agent import crypto
 
 log = logging.getLogger(__name__)
@@ -121,6 +124,7 @@ class DohProxy:
         self.max_inflight = 256
         self.inflight = 0
         self._devices: dict[str, tuple[float, DeviceEntry | None]] = {}
+        self._units: dict[str, tuple[float, object]] = {}  # host name -> (until, the unit's org id, None: no unit)
         self._addresses: dict[tuple[str, int], tuple[float, tuple[str, int]]] = {}
         self.address_ttl = 30.0
 
@@ -128,6 +132,24 @@ class DohProxy:
 
     async def on_event(self, _event: Event) -> None:
         self._devices.clear()
+        self._units.clear()
+
+    async def _unit(self, host: str | None) -> object:
+        """The org id the host name serves (None: no unit does), one lookup per host name per ttl."""
+        name = host_name(host)
+        now = self.clock()
+        hit = self._units.get(name)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+        async with db.sessionmaker()() as s:
+            org = await resolve_org(s, name)
+        org_id = org.id if org is not None else None
+        if len(self._units) >= 64:  # a stranger can send any Host: keep only the live ones
+            self._units = {k: v for k, v in self._units.items() if v[0] > now}
+            if len(self._units) >= 64:
+                self._units.clear()
+        self._units[name] = (now + self.ttl, org_id)
+        return org_id
 
     async def _load(self, fingerprint: str) -> DeviceEntry | None:
         """The one database lookup per device per ttl."""
@@ -172,6 +194,8 @@ class DohProxy:
             raise unauthorized("unknown device")
         entry = await self.device(fingerprint)
         if entry is None:
+            raise unauthorized("unknown device")
+        if await self._unit(headers.get("host")) != entry.org_id:  # not this unit's host name
             raise unauthorized("unknown device")
         ts = headers.get("x-smp-time", "")
         try:

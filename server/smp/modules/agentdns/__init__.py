@@ -60,8 +60,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from smp.core import db as database
 from smp.core.config import get_settings
 from smp.core.events import Event
-from smp.core.models import Device, DeviceStatus, ModuleSetting
+from smp.core.models import Device, DeviceStatus, ModuleSetting, Organization
 from smp.core.module import Module
+from smp.core.orgs import unit_of
 from smp.core.policy import effective_policies
 from smp.modules.dns.browser import BROWSER_LIST_MAX, BrowserList, browser_blocklist
 
@@ -69,6 +70,10 @@ log = logging.getLogger(__name__)
 
 KIND = "agentdns"
 DOH_PATH = "/api/v1/agentdns/agent/query"
+# What a unit's own sinkhole (`dns-sinkhole-<slug>`, unit_sinkhole) answers for a blocked name: the unit
+# generator sets that container's SINKHOLE_IP to this. Hosted units have no school-network route and so no
+# block page; 0.0.0.0 fails at once in browsers, and is the address the agent rewrites to anyway.
+UNIT_BLOCK_IP = "0.0.0.0"
 BLOCK_TTL = 60  # seconds: the TTL the sinkhole gives blocked names (Site-blocker's Corefile); the agent caches them as long
 DEFAULT_DNS_PORT = 53
 BROWSER_LIST_TTL = 300  # seconds: safety net for a list change that sent no event; events clear it at once
@@ -172,9 +177,29 @@ class AgentDnsPolicy(BaseModel):
     )
 
 
+def unit_sinkhole(slug: str) -> str | None:
+    """host:port of the unit's own sinkhole container (`dns-sinkhole-<slug>`, same DNS port as the
+    environment's), or None while the unit has none: it has one exactly when its token file exists
+    (modules/dns/api.py `_unit_token`, which the DNS sync uses to decide the same)."""
+    from smp.modules.dns.api import _unit_token  # ruff: ignore[import-outside-top-level]
+
+    if _unit_token(slug) is None:
+        return None
+    try:
+        port = parse_host_port(get_settings().dns_upstream)[1]
+    except ValueError:
+        port = 1053
+    return f"dns-sinkhole-{slug}:{port}"
+
+
 async def load_settings(db: AsyncSession, org_id) -> AgentDnsSettings:
+    """The unit's settings as they take effect: a unit with a sinkhole of its own (unit_sinkhole) and no
+    `upstream` of its own gets that one in `upstream`, so every reader (DoH forwarding) follows it."""
     row = await db.get(ModuleSetting, (org_id, KIND))
-    return AgentDnsSettings.model_validate(row.data if row else {})
+    settings = AgentDnsSettings.model_validate(row.data if row else {})
+    if not settings.upstream and (org := await db.get(Organization, org_id)) is not None:
+        settings.upstream = unit_sinkhole(org.slug) or ""
+    return settings
 
 
 async def effective_policy(db: AsyncSession, device: Device) -> AgentDnsPolicy | None:
@@ -211,7 +236,8 @@ def lan_route(settings: AgentDnsSettings) -> tuple[str, int] | None:
 
 
 def upstream_of(settings: AgentDnsSettings) -> tuple[str, int]:
-    """Where the DoH endpoint forwards queries: the setting, else the environment."""
+    """Where the DoH endpoint forwards queries: the setting (load_settings: the unit's own sinkhole when
+    it has one), else the environment."""
     return parse_host_port(settings.upstream or get_settings().dns_upstream)
 
 
@@ -222,13 +248,13 @@ async def _tunnel_gateway(db: AsyncSession, device: Device) -> str | None:
     if enabled is not None and "tunnel" not in enabled:
         return None
     try:
-        from smp.modules.tunnel import allocator, tunnel_enabled
-        from smp.modules.tunnel import load_settings as tunnel_settings
+        from smp.modules.tunnel import allocator, effective_subnet, tunnel_enabled
     except ImportError:
         return None
     if not await tunnel_enabled(db, device):
         return None
-    net = allocator.parse_subnet((await tunnel_settings(db, device.org_id)).subnet)
+    if (net := await effective_subnet(db, device.org_id)) is None:  # several units, none of its own for this one
+        return None
     return str(allocator.gateway_address(net))
 
 
@@ -322,9 +348,11 @@ class AgentDnsModule(Module):
         if (gateway := await _tunnel_gateway(db, device)) is not None:
             section["tunnel"] = {"host": gateway, "port": DEFAULT_DNS_PORT}
         section["doh"] = {"path": DOH_PATH}
-        section["block_ip"] = settings.block_ip or (lan[0] if lan is not None else "")
+        org = await db.get(Organization, device.org_id)
+        own_sinkhole = org is not None and unit_sinkhole(org.slug) is not None
+        section["block_ip"] = settings.block_ip or (UNIT_BLOCK_IP if own_sinkhole else lan[0] if lan is not None else "")
         section["block_ttl"] = BLOCK_TTL
-        if (rule := ad_rule()) is not None:
+        if org is not None and (rule := ad_rule(org)) is not None:
             section["rules"] = [rule]
         browser = await self.browser_lists.get(device.org_id)
         if browser.entries:
@@ -334,18 +362,24 @@ class AgentDnsModule(Module):
         return section
 
 
-def ad_rule() -> dict[str, Any] | None:
-    """Names under the AD domain go to the domain controller (Phase 6), never to the sinkhole.
-    Off unless SMP_AD_DOMAIN and SMP_DC_IP are both valid."""
-    env = get_settings()
-    domain, dc_ip = env.ad_domain.strip().lower().rstrip("."), env.dc_ip.strip()
-    if not domain or not dc_ip:
+def ad_rule(org: Organization) -> dict[str, Any] | None:
+    """Names under the unit's AD domain go to its domain controllers (Phase 6), never to the sinkhole.
+    Off unless the domain and at least one DC address are valid. Every valid DC is listed, in order: the
+    agent tries the next when one does not answer (a second DC is the school LAN's failover, section B of
+    docs/plans/phase11-multiunit-dc2.md)."""
+    unit = unit_of(org)
+    domain = unit.ad_domain.strip().lower().rstrip(".")
+    servers: list[str] = []
+    for raw in unit.dc_ips:
+        try:
+            ip = parse_ipv4(raw)
+        except ValueError:
+            continue
+        if not ipaddress.IPv4Address(ip).is_loopback and ip not in servers:
+            servers.append(ip)
+    if "." not in domain or not _HOSTNAME_RE.match(domain) or not servers:
+        if domain and unit.dc_ips:  # both set, but not usable (else the feature is simply off)
+            log.warning("agentdns: unit %s: the AD domain %r / DC address(es) %r are not usable; no rule for the domain",
+                        unit.slug, unit.ad_domain, unit.dc_ips)
         return None
-    try:
-        dc_ip = parse_ipv4(dc_ip)
-    except ValueError:
-        dc_ip = ""
-    if "." not in domain or not _HOSTNAME_RE.match(domain) or not dc_ip or ipaddress.IPv4Address(dc_ip).is_loopback:
-        log.warning("agentdns: SMP_AD_DOMAIN %r / SMP_DC_IP %r are not usable; no rule for the domain", env.ad_domain, env.dc_ip)
-        return None
-    return {"zone": domain, "servers": [dc_ip]}
+    return {"zone": domain, "servers": servers}

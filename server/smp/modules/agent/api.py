@@ -60,6 +60,7 @@ from smp.core.dashboard import ONLINE_WINDOW
 from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import AuditLog, Building, Device, DeviceStatus, ModuleSetting, Organization, Room
+from smp.core.orgs import require_org, unknown_unit
 from smp.core.policy import emit_policy_changed, room_for_ip
 from smp.modules.agent import AgentSettings, crypto, download
 from smp.modules.agent.models import AgentJoinRequest
@@ -122,13 +123,19 @@ def _server_time() -> str:
     return datetime.now(UTC).isoformat()
 
 
-async def _default_org(s: AsyncSession, slug: str | None) -> Organization:
-    org = (
-        await s.execute(select(Organization).where(Organization.slug == (slug or get_settings().default_org)))
-    ).scalar_one_or_none()
-    if org is None:
-        raise AppError(status.HTTP_503_SERVICE_UNAVAILABLE, "agent.not_ready", "the school isn't set up yet")
-    return org
+async def _host_org(s: AsyncSession, request: Request) -> Organization:
+    """The unit this request's Host belongs to (smp/core/orgs.py): the one school of a single-unit
+    install on any host name; with several, the one whose host name it is, else 404 core.unknown_unit."""
+    return await require_org(
+        s, request.headers.get("host"),
+        none_exist=AppError(status.HTTP_503_SERVICE_UNAVAILABLE, "agent.not_ready", "the school isn't set up yet"),
+    )
+
+
+async def _check_unit(s: AsyncSession, request: Request, device: Device) -> None:
+    """A device only talks on its own unit's host name (401 like any unknown device otherwise)."""
+    if (await _host_org(s, request)).id != device.org_id:
+        raise _unauthorized("unknown device")
 
 
 def _audit(s: AsyncSession, org_id, action: str, request: Request, target: Any = None, details: dict | None = None,
@@ -264,8 +271,14 @@ async def join(request: Request):
     ip = client_ip(request)
     now = datetime.now(UTC)
     async with db.sessionmaker()() as s:
-        org = await _default_org(s, body.org)
-        if (await s.execute(select(Device.id).where(Device.org_id == org.id, Device.agent_id == fp))).first():
+        org = await _host_org(s, request)
+        if body.org and body.org != org.slug:  # no longer how the school is chosen; if sent, it must be this host's
+            raise unknown_unit()
+        owner = (await s.execute(select(Device.org_id).where(Device.agent_id == fp))).scalar_one_or_none()
+        if owner is not None and owner != org.id:  # this PC is enrolled in another unit (a key belongs to one)
+            return JoinOut(status="rejected", fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp),
+                           server_time=_server_time())
+        if owner is not None:
             return JoinOut(status="approved", fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp), server_time=_server_time())
         await s.execute(AgentJoinRequest.__table__.delete().where(AgentJoinRequest.expires_at <= now))
         mac = normalize_mac(body.mac)
@@ -315,12 +328,17 @@ async def join_status(request: Request):
     raw = await request.body()
     fp = request.headers.get("x-smp-key", "")
     async with db.sessionmaker()() as s:
+        org = await _host_org(s, request)
         device = (await s.execute(select(Device).where(Device.agent_id == fp, Device.agent_public_key.is_not(None)))).scalar_one_or_none()
+        if device is not None and device.org_id != org.id:
+            device = None  # another unit's PC: nothing is known about it here (its join then answers "rejected")
         req = None
         if device is None:
             req = (
                 await s.execute(
-                    select(AgentJoinRequest).where(AgentJoinRequest.fingerprint == fp, AgentJoinRequest.expires_at > datetime.now(UTC))
+                    select(AgentJoinRequest).where(
+                        AgentJoinRequest.org_id == org.id, AgentJoinRequest.fingerprint == fp,
+                        AgentJoinRequest.expires_at > datetime.now(UTC))
                 )
             ).scalar_one_or_none()
     key = device.agent_public_key if device else (req.public_key if req else None)
@@ -354,6 +372,7 @@ async def authenticate_agent(request: Request) -> tuple[AgentDevice, bytes]:
         device = (await s.execute(select(Device).where(Device.agent_id == fp, Device.agent_public_key.is_not(None)))).scalar_one_or_none()
         if device is None or device.status == DeviceStatus.RETIRED:
             raise _unauthorized("unknown device")
+        await _check_unit(s, request, device)
         key = device.agent_public_key
         found = AgentDevice(id=device.id, org_id=device.org_id, room_id=device.room_id, hostname=device.hostname)
     await _verify(request, key, raw)
@@ -447,6 +466,7 @@ async def heartbeat(request: Request):
         device = (await s.execute(select(Device).where(Device.agent_id == fp, Device.agent_public_key.is_not(None)))).scalar_one_or_none()
         if device is None or device.status == DeviceStatus.RETIRED:
             raise _unauthorized("unknown device")
+        await _check_unit(s, request, device)
         await _verify(request, device.agent_public_key, raw)
         device.last_seen_at = datetime.now(UTC)
         device.last_ip = reported or observed  # older agents don't report theirs
@@ -629,7 +649,8 @@ async def approve(request_id: uuid.UUID, body: ApproveIn, ctx: Ctx = Depends(req
             raise AppError(status.HTTP_403_FORBIDDEN, "agent.room_out_of_scope",
                            "this computer's network isn't a room of your buildings; choose a room instead",
                            permission=WRITE)
-    taken = (await ctx.db.execute(ctx.select(Device).where(Device.agent_id == req.fingerprint))).scalar_one_or_none()
+    # A key belongs to one device of one unit: also a device of another unit counts.
+    taken = (await ctx.db.execute(select(Device.id).where(Device.agent_id == req.fingerprint))).scalar_one_or_none()
     if taken is not None:
         raise AppError(status.HTTP_409_CONFLICT, "agent.key_in_use", "this key already belongs to a device")
     if body.device_id is not None:

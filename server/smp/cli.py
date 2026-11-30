@@ -9,9 +9,13 @@
     smp migrate                       apply DB migrations
     smp dns-sync                      push the DNS block/allowlists to the sinkhole (install.sh does)
     smp directory-sync [--org-slug X] sync SMP's users, groups and rooms to the Windows domain (Samba AD)
+    smp unit add --slug a --name "X" --hostname a.smp.tools [--ad-domain --netbios --dc-ip --tunnel-subnet --timezone]
+                                      add a school to this server (several share one stack, one host name each)
+    smp unit list                     the schools on this server
     smp bootstrap --org-name "X" ...  create the first org + admin (idempotent per org slug)
                   --otp               ...with a one-time password instead of a typed one
     smp create-token --name dns --perm core.policies.read --perm core.devices.read
+    (the commands with --org-slug need it once the server has several units; with one, it is that one)
     smp reencrypt-otps                re-encrypt stored OTPs after rotating SMP_SECRET_KEY
     smp backup encrypt|decrypt|verify database dumps with SMP_BACKUP_KEY, stdin -> stdout
     smp openapi -o ../WEBUI/openapi.json   dump the API schema for the UI
@@ -25,6 +29,7 @@ import asyncio
 import getpass
 import os
 import pathlib
+import re
 import sys
 import time
 
@@ -51,6 +56,20 @@ def cmd_migrate(_args) -> None:  # pyright: ignore[reportMissingParameterType, r
 
 # bootstrap: the admin user exists already (install.sh relies on it)
 EXIT_ALREADY_EXISTS = 3
+
+
+async def _org_slug(s, given: str | None) -> str:  # pyright: ignore[reportMissingParameterType]  # ruff: ignore[missing-type-function-argument]
+    """The unit a command works on: --org-slug, else the server's only unit (SMP_DEFAULT_ORG's slug
+    while there is none yet). With several units there is no default: exit and say so."""
+    from smp.core.config import get_settings  # ruff: ignore[import-outside-top-level]
+    from smp.core.models import Organization  # ruff: ignore[import-outside-top-level]
+
+    if given:
+        return given
+    slugs = list((await s.execute(select(Organization.slug).order_by(Organization.slug))).scalars())
+    if len(slugs) > 1:
+        sys.exit(f"--org-slug is required: this server has several units ({', '.join(slugs)})")
+    return slugs[0] if slugs else get_settings().default_org
 
 
 async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
@@ -105,9 +124,10 @@ async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-
         sys.exit(f"username rejected: {e}")
     db.init_engine()
     async with db.sessionmaker()() as s:
-        org = (await s.execute(select(Organization).where(Organization.slug == args.org_slug))).scalar_one_or_none()  # ruff: ignore[line-too-long]
+        slug = await _org_slug(s, args.org_slug)
+        org = (await s.execute(select(Organization).where(Organization.slug == slug))).scalar_one_or_none()  # ruff: ignore[line-too-long]
         if org is None:
-            org = Organization(slug=args.org_slug, name=name, timezone=args.timezone)  # ruff: ignore[line-too-long]
+            org = Organization(slug=slug, name=name, timezone=args.timezone)  # ruff: ignore[line-too-long]
             s.add(org)
             await s.flush()
             # Keep the "school name" setting (Settings page) in step with the organization.  # ruff: ignore[line-too-long]
@@ -154,6 +174,105 @@ async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-
             print(f"one-time password: {otp} (valid until {until}; must be changed at first login)")
 
 
+_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62})$")  # also a folder name (the unit's share with its DC)
+_HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
+_NETBIOS_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$")
+
+
+async def _unit_add(args) -> None:
+    """Add a school to this server. Several share one stack, one host name each: a request is
+    the unit whose --hostname its Host header names (smp/core/orgs.py). Then `bootstrap
+    --org-slug <slug> ...` makes its first admin."""
+    import ipaddress  # ruff: ignore[import-outside-top-level]
+
+    from smp.core import db  # ruff: ignore[import-outside-top-level]
+    from smp.core.core_module import CoreSettings  # ruff: ignore[import-outside-top-level]
+    from smp.core.models import AuditLog, ModuleSetting, Organization  # ruff: ignore[import-outside-top-level]
+
+    slug, name, hostname = args.slug.strip(), args.name.strip(), args.hostname.strip().lower().rstrip(".")
+    ad_domain = (args.ad_domain or "").strip().lower().rstrip(".") or None
+    netbios = (args.netbios or "").strip().upper() or None
+    dc_ip = (args.dc_ip or "").strip() or None
+    if not _SLUG_RE.fullmatch(slug):
+        sys.exit("--slug: lower-case letters, digits and '-', at most 63 characters")
+    if not name:
+        sys.exit("the school name can't be empty")
+    if not _HOSTNAME_RE.fullmatch(hostname):
+        sys.exit("--hostname: a plain host name like a.smp.tools (no port, no path)")
+    if ad_domain and not _HOSTNAME_RE.fullmatch(ad_domain):
+        sys.exit("--ad-domain: a DNS name like ad.a.smp.tools")
+    if netbios and not _NETBIOS_RE.fullmatch(netbios):
+        sys.exit("--netbios: at most 15 letters, digits and '-'")
+    if dc_ip:
+        try:
+            ipaddress.ip_address(dc_ip)
+        except ValueError:
+            sys.exit("--dc-ip: not an IP address")
+    tunnel_net = None
+    if args.tunnel_subnet:
+        from smp.modules.tunnel import allocator  # ruff: ignore[import-outside-top-level]
+
+        try:
+            tunnel_net = allocator.parse_subnet(args.tunnel_subnet)
+        except ValueError as e:
+            sys.exit(f"--tunnel-subnet: {e}")
+        if not dc_ip:  # the DC sits at .2 of the unit's tunnel network (allocator.py)
+            dc_ip = str(tunnel_net.network_address + 2)
+        elif int(ipaddress.ip_address(dc_ip)) - int(tunnel_net.network_address) not in range(2, allocator.POOL_START_OFFSET):
+            sys.exit(f"--dc-ip: with a tunnel network the DC must lie in it at .2 to .15 ({tunnel_net})")
+    db.init_engine()
+    try:
+        async with db.sessionmaker()() as s:
+            if (await s.execute(select(Organization.id).where(Organization.slug == slug))).first():
+                sys.exit(f"unit {slug!r} already exists")
+            if (taken := (await s.execute(select(Organization.slug).where(Organization.hostname == hostname))).scalar_one_or_none()):
+                sys.exit(f"the host name {hostname} already belongs to unit {taken!r}")
+            if tunnel_net is not None:  # one gateway serves every unit: their tunnel networks must not overlap
+                rows = (await s.execute(select(Organization.slug, ModuleSetting.data).outerjoin(
+                    ModuleSetting, (ModuleSetting.org_id == Organization.id) & (ModuleSetting.module == "tunnel")))).all()
+                without = []
+                for other, data in rows:
+                    if not (other_net := (data or {}).get("subnet")):
+                        without.append(other)
+                    elif tunnel_net.overlaps(ipaddress.ip_network(other_net, strict=False)):
+                        sys.exit(f"--tunnel-subnet: {tunnel_net} overlaps the tunnel network {other_net} of unit {other!r}")
+                if without:
+                    print(f"note: unit(s) {', '.join(without)} have no tunnel network of their own: with several units their "  # ruff: ignore[print]
+                          "tunnel stays off until each one's tunnel settings name a subnet", file=sys.stderr)
+            org = Organization(slug=slug, name=name, timezone=args.timezone, hostname=hostname,
+                               ad_domain=ad_domain, ad_netbios=netbios, dc_ip=dc_ip)
+            s.add(org)
+            await s.flush()
+            if tunnel_net is not None:
+                s.add(ModuleSetting(org_id=org.id, module="tunnel", data={"subnet": str(tunnel_net)}))
+            s.add(ModuleSetting(org_id=org.id, module="core", data=CoreSettings(school_name=name).model_dump(mode="json")))
+            s.add(AuditLog(org_id=org.id, actor_type="system", actor_name="cli", action="core.unit.create",
+                           target_type="organization", target_id=str(org.id),
+                           details={"slug": slug, "hostname": hostname}))
+            await s.commit()
+    finally:
+        await db.dispose_engine()
+    print(f"created unit {slug}: {name} on {hostname}")  # ruff: ignore[print]
+    print(f"next: smp bootstrap --org-slug {slug} --org-name {name!r} ...  (its first admin)")  # ruff: ignore[print]
+
+
+async def _unit_list(_args) -> None:
+    """One line per unit: slug, host name, domain, DC address, name."""
+    from smp.core import db  # ruff: ignore[import-outside-top-level]
+    from smp.core.orgs import iter_orgs  # ruff: ignore[import-outside-top-level]
+
+    db.init_engine()
+    try:
+        async with db.sessionmaker()() as s:
+            orgs = await iter_orgs(s)
+    finally:
+        await db.dispose_engine()
+    if not orgs:
+        print("no units yet; run bootstrap first")  # ruff: ignore[print]
+    for o in orgs:
+        print("\t".join([o.slug, o.hostname or "-", o.ad_domain or "-", o.dc_ip or "-", o.name]))  # ruff: ignore[print]
+
+
 async def _status(args) -> None:
     """KEY=value lines: database reachable? school set up? Exit 1 if the DB is unreachable."""  # ruff: ignore[line-too-long]
     from sqlalchemy import func, text
@@ -165,7 +284,7 @@ async def _status(args) -> None:
     try:
         async with db.sessionmaker()() as s:
             await s.execute(text("SELECT 1"))
-            org = (await s.execute(select(Organization).where(Organization.slug == args.org_slug))).scalar_one_or_none()
+            org = (await s.execute(select(Organization).where(Organization.slug == await _org_slug(s, args.org_slug)))).scalar_one_or_none()
             admins = 0
             if org is not None:
                 admins = await s.scalar(
@@ -191,23 +310,26 @@ async def _dns_sync(args) -> None:
     import httpx
 
     from smp.core import db
-    from smp.core.config import get_settings
     from smp.core.models import Organization
-    from smp.modules.dns.api import push_to_sinkhole, sync_payload
+    from smp.modules.dns.api import push_to_sinkhole, sinkhole_target, sync_payload
 
     db.init_engine()
     try:
         async with db.sessionmaker()() as s:
-            org = (await s.execute(select(Organization).where(Organization.slug == args.org_slug))).scalar_one_or_none()
+            org = (await s.execute(select(Organization).where(Organization.slug == await _org_slug(s, args.org_slug)))).scalar_one_or_none()
             if org is None:
                 print("dns-sync: school not set up yet, nothing to sync")  # ruff: ignore[print]
                 return
             payload = await sync_payload(s, org.id)
+            try:
+                target = await sinkhole_target(s, org.id)  # the unit's own sinkhole, else the install's
+            except httpx.HTTPError as e:
+                sys.exit(f"dns-sync: {e}")
     finally:
         await db.dispose_engine()
-    url = get_settings().dns_sinkhole_url
+    url = target.url
     try:
-        await push_to_sinkhole(payload)
+        await push_to_sinkhole(payload, target)
     except httpx.HTTPError as e:
         sys.exit(f"dns-sync: the DNS sinkhole at {url} didn't take the lists ({type(e).__name__}: {e})")  # ruff: ignore[line-too-long]
     print(f"dns-sync: {payload.entries} blocked and {payload.allowlist} allowed domain(s) sent to {url}")  # ruff: ignore[line-too-long, print]
@@ -226,7 +348,7 @@ async def _directory_sync(args) -> None:
     db.init_engine()
     try:
         async with db.sessionmaker()() as s:
-            org = (await s.execute(select(Organization).where(Organization.slug == args.org_slug))).scalar_one_or_none()
+            org = (await s.execute(select(Organization).where(Organization.slug == await _org_slug(s, args.org_slug)))).scalar_one_or_none()
         if org is None:
             print("directory-sync: school not set up yet, nothing to sync")  # ruff: ignore[print]
             return
@@ -333,9 +455,10 @@ async def _create_token(args) -> None:
         sys.exit(f"unknown permissions: {sorted(unknown)}")
     db.init_engine()
     async with db.sessionmaker()() as s:
-        org = (await s.execute(select(Organization).where(Organization.slug == args.org_slug))).scalar_one_or_none()
+        slug = await _org_slug(s, args.org_slug)
+        org = (await s.execute(select(Organization).where(Organization.slug == slug))).scalar_one_or_none()
         if org is None:
-            sys.exit(f"no organization {args.org_slug!r}; run bootstrap first")
+            sys.exit(f"no organization {slug!r}; run bootstrap first")
         plain, digest = new_token("smpt")
         t = ApiToken(org_id=org.id, name=args.name, prefix=plain[:12], token_hash=digest, permissions=sorted(set(args.perm)))
         s.add(t)
@@ -432,8 +555,6 @@ def cmd_backup(args) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-public-function]
-    from smp.core.config import get_settings  # ruff: ignore[import-outside-top-level]
-
     p = argparse.ArgumentParser(prog="smp")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -441,23 +562,37 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
 
     b = sub.add_parser("bootstrap", help="create the first organization and admin user")  # ruff: ignore[line-too-long]
     b.add_argument("--org-name", required=True)
-    b.add_argument("--org-slug", default=get_settings().default_org)
+    b.add_argument("--org-slug", default=None, help="the unit (required once the server has several)")
     b.add_argument("--timezone", default="Europe/Budapest")
     b.add_argument("--admin-username", default="admin")
     b.add_argument("--otp", action="store_true", help="give the admin a one-time password (changed at first login)")  # ruff: ignore[line-too-long]
     b.add_argument("--machine", action="store_true", help="print KEY=value lines instead of sentences")  # ruff: ignore[line-too-long]
     b.set_defaults(func=lambda a: asyncio.run(_bootstrap(a)))
 
+    un = sub.add_parser("unit", help="the schools (units) sharing this server").add_subparsers(dest="unit_cmd", required=True)
+    ua = un.add_parser("add", help="add a school: its host name decides which school a request is for")
+    ua.add_argument("--slug", required=True)
+    ua.add_argument("--name", required=True)
+    ua.add_argument("--hostname", required=True, help="e.g. a.smp.tools; the one name this school answers on")
+    ua.add_argument("--ad-domain", help="its own Windows domain (default: the server's SMP_AD_DOMAIN)")
+    ua.add_argument("--netbios", help="its domain's NetBIOS name (at most 15 characters)")
+    ua.add_argument("--dc-ip", help="its domain controller's address (default: the server's SMP_DC_IP; with --tunnel-subnet: its .2)")
+    ua.add_argument("--tunnel-subnet", help="its network in the device tunnel, e.g. 10.77.1.0/24 (one gateway serves every unit: "
+                                            "they must not overlap; a unit without one has no tunnel)")
+    ua.add_argument("--timezone", default="Europe/Budapest")
+    ua.set_defaults(func=lambda a: asyncio.run(_unit_add(a)))
+    un.add_parser("list", help="the schools on this server").set_defaults(func=lambda a: asyncio.run(_unit_list(a)))
+
     st = sub.add_parser("status", help="database reachable? school set up? (KEY=value lines)")  # ruff: ignore[line-too-long]
-    st.add_argument("--org-slug", default=get_settings().default_org)
+    st.add_argument("--org-slug", default=None, help="the unit (required once the server has several)")
     st.set_defaults(func=lambda a: asyncio.run(_status(a)))
 
     ds = sub.add_parser("dns-sync", help="push the DNS block/allowlists to the sinkhole")  # ruff: ignore[line-too-long]
-    ds.add_argument("--org-slug", default=get_settings().default_org)
+    ds.add_argument("--org-slug", default=None, help="the unit (required once the server has several)")
     ds.set_defaults(func=lambda a: asyncio.run(_dns_sync(a)))
 
     dr = sub.add_parser("directory-sync", help="sync users, groups and rooms to the Windows domain (Samba AD)")  # ruff: ignore[line-too-long]
-    dr.add_argument("--org-slug", "--org", dest="org_slug", default=get_settings().default_org)
+    dr.add_argument("--org-slug", "--org", dest="org_slug", default=None, help="the unit (required once the server has several)")
     dr.set_defaults(func=lambda a: asyncio.run(_directory_sync(a)))
 
     pf = sub.add_parser("preflight", help="check configuration and database login; explain problems")  # ruff: ignore[line-too-long]
@@ -467,7 +602,7 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     t = sub.add_parser("create-token", help="create an API token for a service")
     t.add_argument("--name", required=True)
     t.add_argument("--perm", action="append", default=[], help="permission code, repeatable")  # ruff: ignore[line-too-long]
-    t.add_argument("--org-slug", default=get_settings().default_org)
+    t.add_argument("--org-slug", default=None, help="the unit (required once the server has several)")
     t.set_defaults(func=lambda a: asyncio.run(_create_token(a)))
 
     r = sub.add_parser("reencrypt-otps", help="re-encrypt stored one-time passwords after rotating SMP_SECRET_KEY")  # ruff: ignore[line-too-long]

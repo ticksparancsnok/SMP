@@ -16,7 +16,9 @@ A run (`run`) loads a snapshot of SMP, reads the directory over LDAPS in a threa
   people    POST /api/v1/directory/sync and `smp directory-sync`
 
 Runs are serialised per school (an asyncio lock in a process, a Postgres advisory lock between the
-server and the CLI). Nothing here raises into an event handler or the timer: a failure is logged,
+server and the CLI). Each school (unit, core/orgs.py) has its own domain and DC: the timer works through every unit
+that has a domain, side by side, and one unit's DC being down does not hold the others up; a run only ever
+reads the folder and opens the connection of its own unit. Nothing here raises into an event handler or the timer: a failure is logged,
 shown in the status, audited once (not once per retry), and tried again.
 
 Phase 8 (passwords through the directory) uses `ensure_user` / `ensure_users`: make sure the account
@@ -43,13 +45,15 @@ from smp.core import db
 from smp.core.config import get_settings
 from smp.core.db import utcnow
 from smp.core.events import Event
-from smp.core.models import AuditLog, Device, ModuleSetting, Organization, Room, User
+from smp.core.models import AuditLog, Device, ModuleSetting, Room, User
 from smp.core.module import ModuleRegistry
+from smp.core.orgs import Unit, iter_orgs, unit_of
 from smp.core.roles import ROLE_DEFS
 from smp.modules.directory import DirectorySettings
 from smp.modules.directory.desired import OU_UNASSIGNED, BuildContext, build
 from smp.modules.directory.ldapconn import DirectoryError, DirInfo, readiness, require_ready, service_connection
 from smp.modules.directory.ldapdir import LdapDir, LdapOpError
+from smp.modules.directory.lookup import unit_of_org_id
 from smp.modules.directory.models import KIND_OU, KIND_USER, STATE_ACTIVE, DirectoryObject
 from smp.modules.directory.snapshot import Snapshot, load_snapshot
 from smp.modules.directory.sync import MapEntry, Outcome, Reconciler
@@ -116,9 +120,17 @@ async def load_settings(s: AsyncSession, org_id: uuid.UUID) -> DirectorySettings
     return DirectorySettings.model_validate(row.data if row else {})
 
 
-async def default_org_id() -> uuid.UUID | None:
+async def domain_units() -> list[tuple[uuid.UUID, Unit]]:
+    """Every unit that has an AD domain (its own, or the install-wide SMP_AD_DOMAIN), oldest first: what the timer works through."""
     async with db.sessionmaker()() as s:
-        return (await s.execute(select(Organization.id).where(Organization.slug == get_settings().default_org))).scalar_one_or_none()
+        return [(o.id, u) for o in await iter_orgs(s) if (u := unit_of(o)).ad_domain.strip()]
+
+
+async def _unit_or_none(org_id: uuid.UUID) -> Unit | None:
+    try:
+        return await unit_of_org_id(org_id)
+    except DirectoryError:
+        return None
 
 
 @asynccontextmanager
@@ -137,10 +149,12 @@ async def _advisory_lock(org_id: uuid.UUID) -> AsyncIterator[None]:
 
 
 def _work(info: DirInfo, snap: Snapshot, mapping: dict[tuple[str, str], MapEntry], staff_roles: frozenset[str],
-          retention_days: int, only_users: set[str] | None, now: datetime, only_ous: set[str] | None = None) -> Outcome:
-    """The blocking part, in a thread: read the directory, compute the desired state, reconcile."""
+          retention_days: int, only_users: set[str] | None, now: datetime, only_ous: set[str] | None = None,
+          unit: Unit | None = None) -> Outcome:
+    """The blocking part, in a thread: read the directory of `unit`'s DC (None: the install-wide one), compute the desired
+    state, reconcile."""
     try:
-        with service_connection(patient=only_users is None) as conn:  # a one-user run has a person waiting
+        with service_connection(unit, patient=only_users is None) as conn:  # a one-user run has a person waiting
             ld = LdapDir(conn, info)
             tree = ld.read_tree(with_members=only_users is None)
             foreign = ld.read_foreign()
@@ -212,8 +226,18 @@ class DirectoryService:
             await asyncio.sleep(TICK_S)
 
     async def tick(self, bus: Any = None) -> None:
-        """Run the sync if it is due (never run, the interval is over, or the retry time has come)."""
-        if readiness().info is None or (org_id := await default_org_id()) is None:
+        """Run the sync of every unit for which it is due (never run, the interval is over, or the retry time has come).
+        The units run side by side, each with its own DC and its own status: one that fails or hangs holds no other up."""
+        units = await domain_units()
+        results = await asyncio.gather(*(self._tick_unit(org_id, unit, bus) for org_id, unit in units), return_exceptions=True)
+        for (org_id, _), r in zip(units, results, strict=True):
+            if isinstance(r, asyncio.CancelledError):
+                raise r
+            if isinstance(r, BaseException):
+                log.error("directory: the periodic sync of unit %s failed", org_id, exc_info=r)
+
+    async def _tick_unit(self, org_id: uuid.UUID, unit: Unit, bus: Any = None) -> None:
+        if readiness(unit).info is None:
             return
         st = self.state(org_id)
         if st.running or (st.next_due_at is not None and utcnow() < st.next_due_at):
@@ -223,7 +247,7 @@ class DirectoryService:
     # ------------------------------------------------------------------ events
 
     async def on_event(self, event: Event, bus: Any = None) -> None:
-        if readiness().info is None:  # no domain, or the DC is not up: nothing to do (the timer will run when it is)
+        if not await self._ready(event.org_id):  # no domain, or the unit's DC is not up: nothing to do (the timer will run when it is)
             return
         if event.subject.startswith(("core.device.", "domainjoin.")) and not _domainjoin_enabled(self.registry):
             return  # no domain join on this install: devices have no computer accounts
@@ -237,8 +261,14 @@ class DirectoryService:
             await self.on_event(Event(subject="core.device.moved", org_id=event.org_id, payload=p), bus)
 
     async def on_settings_changed(self, event: Event, bus: Any = None) -> None:
-        if event.payload.get("module") == "directory" and readiness().info is not None:
+        if event.payload.get("module") == "directory" and await self._ready(event.org_id):
             self.schedule(event.org_id, bus)
+
+    @staticmethod
+    async def _ready(org_id: uuid.UUID) -> bool:
+        """Is this unit's domain configured and its DC's files there?"""
+        unit = await _unit_or_none(org_id)
+        return unit is not None and readiness(unit).info is not None
 
     def schedule(self, org_id: uuid.UUID, bus: Any = None) -> None:
         """Run soon; changes meanwhile share this run. `bus`: where `directory.synced` is published."""
@@ -285,7 +315,8 @@ class DirectoryService:
         event bus to publish `directory.synced` on (none: no event; the service keeps no bus of its own, as there may be
         several apps in one process, in tests). `only_ous`: with `only_users`, also these building/room OUs (by key) and their
         parents (Phase 9 needs the OU of a room now)."""
-        info = require_ready()
+        unit = await unit_of_org_id(org_id)  # this school's domain and DC folder, never another's
+        info = require_ready(unit)
         async with db.sessionmaker()() as s:
             if not (await load_settings(s, org_id)).sync_enabled:
                 raise DirectoryError("directory.sync_disabled", "the directory sync is switched off in the settings", 409)
@@ -296,11 +327,11 @@ class DirectoryService:
             st.running = True
             try:
                 async with _advisory_lock(org_id):
-                    return await self._run_locked(org_id, info, reason, registry, only_users, session, bus, only_ous)
+                    return await self._run_locked(org_id, unit, info, reason, registry, only_users, session, bus, only_ous)
             finally:
                 st.running = False
 
-    async def _run_locked(self, org_id: uuid.UUID, info: DirInfo, reason: str, registry: ModuleRegistry,
+    async def _run_locked(self, org_id: uuid.UUID, unit: Unit, info: DirInfo, reason: str, registry: ModuleRegistry,
                           only_users: set[uuid.UUID] | None, session: AsyncSession | None, bus: Any = None,
                           only_ous: set[str] | None = None) -> RunInfo:
         started = time.monotonic()
@@ -319,7 +350,7 @@ class DirectoryService:
                                            joins=_domainjoin_enabled(registry))
             only = {str(u) for u in only_users} if only_users is not None else None
             outcome = await asyncio.to_thread(_work, info, snap, mapping, _staff_roles(registry, snap),
-                                              settings.deleted_retention_days, only, now, only_ous)
+                                              settings.deleted_retention_days, only, now, only_ous, unit)
             failure = outcome.fatal
             await self._persist(org_id, outcome, mapping, reason, only_users is not None, st)
         except DirectoryError as e:

@@ -4,10 +4,11 @@
 
 """Installer files on the server's disk, and handing them out without flooding the network.
 
-Layout under SMP_SOFTWARE_DIR (a Docker volume in the stack):
+Layout under SMP_SOFTWARE_DIR (a Docker volume in the stack), one folder per school
+(unit) so that schools sharing one SMP stack never share files or bytes:
 
-    files/<sha256>        every uploaded installer, once per content
-    incoming/<id>.part    uploads still arriving
+    <org_id>/files/<sha256>        every installer the school uploaded, once per content
+    <org_id>/incoming/<id>.part    uploads still arriving
 
 Uploads are streamed to disk (installers are often hundreds of MB; nothing is held in
 memory), hashed on the way, and checked to really be an .msi / .exe by their first bytes.
@@ -66,10 +67,15 @@ def root() -> Path:
     return Path(folder)
 
 
-def file_path(sha256: str) -> Path:
+def org_root(org_id: uuid.UUID) -> Path:
+    """The school's own folder (its name is the org id, never anything a user typed)."""
+    return root() / str(org_id)
+
+
+def file_path(org_id: uuid.UUID, sha256: str) -> Path:
     if not SHA256_RE.match(sha256):  # it becomes a path: never anything else than hex
         raise ValueError("not a SHA-256")
-    return root() / "files" / sha256
+    return org_root(org_id) / "files" / sha256
 
 
 def clean_file_name(name: str) -> str:
@@ -108,10 +114,10 @@ def _finish(f: BinaryIO) -> None:
     f.close()
 
 
-async def receive(request: Request, file_name: str) -> Received:
-    """Store the request body as an installer. Raises AppError for anything that isn't
+async def receive(request: Request, file_name: str, org_id: uuid.UUID) -> Received:
+    """Store the request body as an installer in the school's folder. Raises AppError for anything that isn't
     one (checked by extension AND content), too large, or no room on the disk."""
-    base = root()
+    base = org_root(org_id)
     name = clean_file_name(file_name)
     kind, magic = KINDS.get(Path(name).suffix.lower(), (None, b""))
     if not name or kind is None:
@@ -176,11 +182,29 @@ async def collect_garbage(db: AsyncSession) -> int:
     folder = get_settings().software_dir
     if not folder:
         return 0
-    keep = set((await db.execute(select(SoftwareUpload.sha256).distinct())).scalars())
+    keep: dict[str, set[str]] = {}
+    for org_id, sha256 in (await db.execute(select(SoftwareUpload.org_id, SoftwareUpload.sha256).distinct())).all():
+        keep.setdefault(str(org_id), set()).add(sha256)
     return await run_in_threadpool(_remove_unused_files, Path(folder), keep)
 
 
-def _remove_unused_files(base: Path, keep: set[str]) -> int:
+def _remove_unused_files(base: Path, keep: dict[str, set[str]]) -> int:
+    """Per school folder (<org_id>); a folder of a school without uploads keeps nothing.
+    Anything else in the software folder (e.g. a pre-1.1 `files/`) is left alone."""
+    removed = 0
+    if not base.is_dir():
+        return 0
+    for org_dir in base.iterdir():
+        try:
+            uuid.UUID(org_dir.name)
+        except ValueError:
+            continue
+        if org_dir.is_dir():
+            removed += _remove_unused_in(org_dir, keep.get(org_dir.name, set()))
+    return removed
+
+
+def _remove_unused_in(base: Path, keep: set[str]) -> int:
     now, removed = time.time(), 0
     for sub, wanted in (("files", lambda p: p.name in keep), ("incoming", lambda p: False)):
         folder = base / sub

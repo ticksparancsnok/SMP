@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import itertools
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -26,10 +28,19 @@ from typing import Any
 from sqlalchemy import select
 
 from smp.core import db
-from smp.core.config import get_settings
 from smp.core.events import Event
 from smp.core.models import AuditLog, Device, DeviceStatus, Organization, Room
-from smp.modules.tunnel import allocator, allowed_destinations, destinations, load_settings, tunnel_enabled, wg
+from smp.core.orgs import Unit, iter_orgs
+from smp.modules.tunnel import (
+    allocator,
+    allowed_destinations,
+    destinations,
+    effective_subnet,
+    load_settings,
+    tunnel_enabled,
+    unit_for,
+    wg,
+)
 from smp.modules.tunnel.models import TunnelPeer
 
 log = logging.getLogger(__name__)
@@ -50,21 +61,61 @@ class Peer:
 
 @dataclass
 class Plan:
-    """What the database says the gateway should be told, and why the others are left out."""
+    """What the database says the gateway should be told about one unit, and why the others are left out."""
 
-    doc: dict[str, Any]  # peers.json without "version"
+    doc: dict[str, Any]  # the unit's peers.json (v1) without "version"; empty while the unit has no tunnel
     peers: list[Peer]
     skipped: dict[uuid.UUID, str]  # device id -> why a registered peer is not allowed (for the audit entry)
+    unit: Unit | None = None
+    net: ipaddress.IPv4Network | None = None  # None: the unit has no tunnel subnet (several units, none of its own)
 
 
-async def default_org_id() -> uuid.UUID | None:
-    async with db.sessionmaker()() as s:
-        return (await s.execute(select(Organization.id).where(Organization.slug == get_settings().default_org))).scalar_one_or_none()
+# What the gateway accepts as a unit id (wg/units.sh) and as the DC's place in the unit's subnet
+# (docs/tunnel-gateway.md, "Several units"): slugs are wider than ids, so a long one is left out.
+_GATEWAY_ID = re.compile(r"^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$")
+DC_OFFSETS = range(2, allocator.POOL_START_OFFSET)  # .2 to .15
+_warned: set[tuple[str, str, str]] = set()  # logged once per process
+_warned_clash: set[tuple[str, ...]] = set()
+_warned_ids: set[str] = set()
 
 
-async def make_plan(s, org_id: uuid.UUID) -> Plan:
+def overlapping(nets: dict[uuid.UUID, ipaddress.IPv4Network]) -> set[uuid.UUID]:
+    """The units whose tunnel subnet overlaps another unit's."""
+    clashing: set[uuid.UUID] = set()
+    for (a, na), (b, nb) in itertools.combinations(nets.items(), 2):
+        if na.overlaps(nb):
+            clashing |= {a, b}
+    return clashing
+
+
+async def unit_problem(s, org_id: uuid.UUID) -> str | None:
+    """Why this unit gets no tunnel although it may want one (the status API shows it): "no_subnet" (several
+    units and none of its own), "subnet_overlap" (another unit's tunnel network overlaps it: peers.json is
+    not updated for anyone), "unit_id" (its slug can't be a gateway unit id). None: all fine."""
+    orgs = await iter_orgs(s)
+    if len(orgs) < 2:
+        return None
+    nets = {o.id: n for o in orgs if (n := await effective_subnet(s, o.id)) is not None}
+    if org_id not in nets:
+        return "no_subnet"
+    if org_id in overlapping(nets):
+        return "subnet_overlap"
+    if not _GATEWAY_ID.match(next(o.slug for o in orgs if o.id == org_id)):
+        return "unit_id"
+    return None
+
+
+async def make_plan(s, org_id: uuid.UUID, *, multi: bool = False) -> Plan:
+    """One unit's part of peers.json. `multi`: the install has several units (the file is v2)."""
     settings = await load_settings(s, org_id)
-    net = allocator.parse_subnet(settings.subnet)
+    unit = await unit_for(s, org_id)
+    net = await effective_subnet(s, org_id)
+    if net is None:
+        return Plan({}, [], {}, unit, None)
+    if multi and unit.dc_ips and not _dc_fits(net, unit.dc_ips[0]) and (unit.slug, unit.dc_ips[0], str(net)) not in _warned:
+        _warned.add((unit.slug, unit.dc_ips[0], str(net)))
+        log.warning("tunnel: unit %s: its DC address %s is not in its tunnel subnet %s at .2-.15: no DC route for it",
+                    unit.slug, unit.dc_ips[0], net)
     rows = (await s.execute(
         select(TunnelPeer, Device, Room.building_id)
         .join(Device, Device.id == TunnelPeer.device_id)
@@ -88,9 +139,32 @@ async def make_plan(s, org_id: uuid.UUID) -> Plan:
         "gateway_address": str(allocator.gateway_address(net)),
         "port": settings.port,
         "peers": [{"public_key": p.public_key, "address": p.address} for p in peers],
-        "allow": destinations.rules(allowed_destinations(settings)),
+        "allow": destinations.rules(allowed_destinations(settings, unit)),
     }
-    return Plan(doc, peers, skipped)
+    return Plan(doc, peers, skipped, unit, net)
+
+
+def _dc_fits(net: ipaddress.IPv4Network, address: str) -> bool:
+    """Is `address` where the gateway wants a unit's DC: inside the subnet at host offset .2-.15?"""
+    try:
+        offset = int(ipaddress.IPv4Address(address)) - int(net.network_address)
+    except ValueError:
+        return False
+    return offset in DC_OFFSETS and ipaddress.IPv4Address(address) in net
+
+
+def unit_entry(plan: Plan) -> dict[str, Any]:
+    """The plan as one `units[]` member of peers.json v2 (docs/tunnel-gateway.md, "Several units")."""
+    assert plan.unit is not None and plan.net is not None
+    entry: dict[str, Any] = {"id": plan.unit.slug, **{k: plan.doc[k] for k in ("subnet", "gateway_address", "peers", "allow")}}
+    if plan.unit.dc_ips and _dc_fits(plan.net, plan.unit.dc_ips[0]):
+        entry["dc_ip"] = plan.unit.dc_ips[0]
+        entry["dc_host"] = f"samba-dc-{plan.unit.slug}"
+    from smp.modules.agentdns import unit_sinkhole  # ruff: ignore[import-outside-top-level]
+
+    if (upstream := unit_sinkhole(plan.unit.slug)) is not None:
+        entry["dns_upstream"] = upstream
+    return entry
 
 
 class TunnelService:
@@ -100,7 +174,7 @@ class TunnelService:
         self._queued = False
         self._task: asyncio.Task[None] | None = None
         self._published: dict[str, Any] | None = None  # peers.json as last written (or read at the first render)
-        self._known: dict[str, tuple[uuid.UUID | None, tuple[uuid.UUID, ...]]] | None = None  # key -> device, buildings
+        self._known: dict[str, tuple[uuid.UUID | None, uuid.UUID | None, tuple[uuid.UUID, ...]]] | None = None  # key -> unit, device, buildings
         self._gateway_key: str | None = None
         self._last_sync = 0.0
 
@@ -183,37 +257,98 @@ class TunnelService:
             return False
 
     async def _render_locked(self) -> bool:
+        """Write peers.json for every unit: one unit = the v1 file as ever, several = v2 (one `units`
+        member per unit that has a tunnel subnet). Overlapping subnets: nothing is written, the gateway
+        keeps its last file."""
         directory = wg.shared_dir()
-        if (org_id := await default_org_id()) is None:
-            return False
         async with db.sessionmaker()() as s:
-            plan = await make_plan(s, org_id)
+            orgs = await iter_orgs(s)
+            if not orgs:
+                return False
+            multi = len(orgs) > 1
+            plans = [await make_plan(s, org.id, multi=multi) for org in orgs]
+            if multi and not self._v2_doc_ok(plans):
+                return False
+            doc = self._v2_doc(plans) if multi else plans[0].doc
             if self._published is None:
                 self._published = await asyncio.to_thread(wg.read_peers, directory) or {}
             if self._known is None:  # first render of this process: the keys the gateway has now
-                self._known = {p["public_key"]: (None, ()) for p in self._published.get("peers", []) if "public_key" in p}
+                self._known = self._published_keys(self._published, orgs)
             previous = {k: v for k, v in self._published.items() if k != "version"}
-            current = {p.public_key: (p.device_id, p.building_ids) for p in plan.peers}
-            self._audit_revoked(s, org_id, plan, current)
-            changed = previous != plan.doc
+            current = {p.public_key: (plan.unit.org_id, p.device_id, p.building_ids)
+                       for plan in plans if plan.unit is not None for p in plan.peers}
+            self._audit_revoked(s, plans, current)
+            changed = previous != doc
             if changed:
-                doc = {"version": int(self._published.get("version") or 0) + 1, **plan.doc}
-                await asyncio.to_thread(wg.write_peers, doc, directory)
-                self._published = doc
+                new_doc = {"version": int(self._published.get("version") or 0) + 1, **doc}
+                await asyncio.to_thread(wg.write_peers, new_doc, directory)
+                self._published = new_doc
             await s.commit()  # after the write: a failed write rolls the audit entries back too
             self._known = current
         return changed
 
-    def _audit_revoked(self, s, org_id: uuid.UUID, plan: Plan, current: dict) -> None:
+    @staticmethod
+    def _v2_doc_ok(plans: list[Plan]) -> bool:
+        """False (and one log line per change) when the units' subnets overlap: the gateway would refuse the file."""
+        nets = {p.unit.org_id: p.net for p in plans if p.unit is not None and p.net is not None}
+        clash = sorted(p.unit.slug for p in plans if p.unit is not None and p.unit.org_id in overlapping(nets))
+        if clash:
+            if tuple(clash) not in _warned_clash:
+                _warned_clash.add(tuple(clash))
+                log.error("tunnel: the tunnel subnets of units %s overlap: peers.json is not updated until that is fixed", ", ".join(clash))
+            return False
+        return True
+
+    @staticmethod
+    def _v2_doc(plans: list[Plan]) -> dict[str, Any]:
+        """peers.json v2 (without "version"): a `units` member for each unit that has a tunnel and a usable id."""
+        entries: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        dup_keys: set[str] = set()
+        for plan in plans:
+            if plan.net is None or plan.unit is None:
+                continue
+            if not _GATEWAY_ID.match(plan.unit.slug):
+                if plan.unit.slug not in _warned_ids:
+                    _warned_ids.add(plan.unit.slug)
+                    log.error("tunnel: unit %r can't be a gateway unit id (a-z, 0-9 and '-', at most 32, not starting or "
+                              "ending with '-'): it has no tunnel", plan.unit.slug)
+                continue
+            entries.append(unit_entry(plan))
+            for peer in plan.peers:
+                (dup_keys if peer.public_key in seen_keys else seen_keys).add(peer.public_key)
+        if dup_keys:  # the gateway refuses a whole file with one key in two units: leave that key out of both
+            log.error("tunnel: %d WireGuard key(s) are registered in two units: left out of peers.json", len(dup_keys))
+            for entry in entries:
+                entry["peers"] = [p for p in entry["peers"] if p["public_key"] not in dup_keys]
+        return {"port": next((p.doc["port"] for p in plans if p.net is not None), 51820), "units": entries}
+
+    @staticmethod
+    def _published_keys(published: dict[str, Any], orgs: list[Organization]) -> dict[str, tuple[uuid.UUID | None, uuid.UUID | None, tuple[uuid.UUID, ...]]]:
+        """The keys in a peers.json (either version) with the unit each belongs to, for the audit of revocations."""
+        by_slug = {o.slug: o.id for o in orgs}
+        only = orgs[0].id if len(orgs) == 1 else None
+        known: dict[str, tuple[uuid.UUID | None, uuid.UUID | None, tuple[uuid.UUID, ...]]] = {}
+        for p in published.get("peers", []):
+            if "public_key" in p:
+                known[p["public_key"]] = (only, None, ())
+        for unit in published.get("units", []):
+            for p in unit.get("peers", []):
+                if "public_key" in p:
+                    known[p["public_key"]] = (by_slug.get(unit.get("id")), None, ())
+        return known
+
+    def _audit_revoked(self, s, plans: list[Plan], current: dict) -> None:
         """One audit entry for every key that was on the gateway's list and no longer is.
         A key replaced by a newer one of the same device is a rotation (audited when it
         was registered), not a revocation."""
         assert self._known is not None
-        rotated_devices = {device_id for device_id, _ in current.values()}
-        for key, (device_id, building_ids) in self._known.items():
-            if key in current or (device_id is not None and device_id in rotated_devices):
+        rotated_devices = {device_id for _, device_id, _ in current.values()}
+        skipped = {device_id: why for plan in plans for device_id, why in plan.skipped.items()}
+        for key, (org_id, device_id, building_ids) in self._known.items():
+            if key in current or (device_id is not None and device_id in rotated_devices) or org_id is None:
                 continue
-            reason = plan.skipped.get(device_id) if device_id is not None else None
+            reason = skipped.get(device_id) if device_id is not None else None
             s.add(AuditLog(
                 org_id=org_id, actor_type="system", actor_name="tunnel", action="tunnel.peer.revoke",
                 target_type="device" if device_id else None, target_id=str(device_id) if device_id else None,
@@ -231,18 +366,21 @@ class TunnelService:
         first = self._gateway_key is None
         self._gateway_key = key
         log.info("tunnel: the gateway's public key %s", "is known now" if first else "changed")
-        if self.bus is not None and (org_id := await default_org_id()) is not None:
-            await self.bus.publish(Event(subject="agent.config.changed", org_id=org_id,
-                                         payload={"reason": "tunnel gateway key changed"}))
+        if self.bus is not None:
+            async with db.sessionmaker()() as s:
+                orgs = await iter_orgs(s)
+            for org in orgs:  # one gateway, so every unit's PCs need the new key
+                await self.bus.publish(Event(subject="agent.config.changed", org_id=org.id,
+                                             payload={"reason": "tunnel gateway key changed"}))
 
     async def sync_handshakes(self) -> int:
         """Store the gateway's latest handshake times in tunnel_peers. Returns how many rows changed."""
         status = wg.read_status()
-        if not status.peers or (org_id := await default_org_id()) is None:
+        if not status.peers:
             return 0
         changed = 0
         async with db.sessionmaker()() as s:
-            for peer in (await s.execute(select(TunnelPeer).where(TunnelPeer.org_id == org_id))).scalars():
+            for peer in (await s.execute(select(TunnelPeer))).scalars():
                 stat = status.peers.get(peer.public_key)
                 if stat is None or stat.last_handshake <= 0:
                     continue

@@ -6,7 +6,8 @@
 
 Two independent limits, both checked before any password hashing:
 
-  * per account: `max_failures` failed logins for one username (from any IP) within
+  * per account (in one unit: the same username in two schools is two accounts, each with its
+    own counter): `max_failures` failed logins for one username (from any IP) within
     FAILURE_MEMORY_SECONDS lock that username for `lockout_seconds`. Every place that
     checks a password counts here: wrong current passwords in the password change too
     (an unlocked teacher PC is no way around it; reaching the limit there also ends the
@@ -76,8 +77,9 @@ class LoginThrottle:  # ruff: ignore[undocumented-public-class]
         self._calls = 0
 
     @staticmethod
-    def _key(username: str) -> str:
-        return username.strip().casefold()
+    def _key(username: str, org: object = None) -> str:
+        # The unit is part of the account: "anna" of school A is not "anna" of school B.
+        return f"{org or ''}/{username.strip().casefold()}"
 
     @staticmethod
     def _prune(q: deque[float], older_than: float) -> None:
@@ -101,11 +103,11 @@ class LoginThrottle:  # ruff: ignore[undocumented-public-class]
             if until <= now:
                 del self._locked_until[k]
 
-    def locked(self, username: str) -> bool:  # ruff: ignore[undocumented-public-method]
-        until = self._locked_until.get(self._key(username))
+    def locked(self, username: str, org: object = None) -> bool:  # ruff: ignore[undocumented-public-method]
+        until = self._locked_until.get(self._key(username, org))
         return (until is not None) and (until > self._clock())
 
-    def allowed(self, ip: str, username: str) -> bool:  # ruff: ignore[undocumented-public-method]
+    def allowed(self, ip: str, username: str, org: object = None) -> bool:  # ruff: ignore[undocumented-public-method]
         now = self._clock()
         self._sweep(now)
         attempts = self._attempts.get(ip)
@@ -113,14 +115,14 @@ class LoginThrottle:  # ruff: ignore[undocumented-public-class]
             self._prune(attempts, now - 60.0)
             if len(attempts) >= self.ip_per_minute:
                 return False
-        return not self.locked(username)
+        return not self.locked(username, org)
 
     def record_attempt(self, ip: str, seconds_ago: float = 0.0) -> None:  # ruff: ignore[undocumented-public-method]
         self._attempts.setdefault(ip, deque()).append(self._clock() - seconds_ago)  # ruff: ignore[line-too-long]
 
-    def record_failure(self, username: str, seconds_ago: float = 0.0) -> None:  # ruff: ignore[undocumented-public-method]
+    def record_failure(self, username: str, seconds_ago: float = 0.0, org: object = None) -> None:  # ruff: ignore[undocumented-public-method]
         at = self._clock() - seconds_ago
-        key = self._key(username)
+        key = self._key(username, org)
         q = self._failures.setdefault(key, deque())
         self._prune(q, at - FAILURE_MEMORY_SECONDS)
         q.append(at)
@@ -128,8 +130,8 @@ class LoginThrottle:  # ruff: ignore[undocumented-public-class]
             self._locked_until[key] = at + self.lockout
             q.clear()  # a new count starts after the lockout
 
-    def record_success(self, username: str) -> None:  # ruff: ignore[undocumented-public-method]
-        self._failures.pop(self._key(username), None)
+    def record_success(self, username: str, org: object = None) -> None:  # ruff: ignore[undocumented-public-method]
+        self._failures.pop(self._key(username, org), None)
 
     def reset(self) -> None:  # ruff: ignore[undocumented-public-method]
         self._failures.clear()
@@ -150,22 +152,22 @@ async def seed_throttle_from_audit(throttle: LoginThrottle, db: AsyncSession) ->
     since = now - timedelta(seconds=max(FAILURE_MEMORY_SECONDS, throttle.lockout, 60.0))  # ruff: ignore[line-too-long]
     rows = (
         await db.execute(
-            select(AuditLog.action, AuditLog.ip, AuditLog.actor_name, AuditLog.at)
+            select(AuditLog.action, AuditLog.ip, AuditLog.actor_name, AuditLog.at, AuditLog.org_id)
             .where(AuditLog.action.in_(("core.auth.login", "core.auth.login_failed", "core.auth.password_change_failed")),  # ruff: ignore[line-too-long]
                    AuditLog.at >= since)
             .order_by(AuditLog.at)
         )
     ).all()
 
-    for action, ip_, username, at in rows:
+    for action, ip_, username, at, org_id in rows:
         ago = (now - at).total_seconds()
         if ago <= 60:
             throttle.record_attempt(ip_ or "unknown", seconds_ago=ago)
         # One counter per account
         if action in {"core.auth.login_failed", "core.auth.password_change_failed"}:  # ruff: ignore[line-too-long]
             # Replayed in order: lockouts too
-            throttle.record_failure(username or "", seconds_ago=ago)
+            throttle.record_failure(username or "", seconds_ago=ago, org=org_id)
         elif action == "core.auth.login":
-            throttle.record_success(username or "")
+            throttle.record_success(username or "", org=org_id)
 
     return len(rows)

@@ -28,9 +28,10 @@ from ldap3.core.exceptions import LDAPException
 
 from smp.core.identity import LDAP_SOURCE
 from smp.core.models import User
+from smp.core.orgs import Unit
 from smp.modules.directory import ldapconn
 from smp.modules.directory.ldapconn import DirectoryError, encode_password
-from smp.modules.directory.lookup import dn_of_user, upn_of
+from smp.modules.directory.lookup import dn_of_user, unit_of_org_id, upn_of
 from smp.modules.directory.service import ensure_users
 
 log = logging.getLogger(__name__)
@@ -109,15 +110,15 @@ def _reset(conn, dn: str, password: str, *, must_change: bool, unlock: bool) -> 
     _modify(conn, dn, flags, "the password flags")
 
 
-def _reset_one(dn: str, password: str, *, must_change: bool, unlock: bool) -> None:
-    with ldapconn.service_connection() as conn:
+def _reset_one(unit: Unit, dn: str, password: str, *, must_change: bool, unlock: bool) -> None:
+    with ldapconn.service_connection(unit) as conn:
         _reset(conn, dn, password, must_change=must_change, unlock=unlock)
 
 
-def _reset_many(items: list[tuple[str, str]]) -> list[DirectoryError | None]:
-    """One connection for many accounts (an import): None where it worked, the error where it didn't."""
+def _reset_many(unit: Unit, items: list[tuple[str, str]]) -> list[DirectoryError | None]:
+    """One connection (to the unit's DC) for many accounts (an import): None where it worked, the error where it didn't."""
     out: list[DirectoryError | None] = []
-    with ldapconn.service_connection() as conn:
+    with ldapconn.service_connection(unit) as conn:
         for dn, password in items:
             try:
                 _reset(conn, dn, password, must_change=True, unlock=True)
@@ -152,12 +153,13 @@ async def _dn(db, user: User, *, refresh: bool = False) -> str:
 
 async def _reset_account(db, user: User, password: str, *, must_change: bool, unlock: bool) -> None:
     dn = await _dn(db, user)
+    unit = await unit_of_org_id(user.org_id, db)
     try:
-        await asyncio.to_thread(_reset_one, dn, password, must_change=must_change, unlock=unlock)
+        await asyncio.to_thread(_reset_one, unit, dn, password, must_change=must_change, unlock=unlock)
     except _NoSuchObject:
         # The remembered DN is stale (the account moved, or was removed by hand): find or make it again.
         dn = await _dn(db, user, refresh=True)
-        await asyncio.to_thread(_reset_one, dn, password, must_change=must_change, unlock=unlock)
+        await asyncio.to_thread(_reset_one, unit, dn, password, must_change=must_change, unlock=unlock)
 
 
 async def set_password(db, user: User, password: str, *, must_change: bool) -> None:
@@ -176,7 +178,8 @@ async def change_password(db, user: User, old: str, new: str) -> None:
 
     Raises WrongPassword, AccountLocked, PasswordRejected, or another DirectoryError."""
     _check_domain_user(user)
-    match await ldapconn.user_bind_async(upn_of(user), old):
+    unit = await unit_of_org_id(user.org_id, db)
+    match await ldapconn.user_bind_async(upn_of(user, unit), old, unit):
         case ldapconn.BIND_OK | ldapconn.BIND_MUST_CHANGE:
             pass
         case ldapconn.BIND_LOCKED:
@@ -210,8 +213,11 @@ async def adopt_users(db, accounts: Sequence[tuple[User, str]]) -> list[tuple[Us
             except DirectoryError as e2:
                 failed.append((user, e2))
     todo = [(u, p) for u, p in todo if u.id in dns]
+    if not todo:
+        return failed
     try:
-        results = await asyncio.to_thread(_reset_many, [(dns[u.id], p) for u, p in todo])
+        unit = await unit_of_org_id(todo[0][0].org_id, db)
+        results = await asyncio.to_thread(_reset_many, unit, [(dns[u.id], p) for u, p in todo])
     except DirectoryError as e:
         return failed + [(u, e) for u, _ in todo]
     for (user, _), error in zip(todo, results, strict=True):

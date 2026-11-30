@@ -24,8 +24,9 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://smp:smp@localhost:5432/smp"
     db_echo: bool = False
 
-    # Slug of the org used when a login request does not name one.
-    # Single-school installs never need to think about orgs.
+    # Slug of the school the CLI works on when --org-slug is not given (and only while it is the
+    # sole one: with several units the CLI insists on --org-slug). Requests never use it: the
+    # Host picks the unit (smp/core/orgs.py).
     default_org: str = "default"
 
     session_ttl_hours: int = 12
@@ -142,6 +143,10 @@ class Settings(BaseSettings):
     # zone to the DC, and tunnel PCs may reach it. install.sh writes them.
     ad_domain: str = ""
     dc_ip: str = ""
+    # A second domain controller (a replica on the school LAN, docs/plans/phase11-multiunit-dc2.md
+    # section B): published to the PCs as a second AD server. Single-unit installs only; a unit
+    # with its own dc_ip column has the one DC. Empty = none.
+    dc2_ip: str = ""
 
     def enabled_module_names(self) -> set[str] | None:
         names = {n.strip() for n in self.enabled_modules.split(",") if n.strip()}

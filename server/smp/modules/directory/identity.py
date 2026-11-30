@@ -23,11 +23,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core.errors import AppError
 from smp.core.identity import LDAP_SOURCE
-from smp.core.models import User
+from smp.core.models import Organization, User
+from smp.core.orgs import unit_of
 from smp.core.otp import clear_otp
 from smp.modules.directory import ldapconn, passwords
 from smp.modules.directory.ldapconn import DirectoryError
-from smp.modules.directory.lookup import upn_of
+from smp.modules.directory.lookup import unit_of_org_id, upn_of
 
 log = logging.getLogger(__name__)
 
@@ -51,7 +52,9 @@ class LdapIdentityProvider:
     source = LDAP_SOURCE
 
     async def verify_password(self, user: User, password: str) -> bool:
-        match await ldapconn.user_bind_async(upn_of(user), password):
+        # The user's own unit: its domain's DC is asked, never another school's.
+        unit = await unit_of_org_id(user.org_id)
+        match await ldapconn.user_bind_async(upn_of(user, unit), password, unit):
             case ldapconn.BIND_OK:
                 # Not a one-time password any more (it was changed, e.g. at the PC): nothing left to force or to expire.
                 if user.must_change_password or user.otp_secret is not None:
@@ -79,8 +82,9 @@ class LdapIdentityProvider:
 
     # --- DirectoryPasswords (core/identity.py)
 
-    def directory_state(self) -> str:
-        return ldapconn.readiness().state
+    def directory_state(self, org: Organization | None = None) -> str:
+        """`org`: the unit asked about (the request's); None: the install-wide settings (a single-unit install)."""
+        return ldapconn.readiness(unit_of(org) if org is not None else None).state
 
     async def set_password(self, db: AsyncSession, user: User, password: str, *, must_change: bool) -> None:
         try:

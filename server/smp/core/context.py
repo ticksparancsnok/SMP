@@ -46,6 +46,7 @@ from smp.core.models import (
     Room,
     User,
 )
+from smp.core.orgs import require_org, resolve_org, unknown_unit
 from smp.core.security import hash_token
 
 if TYPE_CHECKING:
@@ -369,6 +370,17 @@ async def _principal_from_cookie(db: AsyncSession, token: str, registry: ModuleR
     return await principal_for_user(db, user, registry)
 
 
+async def _belongs_to_host(db: AsyncSession, principal: Principal, host: str | None) -> bool:
+    """Is the principal (a user's session or an API token) of the school this host name serves?
+    Several schools can share a server: a login of school A is no login on school B's host name,
+    whichever way it got there (cookies are per host anyway; a Bearer token is not). A host no
+    school answers on (several schools exist) is a 404, like everywhere (D-M11)."""
+    org = await resolve_org(db, host)
+    if org is None:
+        raise unknown_unit()
+    return org.id == principal.org_id
+
+
 async def get_principal(request: Request, db: AsyncSession = Depends(get_session)) -> Principal:
     registry: ModuleRegistry = request.app.state.registry
     auth = request.headers.get("authorization", "")
@@ -379,6 +391,8 @@ async def get_principal(request: Request, db: AsyncSession = Depends(get_session
         check_origin(request)
         principal = await _principal_from_cookie(db, cookie, registry)
     if principal is None:
+        raise AppError(status.HTTP_401_UNAUTHORIZED, "auth.not_authenticated", "not authenticated")
+    if not await _belongs_to_host(db, principal, request.headers.get("host")):
         raise AppError(status.HTTP_401_UNAUTHORIZED, "auth.not_authenticated", "not authenticated")
     if principal.must_change_password and request.url.path not in _ALLOWED_DURING_PASSWORD_CHANGE:
         raise AppError(status.HTTP_403_FORBIDDEN, "auth.password_change_required", "password change required")
@@ -416,6 +430,9 @@ async def websocket_ctx(websocket: Any, db: AsyncSession) -> Ctx | None:
     principal = await _principal_from_cookie(db, cookie, websocket.app.state.registry)
     if principal is None or principal.must_change_password:
         return None
+    org = await resolve_org(db, websocket.headers.get("host"))
+    if org is None or org.id != principal.org_id:
+        return None
     return Ctx(websocket, db, principal, principal.org_id)
 
 
@@ -441,11 +458,9 @@ def require(*perms: str, any_room: bool = False) -> Callable[..., Awaitable[Ctx]
 
 
 async def public_ctx(request: Request, db: AsyncSession = Depends(get_session)) -> Ctx:
-    """Unauthenticated context bound to the default org (for public routes such as
-    short-link redirects)."""
-    org = (
-        await db.execute(select(Organization).where(Organization.slug == get_settings().default_org))
-    ).scalar_one_or_none()
-    if org is None:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "not bootstrapped")
+    """Unauthenticated context bound to the school this host name serves (for public routes such
+    as short-link redirects): 404 `core.unknown_unit` on a host no school answers on."""
+    org = await require_org(
+        db, request.headers.get("host"), none_exist=HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "not bootstrapped")
+    )
     return Ctx(request, db, None, org.id)

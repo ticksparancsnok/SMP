@@ -18,7 +18,7 @@ from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core.errors import AppError
-from smp.core.models import AuthSource, User
+from smp.core.models import AuthSource, Organization, User
 from smp.core.security import verify_password_async
 
 # A domain user (Samba AD): the password lives in the domain, not in password_hash.
@@ -44,8 +44,9 @@ class DirectoryPasswords(Protocol):
     directory module. Failures are AppErrors (503 directory.unavailable, 422 directory.password_rejected,
     400 auth.wrong_current_password, 423 auth.account_locked)."""
 
-    def directory_state(self) -> str:
-        """"ok", "dc_not_ready" (a domain is configured, its controller is not usable yet) or "not_configured"."""
+    def directory_state(self, org: Organization | None = None) -> str:
+        """For the unit `org` (None: the install-wide settings): "ok", "dc_not_ready" (a domain is configured, its
+        controller is not usable yet) or "not_configured"."""
         ...
 
     async def set_password(self, db: AsyncSession, user: User, password: str, *, must_change: bool) -> None:

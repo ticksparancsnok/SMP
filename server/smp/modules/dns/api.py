@@ -11,9 +11,14 @@ its parents, and for the sinkhole sync Postgres builds the JSON itself; one sync
 school at a time."""
 
 import asyncio
+import os
+import re
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, Query, Request, status
@@ -27,7 +32,7 @@ from smp.core.api import Page
 from smp.core.config import get_settings
 from smp.core.context import Ctx, client_ip, require
 from smp.core.errors import AppError
-from smp.core.models import ModuleSetting
+from smp.core.models import ModuleSetting, Organization
 from smp.core.uploads import read_limited
 from smp.modules.dns import imports
 from smp.modules.dns.domains import (
@@ -212,17 +217,76 @@ async def _dns_settings(s: AsyncSession, org_id: uuid.UUID):
     return DnsSettings.model_validate(row.data if row else {})
 
 
-async def push_to_sinkhole(payload: SyncPayload) -> None:
-    """Replace the Go sinkhole's lists (it applies allowlist -> blocklist -> allow).
-    Raises httpx.HTTPError if it can't be reached or refuses the token."""
+@dataclass(frozen=True)
+class SinkholeTarget:
+    """Where one school's lists go. The token is a secret: never put a target in a response."""
+
+    url: str
+    token: str = ""
+
+
+class SinkholeNotConfigured(httpx.HTTPError):
+    """The school has no sinkhole of its own, and an instance with several schools has no
+    shared one: nothing is sent (sending one school's list to another's sinkhole, or
+    replacing it, would be worse than not syncing)."""
+
+
+UNIT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")  # a docker service / DNS label (and a folder name)
+
+
+def units_dir() -> Path:
+    """Where the per-unit sinkhole secrets are mounted (<dir>/<slug>/dns-sync-token, read
+    only; written by the unit generator). SMP_DNS_UNITS_DIR; read when used."""
+    return Path(os.environ.get("SMP_DNS_UNITS_DIR", "/units"))
+
+
+def _unit_token(slug: str) -> str | None:
+    if not UNIT_SLUG_RE.match(slug):  # the slug becomes a path and a host name
+        return None
+    try:
+        token = (units_dir() / slug / "dns-sync-token").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return token or None
+
+
+def env_target() -> SinkholeTarget:
+    """The deployment's single sinkhole (SMP_DNS_SINKHOLE_URL, SMP_DNS_SYNC_TOKEN)."""
     settings = get_settings()
+    return SinkholeTarget(settings.dns_sinkhole_url, settings.dns_sync_token)
+
+
+async def sinkhole_target(s: AsyncSession, org_id: uuid.UUID) -> SinkholeTarget:
+    """The sinkhole of this school (unit).
+
+    A unit has its own sinkhole container, `dns-sinkhole-<slug>` (same port as the
+    environment's sinkhole URL), and its token in <units_dir>/<slug>/dns-sync-token. A
+    school without that token file is a single-school install: the environment's
+    sinkhole, as before, but only while it is the only school (else SinkholeNotConfigured).
+    Neither URL nor token is a module setting: the settings API would show them, and
+    an admin must not be able to point the token at another host."""
+    slug = await s.scalar(select(Organization.slug).where(Organization.id == org_id))
+    token = _unit_token(slug) if slug else None
+    if token is not None:
+        port = urlsplit(get_settings().dns_sinkhole_url).port or 8080
+        return SinkholeTarget(f"http://dns-sinkhole-{slug}:{port}", token)
+    if await s.scalar(select(func.count()).select_from(Organization)) > 1:
+        raise SinkholeNotConfigured(f"school {slug!r} has no DNS sinkhole of its own ({units_dir()}/<slug>/dns-sync-token)")
+    return env_target()
+
+
+async def push_to_sinkhole(payload: SyncPayload, target: SinkholeTarget | None = None) -> None:
+    """Replace the Go sinkhole's lists (it applies allowlist -> blocklist -> allow).
+    `target`: the school's sinkhole (sinkhole_target); none = the environment's.
+    Raises httpx.HTTPError if it can't be reached or refuses the token."""
+    target = target or env_target()
     headers = {"Content-Type": "application/json"}
-    if settings.dns_sync_token:
-        headers["Authorization"] = f"Bearer {settings.dns_sync_token}"
+    if target.token:
+        headers["Authorization"] = f"Bearer {target.token}"
     # A big list is ~15 MB the sinkhole parses and writes to disk: give it time.
     async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0)) as client:
         response = await client.post(
-            settings.dns_sinkhole_url.rstrip("/") + "/api/blocklist/sync",
+            target.url.rstrip("/") + "/api/blocklist/sync",
             content=payload.body,
             headers=headers,
         )
@@ -239,7 +303,8 @@ async def sync_org(org_id: uuid.UUID) -> None:
     async with lock:
         async with db.sessionmaker()() as s:
             payload = await sync_payload(s, org_id)
-        await push_to_sinkhole(payload)
+            target = await sinkhole_target(s, org_id)
+        await push_to_sinkhole(payload, target)
 
 
 async def sync_sinkhole(ctx: Ctx) -> None:
@@ -505,16 +570,15 @@ async def check_domain(domain: str, ctx: Ctx = Depends(require(READ))) -> dict:
 async def sync_status(ctx: Ctx = Depends(require(READ))):
     count = await ctx.db.scalar(select(func.count()).where(DnsBlocklistEntry.org_id == ctx.org_id))
     allowed = await ctx.db.scalar(select(func.count()).where(DnsAllowlistEntry.org_id == ctx.org_id))
-    settings = get_settings()
+    sinkhole_url = ""
     try:
+        target = await sinkhole_target(ctx.db, ctx.org_id)
+        sinkhole_url = target.url
         async with httpx.AsyncClient(timeout=3.0) as client:
             headers = {}
-            if settings.dns_sync_token:
-                headers["Authorization"] = f"Bearer {settings.dns_sync_token}"
-            response = await client.get(
-                settings.dns_sinkhole_url.rstrip("/") + "/api/blocklist/status",
-                headers=headers,
-            )
+            if target.token:
+                headers["Authorization"] = f"Bearer {target.token}"
+            response = await client.get(target.url.rstrip("/") + "/api/blocklist/status", headers=headers)
             # 200 only when the sinkhole is reachable *and* accepts our sync token.
             sync_configured = response.status_code == 200
     except httpx.HTTPError:
@@ -523,7 +587,7 @@ async def sync_status(ctx: Ctx = Depends(require(READ))):
         entries=count or 0,
         allowlist_entries=allowed or 0,
         builtin_blocklist=list(BUILTIN_BLOCKLIST),
-        sinkhole_url=settings.dns_sinkhole_url,
+        sinkhole_url=sinkhole_url,
         sync_configured=sync_configured,
         block_page_language=(await _dns_settings(ctx.db, ctx.org_id)).block_page_language,
     )

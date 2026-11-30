@@ -29,9 +29,9 @@ from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import Device, DeviceStatus, Policy, PolicyAssignment, Room
 from smp.modules.agent.api import _audit, authenticate_agent
-from smp.modules.tunnel import allocator, load_settings, tunnel_enabled, wg
+from smp.modules.tunnel import allocator, effective_subnet, tunnel_enabled, wg
 from smp.modules.tunnel.models import TunnelPeer
-from smp.modules.tunnel.service import TunnelService, make_plan
+from smp.modules.tunnel.service import TunnelService, make_plan, unit_problem
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -93,7 +93,8 @@ async def register(request: Request) -> RegisterOut:
         if (device is None or device.org_id != found.org_id or device.status != DeviceStatus.ACTIVE
                 or device.agent_public_key is None or not await tunnel_enabled(s, device)):
             raise AppError(status.HTTP_403_FORBIDDEN, "tunnel.not_enabled", "the tunnel is not enabled for this computer")
-        net = allocator.parse_subnet((await load_settings(s, found.org_id)).subnet)
+        if (net := await effective_subnet(s, found.org_id)) is None:  # several units, none of its own for this one
+            raise AppError(status.HTTP_403_FORBIDDEN, "tunnel.not_enabled", "this school has no tunnel network")
 
         for _ in range(ALLOCATION_TRIES):
             # Looked up again each time: after a rollback the objects of the failed attempt are gone.
@@ -165,7 +166,7 @@ async def tunnel_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))
         stmt = stmt.where(Device.room_id.in_(rooms))
     devices = list((await ctx.db.execute(stmt)).scalars())
     peers = {p.device_id: p for p in (await ctx.db.execute(ctx.select(TunnelPeer))).scalars()}
-    net = allocator.parse_subnet((await load_settings(ctx.db, ctx.org_id)).subnet)
+    net = await effective_subnet(ctx.db, ctx.org_id)  # None: several units and none of its own: no tunnel
     # Nobody assigned a tunnel policy yet (the usual case): off for all, without a lookup per computer.
     any_policy = await ctx.db.scalar(
         select(PolicyAssignment.id).join(Policy, Policy.id == PolicyAssignment.policy_id)
@@ -174,10 +175,10 @@ async def tunnel_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))
     out: list[DeviceTunnel] = []
     for d in devices:
         peer = peers.get(d.id)
-        registered = peer is not None and allocator.in_pool(net, peer.address)
+        registered = net is not None and peer is not None and allocator.in_pool(net, peer.address)
         out.append(DeviceTunnel(
             device_id=d.id,
-            enabled=any_policy and await tunnel_enabled(ctx.db, d),
+            enabled=net is not None and any_policy and await tunnel_enabled(ctx.db, d),
             registered=registered,
             address=peer.address if registered and peer else None,
             last_handshake_at=peer.last_handshake_at if registered and peer else None,
@@ -194,6 +195,11 @@ class GatewayOut(BaseModel):
     peers_total: int  # computers the gateway is told about (registered and allowed)
     peers_with_handshake: int  # ... of which have connected at least once
     shared_dir_present: bool  # false: no gateway container on this install
+    # Why this school has no tunnel network although the install could give it one (several schools share
+    # the gateway): "no_subnet" (it has no `subnet` of its own in its settings), "subnet_overlap" (another
+    # school's network overlaps it: the gateway's list is not updated for anyone until one is changed),
+    # "unit_id" (its slug can't be a gateway unit id). null: nothing wrong.
+    problem: str | None = None
 
 
 @router.get("/gateway", response_model=GatewayOut)
@@ -205,4 +211,5 @@ async def gateway(ctx: Ctx = Depends(require(READ_SETTINGS))) -> GatewayOut:
         peers_total=len(plan.peers),
         peers_with_handshake=sum(1 for p in plan.peers if (stat := gw.peers.get(p.public_key)) and stat.last_handshake > 0),
         shared_dir_present=wg.dir_present(),
+        problem=await unit_problem(ctx.db, ctx.org_id),
     )

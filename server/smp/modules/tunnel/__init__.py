@@ -36,12 +36,12 @@ from typing import Any
 from fastapi import APIRouter
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from pydantic_core import PydanticCustomError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from smp.core.config import get_settings
-from smp.core.models import Device, DeviceStatus, ModuleSetting
+from smp.core.models import Device, DeviceStatus, ModuleSetting, Organization
 from smp.core.module import Module
+from smp.core.orgs import Unit, unit_of
 from smp.core.policy import effective_policies
 from smp.modules.tunnel import allocator, destinations, wg
 
@@ -135,9 +135,29 @@ async def load_settings(db: AsyncSession, org_id) -> TunnelSettings:
     return TunnelSettings.model_validate(row.data if row else {})
 
 
-def allowed_destinations(settings: TunnelSettings) -> list[str]:
-    """What tunnel PCs may reach: the admin's list plus the domain controller, when there is one."""
-    return destinations.with_domain_controller(settings.allowed_destinations, get_settings().dc_ip)
+async def unit_for(db: AsyncSession, org_id) -> Unit:
+    """The unit's infrastructure facts (smp/core/orgs.py)."""
+    org = await db.get(Organization, org_id)
+    assert org is not None  # every caller holds a row that references it
+    return unit_of(org)
+
+
+async def effective_subnet(db: AsyncSession, org_id) -> ipaddress.IPv4Network | None:
+    """The unit's tunnel network, or None: a unit of a multi-unit install that has no `subnet` of its own
+    in its tunnel settings has no tunnel (two units must never both default to 10.77.0.0/16). With one
+    unit the default applies as before."""
+    row = await db.get(ModuleSetting, (org_id, "tunnel"))
+    data = row.data if row else {}
+    if not data.get("subnet") and (await db.scalar(select(func.count()).select_from(Organization)) or 0) > 1:
+        return None
+    return allocator.parse_subnet(TunnelSettings.model_validate(data).subnet)
+
+
+def allowed_destinations(settings: TunnelSettings, unit: Unit) -> list[str]:
+    """What tunnel PCs may reach: the admin's list plus the unit's domain controller, when it has one.
+    Tunnel PCs use the first DC only (docs/plans/phase11-multiunit-dc2.md, D-R2): a second DC lives on
+    the school LAN, out of the tunnel's reach."""
+    return destinations.with_domain_controller(settings.allowed_destinations, unit.dc_ips[0] if unit.dc_ips else "")
 
 
 async def tunnel_enabled(db: AsyncSession, device: Device) -> bool:
@@ -192,6 +212,8 @@ class TunnelModule(Module):
         if device.status != DeviceStatus.ACTIVE or not await tunnel_enabled(db, device):
             return None
         settings = await load_settings(db, device.org_id)
+        if (net := await effective_subnet(db, device.org_id)) is None:  # a unit without a subnet of its own
+            return None
         endpoints = [
             {"kind": kind, "host": host, "port": port}
             for kind, host, port in (
@@ -203,13 +225,12 @@ class TunnelModule(Module):
         gateway_key = wg.read_status().public_key
         if not endpoints or gateway_key is None:
             return None
-        net = allocator.parse_subnet(settings.subnet)
         section: dict[str, Any] = {
             "enabled": True,
             "gateway_public_key": gateway_key,
             "endpoints": endpoints,
             "allowed_ips": list(dict.fromkeys([f"{allocator.gateway_address(net)}/32",
-                                               *destinations.routes(allowed_destinations(settings))])),
+                                               *destinations.routes(allowed_destinations(settings, await unit_for(db, device.org_id)))])),
             "keepalive": settings.keepalive,
         }
         from smp.modules.tunnel.models import TunnelPeer

@@ -14,16 +14,35 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from smp.core import db as core_db
 from smp.core.config import get_settings
-from smp.core.models import Device, User
+from smp.core.models import Device, Organization, User
+from smp.core.orgs import Unit, unit_of
 from smp.modules.directory import naming
+from smp.modules.directory.ldapconn import DirectoryError
 from smp.modules.directory.models import KIND_USER, STATE_ACTIVE, DirectoryObject
 
 
-def upn_of(user: User) -> str:
+async def unit_of_org_id(org_id: uuid.UUID, session: AsyncSession | None = None) -> Unit:
+    """The unit (core/orgs.py) of the school with this id: its AD domain and the folders shared with its DC. `session`:
+    the caller's, if it has one (else a short one of our own: the login check has none). Raises DirectoryError
+    `directory.not_configured` when there is no such school."""
+    if session is not None:
+        org = await session.get(Organization, org_id)
+    else:
+        async with core_db.sessionmaker()() as s:
+            org = await s.get(Organization, org_id)
+    if org is None:
+        raise DirectoryError("directory.not_configured", "no such school", 409)
+    return unit_of(org)
+
+
+def upn_of(user: User, unit: Unit | None = None) -> str:
     """The user's userPrincipalName, `username@<AD domain>`: what the user types to log on, and what
-    ldapconn.user_bind() wants. For a username made under the current rule it is simply that."""
-    return naming.upn_of_username(user.username, get_settings().ad_domain.strip().lower())
+    ldapconn.user_bind() wants. For a username made under the current rule it is simply that. `unit`: the user's
+    own unit (unit_of_org_id(user.org_id)), whose domain it is; None: the install-wide SMP_AD_DOMAIN."""
+    domain = unit.ad_domain if unit is not None else get_settings().ad_domain
+    return naming.upn_of_username(user.username, domain.strip().lower())
 
 
 async def dn_of_user(db: AsyncSession, user: User) -> str | None:

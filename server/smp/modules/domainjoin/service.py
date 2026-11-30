@@ -10,6 +10,9 @@ request to the domain controller (dcqueue.py). The result is stored encrypted, t
 What triggers a pass: device and policy events, the directory's settings, and a timer (retries
 whose delay is over). Passes are serialised and bursts of events collapse into one. Nothing here
 ever raises into the caller: a failure is logged and the next trigger tries again.
+
+Each school (unit, core/orgs.py) has its own DC and its own queue folder: a pass works through every unit side by
+side, with each request going to its own unit's queue, and a unit whose DC is down or silent does not hold the others up.
 """
 
 from __future__ import annotations
@@ -23,9 +26,9 @@ from typing import Any
 from sqlalchemy import select
 
 from smp.core import db
-from smp.core.config import get_settings
 from smp.core.events import Event
-from smp.core.models import AuditLog, Device, DeviceStatus, Organization, Policy, PolicyAssignment, Room
+from smp.core.models import AuditLog, Device, DeviceStatus, Policy, PolicyAssignment, Room
+from smp.core.orgs import Unit, iter_orgs, unit_of
 from smp.core.security import encrypt_secret
 from smp.modules.directory import ldapconn
 from smp.modules.directory.ldapconn import DirectoryError
@@ -52,11 +55,6 @@ def backoff_s(attempts: int) -> int:
 
 def now() -> datetime:
     return datetime.now(UTC)
-
-
-async def default_org_id() -> uuid.UUID | None:
-    async with db.sessionmaker()() as s:
-        return (await s.execute(select(Organization.id).where(Organization.slug == get_settings().default_org))).scalar_one_or_none()
 
 
 async def computer_ou(s, device: Device) -> str:
@@ -149,17 +147,31 @@ class DomainJoinService:
     # ------------------------------------------------------------------ one pass
 
     async def run_once(self) -> None:
-        if not await self._anything_to_do() or (org_id := await default_org_id()) is None:
+        """A pass over every unit, side by side: each has its own DC and queue, so one that is down (its requests wait
+        up to a minute) must not hold the others up."""
+        if not await self._anything_to_do():
             return
-        await self._housekeeping(org_id)
-        if not dcqueue.dir_present() or ldapconn.readiness().info is None:
+        async with db.sessionmaker()() as s:
+            units = [(o.id, unit_of(o)) for o in await iter_orgs(s)]
+        results = await asyncio.gather(*(self._run_unit(org_id, unit) for org_id, unit in units), return_exceptions=True)
+        for (org_id, _), r in zip(units, results, strict=True):
+            if isinstance(r, asyncio.CancelledError):
+                raise r
+            if isinstance(r, BaseException):
+                log.error("domainjoin: the pass for unit %s failed", org_id, exc_info=r)
+
+    async def _run_unit(self, org_id: uuid.UUID, unit: Unit) -> None:
+        # Housekeeping (blobs nobody fetched, restart leftovers) is the same whether or not the DC is there. A unit
+        # without a domain has nothing to provision: it gets that and no more.
+        await self._housekeeping(org_id, unit)
+        if not dcqueue.dir_present(unit) or ldapconn.readiness(unit).info is None:
             return  # no domain controller (yet): nothing to ask
         todo = await self._plan(org_id)
         for i in range(0, len(todo), BATCH):
-            outcomes = await asyncio.gather(*(self._provision(d) for d in todo[i:i + BATCH]))
+            outcomes = await asyncio.gather(*(self._provision(d, unit) for d in todo[i:i + BATCH]))
             if outcomes.count("timeout") == len(outcomes):
                 # The DC answers none of them: asking for the rest now would only wait for as long.
-                log.warning("domainjoin: the domain controller did not answer; the others wait for the next pass")
+                log.warning("domainjoin: the domain controller of %s did not answer; the others wait for the next pass", unit.slug)
                 break
 
     @staticmethod
@@ -173,7 +185,7 @@ class DomainJoinService:
                     return True
         return False
 
-    async def _housekeeping(self, org_id: uuid.UUID) -> None:
+    async def _housekeeping(self, org_id: uuid.UUID, unit: Unit) -> None:
         """Requests a restart interrupted, blobs nobody fetched in time, results nobody waits for."""
         async with db.sessionmaker()() as s:
             # A pass is serialised, so a row still "provisioning" is left over from a stopped server.
@@ -191,7 +203,7 @@ class DomainJoinService:
                 audit(s, device, "domainjoin.expired", {"hostname": device.hostname, "machine_name": row.machine_name},
                       await building_ids_of(s, device))
             await s.commit()
-        await dcqueue.sweep_results(self._inflight)
+        await dcqueue.sweep_results(self._inflight, unit=unit)
 
     async def _plan(self, org_id: uuid.UUID) -> list[uuid.UUID]:
         """Make rows for the PCs that need one and return the devices to ask the DC about."""
@@ -240,8 +252,8 @@ class DomainJoinService:
         row.blob_enc = row.blob_created_at = None
         audit(s, device, "domainjoin.invalid_name", {"hostname": device.hostname}, building_ids)
 
-    async def _provision(self, device_id: uuid.UUID) -> str:
-        """Ask the DC for one PC's blob. Returns "ok", "failed" or "timeout". Never raises."""
+    async def _provision(self, device_id: uuid.UUID, unit: Unit | None = None) -> str:
+        """Ask the DC (the queue) of `unit` for one PC's blob. Returns "ok", "failed" or "timeout". Never raises."""
         try:
             async with db.sessionmaker()() as s:
                 device = await s.get(Device, device_id)
@@ -267,7 +279,7 @@ class DomainJoinService:
                     await self._failed(device_id, f"the domain's OU for the computer is not available: {e}", reuse)
                     return "failed"
             try:
-                result = await dcqueue.run_job(name, ou_dn, reuse, self._inflight)
+                result = await dcqueue.run_job(name, ou_dn, reuse, self._inflight, unit)
             except dcqueue.JobTimeout as e:
                 await self._failed(device_id, str(e), True)  # it may have made the account anyway
                 return "timeout"

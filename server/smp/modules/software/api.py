@@ -352,7 +352,7 @@ async def upload(
     """The installer file as the raw request body (not a form). Stored once per content."""
     # Don't keep a database connection (and transaction) open while gigabytes arrive.
     await ctx.db.rollback()
-    got = await storage.receive(request, filename)
+    got = await storage.receive(request, filename, ctx.org_id)
     u = SoftwareUpload(org_id=ctx.org_id, sha256=got.sha256, size=got.size, kind=got.kind,
                        file_name=got.file_name, created_by=ctx.principal.id)
     ctx.db.add(u)
@@ -710,7 +710,7 @@ async def agent_download(package_id: uuid.UUID, request: Request):
             raise AppError(status.HTTP_404_NOT_FOUND, "software.not_assigned", "this package isn't assigned to this computer")
         sha256, size = p.upload.sha256, p.upload.size
         settings = await settings_for(s, device.org_id)
-    path = storage.file_path(sha256)
+    path = storage.file_path(device.org_id, sha256)
     if not await run_in_threadpool(path.is_file):
         log.error("software: the file of package %s (%s) is missing from %s", package_id, sha256, path.parent)
         raise AppError(status.HTTP_404_NOT_FOUND, "software.file_missing", "the installer file is missing on the server")

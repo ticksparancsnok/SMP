@@ -12,6 +12,12 @@ docker-compose.yml mounts it read-only in the server):
     sync-password    the password of the `smp-sync` account; it can rotate, so it is read again
                      when a bind is refused
 
+With several units (schools) each unit has its own DC and its own folder: <SMP_AD_SHARE_DIR>/<slug>
+(core/orgs.py `unit_of`). The functions below take the `Unit` whose DC is meant (readiness, require_ready,
+service_connection, user_bind); `None` is the install-wide settings (SMP_AD_DOMAIN, SMP_AD_SHARE_DIR), for a
+caller that has no unit and for the tests. Nothing here remembers anything per DC: every call reads the unit's
+files anew.
+
 The files appear only once the DC has started. Until then the module reports "DC not ready"
 and retries later. ldap3 is synchronous: everything here is called from a thread
 (asyncio.to_thread), never from the event loop; user_bind_async() is the async wrapper.
@@ -41,6 +47,7 @@ from ldap3 import NONE, SIMPLE, SYNC, Connection, Server, Tls
 from ldap3.core.exceptions import LDAPException
 
 from smp.core.config import get_settings
+from smp.core.orgs import Unit
 
 log = logging.getLogger(__name__)
 
@@ -103,12 +110,19 @@ def share_dir() -> Path:
     return Path(os.environ.get(SHARE_DIR_ENV) or DEFAULT_SHARE_DIR)
 
 
-def readiness() -> Readiness:
-    """Is a domain configured, and has the DC published everything we need? Cheap (a few stat calls)."""
-    configured = get_settings().ad_domain.strip().lower()
+def _where(unit: Unit | None) -> tuple[Path, str]:
+    """The folder the unit's DC publishes in and the domain the unit is configured for (None: the install-wide settings)."""
+    if unit is None:
+        return share_dir(), get_settings().ad_domain.strip().lower()
+    return unit.share_dir, unit.ad_domain.strip().lower()
+
+
+def readiness(unit: Unit | None = None) -> Readiness:
+    """Is a domain configured (for this unit), and has its DC published everything we need? Cheap (a few stat calls)."""
+    d, configured = _where(unit)
     if not configured:
-        return Readiness("not_configured", detail="SMP_AD_DOMAIN is not set")
-    d = share_dir()
+        return Readiness("not_configured", detail="SMP_AD_DOMAIN is not set" if unit is None
+                         else "no AD domain is set for this school (SMP_AD_DOMAIN or the unit's ad_domain)")
     try:
         doc = json.loads((d / "info.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -129,16 +143,16 @@ def readiness() -> Readiness:
     except (KeyError, TypeError) as e:
         return Readiness("dc_not_ready", detail=f"info.json is missing {e}")
     if info.domain != configured:
-        return Readiness("dc_not_ready", detail=f"info.json names the domain {info.domain}, SMP_AD_DOMAIN is {configured}")
+        return Readiness("dc_not_ready", detail=f"info.json names the domain {info.domain}, the configured domain is {configured}")
     for name in ("ca.pem", "sync-password"):
         if not (d / name).is_file():
             return Readiness("dc_not_ready", detail=f"{d / name} does not exist yet")
     return Readiness("ok", info)
 
 
-def require_ready() -> DirInfo:
+def require_ready(unit: Unit | None = None) -> DirInfo:
     """The DirInfo, or DirectoryError (directory.not_configured / directory.dc_not_ready)."""
-    r = readiness()
+    r = readiness(unit)
     if r.info is None:
         if r.state == "not_configured":
             raise DirectoryError("directory.not_configured", "no domain is configured (SMP_AD_DOMAIN)", 409)
@@ -207,8 +221,8 @@ CONNECT_RETRY_DELAYS_S: tuple[float, ...] = (2.0, 5.0)
 
 
 @contextmanager
-def service_connection(*, patient: bool = False) -> Iterator[Connection]:
-    """A connection bound as the sync account (`smp-sync@<domain>`), closed on exit. Blocking:
+def service_connection(unit: Unit | None = None, *, patient: bool = False) -> Iterator[Connection]:
+    """A connection to the unit's DC bound as the sync account (`smp-sync@<domain>`), closed on exit. Blocking:
     call it from a thread. Raises DirectoryError.
 
     The default is for a caller a person is waiting for (a user created or imported, a password reset): one attempt, a
@@ -226,7 +240,7 @@ def service_connection(*, patient: bool = False) -> Iterator[Connection]:
     delays = list(CONNECT_RETRY_DELAYS_S) if patient else []
     reread = False
     while True:
-        info = require_ready()
+        info = require_ready(unit)
         if not patient:
             info = replace(info, connect_timeout=INTERACTIVE_CONNECT_TIMEOUT_S)
         candidate = _factory(info, info.sync_upn, read_sync_password(info))
@@ -284,14 +298,14 @@ def classify_bind_failure(result: dict) -> str:
     return _BIND_DATA.get(m.group(1).lower(), BIND_BAD) if m else BIND_BAD
 
 
-def user_bind(upn: str, password: str) -> str:
-    """Check a user's password against the domain: "ok", "must_change" (right password, but it has to be
+def user_bind(upn: str, password: str, unit: Unit | None = None) -> str:
+    """Check a user's password against the unit's domain (the unit the user belongs to; `upn` names that domain): "ok", "must_change" (right password, but it has to be
     changed first), "bad", "locked", "disabled" or "unavailable" (the DC can't be asked). Blocking.
 
     Every wrong password counts towards the domain's lockout, as a logon at a PC would."""
     if not upn or not password or "\x00" in password or "\x00" in upn:
         return BIND_BAD  # an empty password would be an anonymous bind, which "succeeds"
-    r = readiness()
+    r = readiness(unit)
     if r.info is None:
         return BIND_UNAVAILABLE
     try:
@@ -311,9 +325,9 @@ def user_bind(upn: str, password: str) -> str:
         _close(conn)
 
 
-async def user_bind_async(upn: str, password: str) -> str:
+async def user_bind_async(upn: str, password: str, unit: Unit | None = None) -> str:
     """user_bind() in a thread, for the event loop."""
-    return await asyncio.to_thread(user_bind, upn, password)
+    return await asyncio.to_thread(user_bind, upn, password, unit)
 
 
 def encode_password(password: str) -> bytes:

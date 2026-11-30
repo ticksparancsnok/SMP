@@ -19,7 +19,8 @@ from sqlalchemy import select
 
 from smp.core import db
 from smp.core.config import get_settings
-from smp.core.models import AuditLog, Device
+from smp.core.models import AuditLog, Device, Organization
+from smp.core.orgs import unit_of
 from smp.modules.agent.api import agent_config
 from smp.modules.tunnel import TunnelSettings, allocator, allowed_destinations, destinations, service, wg
 from smp.modules.tunnel.models import TunnelPeer
@@ -201,8 +202,11 @@ def test_the_domain_controller_is_always_a_destination(monkeypatch):
         assert destinations.with_domain_controller([], bad) == []
     monkeypatch.setattr(get_settings(), "dc_ip", "10.77.0.2")  # SMP_DC_IP: in the gateway's allow list and the PCs' routes
     s = TunnelSettings(allowed_destinations=["10.77.0.2,udp,53"])
-    assert destinations.rules(allowed_destinations(s)) == ["10.77.0.2,any,any", "10.77.0.2,udp,53"]
-    assert destinations.routes(allowed_destinations(s)) == ["10.77.0.2/32"]
+    unit = unit_of(Organization(id=uuid.uuid4(), slug="default", name="x"))
+    assert destinations.rules(allowed_destinations(s, unit)) == ["10.77.0.2,any,any", "10.77.0.2,udp,53"]
+    assert destinations.routes(allowed_destinations(s, unit)) == ["10.77.0.2/32"]
+    monkeypatch.setattr(get_settings(), "dc2_ip", "192.168.1.9")  # tunnel PCs use the first DC only (D-R2)
+    assert destinations.routes(allowed_destinations(s, unit_of(Organization(id=uuid.uuid4(), slug="default", name="x")))) == ["10.77.0.2/32"]
 
 
 # --------------------------------------------------------------------------- the switch (policy)
@@ -483,7 +487,8 @@ async def test_nothing_is_written_without_the_shared_directory(app, admin, gatew
     await svc(app).tick(force_sync=True)  # the timer does nothing either
     assert not absent.exists()  # not even created
     assert (await admin.get("/api/v1/tunnel/gateway")).json() == {
-        "gateway_public_key": None, "peers_total": 0, "peers_with_handshake": 0, "shared_dir_present": False}
+        "gateway_public_key": None, "peers_total": 0, "peers_with_handshake": 0, "shared_dir_present": False,
+        "problem": None}
     # ... and the database side keeps working (the PC just has no gateway to connect to)
     assert await tunnel_section(app, agent) is None  # no key known
     assert (await register(agent)).status_code == 200
@@ -560,7 +565,8 @@ async def test_handshakes_are_stored_and_the_gateway_summary(app, admin, gateway
     assert await svc(app).sync_handshakes() == 0
 
     assert (await admin.get("/api/v1/tunnel/gateway")).json() == {
-        "gateway_public_key": GATEWAY_KEY, "peers_total": 2, "peers_with_handshake": 1, "shared_dir_present": True}
+        "gateway_public_key": GATEWAY_KEY, "peers_total": 2, "peers_with_handshake": 1, "shared_dir_present": True,
+        "problem": None}
 
 
 async def test_a_new_gateway_key_wakes_the_agents(app, admin, gateway_dir):

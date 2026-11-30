@@ -219,9 +219,19 @@ Also: SSH with keys only (`PasswordAuthentication no`), automatic security updat
 
 ## Several schools on one VPS
 
-`vhostHTTPSPort = 443` makes one port serve every school: each school's `frpc` registers its own hostname (an `https` proxy with `customDomains`), and `frps` picks the school by the server name in the browser's TLS hello, passing the bytes through. `frps` owns port 443 on that VPS; don't run a web server on it. What it does with a name nobody registered, or with two clients claiming the same name, is **unverified**; SMP's nginx also refuses connections for names it doesn't serve.
+`vhostHTTPSPort = 443` makes one port serve every school: each school's `frpc` registers its own hostname (an `https` proxy with `customDomains`), and `frps` picks the school by the server name in the browser's TLS hello, passing the bytes through. `frps` owns port 443 on that VPS; don't run a web server on it. Two clients claiming the same name: the second is refused (`router config conflict`) while the first is connected (tested with v0.72.0); what `frps` does with a name nobody registered is **unverified**, but SMP's nginx also refuses connections for names it doesn't serve. Running many schools this way is described in [hosting.md](hosting.md) (adding a school with `tools/new-school.sh`, monitoring, upgrades, and the limits of one shared token).
 
-`auth.token` is **one value for the whole `frps`**. Every school that holds it could register another school's hostname while that school is offline (it still could not read the traffic or present a valid certificate, but it could break the route). Per-school tokens would need a server plugin (`httpPlugins` in `frps_full_example.toml`; details **unverified**). Share one VPS only between deployments run by the same people, and give each school its own hostname.
+`auth.token` is **one value for the whole `frps`**. Every school that holds it could register another school's hostname while that school is offline (it still could not read the traffic or present a valid certificate, but it could break the route). While a school is not connected, any other holder of the token can register its hostname and UDP port (tested; see "Known limits" in [hosting.md](hosting.md), which also lists mitigations). Per-school tokens would need a server plugin (`httpPlugins` in `frps_full_example.toml`; details **unverified**) or one `frps` per school. Share one VPS only between deployments run by the same people, and give each school its own hostname.
+
+## Several units on one stack (a wildcard name)
+
+One SMP stack can serve several units (schools), each under its own name (`a.smp.tools`, `b.smp.tools`); the server picks the unit from the name in the request. On the VPS this changes only DNS; **`frps` needs nothing per unit**:
+
+- DNS: `*.smp.tools  A  <VPS public IPv4>`, **DNS only** (not proxied), plus `smp.tools` itself if it is used (a wildcard record does not cover the bare name). A wildcard record also answers deeper names such as `ad.a.smp.tools`; nobody serves a certificate for those, so they simply fail.
+- `frps`: the same `vhostHTTPSPort = 443` as before; the stack's `frpc` registers `customDomains = ["*.smp.tools", "smp.tools"]` (set `SMP_FRP_DOMAINS=*.smp.tools,smp.tools`; `SMP_PUBLIC_HOSTNAME` stays one unit's name). Do not set `subDomainHost` (it is for frp's other mechanism, `subdomain`, which SMP does not use). Adding or removing a unit needs no change on the VPS and no `frpc` restart.
+- The wildcard and exact names can live side by side: an exact name another client registered (e.g. `school.smp.tools` of a separate stack) wins over the wildcard, and a name nobody registered gets its connection closed (both tested with v0.72.0: wildcard, bare name and deeper names reached the wildcard client; an exact registration by a second client took its name). Two clients registering the same wildcard are refused like any other name conflict (the same `router config conflict` as for an exact name; not tested separately).
+- The certificate must be a wildcard one (`*.smp.tools` plus `smp.tools`), obtained by DNS validation: `SMP_CERT_NAMES=*.smp.tools,smp.tools` with `SMP_CERT_MODE=letsencrypt-cloudflare`, or your own in `nginx/certs/`. One WireGuard UDP port serves all units of the stack (`SMP_WG_PUBLIC_UDP_PORT`, one `allowPorts` entry).
+- Such a stack is for the tunnel and DNS over HTTPS only: blocked names answer `0.0.0.0` off the school's LAN, so the block page (served by nginx for names it does not know) is reachable on the LAN only.
 
 ## Later phases (not needed now)
 
@@ -231,7 +241,7 @@ Phase 4 of the domain/tunnel plan (the device tunnel, WireGuard; see `docs/tunne
 - On the VPS add exactly that port to `allowPorts` (`{ single = 7002 }`, or a small `{ start = 7002, end = 7019 }` range reserved for schools), restart `frps`, and allow it **as UDP** in both firewalls (the provider's and the instance's), e.g. `ufw allow 7002/udp`. Nothing else changes: do not open a wider range than you use.
 - The agents' tunnel endpoint is then `<SMP_PUBLIC_HOSTNAME or the VPS address>:7002` (set by SMP; see the gateway page).
 
-What is **unverified** here: that `frps` v0.72.0 enforces `allowPorts` for `udp` proxies the same way as for `tcp` (frp's README documents `allowPorts` as protection against port abuse and shows a `udp` proxy with `remotePort`, but does not say that it applies to UDP or what an empty list means), and how the frp UDP path behaves under load: frp carries the datagrams inside its TCP/TLS control link, so a lossy or slow link to the VPS adds latency to the tunnel, and what source address and port the gateway sees for each PC (the `frpc` container's, not the PC's) was not checked. Test the tunnel from a machine outside the school before relying on it.
+Tested with v0.72.0: `allowPorts` **is** enforced for `udp` proxies (a port outside it: `port not allowed`; a port already held by another client: `port already used`). What is **unverified** here: what an empty list means, and how the frp UDP path behaves under load: frp carries the datagrams inside its TCP/TLS control link, so a lossy or slow link to the VPS adds latency to the tunnel, and what source address and port the gateway sees for each PC (the `frpc` container's, not the PC's) was not checked. Test the tunnel from a machine outside the school before relying on it.
 
 ## SMP's side
 
@@ -295,10 +305,10 @@ Only after these pass, point the public hostname's DNS record (DNS only) at the 
 ## Not verified against the frp documentation
 
 - Whether `allowPorts` restricts `https` (vhost) proxies, and whether an empty `allowPorts` list means "no ports". The configuration avoids depending on either.
-- Whether `allowPorts` is enforced for `udp` proxies (the WireGuard route, "Later phases"), and the behavior of frp's UDP forwarding in practice.
+- The behavior of frp's UDP forwarding in practice (that `allowPorts` is enforced for `udp` proxies was tested with v0.72.0, see "Later phases").
 - `transport.tls.useSystemCa` against a real, publicly trusted certificate on `frps` (it was tested only with a lab CA added to the image's CA bundle).
 - The name of the checksum file on the release page; that `frps` is a static binary.
-- Behavior with an unregistered name or a name two clients claim; per-client tokens through `httpPlugins`.
+- Behavior with an unregistered name; per-client tokens through `httpPlugins`. (A name two clients claim: tested, the second is refused while the first is connected, and succeeds once the first is gone.)
 - The exact wording of `frpc`'s success lines in its log.
 - Oracle: instance-level firewall defaults, reserved IP in Always Free, the effect of a paid account on idle reclaim, A1 internet bandwidth.
 - The systemd hardening lines are standard systemd options, not tested against every frp release.

@@ -12,6 +12,14 @@
 # name and removes the old one. An offline backup is a copy of the files, so putting the
 # files back is the whole restore.)
 #
+# NOT with a second domain controller (docs/domain-controller.md, "Second domain controller"):
+# this restore keeps the controller's identity (its replication invocation ID), so putting an old
+# copy of the database back while another controller holds newer changes made by this one is a
+# "USN rollback": the controllers disagree for good. It refuses when the volume's database, or
+# the backup's, knows more than one domain controller. A lost replica is re-joined instead
+# (demote it, start a new empty one), and a lost only-surviving primary is rebuilt from a backup
+# with `samba-tool domain backup restore --newservername`, which gives it a new identity.
+#
 # Order: (1) read the stream into a temporary file, (2) check the volume has room, (3)
 # verify every checksum and unpack into a staging directory inside the volume, (4) check
 # the database opens, (5) swap: old files aside, new files in, rebuild SYSVOL's ACLs, (6)
@@ -36,7 +44,23 @@ say() { echo "smp-dc: $*" >&2; }
 die() { echo "smp-dc: restore failed: $*" >&2; exit 1; }
 
 [ -d "$data" ] && [ -w "$data" ] || die "$data is not the mounted sambadata volume"
+
+# dc_count DB: how many domain controllers (nTDSDSA objects in the configuration) the database knows;
+# fails when it cannot say (no database, unreadable).
+dc_count() {
+    _cfg=$(ldbsearch -H "$1" -s base -b "" configurationNamingContext 2> /dev/null | sed -n 's/^configurationNamingContext: //p')
+    [ -n "$_cfg" ] || return 1
+    ldbsearch -H "$1" -b "$_cfg" "(objectClass=nTDSDSA)" dn 2> /dev/null | grep -c '^dn: ' || true
+}
+refuse_multi() {
+    die "$1 knows $2 domain controllers: a second controller is part of the domain, and restoring one of them from a backup would roll its replication state back (USN rollback) and corrupt the domain on the other. Nothing was changed. Recover a lost replica by re-joining it (demote it, then start a new one on an empty volume); rebuild a lost only-surviving controller from a backup with 'samba-tool domain backup restore --newservername' (see \"Second domain controller\" in docs/domain-controller.md)"
+}
 [ ! -e "$old" ] || die "$old exists: an earlier restore stopped half way. The domain that was in the volume before it is in there; move its contents back into $data (or delete $old) and try again"
+if [ -s "$data/private/sam.ldb" ]; then
+    n=$(dc_count "$data/private/sam.ldb" || echo 0)
+    case $n in '' | *[!0-9]*) n=0 ;; esac
+    [ "$n" -le 1 ] || refuse_multi "the domain in the volume" "$n"
+fi
 [ -t 0 ] && die "no backup on stdin (use: ... < dc.tar.bz2)"
 
 tmp=$(mktemp -d /tmp/dc-restore.XXXXXX)
@@ -66,6 +90,9 @@ rm -f "$tmp/in"
 # the database must open and say whose it is
 ldbsearch -H "$stage/private/sam.ldb" -s base -b "" > /dev/null 2>&1 \
     || die "the backup's sam.ldb cannot be opened; the volume was not changed"
+n=$(dc_count "$stage/private/sam.ldb" || echo 0)
+case $n in '' | *[!0-9]*) n=0 ;; esac
+[ "$n" -le 1 ] || refuse_multi "the backup's domain" "$n"
 mkdir -p "$stage/etc"
 [ -s "$stage/etc/smb.conf" ] || die "the backup has no smb.conf; the volume was not changed"
 testparm -s "$stage/etc/smb.conf" > /dev/null 2>&1 || die "the backup's smb.conf is not valid; the volume was not changed"

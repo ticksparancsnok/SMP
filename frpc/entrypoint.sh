@@ -12,12 +12,18 @@
 # with a PROXY protocol v2 header so nginx still sees the real client address.
 # No admin/dashboard port is configured (frpc's webServer stays off).
 #
+# Several units on one stack (hosted, `*.smp.tools`): SMP_FRP_DOMAINS lists every name this
+# route carries (comma or space separated), a wildcard `*.base.tld` included; frps routes a
+# wildcard to this client and an exact name another school registered still wins over it.
+# Empty (the default): just SMP_PUBLIC_HOSTNAME, as before. The UDP proxy stays one.
+#
 # By default frpc encrypts the link to frps (TLS) but does not check frps's certificate.
 # SMP_FRP_TLS_VERIFY=true makes it check it: against the CA in SMP_FRP_CA_B64 (a private CA),
 # or against the system's CA list when no CA is given (frps has a publicly trusted
 # certificate). A certificate that does not verify makes the connection FAIL (frpc keeps
 # retrying and logs the reason); it never falls back to an unchecked link.
 set -eu
+set -f  # domain names may hold `*`: never let the shell expand it as a file pattern
 
 conf=${SMP_FRPC_CONF:-/run/frpc/frpc.toml}
 
@@ -38,6 +44,7 @@ port=${SMP_FRP_SERVER_PORT:-7000}
 token=${SMP_FRP_TOKEN:-}
 tls=${SMP_FRP_TLS:-true}
 host=${SMP_PUBLIC_HOSTNAME:-}
+domains=$(printf '%s' "${SMP_FRP_DOMAINS:-}" | tr ',' ' ' | tr -s ' \t' ' ' | sed 's/^ //; s/ $//')
 local_port=${SMP_PROXY_PORT:-8443}
 [ -n "$port" ] || port=7000
 [ -n "$tls" ] || tls=true
@@ -53,11 +60,24 @@ tls_name=${SMP_FRP_TLS_SERVER_NAME:-}
 
 [ -n "$addr" ] || misconfigured "SMP_FRP_SERVER_ADDR (the VPS running frps) is not set"
 [ -n "$token" ] || misconfigured "SMP_FRP_TOKEN (the shared secret of frps) is not set"
-[ -n "$host" ] || misconfigured "SMP_PUBLIC_HOSTNAME (the public name PCs connect to) is not set"
+[ -n "$host$domains" ] || misconfigured "SMP_PUBLIC_HOSTNAME (the public name PCs connect to) is not set"
 case $addr in *[!A-Za-z0-9.:_-]*) misconfigured "SMP_FRP_SERVER_ADDR may only be a host name or an IP address" ;; esac
-case $host in
-    *[!A-Za-z0-9.-]* | .* | *.) misconfigured "SMP_PUBLIC_HOSTNAME must be one plain host name (no wildcard, no spaces)" ;;
-esac
+# The names this route carries: SMP_FRP_DOMAINS, else the one SMP_PUBLIC_HOSTNAME.
+if [ -z "$domains" ]; then
+    case $host in
+        *[!A-Za-z0-9.-]* | .* | *.) misconfigured "SMP_PUBLIC_HOSTNAME must be one plain host name (no wildcard, no spaces; for a wildcard use SMP_FRP_DOMAINS)" ;;
+    esac
+    domains=$host
+fi
+custom_domains=""
+for d in $domains; do
+    plain=${d#\*.}  # a wildcard is `*.` + a plain name, nothing else
+    case $plain in
+        *[!A-Za-z0-9.-]* | .* | *. | *..* | -*) misconfigured "SMP_FRP_DOMAINS: '$d' is not a host name or a wildcard like *.example.org" ;;
+    esac
+    custom_domains="$custom_domains, \"$d\""
+done
+custom_domains=${custom_domains#, }
 for p in "$port" "$local_port"; do
     case $p in '' | *[!0-9]*) misconfigured "port '$p' is not a number" ;; esac
     [ "$p" -ge 1 ] && [ "$p" -le 65535 ] || misconfigured "port '$p' is out of range"
@@ -129,7 +149,7 @@ log.level = "info"
 name = "smp-https"
 type = "https"
 # the SNI name PCs and browsers ask for; frps routes by it, nginx terminates TLS
-customDomains = ["$host"]
+customDomains = [$custom_domains]
 # nginx's PROXY-protocol HTTPS listener: inside the docker network only, never published
 localIP = "nginx"
 localPort = $local_port
@@ -167,6 +187,6 @@ elif [ -n "$ca_b64" ]; then
 else
     verify_note="frps certificate checked against the system CAs, name ${tls_name:-$addr}"
 fi
-echo "smp-frpc: forwarding https for $host via $addr:$port to nginx:$local_port (PROXY protocol v2, tls=$tls; $verify_note)"
+echo "smp-frpc: forwarding https for $domains via $addr:$port to nginx:$local_port (PROXY protocol v2, tls=$tls; $verify_note)"
 [ -z "$udp_port" ] || echo "smp-frpc: forwarding udp $udp_port on $addr to wg:51820 (the device tunnel)"
 exec frpc -c "$conf"

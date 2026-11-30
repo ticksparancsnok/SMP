@@ -1,6 +1,6 @@
 # The device tunnel gateway (`wg`)
 
-Phases 4, 5 and 6 (gateway side) of `docs/plans/domain-tunnel-roadmap.md`. Opt-in: nothing here runs unless the compose profile `tunnel` is enabled.
+Phases 4, 5 and 6 (gateway side) of `docs/plans/domain-tunnel-roadmap.md`, and, for instances with several units, the section "Several units on one gateway" below (Phase 11). Opt-in: nothing here runs unless the compose profile `tunnel` is enabled.
 
 ## What it is
 
@@ -55,6 +55,115 @@ Two files in the `wgshared` Docker volume (`/wg-shared` in the `server` containe
 ```
 
 `last_handshake` is a Unix time (0 = never); `rx`/`tx` are bytes received from / sent to that peer. `peers_version` is the `version` of the last `peers.json` the gateway applied (0 before the first). `dc_route` is the address of the domain controller container that the DC route currently points to (see below), or `null` when there is none or the DC feature is off. Both fields are additions: a reader that does not know them ignores them. The container's health check requires `wg0` to exist and `status.json` to be less than 40 seconds old.
+
+## Several units on one gateway (`peers.json` v2)
+
+One `wg0`, one key, one UDP port serve several units (schools); each unit has its own tunnel subnet, peers, allow list, domain controller and DNS upstream, and the firewall keeps a unit's PCs to their own unit's destinations. This is for instances that host several units and are **tunnel and DoH only** (no LAN mode). Wave 2 of `docs/plans/phase11-multiunit-dc2.md` writes this file from the server; nothing in the gateway needs a setting to switch it on.
+
+**The switch is the file.** A `peers.json` with a `units` member is v2; one without is v1 (everything above, unchanged). The gateway follows the file in both directions at run time (a v1 file after a v2 file takes the single-unit setup back; see "Switching" below). An old gateway that reads a v2 file refuses it (`subnet` is missing) and keeps its last state, so a half-upgraded stack fails safe. In a v2 file the top-level `subnet`, `gateway_address`, `peers` and `allow` are **ignored**: do not write them.
+
+```json
+{
+  "version": 21,
+  "port": 51820,
+  "units": [
+    {
+      "id": "school-a",
+      "subnet": "10.77.1.0/24",
+      "gateway_address": "10.77.1.1",
+      "peers": [{"public_key": "<base64>", "address": "10.77.1.16"}],
+      "allow": ["10.77.1.2,any,any"],
+      "dc_ip": "10.77.1.2",
+      "dc_host": "samba-dc-school-a",
+      "dns_upstream": "dns-sinkhole-school-a:1053"
+    },
+    {
+      "id": "school-b",
+      "subnet": "10.77.2.0/24",
+      "gateway_address": "10.77.2.1",
+      "peers": [],
+      "allow": ["10.77.2.2,any,any"],
+      "dc_ip": "10.77.2.2",
+      "dc_host": "samba-dc-school-b",
+      "dns_upstream": "dns-sinkhole-school-b:1053"
+    }
+  ]
+}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `version` | yes | Integer, as in v1 (`status.json` reports it as `peers_version`). |
+| `port` | no | Informational, as in v1. |
+| `units` | yes | Array, may be empty (then nobody is connected and `wg0` has no address). The order is not significant. |
+| `units[].id` | yes | The unit's slug: lowercase letters, digits and hyphens, 1 to 32 characters, starting and ending with a letter or digit, unique in the file. It appears in logs and as the key in `status.json`. |
+| `units[].subnet` | yes | The unit's tunnel network, `a.b.c.d/len`, prefix length 8 to 30, no host bits. Units' subnets must not overlap each other or any network the gateway container is attached to (the same rule as `SMP_WG_SUBNET`). A /24 per unit from a parent such as `10.77.0.0/16` is the intended use. The layout inside is the one of `allocator.py`: `.1` the gateway, `.2` to `.15` infrastructure, PCs from offset 16. |
+| `units[].gateway_address` | yes | The gateway's address in this unit: a host address of `subnet` (not network, not broadcast). It is the address the unit's PCs ping and send DNS to. `wg0` gets one address `gateway_address/len` per unit. |
+| `units[].peers[]` | yes (may be empty) | `{"public_key", "address"}` as in v1. The address must be a usable host address of **this unit's** subnet (not the gateway's). Public keys and addresses are unique across the **whole file**: a key cannot be in two units. Each peer becomes `PublicKey` + `AllowedIPs = <address>/32`. |
+| `units[].allow[]` | no | The unit's allow entries, same syntax and same skip-and-log rule as v1. They apply to this unit's peers only. The server puts the unit's DC address in here (`<dc_ip>,any,any`), as in v1. |
+| `units[].dc_ip` | no (`null` or absent: no DC route for this unit) | The unit's DC address for its PCs. It must lie **inside the unit's subnet** with a host offset below 16 (not the gateway's, not a PC's). No LAN mode in v2. |
+| `units[].dc_host` | no | The unit's DC container (a DNS name or an IPv4 address); default `samba-dc-<id>`. Used only when `dc_ip` is set. |
+| `units[].dns_upstream` | no (`null` or absent: **no DNS for this unit**) | `host:port` of the unit's own sinkhole. Unlike v1 there is no default and no environment fallback. |
+
+A file is accepted **as a whole or not at all**: bad JSON or a wrong type, a bad `id`, duplicate ids, keys or addresses, overlapping or clashing subnets, a gateway or peer address outside its subnet, a bad `dc_ip` / `dc_host` / `dns_upstream` syntax. The last good state stays and the reason is logged once (`ignoring /shared/peers.json ...: unit b: ...`). Settings that cannot be judged from the file alone (a DC address in the wrong place, a name that does not resolve, an upstream inside a tunnel subnet) are handled like their v1 twins: that unit's DC route or DNS rules stay out, one log line with `[unit <id>]`, nothing else is affected.
+
+What the environment still does in v2: `SMP_WG_PORT` (published port) and `SMP_WG_SUBNET` (only the address `wg0` has before the first file). **`SMP_DC_IP`, `SMP_WG_DC_HOST` and `SMP_WG_DNS_UPSTREAM` are the single-unit settings and are not used while a v2 file is in force.** In a multi-unit install set `SMP_WG_DNS_UPSTREAM=` (empty) so the gateway does not look for `dns-sinkhole` before the first file arrives.
+
+### What the gateway does per unit
+
+- **Addresses.** `wg0` carries one address per unit. On every file the missing ones are added and the ones no unit has any more are removed (the v1 address too), without touching the others.
+- **Peers.** One `wg syncconf` with all peers of all units; a peer removed from its unit (or a removed unit) is cut off at the next poll, as in v1.
+- **DC route.** Per unit, like the v1 route: `<dc_ip>/32 via <address of dc_host>` on `eth0`, resolved at start and on every 5-second poll, replaced when the container's address changes, removed while the name does not resolve, put back when a route goes missing. A unit that disappears from the file, or whose `dc_ip` changes, loses the old `/32`. The gateway container must share a Docker network with each unit's DC container (and sinkhole). Each DC container must hold its `dc_ip` as a `/32` on its own `eth0` and route its unit's tunnel subnet back **via the gateway's address on that network** (what `samba-dc/entrypoint.sh` does for the one DC today); no NAT. **Units must not share a DC container** (see below).
+- **DNS.** Per unit, like the v1 DNS exception (DNAT of UDP/TCP 53 to the gateway address of the unit, masquerade for that flow, `ct status dnat` accept), resolved and reloaded per unit; the DNAT rule matches **the unit's own peers and the unit's own gateway address**, so it can only lead to the unit's own upstream. An upstream address inside any unit's tunnel subnet, loopback or multicast is refused for that unit.
+
+### The isolation, and why it holds
+
+One table (`inet smp_wg`), generated by `nft-ruleset.sh --units`. Every right is matched on the **unit's own peer set** (`peers_1`, `peers_2`, ... one named set per unit, filled from that unit's `peers` and nothing else), never on the global set. The global set `peers` (all peers) is only the anti-spoofing lock, exactly as in v1.
+
+Why per-unit sets and not "source in the unit's subnet": a subnet match would trust an address range; the set trusts the exact list that also builds the WireGuard `AllowedIPs`, and the gateway checks (a second time in the generator) that each peer address lies in its own unit's subnet and appears once in the file. So the same list drives WireGuard (cryptokey routing pins a key to its `/32`, so a stolen key cannot claim a neighbour's address), the global spoofing lock and the unit's rights; there is no other place where "which unit is this packet from" is decided, and nothing is derived from address arithmetic at packet time.
+
+For a packet from a PC, in this order:
+
+1. `wg0` to `wg0`: **dropped** (no PC to PC, in a unit or across units).
+2. Source not in the global `peers` set: dropped.
+3. In `input` (to the gateway itself): only an echo request to **the PC's own unit's** gateway address. A PC that pings or sends DNS to another unit's gateway address gets nothing (that DNAT rule does not match it either).
+4. In `forward`, for the PC's unit only:
+   1. the DNS flow, if it was DNATed (by the unit's own rule) to the unit's own upstream;
+   2. **a drop of everything toward the other units**: their subnets, and their gateway address, `dc_ip`, the address their DC route currently points to and their DNS upstream address;
+   3. the unit's own `allow` entries;
+   4. everything else is dropped.
+
+Step 4.2 is defence in depth: even when the server writes an `allow` entry that covers another unit (a `10.77.0.0/16` entry, or the whole Docker network that holds every unit's DC and sinkhole container), the other unit's addresses stay unreachable, because the drop is evaluated before any `allow` entry of the unit. For the same reason two units must not share a DC container: its address is protected for each of them. Two units may point at the same sinkhole, because the DNS accept (4.1) comes before the drop and matches only flows that the unit's own rule DNATed. A DC route that changes (container recreated) reloads the ruleset, so the protected address follows.
+
+Replies: the unit's DC replies come back as established connections. A connection started toward a PC is dropped, as in v1.
+
+### Switching between v1 and v2
+
+Both directions happen live, with no restart, when a valid file of the other kind arrives and applies:
+
+- **v1 to v2:** `wg0` gets the units' addresses and loses the v1 one, the peers are replaced, the v1 DC route and DNS rules are removed (the v1 settings from the environment are not used any more), then each unit's DC route and DNS rules are set up on the next poll (a few seconds).
+- **v2 to v1:** the units' DC routes are removed, `wg0` goes back to the single v1 address, the peers are replaced, the v1 DC route and DNS rules come back from the environment.
+- A refused file changes nothing.
+
+### `status.json` in v2
+
+All v1 members keep their meaning and position; `peers` is one map with the peers of **all** units, keyed by public key. `dc_route` at the top level is `null` in v2 (it is per unit). One member is added, **only while a v2 file is in force**:
+
+```json
+{
+  "gateway_public_key": "<base64>",
+  "updated": 1795872915,
+  "peers_version": 21,
+  "dc_route": null,
+  "peers": {"<public_key>": {"last_handshake": 1795872910, "rx": 2948, "tx": 1612}},
+  "units": {
+    "school-a": {"subnet": "10.77.1.0/24", "gateway_address": "10.77.1.1", "dc_route": "172.31.255.7", "dns": "172.31.255.9:1053"},
+    "school-b": {"subnet": "10.77.2.0/24", "gateway_address": "10.77.2.1", "dc_route": null, "dns": null}
+  }
+}
+```
+
+`units.<id>.dc_route` is the address that unit's DC route points to (`null`: no route), `units.<id>.dns` is `ip:port` of the DNS rules that are loaded for it (`null`: none, because none is configured or it does not resolve yet). A reader that does not know `units` ignores it. To find the unit of a peer, use the `peers.json` the server wrote (the status does not repeat it).
 
 ## The firewall model
 
@@ -124,6 +233,15 @@ dig +tcp @10.77.0.1 example.com     # TCP (large answers, fallback after a trunc
 
 A blocked name returns the block page address, an allowed one the real address. On the server: `docker compose logs dns-sinkhole` shows the queries with the gateway container's Docker address as the source (the masquerade). `docker compose --profile tunnel exec wg nft list ruleset` must show the chains `dns_dnat` and `dns_snat`, and the gateway log the line `DNS: queries to 10.77.0.1 port 53 from the tunnel go to <ip>:1053 (masqueraded)`.
 
+## Tests
+
+```sh
+sh wg/tests/ruleset-test.sh        # dry run of nft-ruleset.sh: no kernel, no root, no container
+bash wg/tests/e2e.sh               # real kernel WireGuard in Docker (needs the wireguard module on the host)
+```
+
+`ruleset-test.sh` checks that the v1 ruleset is byte for byte the one generated before units existed (`wg/tests/golden/v1-*.nft`), shows a two-unit ruleset (`golden/v2-two-units.nft`) with explicit isolation assertions, and checks that bad input is refused; it also runs `nft -c` on the results when it can. `e2e.sh` builds the gateway image, starts a gateway, two DC stubs, two DNS stubs and PCs (real WireGuard peers) on a throw-away Docker network, and walks through v1, v1 to v2, two units, a mistaken `allow` entry, a removed peer, a removed unit, a refused file, v2 back to v1 and an empty unit list, sending real packets at every step. Everything it creates is named `wgm-*` and removed at the end.
+
 ## Inspecting it
 
 ```sh
@@ -149,6 +267,8 @@ docker compose --profile tunnel exec wg cat /shared/peers.json /shared/status.js
 - **DNS: no answer from the gateway address.** Check in this order: the tunnel itself (`ping` the gateway address); `docker compose --profile tunnel logs wg | grep DNS` (`does not resolve (yet)`: the `dns-sinkhole` container is down or not in the same Docker network; `cannot be used`: the name points into the tunnel subnet; `could not load the rules`: the host kernel lacks NAT in the `inet` table, Linux 5.2+ is needed, and the rest of the gateway keeps working); `SMP_WG_DNS_UPSTREAM` is not set empty by accident (`docker compose --profile tunnel exec wg env | grep DNS`); the sinkhole itself answers on its port 1053 (`docker compose ps dns-sinkhole`). The PC's source address must be in `peers.json`.
 - **A recreated sinkhole is not picked up**: wait one poll (5 seconds); `docker compose --profile tunnel logs wg` shows `DNS upstream ... is <new address>`.
 - **The DC does not answer (domain profile on).** In this order: `docker compose --profile tunnel logs wg | grep -E "DC|SMP_DC_IP"` (`DC: <ip> is routed via <addr>` is the good case; `does not resolve (yet)`: the `samba-dc` container is down, the domain profile is off, or it is not in the same Docker network as `wg`; `SMP_DC_IP ... no route to the DC`: the address became invalid for the current subnet; `could not route`: the kernel refused the route); `docker compose --profile tunnel exec wg ip route show exact <SMP_DC_IP>/32` must show `via <DC container address> dev eth0` (and `dc_route` in `status.json` the same address); an `allow` entry `<SMP_DC_IP>,any,any` must be in `peers.json`; and the DC container must hold `SMP_DC_IP` and route the tunnel subnet back via the gateway (see the route requirement above). `NOT STARTED: SMP_DC_IP ...` means the value is invalid: the message says why.
+- **Several units: a unit's DC or DNS does not answer.** Same checks as above, but look for the `[unit <id>]` lines in the gateway log, `units.<id>` in `status.json`, and `ip route show exact <dc_ip>/32`. The gateway must share a Docker network with the unit's DC container and sinkhole; the DC container must route the unit's subnet back via the gateway. A whole file that is "ignored" (`ignoring /shared/peers.json ...`) names the unit and the reason.
+- **Several units: a PC of unit A reaches nothing of unit B.** By design; see "The isolation".
 - **PC to PC does not work**: by design.
 - The gateway re-creates `wg0` and its firewall on every container start. If `peers.json` is missing at that moment it starts with no peers; it never keeps peers from before.
 

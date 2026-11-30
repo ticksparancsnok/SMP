@@ -57,10 +57,19 @@ JSONType = JSON().with_variant(JSONB(), "postgresql")
 
 class Organization(UUIDPk, Timestamps, Base):
     __tablename__ = "organizations"
+    __table_args__ = (CheckConstraint("hostname IS NULL OR hostname = lower(hostname)", name="hostname_lower"),)
 
     slug: Mapped[str] = mapped_column(String(64), unique=True)
     name: Mapped[str] = mapped_column(String(200))
     timezone: Mapped[str] = mapped_column(String(64), default="Europe/Budapest")
+    # Several units (schools) can share one stack, one host name each (a.smp.tools): the Host
+    # of a request picks the unit (smp/core/orgs.py). Lower case, no port. None: a single-unit
+    # install, which answers on any host name. The columns below are the unit's own domain
+    # (None = the install-wide SMP_AD_DOMAIN / SMP_DC_IP settings, see orgs.unit_of).
+    hostname: Mapped[str | None] = mapped_column(String(255), unique=True)
+    ad_domain: Mapped[str | None] = mapped_column(String(255))
+    ad_netbios: Mapped[str | None] = mapped_column(String(15))
+    dc_ip: Mapped[str | None] = mapped_column(String(45))
 
 
 # --------------------------------------------------------------------------- people
@@ -266,7 +275,6 @@ class DeviceStatus(enum.StrEnum):
 class Device(UUIDPk, Timestamps, OrgScoped, Base):
     __tablename__ = "devices"
     __table_args__ = (
-        UniqueConstraint("org_id", "agent_id"),
         Index("ix_devices_org_last_ip", "org_id", "last_ip"),
     )
 
@@ -283,7 +291,8 @@ class Device(UUIDPk, Timestamps, OrgScoped, Base):
 
     # Filled in by the agent module. agent_id is the SHA-256 fingerprint (hex) of the  # ruff: ignore[line-too-long]
     # agent's public key: the device's identity, independent of its IP address.
-    agent_id: Mapped[str | None] = mapped_column(String(64))
+    # Globally unique (not per org): a PC belongs to exactly one unit.
+    agent_id: Mapped[str | None] = mapped_column(String(64), unique=True)
     agent_public_key: Mapped[str | None] = mapped_column(Text)  # P-256 point, base64url  # ruff: ignore[line-too-long]
     # "fixed": the room is set by an admin (desktops). "network": the room follows the  # ruff: ignore[line-too-long]
     # subnet of the IP the agent reports from (laptops moving between VLANs / APs).  # ruff: ignore[line-too-long]

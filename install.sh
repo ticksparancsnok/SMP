@@ -35,6 +35,11 @@
 #
 # Answers can also be piped in (one per line), e.g. for automated test installs
 # (`bash install.sh < answers`, not `curl ... | bash`: the script itself would be stdin).
+#
+# Fully unattended (hosting many schools, tools/new-school.sh): `bash install.sh --answers FILE`.
+# FILE holds KEY=VALUE lines (# comments), the same keys the installer writes into .env, and every
+# question of a NEW .env is answered from it (see --help); nothing is read from stdin. A required
+# answer that is missing, or one that is invalid, stops the installer and names the key.
 set -euo pipefail
 
 if [ -t 1 ]; then B=$'\e[1m' R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' N=$'\e[0m'; else B="" R="" G="" Y="" N=""; fi
@@ -43,7 +48,55 @@ step() { printf '\n%s==> %s%s\n' "$B" "$*" "$N"; }
 warn() { printf '%s%s%s\n' "$Y" "$*" "$N"; }
 die()  { printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
 
+# --answers FILE: the questions below are answered from the file instead of the keyboard. ANS holds
+# its KEY=VALUE lines; ANS_KEYS says which key answers which question (by the variable the answer
+# goes to). Questions with an answer key of their own that is missing: the default, or an error
+# naming the key. Asking the same question twice (a loop after a refused answer) is an error too,
+# or the loop would never end.
+ANSWERS=""
+declare -A ANS=() ANS_ASKED=()
+declare -A ANS_KEYS=(
+    [ACC_MODE]=SMP_ACCESS_MODE [ACC_HOST]=SMP_PUBLIC_HOSTNAME [ACC_FRP_ADDR]=SMP_FRP_SERVER_ADDR
+    [ACC_FRP_PORT]=SMP_FRP_SERVER_PORT [ACC_FRP_TOKEN]=SMP_FRP_TOKEN [ca_path]=SMP_FRP_CA_FILE
+    [ACC_FRP_TLS_NAME]=SMP_FRP_TLS_SERVER_NAME [ACC_CERT_MODE]=SMP_CERT_MODE [ACC_EMAIL]=SMP_ACME_EMAIL
+    [ACC_CF_TOKEN]=CLOUDFLARE_API_TOKEN [DC_DOMAIN]=SMP_AD_DOMAIN [DC_NETBIOS]=SMP_AD_NETBIOS
+    [DC_LAN]=SMP_DC_LAN_ACCESS [DC_ALLOW]=SMP_DC_LAN_ALLOW [DC_IP]=SMP_DC_IP
+    [BK_INTERVAL]=SMP_BACKUP_INTERVAL [BK_KEEP]=SMP_BACKUP_KEEP_DAYS
+    [extra]=SMP_EXTRA_SERVER_NAMES [sinkhole]=SMP_SINKHOLE_IP [school]=SMP_SCHOOL_NAME [admin]=SMP_ADMIN_USERNAME
+)
+ANS_OPTIONAL=" ca_path ACC_FRP_TLS_NAME "  # questions an empty answer is fine for: no key = empty
+# Not questions: settings of the stack that are written into .env as they are (checked when loaded)
+ANS_SETTINGS=(SMP_DOCKER_SUBNET SMP_HTTP_PORT SMP_HTTPS_PORT SMP_DNS_PORT SMP_WG_PORT SMP_WG_SUBNET SMP_WG_PUBLIC_UDP_PORT SMP_DB_PORT SMP_BIND_ADDR SMP_ACME_STAGING)
+ANS_YESNO=(SMP_FRP_TLS_VERIFY)  # the yes/no questions that have a key (the domain controller's is SMP_AD_DOMAIN)
+
+ans_ask() {  # ans_ask VAR "question" [default] [secret]: the same contract as ask
+    local key=${ANS_KEYS[$1]:-} v
+    [ -n "$key" ] || die "the question \"$2\" can't be answered with --answers"
+    [ -z "${ANS_ASKED[$1]:-}" ] || die "--answers: the answer for $key was refused (see above): correct it in $ANSWERS"
+    ANS_ASKED[$1]=1
+    if [[ -v ANS[$key] ]]; then
+        v=${ANS[$key]:-${3:-}}
+    elif [ -n "${3:-}" ] || [[ $ANS_OPTIONAL == *" $1 "* ]]; then
+        v=${3:-}
+    else
+        die "--answers: $key is missing (it answers: $2)"
+    fi
+    printf -v "$1" '%s' "$v"
+    if [ -n "${4:-}" ]; then say "  $2: (from $key, not shown)"; else say "  $2: $v"; fi
+}
+ans_yesno() {  # ans_yesno KEY DEFAULT(y|n) -> exit status 0 for yes
+    local v=""
+    [[ ! -v ANS[$1] ]] || v=${ANS[$1],,}
+    case $v in
+        true | yes | y | 1) return 0 ;;
+        false | no | n | 0) return 1 ;;
+        "") [ "$2" = y ] ;;
+        *) die "--answers: $1 must be yes or no (got \"${ANS[$1]}\")" ;;
+    esac
+}
+
 ask() {  # ask VAR "question" [default]; dies if input ends with no default (no endless loops)
+    [ -z "$ANSWERS" ] || { ans_ask "$@"; return; }
     local reply=""
     if ! read -r -p "$2${3:+ [$3]}: " reply && [ -z "$reply" ] && [ -z "${3:-}" ]; then
         printf '\n' >&2
@@ -52,7 +105,8 @@ ask() {  # ask VAR "question" [default]; dies if input ends with no default (no 
     printf -v "$1" '%s' "${reply:-${3:-}}"
 }
 dc() { docker compose "$@" </dev/null; }  # docker must never eat the answers on stdin
-yesno() {  # yesno "question" y|n   -> exit status 0 for yes
+yesno() {  # yesno "question" y|n [ANSWERS_KEY]  -> exit status 0 for yes (with --answers: from the file, else the default)
+    [ -z "$ANSWERS" ] || { ans_yesno "${3:-NONE}" "$2"; return; }
     local reply="" hint="y/N"
     [ "$2" = y ] && hint="Y/n"
     read -r -p "$1 [$hint]: " reply || true
@@ -76,6 +130,7 @@ add_name() {  # add_name LIST NAME -> LIST with NAME appended once (comma separa
 # Asked once, on a FRESH .env only; an existing .env is never asked anything new.
 env_nl() { [ ! -s .env ] || [ -z "$(tail -c 1 .env)" ] || printf '\n' >> .env; }  # end the last line before appending
 ask_secret() {  # ask_secret VAR "question": like ask, without echo; dies if input ends
+    [ -z "$ANSWERS" ] || { ans_ask "$1" "$2" "" secret; return; }
     local reply=""
     if ! read -r -s -p "$2: " reply && [ -z "$reply" ]; then
         printf '\n' >&2
@@ -154,7 +209,7 @@ access_ask() {
     say ""
     say "frpc encrypts the link to frps either way; checking frps's certificate also proves it is YOUR frps"
     say "(see docs/frps-vps.md, section 3, to give frps a certificate). It can be switched on later in .env."
-    if yesno "Verify the frps certificate? (recommended once frps has a certificate you can name; default n)" n; then
+    if yesno "Verify the frps certificate? (recommended once frps has a certificate you can name; default n)" n SMP_FRP_TLS_VERIFY; then
         ACC_FRP_VERIFY=true
         while :; do
             ask ca_path "CA certificate file (PEM) that signed frps's certificate, e.g. ca.crt; empty = the system's trusted CAs (a public certificate)"
@@ -315,7 +370,7 @@ is_ip_list() {  # comma separated IPv4 addresses / CIDRs, at least one
 }
 dc_env_or() {  # dc_env_or KEY DEFAULT: the .env value, or DEFAULT (a fresh .env doesn't exist yet: its values are the defaults)
     local v=""
-    [ ! -f .env ] || v=$(env_get "$1")
+    if [ -f .env ]; then v=$(env_get "$1"); elif [ -n "$ANSWERS" ] && [[ -v ANS[$1] ]]; then v=${ANS[$1]}; fi
     printf '%s' "${v:-$2}"
 }
 # dc_ask_ip EXCLUDE: asks for the DC's extra LAN address (answer in DC_IP); not EXCLUDE (this server's own address
@@ -344,7 +399,11 @@ dc_ask() {
     local def="" subnet d
     say ""
     say "SMP can run a Windows domain controller (Samba AD) for the school's PCs: domain accounts and logon."
-    yesno "Set up the Windows domain controller (Samba AD)?" n || return 0
+    if [ -n "$ANSWERS" ]; then  # --answers: the domain controller is wanted when SMP_AD_DOMAIN is given
+        [ -n "${ANS[SMP_AD_DOMAIN]:-}" ] || return 0
+    else
+        yesno "Set up the Windows domain controller (Samba AD)?" n || return 0
+    fi
     DC_ON=yes
     say ""
     say "The domain name must be a subdomain of a name the school owns (e.g. ad.iskola.hu), never .local,"
@@ -467,6 +526,42 @@ backup_save() {
     env_set SMP_BACKUP_KEEP_DAYS "$BK_KEEP"
 }
 
+# ------------------------------------------------------------------ --answers: the file and the plain settings
+# answers_load FILE: reads the KEY=VALUE lines into ANS (never sourced). Dies on anything it doesn't
+# understand: a mistyped key would otherwise silently fall back to a default.
+answers_load() {
+    local f=$1 line key val k known
+    [ -f "$f" ] && [ -r "$f" ] || die "--answers: can't read $f"
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=$(trim "$line")
+        case $line in '' | '#'*) continue ;; esac
+        [[ $line == *=* ]] || die "--answers: not a KEY=VALUE line: $line"
+        key=$(trim "${line%%=*}")
+        val=$(trim "${line#*=}")
+        known=no
+        for k in "${ANS_KEYS[@]}" "${ANS_SETTINGS[@]}" "${ANS_YESNO[@]}"; do [ "$k" != "$key" ] || known=yes; done
+        [ $known = yes ] || die "--answers: unknown key $key in $f (the keys: $(printf '%s ' "${ANS_KEYS[@]}" "${ANS_SETTINGS[@]}" "${ANS_YESNO[@]}" | tr ' ' '\n' | sort -u | tr '\n' ' '))"
+        case $key in
+            SMP_DOCKER_SUBNET | SMP_WG_SUBNET) is_cidr "$val" || die "--answers: $key is not an IPv4 range like 172.31.255.0/24: $val" ;;
+            SMP_HTTP_PORT | SMP_HTTPS_PORT | SMP_DNS_PORT | SMP_WG_PORT | SMP_DB_PORT) is_port "$val" || die "--answers: $key is not a port number: $val" ;;
+            SMP_WG_PUBLIC_UDP_PORT) [ -z "$val" ] || is_port "$val" || die "--answers: $key is not a port number: $val" ;;
+            SMP_BIND_ADDR) is_ipv4 "$val" || die "--answers: $key is not an IPv4 address: $val" ;;
+            SMP_ACME_STAGING) [[ $val =~ ^[01]$ ]] || die "--answers: $key must be 0 or 1: $val" ;;
+        esac
+        ANS[$key]=$val
+    done <"$f"
+}
+
+# answers_save: the settings of the stack that are no questions (ports, subnets) into .env
+answers_save() {
+    local k
+    [ -n "$ANSWERS" ] || return 0
+    env_nl
+    for k in "${ANS_SETTINGS[@]}"; do
+        if [[ -v ANS[$k] ]] && [ -n "${ANS[$k]}" ]; then env_set "$k" "${ANS[$k]}"; fi
+    done
+}
+
 # Sourced (the tests do that): only the helpers above are wanted, not an installation.
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 
@@ -495,12 +590,28 @@ without the check: ./install.sh --local.
   --sha256 HASH        refuse the download unless its SHA-256 is HASH
   --local              don't download: install the SMP files already in the folder
   --fetch DIR          only download and unpack SMP into DIR (used by upgrade.sh)
+  --answers FILE       unattended: answer every question of a NEW .env from FILE (nothing is read
+                       from stdin). KEY=VALUE lines, # comments; the keys are .env's. Missing
+                       required answers or invalid ones stop the installer, naming the key.
   -h, --help           this help
+
+--answers keys (those marked * are required when the question is asked):
+  SMP_ACCESS_MODE (local)  SMP_PUBLIC_HOSTNAME*  SMP_FRP_SERVER_ADDR*  SMP_FRP_SERVER_PORT (7000)
+  SMP_FRP_TOKEN*  SMP_FRP_TLS_VERIFY (no)  SMP_FRP_CA_FILE  SMP_FRP_TLS_SERVER_NAME
+  SMP_CERT_MODE (manual)  SMP_ACME_EMAIL*  CLOUDFLARE_API_TOKEN*     (the public route: hybrid, online)
+  SMP_AD_DOMAIN (the domain controller is set up when it is given)  SMP_AD_NETBIOS  SMP_DC_LAN_ACCESS
+  SMP_DC_LAN_ALLOW*  SMP_DC_IP*                            (the domain controller; * where that applies)
+  SMP_BACKUP_INTERVAL (daily)  SMP_BACKUP_KEEP_DAYS (14)  SMP_EXTRA_SERVER_NAMES  SMP_SINKHOLE_IP
+  SMP_SCHOOL_NAME*  SMP_ADMIN_USERNAME (admin)             (the first-time setup)
+  written into .env as given: $(printf '%s ' "${ANS_SETTINGS[@]}")
+The generated secrets (database, secret key, backup key, the domain's Administrator password) are
+generated as always. An existing .env is never changed by it.
 EOF
 }
 
 local_files=no
 target=""
+answers_file=""
 ref=$SMP_DEFAULT_REF
 download_url=""
 sha256=""
@@ -508,7 +619,7 @@ fetch_to=""
 while [ $# -gt 0 ]; do
     case $1 in
         --local) local_files=yes ;;
-        --dir | --ref | --download-url | --sha256 | --fetch)
+        --dir | --ref | --download-url | --sha256 | --fetch | --answers)
             [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value (see --help)"
             case $1 in
                 --dir) target=$2 ;;
@@ -516,6 +627,7 @@ while [ $# -gt 0 ]; do
                 --download-url) download_url=$2 ;;
                 --sha256) sha256=$2 ;;
                 --fetch) fetch_to=$2 ;;
+                --answers) answers_file=$2 ;;
             esac
             shift
             ;;
@@ -526,6 +638,14 @@ while [ $# -gt 0 ]; do
 done
 here=$(cd "$(dirname "$0")" && pwd)
 target=${target:-$here}
+if [ -n "$answers_file" ]; then
+    # (absolute: the installer changes folders and starts itself again from the unpacked release)
+    case $answers_file in /*) ;; *) answers_file=$PWD/$answers_file ;; esac
+    [ -z "$fetch_to" ] || die "--answers does not go with --fetch"
+    ANSWERS=$answers_file
+    answers_load "$ANSWERS"
+    exec </dev/null  # nothing below may wait for the keyboard
+fi
 url=${download_url:-$SMP_REPO_URL/archive/$ref.tar.gz}
 
 # fetch_release DEST: downloads SMP and unpacks it into DEST (which must not exist yet).
@@ -616,7 +736,7 @@ if [ $local_files = no ]; then
         rm -rf "$work"
     fi
     # Continue with the installer of the files being installed (maybe newer than this one).
-    exec bash "$target/install.sh" --local --dir "$target"
+    exec bash "$target/install.sh" --local --dir "$target" ${ANSWERS:+--answers "$ANSWERS"}
 fi
 [ -f "$target/docker-compose.yml" ] && [ -f "$target/.env.example" ] || die "$target has no SMP files (run without --local to download them)"
 cd "$target"
@@ -648,6 +768,7 @@ if [ ! -f .env ]; then
         say  "  - restore your old .env next to install.sh and run ./install.sh again, or"
         say  "  - start over: this DELETES ALL SMP DATA (users, settings, audit log)."
         answer=""
+        [ -z "$ANSWERS" ] || die "stopped: --answers never deletes an existing database; restore the .env, or remove the database yourself (docker volume rm $volume)"
         ask answer "Type DELETE to start over, or press Enter to stop"
         [ "$answer" = DELETE ] || die "stopped; restore your .env and run ./install.sh again"
         ids=$(docker ps -aq --filter "volume=$volume" </dev/null)
@@ -670,6 +791,7 @@ if [ ! -f .env ]; then
     access_save
     dc_save
     backup_save
+    answers_save
     say "created .env with new random secrets (keep a copy away from this server: without it the database and its backups can't be opened)"
     [ "${DC_ON:-no}" != yes ] || say "the domain's Administrator password is in secrets/ad_admin_password (keep a copy away from this server too)"
 else

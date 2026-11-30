@@ -37,8 +37,9 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from smp.core.models import Device, DeviceStatus
+from smp.core.models import Device, DeviceStatus, Organization
 from smp.core.module import EventSubject, Module, Permission
+from smp.core.orgs import unit_of
 from smp.core.policy import effective_policies
 from smp.modules.directory import ldapconn
 
@@ -133,7 +134,8 @@ class DomainJoinModule(Module):
         same section. "blob": a provisioned blob waits to be fetched."""
         if device.status != DeviceStatus.ACTIVE or device.agent_public_key is None:
             return None
-        if (info := ldapconn.readiness().info) is None:
+        org = await db.get(Organization, device.org_id)  # the PC's own unit: its domain, its DC's files
+        if org is None or (info := ldapconn.readiness(unit_of(org)).info) is None:
             return None
         if (policy := await domainjoin_policy(db, device)) is None:
             return None

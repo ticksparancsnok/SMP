@@ -39,6 +39,12 @@
 #    not resolve the route is removed and the gateway runs on (logged once per change).
 #    Re-checked against the subnet whenever peers.json changes it. Empty SMP_DC_IP = off.
 #    No NAT; whether a PC may reach it is the `allow` list's business (nft-ruleset.sh).
+#  - Several units (peers.json v2, wg/units.sh): when peers.json carries a "units" list, ONE
+#    wg0 serves several units. Each unit has its own tunnel subnet (wg0 gets one address per
+#    unit), peers, allow list, DC address + DC container and DNS upstream, all from the file
+#    (the SMP_DC_IP / SMP_WG_DC_HOST / SMP_WG_DNS_UPSTREAM settings above are the v1
+#    single-unit feature and are not used then). nft-ruleset.sh --units keeps every unit's
+#    peers to that unit's destinations. A v1 file switches back. docs/tunnel-gateway.md.
 #  - Tests: SMP_WG_DRY_RUN=1 makes a configuration error exit 1 instead of waiting;
 #    SMP_WG_SHARED / SMP_WG_DATA / SMP_WG_RUN override the three directories.
 set -eu
@@ -136,11 +142,14 @@ net_check() {
 }
 
 # net_clash: prints the first route of this container that overlaps net_int/net_len
-# (the docker network's own subnet, usually). wg0's own route does not count.
+# (the docker network's own subnet, usually). wg0's own route does not count, nor do the
+# routes listed in $clash_skip (space separated, like 10.77.0.2/32).
 net_clash() {
     ip -4 route show | while read -r dest rest; do
         case $rest in *"dev $dev"*) continue ;; esac
         case $dest in */*) ;; *) continue ;; esac
+        # clash_skip: the DC /32 routes this script installed itself (never a clash)
+        case " ${clash_skip:-} " in *" $dest "*) continue ;; esac
         parse_cidr "$dest" 0 32 || continue
         l=$net_len
         [ "$cidr_len" -ge "$l" ] || l=$cidr_len
@@ -156,7 +165,8 @@ net_clash() {
 # $cur_gw)? Fails with dc_err set. Inside the subnet it must be a host address below the PC
 # pool (offset 0-15 from the network address; the server hands PCs offset 16 and up) that is
 # neither the gateway's nor a PC's. Outside it, it must not lie in a network this container
-# is attached to (the DC would then be on-link and need no route).
+# is attached to (the DC would then be on-link and need no route). In a unit (v2,
+# dc_inside_only=1) only the inside is allowed.
 dc_check() {
     dc_err=''
     dc_n=$(ip2int "$dc_ip")
@@ -174,10 +184,14 @@ dc_check() {
             dc_err="'$dc_ip' is the network or broadcast address of the tunnel subnet $cur_subnet"
         elif [ $((dc_n - dc_net)) -ge 16 ]; then
             dc_err="'$dc_ip' is inside the PC address pool of the tunnel subnet $cur_subnet (host offset 16 and up): use an address below .16, like $(int2ip $((dc_net + 2)))"
-        elif grep -qx "$dc_ip" "$run/peers.addr" 2> /dev/null; then
+        elif grep -qx "$dc_ip" "${dc_peers:-$run/peers.addr}" 2> /dev/null; then
             dc_err="'$dc_ip' is already a PC's tunnel address"
         fi
         [ -z "$dc_err" ]
+    elif [ "${dc_inside_only:-0}" = 1 ]; then
+        # a unit's DC (peers.json v2) lives inside that unit's tunnel subnet (no LAN mode)
+        dc_err="'$dc_ip' is outside the unit's tunnel subnet $cur_subnet (a unit's DC address must be inside it, below the PC pool)"
+        return 1
     else
         # net_clash reads net_int/net_len (every other user runs net_check right before it)
         net_int=$dc_n
@@ -263,20 +277,27 @@ trap cleanup TERM INT
 
 applied_version=0
 dc_route=''       # the address SMP_DC_IP/32 is routed via now (poll_dc); empty = no route
+ctx_id=''         # v2: the unit poll_dns/poll_dc work on right now (units.sh); empty in v1
+ulog=''           # log prefix of that unit ("[unit a] "); empty in v1
+mode=v1           # v1: one unit from the env (+ peers.json v1); v2: units from peers.json (units.sh)
 
-# write_status: {"gateway_public_key", "updated", "peers_version", "dc_route", "peers": {key: {last_handshake, rx, tx}}}
+# write_status: {"gateway_public_key", "updated", "peers_version", "dc_route", "peers": {key: {last_handshake, rx, tx}}
+# [, "units": {id: {subnet, gateway_address, dc_route, dns}}  (peers.json v2 only)]}
 # peers_version and dc_route are additions to the contract: the version of the last peers.json
 # applied, and the address of the DC container the DC's /32 route points to (null: none).
 write_status() {
     dump=$(wg show "$dev" dump 2> /dev/null) || return 0
     tmp=$shared/.status.json.tmp
-    if [ -n "$dc_route" ]; then dc_json="\"$dc_route\""; else dc_json=null; fi
+    if [ -n "$dc_route" ] && [ "$mode" = v1 ]; then dc_json="\"$dc_route\""; else dc_json=null; fi
     {
         printf '{"gateway_public_key":"%s","updated":%s,"peers_version":%s,"dc_route":%s,"peers":{' "$pubkey" "$(date +%s)" "$applied_version" "$dc_json"
         # dump: first line is the interface; then per peer: key, psk, endpoint, allowed-ips,
         # latest-handshake, rx, tx, keepalive (tab separated)
         printf '%s\n' "$dump" | awk -F'\t' 'NR > 1 { printf "%s\"%s\":{\"last_handshake\":%.0f,\"rx\":%.0f,\"tx\":%.0f}", (n++ ? "," : ""), $1, $5, $6, $7 }'
-        printf '}}\n'
+        printf '}'
+        # v2 only: per unit what is not per peer (dc_route is null at the top level then)
+        [ "$mode" != v2 ] || units_status
+        printf '}\n'
     } > "$tmp" 2> /dev/null && chmod 644 "$tmp" && mv "$tmp" "$shared/status.json" 2> /dev/null \
         || warn "could not write $shared/status.json"
 }
@@ -288,6 +309,11 @@ write_status() {
 # Sets $reason for 1 and 2.
 apply_peers() {
     f=$1
+    clash_skip=''
+    if jq -e 'type == "object" and has("units")' "$f" > /dev/null 2>&1; then
+        apply_units "$f"
+        return $?
+    fi
     jq -e '
         def ip: type == "string" and test("^(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}$");
         type == "object"
@@ -316,6 +342,14 @@ apply_peers() {
     bcast=$((new_net | (0xFFFFFFFF ^ new_mask)))
     [ $((gw_int & new_mask)) -eq "$new_net" ] && [ "$gw_int" -ne "$new_net" ] && [ "$gw_int" -ne "$bcast" ] \
         || { reason="gateway_address $new_gw is not a host address of $new_subnet"; return 1; }
+    if [ "$mode" = v2 ]; then
+        # coming back from several units: wg0 carries the units' addresses, not ours, so force
+        # the re-address below; the units' DC /32 routes are not a clash
+        cur_gw=''
+        cur_len=0
+        cur_subnet=''
+        clash_skip=$(units_dc_routes)
+    fi
     if [ "$new_subnet" != "$cur_subnet" ]; then
         clash=$(net_clash)
         [ -z "$clash" ] || { reason="subnet $new_subnet overlaps the network $clash of this container"; return 1; }
@@ -363,6 +397,7 @@ apply_peers() {
     if [ -s "$rules_err" ]; then
         while read -r l; do warn "peers.json: $l (skipped)"; done < "$rules_err"
     fi
+    [ "$mode" != v2 ] || leave_v2
     return 0
 }
 
@@ -410,7 +445,7 @@ poll_dns() {
     if [ -n "$ip" ] && v4 "$ip"; then
         ipn=$(ip2int "$ip")
         m=$(prefix_mask "$cur_len")
-        if [ $((ipn & m)) -eq $(($(ip2int "$cur_gw") & m)) ] || [ $((ipn >> 24)) -eq 0 ] || [ $((ipn >> 24)) -eq 127 ] || [ $((ipn >> 24)) -ge 224 ]; then
+        if [ $((ipn & m)) -eq $(($(ip2int "$cur_gw") & m)) ] || [ $((ipn >> 24)) -eq 0 ] || [ $((ipn >> 24)) -eq 127 ] || [ $((ipn >> 24)) -ge 224 ] || tunnel_overlap "$ip"; then
             # inside the tunnel subnet it would loop the PCs' queries back into the tunnel
             outcome="bad:$ip"
         else
@@ -420,25 +455,25 @@ poll_dns() {
     fi
     if [ "$outcome" != "$dns_seen" ]; then
         case $outcome in
-            ok:*) [ "$want" = "$dns_cur" ] || say "DNS upstream $dns_host is $ip" ;;
-            bad:*) warn "DNS upstream $dns_host is $ip, which cannot be used (tunnel subnet $cur_subnet, loopback or multicast): the DNS rules stay out" ;;
-            *) warn "DNS upstream $dns_host does not resolve (yet): the DNS rules stay out until it does" ;;
+            ok:*) [ "$want" = "$dns_cur" ] || say "${ulog}DNS upstream $dns_host is $ip" ;;
+            bad:*) warn "${ulog}DNS upstream $dns_host is $ip, which cannot be used (tunnel subnet $cur_subnet, loopback or multicast): the DNS rules stay out" ;;
+            *) warn "${ulog}DNS upstream $dns_host does not resolve (yet): the DNS rules stay out until it does" ;;
         esac
         dns_seen=$outcome
     fi
     [ "$want" != "$dns_cur" ] || return 0
     [ "$want" != "$dns_failed" ] || return 0
     reason=''
-    if load_rules "$cur_gw" "$run/peers.addr" "$run/allow.lst" "$want"; then
+    if reload_rules "$want"; then
         if [ -n "$want" ]; then
-            say "DNS: queries to $cur_gw port 53 from the tunnel go to $want (masqueraded)"
+            say "${ulog}DNS: queries to $cur_gw port 53 from the tunnel go to $want (masqueraded)"
         else
-            say "DNS: rules removed"
+            say "${ulog}DNS: rules removed"
         fi
         dns_cur=$want
         dns_failed='-'
     else
-        warn "DNS: could not load the rules for '${want:-none}': ${reason:-nft-ruleset.sh failed}; the previous ruleset stays"
+        warn "${ulog}DNS: could not load the rules for '${want:-none}': ${reason:-nft-ruleset.sh failed}; the previous ruleset stays"
         dns_failed=$want
     fi
 }
@@ -463,7 +498,7 @@ poll_dc() {
         if [ -n "$dc_via" ] && v4 "$dc_via"; then
             dc_n=$(ip2int "$dc_via")
             dc_m=$(prefix_mask "$cur_len")
-            if [ $((dc_n & dc_m)) -eq $(($(ip2int "$cur_gw") & dc_m)) ] || [ $((dc_n >> 24)) -eq 0 ] || [ $((dc_n >> 24)) -eq 127 ] || [ $((dc_n >> 24)) -ge 224 ] || [ "$dc_via" = "$dc_ip" ]; then
+            if [ $((dc_n & dc_m)) -eq $(($(ip2int "$cur_gw") & dc_m)) ] || [ $((dc_n >> 24)) -eq 0 ] || [ $((dc_n >> 24)) -eq 127 ] || [ $((dc_n >> 24)) -ge 224 ] || [ "$dc_via" = "$dc_ip" ] || tunnel_overlap "$dc_via"; then
                 dc_out="bad:$dc_via"
             else
                 dc_want=$dc_via
@@ -476,9 +511,9 @@ poll_dc() {
     if [ "$dc_out" != "$dc_seen" ]; then
         case $dc_out in
             ok:*) ;;   # said when the route is installed
-            invalid:*) warn "SMP_DC_IP ${dc_out#invalid:}: no route to the DC (the gateway keeps running)" ;;
-            bad:*) warn "DC host $dc_host is $dc_via, which cannot be used (tunnel subnet $cur_subnet, loopback, multicast or SMP_DC_IP itself): no route to the DC" ;;
-            *) warn "DC host $dc_host does not resolve (yet): no route to the DC until it does" ;;
+            invalid:*) warn "${ulog}SMP_DC_IP ${dc_out#invalid:}: no route to the DC (the gateway keeps running)" ;;
+            bad:*) warn "${ulog}DC host $dc_host is $dc_via, which cannot be used (tunnel subnet $cur_subnet, loopback, multicast or SMP_DC_IP itself): no route to the DC" ;;
+            *) warn "${ulog}DC host $dc_host does not resolve (yet): no route to the DC until it does" ;;
         esac
         dc_seen=$dc_out
     fi
@@ -495,15 +530,20 @@ poll_dc() {
         dc_route=$dc_want
         dc_failed='-'
         if [ -n "$dc_want" ]; then
-            say "DC: $dc_ip is routed via $dc_want ($dc_host)"
+            say "${ulog}DC: $dc_ip is routed via $dc_want ($dc_host)"
         else
-            say "DC: route to $dc_ip removed"
+            say "${ulog}DC: route to $dc_ip removed"
         fi
     else
-        warn "DC: could not ${dc_want:+route $dc_ip via $dc_want}${dc_want:-remove the route to $dc_ip}: $dc_e"
+        warn "${ulog}DC: could not ${dc_want:+route $dc_ip via $dc_want}${dc_want:-remove the route to $dc_ip}: $dc_e"
         dc_failed=$dc_want
     fi
 }
+
+# ---- several units (peers.json v2) -------------------------------------------------
+
+# shellcheck source=units.sh
+. "$here/units.sh"
 
 # ---- main loop ---------------------------------------------------------------------
 
@@ -521,12 +561,16 @@ while :; do
     sleep "$poll_seconds" &
     wait $! || true
     tick=$((tick + 1))
-    poll_dns
+    [ "$mode" = v2 ] || poll_dns
     changed=0
     poll_peers && changed=1
-    dc_before=$dc_route
-    poll_dc
-    [ "$dc_route" = "$dc_before" ] || changed=1
+    if [ "$mode" = v2 ]; then
+        poll_units && changed=1
+    else
+        dc_before=$dc_route
+        poll_dc
+        [ "$dc_route" = "$dc_before" ] || changed=1
+    fi
     if [ "$changed" = 1 ]; then
         write_status
         tick=0
