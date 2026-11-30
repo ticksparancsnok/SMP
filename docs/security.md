@@ -48,7 +48,7 @@ How SMP's core protects accounts, what operators must configure, and the decisio
 - **Restoring** goes into a new database first, which replaces the current one only once it fully worked. The replaced database is kept as `smp_before_restore` until the next restore.
 - **Failed upgrades go back by themselves:** the backup folder records the running version (`installed-version`) and the database's migration revision (`db-revision`). If the new version doesn't build or start, `upgrade.sh` puts the old files back, starts the old version, and imports the database backup if the new version had already migrated the database (otherwise the database is kept, with nothing lost).
 - **Only the newest upgrade backup is kept:** a successful upgrade removes the older `backups/*-from-*` folders (a rollback only goes one upgrade back). Other folders in `backups/` are left alone.
-- TODO(scheduled-backups, issue #13): there are no regular backups between upgrades yet (scheduling, retention, a copy off the server).
+- **Scheduled backups** (`tools/backup.sh`, a systemd timer or cron file set up by `install.sh`): the database and the domain controller(s), encrypted the same way, into `backups/scheduled/<time>/`, kept `SMP_BACKUP_KEEP_DAYS` days (the newest always). TODO(issue #13): a copy off the server is not automated yet, and the portal does not show the last backup.
 
 ### Rotating `SMP_SECRET_KEY`
 1. Set the new key as `SMP_SECRET_KEY` and the old one as `SMP_SECRET_KEY_PREVIOUS`, then restart. Both keys decrypt, and new data uses the new key.
