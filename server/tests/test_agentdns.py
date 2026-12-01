@@ -53,7 +53,7 @@ def make_answer(query: bytes, ip: str = "192.0.2.7", *, truncated: bool = False)
 
 
 class _Udp(asyncio.DatagramProtocol):
-    def __init__(self, fake: "FakeDns") -> None:
+    def __init__(self, fake: FakeDns) -> None:
         self.fake = fake
 
     def connection_made(self, transport) -> None:
@@ -81,7 +81,7 @@ class FakeDns:
         self.tcp: list[bytes] = []
         self.port = 0
 
-    async def start(self) -> "FakeDns":
+    async def start(self) -> FakeDns:
         loop = asyncio.get_running_loop()
         for _ in range(20):
             transport, _ = await loop.create_datagram_endpoint(lambda: _Udp(self), local_addr=("127.0.0.1", 0))

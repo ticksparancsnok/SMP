@@ -46,7 +46,7 @@ def generated_sam(username: str, key: str, taken: set[str]) -> str | None:
     first candidate not in `taken` (lower-case names). None only if 1000 candidates were taken."""
     base = re.sub(r"[^A-Za-z0-9._-]", "_", username)[:14].rstrip(".") or "u"
     for n in range(1000):
-        candidate = f"{base}_{hashlib.sha1(f'{key}:{n}'.encode()).hexdigest()[:5]}"
+        candidate = f"{base}_{hashlib.sha1(f'{key}:{n}'.encode(), usedforsecurity=False).hexdigest()[:5]}"
         if candidate.lower() not in taken:
             return candidate
     return None
@@ -54,7 +54,7 @@ def generated_sam(username: str, key: str, taken: set[str]) -> str | None:
 
 def deleted_sam(key: str) -> str:
     """The name a soft-deleted account is renamed to, which frees its logon name for reuse."""
-    return "del_" + hashlib.sha1(key.encode()).hexdigest()[:12]
+    return "del_" + hashlib.sha1(key.encode(), usedforsecurity=False).hexdigest()[:12]
 
 
 def upn_local(username: str) -> str:
@@ -115,7 +115,7 @@ class NameAllocator:
         candidate = name
         n = 0
         while candidate.lower() in self.used:
-            suffix = f" ({hashlib.sha1(f'{key}:{n}'.encode()).hexdigest()[: 6 + n]})"
+            suffix = f" ({hashlib.sha1(f'{key}:{n}'.encode(), usedforsecurity=False).hexdigest()[: 6 + n]})"
             candidate = name[: max_len - len(suffix)].rstrip() + suffix
             n += 1
         self.used.add(candidate.lower())
