@@ -61,7 +61,7 @@ class RoleIn(BaseModel):
     building_id: uuid.UUID | None = None
 
     @model_validator(mode="after")
-    def _one_scope(self) -> "RoleIn":
+    def _one_scope(self) -> RoleIn:
         if self.room_id is not None and self.building_id is not None:
             raise ValueError("room_id and building_id are mutually exclusive")
         return self
