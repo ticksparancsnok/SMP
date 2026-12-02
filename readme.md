@@ -52,6 +52,13 @@ curl -fsSLO https://raw.githubusercontent.com/ticksparancsnok/SMP/main/install.s
 bash install.sh
 ```
 
+**On Windows** (Docker Desktop, Linux containers): install [Git for Windows](https://git-scm.com/download/win)
+(its bash runs the same scripts), make an empty folder such as `C:\smp`, save
+[install.cmd](https://raw.githubusercontent.com/ticksparancsnok/SMP/main/install.cmd) into it and
+double-click it. `upgrade.cmd` and `uninstall.cmd` in that folder do the same for `./upgrade.sh`
+and `./uninstall.sh`. Not on Windows: scheduled backups (no systemd or cron; run
+`tools/backup.sh` yourself) and the domain controller on the LAN (Windows itself holds its ports).
+
 The installer asks a few questions, builds and starts SMP, and ends by printing the
 administrator's **one-time password**. Sign in with it at the address it shows.
 

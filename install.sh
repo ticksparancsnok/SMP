@@ -903,7 +903,7 @@ if [ $local_files = no ]; then
         mkdir -p "$target"
         target=$(cd "$target" && pwd)
         # Only into a fresh folder: anything else there could be overwritten.
-        others=$(find "$target" -mindepth 1 -maxdepth 1 ! -name install.sh ! -name upgrade.sh ! -name .env ! -name nginx -printf '%f ' 2>/dev/null)
+        others=$(find "$target" -mindepth 1 -maxdepth 1 ! -name install.sh ! -name upgrade.sh ! -name '*.cmd' ! -name .env ! -name nginx -printf '%f ' 2>/dev/null)
         if [ -n "$others" ]; then
             die "$target isn't empty (${others% }): install into an empty folder, e.g. bash install.sh --dir /opt/smp"
         fi
@@ -935,6 +935,8 @@ db_exists=no
 docker volume inspect "$volume" >/dev/null 2>&1 && db_exists=yes
 lan=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 [ -n "$lan" ] || lan=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' || true)
+# Windows (install.cmd, Git's bash): no ip / hostname -I there; the address of the adapter with the default gateway
+[ -n "$lan" ] || ! command -v powershell.exe >/dev/null || lan=$(powershell.exe -NoProfile -Command '(Get-NetIPConfiguration | Where-Object IPv4DefaultGateway | Select-Object -First 1).IPv4Address.IPAddress' 2>/dev/null | tr -d '\r' | head -n 1 || true)
 host_short=$(hostname 2>/dev/null || true)
 host_fqdn=$(hostname -f 2>/dev/null || true)
 say "docker OK; database volume $volume: $([ $db_exists = yes ] && echo exists || echo "not created yet"); LAN address: ${lan:-unknown}"
