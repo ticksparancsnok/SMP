@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 430" width="1120" height="430" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#334155"/></marker>
+  </defs>
+  <rect x="0" y="0" width="1120" height="430" rx="14" fill="#ffffff"/>
+  <text x="24" y="38" font-size="20" font-weight="700" fill="#0f172a">Why the Windows domain needs a second IP address</text>
+  <text x="24" y="60" font-size="13" fill="#475569">Only when PCs on the school network talk to the domain controller directly (LAN access "on" or "allowlist").</text>
+
+  <!-- PC -->
+  <rect x="20" y="110" width="300" height="200" rx="12" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="38" y="140" font-size="16" font-weight="700" fill="#1e3a8a">A school PC</text>
+  <text x="38" y="170" font-size="13" fill="#1e293b">"Where is youtube.com?"</text>
+  <text x="38" y="190" font-size="13" fill="#1e293b">"Open the SMP portal"</text>
+  <text x="38" y="208" font-size="12" fill="#475569">→ goes to the main address</text>
+  <text x="38" y="244" font-size="13" fill="#1e293b">"Where is ad.iskola.hu?"</text>
+  <text x="38" y="264" font-size="13" fill="#1e293b">"Log this student on"</text>
+  <text x="38" y="282" font-size="12" fill="#475569">→ goes to the domain's address</text>
+
+  <!-- server -->
+  <rect x="440" y="80" width="660" height="270" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="456" y="104" font-size="14" font-weight="700" fill="#334155">SMP server: one network card, two addresses</text>
+
+  <rect x="460" y="130" width="170" height="40" rx="20" fill="#0f172a"/>
+  <text x="545" y="155" font-size="13" font-weight="700" fill="#ffffff" text-anchor="middle">192.168.1.10</text>
+  <rect x="460" y="250" width="170" height="40" rx="20" fill="#ffffff" stroke="#0f172a" stroke-width="2"/>
+  <text x="545" y="275" font-size="13" font-weight="700" fill="#0f172a" text-anchor="middle">192.168.1.11</text>
+
+  <rect x="670" y="120" width="200" height="62" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="684" y="144" font-size="14" font-weight="700" fill="#1e3a8a">dns-sinkhole</text>
+  <text x="684" y="166" font-size="12" fill="#1e293b">port 53 (DNS, filtered)</text>
+
+  <rect x="884" y="120" width="200" height="62" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="898" y="144" font-size="14" font-weight="700" fill="#9a3412">nginx</text>
+  <text x="898" y="166" font-size="12" fill="#1e293b">ports 80, 443 (web)</text>
+
+  <rect x="670" y="210" width="414" height="120" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="684" y="236" font-size="14" font-weight="700" fill="#9a3412">samba-dc (Samba AD, 3rd-party)</text>
+  <text x="684" y="258" font-size="12" fill="#1e293b">port 53 (DNS, only for ad.iskola.hu), 88 and 464 (Kerberos),</text>
+  <text x="684" y="276" font-size="12" fill="#1e293b">389 and 636 (LDAP), 445 (SMB), 135 + 49152-49200 (RPC),</text>
+  <text x="684" y="294" font-size="12" fill="#1e293b">3268-3269 (catalog), 123 UDP (time)</text>
+  <text x="684" y="316" font-size="12" fill="#475569">published on 192.168.1.11 only</text>
+
+  <line x1="631" y1="150" x2="668" y2="150" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M 545 130 L 545 112 L 984 112 L 984 118" fill="none" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="631" y1="270" x2="668" y2="270" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- PC arrows -->
+  <line x1="322" y1="190" x2="458" y2="152" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="322" y1="262" x2="458" y2="270" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- why -->
+  <rect x="20" y="370" width="1080" height="44" rx="10" fill="#f1f5f9"/>
+  <text x="38" y="397" font-size="13" fill="#0f172a"><tspan font-weight="700">Why two?</tspan> Both the DNS sinkhole and the domain controller answer on port 53, and one address can hold only one program per port.</text>
+</svg>

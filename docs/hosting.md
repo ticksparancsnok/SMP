@@ -168,7 +168,7 @@ Before the first run:
 
 **Other limits.**
 
-- **Ports of the host:** until `docker-compose.yml` reads `SMP_BIND_ADDR` and `SMP_DB_PORT` (see section 3), only one stack per host can run (the database port is fixed). `new-school.sh` says so and refuses when 5432 is already in use.
+- **Ports of the host:** several stacks per host work. `docker-compose.yml` reads `SMP_BIND_ADDR`, `SMP_DB_PORT` and the other port settings (section 3), and `new-school.sh` gives each stack its own block of five ports on `127.0.0.1` and its own docker subnet. Checked by rendering two stacks' `docker compose config` with those settings: no shared host port, no fixed container name, separate networks and volumes; the backup timers are named per folder (`smp-backup-<folder>-<hash>`). Not yet checked by running two full stacks side by side. Only an older release installed with `--ref`, whose `docker-compose.yml` still publishes a fixed `127.0.0.1:5432`, is limited to one stack per host: `new-school.sh` detects that and refuses when 5432 is already in use.
 - **DNS sinkhole of a hosted school:** `SMP_SINKHOLE_IP` is `127.0.0.1` for a hosted stack (there is no school LAN on the host): blocked names resolve to an address the PCs can't use for the block page. Filtering for hosted PCs relies on the agent's resolver (the DNS-over-HTTPS route through frp, decision D8), not on the LAN sinkhole.
 - **One VPS, one bandwidth:** all schools' online PCs share the VPS's internet bandwidth ([frps-vps.md](frps-vps.md), "Oracle Cloud notes" for what the free shapes give). Watch it; more VPSes are future work (phase 11).
 - **Blast radius:** schools on one host share the kernel and the docker daemon. A container breakout reaches every school on that host.

@@ -484,11 +484,11 @@ def _event(u: User) -> dict:
 
 
 def _filtered_users(
-    ctx: Ctx, q: str | None, role: Role | None, group_id: uuid.UUID | None, within: set[uuid.UUID] | None = None
+    ctx: Ctx, q: str | None, role: list[Role] | None, group_id: uuid.UUID | None, within: set[uuid.UUID] | None = None
 ):
     """The user list query with the UI's filters. Shared by the list and the export so
     "export what I see" holds by construction. `within`: only users of these buildings
-    (None = no restriction)."""
+    (None = no restriction); `role`: holds any of these roles."""
     stmt = ctx.select(User)
     if within is not None:
         stmt = stmt.where(users_in_buildings(within))
@@ -496,7 +496,7 @@ def _filtered_users(
         like = f"%{q}%"
         stmt = stmt.where(or_(User.username.ilike(like), User.display_name.ilike(like), User.email.ilike(like)))
     if role:
-        stmt = stmt.where(User.roles.any(RoleAssignment.role == role))
+        stmt = stmt.where(User.roles.any(RoleAssignment.role.in_(role)))
     if group_id:
         stmt = stmt.where(User.id.in_(select(GroupMember.user_id).where(GroupMember.group_id == group_id)))
     return stmt
@@ -506,7 +506,7 @@ def _filtered_users(
 async def list_users(
     ctx: Ctx = Depends(require(USERS_READ, any_room=True)),
     q: str | None = None,
-    role: Role | None = None,
+    role: list[Role] | None = Query(None),
     group_id: uuid.UUID | None = None,
     limit: int = Query(100, le=1000),
     offset: int = 0,
@@ -646,7 +646,7 @@ def _xlsx(data: bytes, filename: str) -> Response:
 async def export_users(
     ctx: Ctx = Depends(require(USERS_READ, any_room=True)),
     q: str | None = None,
-    role: Role | None = None,
+    role: list[Role] | None = Query(None),
     group_id: uuid.UUID | None = None,
     lang: Lang = "en",
 ):
@@ -675,7 +675,7 @@ async def export_users(
 async def export_credentials(
     ctx: Ctx = Depends(get_ctx),
     q: str | None = None,
-    role: Role | None = None,
+    role: list[Role] | None = Query(None),
     group_id: uuid.UUID | None = None,
     lang: Lang = "en",
 ):

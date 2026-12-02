@@ -561,20 +561,28 @@ async def delete_assignment(assignment_id: uuid.UUID, ctx: Ctx = Depends(_assign
 
 @router.get("/policies-resolve")
 async def resolve(
-    ctx: Ctx = Depends(require("core.policies.read")),
+    ctx: Ctx = Depends(require("core.policies.read", any_room=True)),
     ip: IPvAnyAddress | None = None,
     device_id: uuid.UUID | None = None,
     user_id: uuid.UUID | None = None,
     kind: list[str] | None = Query(None),
     at: datetime | None = None,
 ) -> dict[str, Any]:
-    """Debug/inspection endpoint: what applies to this IP / device / user at `at` (default now)."""
+    """Debug/inspection endpoint: what applies to this IP / device / user at `at` (default now).
+    A building- or room-scoped reader may ask about devices/IPs in their rooms and users
+    of their buildings (the same rule as listing assignments) only."""
+    assert ctx.principal is not None
     device = room = None
     if device_id:
         device = await ctx.get(Device, device_id)
     elif ip:
         device, room = await resolve_ip(ctx.db, ctx.org_id, str(ip))
     room_id = room.id if room else (device.room_id if device else None)
+    if device is not None or room_id is not None:
+        ctx.check("core.policies.read", room_id=room_id)  # a device without a room: org-wide readers only
+    if user_id is not None and (buildings := ctx.principal.buildings_with("core.policies.read")) is not None:
+        if not await ctx.db.scalar(select(user_within(user_id, buildings))):
+            raise AppError(status.HTTP_403_FORBIDDEN, "permission.missing", "missing permission core.policies.read", permission="core.policies.read")
     result = await effective_policies(
         ctx.db, ctx.org_id, device=device, room_id=room_id, user_id=user_id, kinds=set(kind) if kind else None, at=at
     )

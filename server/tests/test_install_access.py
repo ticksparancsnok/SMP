@@ -25,7 +25,7 @@ pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash
 
 OLD_ENV = "SMP_SECRET_KEY=" + "k" * 40 + "\nSMP_SERVER_NAMES=smp.example.org\n"
 # the answers after the token: "" = no to "Verify the frps certificate?"
-LE_ANSWERS = ["hybrid", "SMP.Iskola.hu", "vps.example.org", "", "tok_en-1.2", "", "letsencrypt", "admin@iskola.hu", "cf-TOKEN_9"]
+LE_ANSWERS = ["hybrid", "SMP.Iskola.hu", "", "vps.example.org", "", "tok_en-1.2", "", "letsencrypt", "admin@iskola.hu", "cf-TOKEN_9"]
 # A throwaway self-signed CA certificate (its key was discarded): public data, only parsed here.
 CA_PEM = """-----BEGIN CERTIFICATE-----
 MIIBezCCASCgAwIBAgIUE67kzX8wKye21E/Hsle4aHnizXIwCgYIKoZIzj0EAwIw
@@ -109,7 +109,7 @@ def test_stdin_closed_is_local(fresh: Path) -> None:
 
 
 def test_hybrid_manual_certificate(fresh: Path) -> None:
-    r = fresh_flow(fresh, ["hybrid", "smp.iskola.hu", "203.0.113.7", "7001", "s3cret-token", "", "manual"])
+    r = fresh_flow(fresh, ["hybrid", "smp.iskola.hu", "", "203.0.113.7", "7001", "s3cret-token", "", "manual"])
     assert r.returncode == 0, r.stderr
     env = env_of(fresh)
     assert env["SMP_ACCESS_MODE"] == "hybrid"
@@ -128,7 +128,7 @@ def test_hybrid_manual_certificate(fresh: Path) -> None:
 
 
 def test_online_letsencrypt(fresh: Path) -> None:
-    answers = ["online", "smp.iskola.hu", "vps.example.org", "", "tok", "n", "letsencrypt-cloudflare", "a@iskola.hu", "cf-token"]
+    answers = ["online", "smp.iskola.hu", "", "vps.example.org", "", "tok", "n", "letsencrypt-cloudflare", "a@iskola.hu", "cf-token"]
     r = fresh_flow(fresh, answers)
     assert r.returncode == 0, r.stderr
     env = env_of(fresh)
@@ -144,6 +144,20 @@ def test_online_letsencrypt(fresh: Path) -> None:
     assert stat.S_IMODE((fresh / ".env").stat().st_mode) == 0o600
 
 
+def test_direct_route_asks_nothing_about_frp(fresh: Path) -> None:
+    r = fresh_flow(fresh, ["online", "smp.iskola.hu", "Direct", "letsencrypt", "a@iskola.hu", "cf-token"])
+    assert r.returncode == 0, r.stderr
+    env = env_of(fresh)
+    assert env["SMP_PUBLIC_ROUTE"] == "direct"
+    assert env["COMPOSE_PROFILES"] == "acme"  # no frpc
+    assert not [k for k in env if k.startswith("SMP_FRP_")]
+    assert "forward ONLY TCP 443" in r.stdout
+    (fresh / ".env").write_text("SMP_SECRET_KEY=x\n")
+    r = fresh_flow(fresh, ["hybrid", "smp.iskola.hu", "direct", "manual"])
+    assert r.returncode == 0, r.stderr
+    assert "COMPOSE_PROFILES" not in env_of(fresh)  # neither frpc nor acme
+
+
 def test_hostname_is_lowercased_and_in_the_names(fresh: Path) -> None:
     r = fresh_flow(fresh, LE_ANSWERS)
     assert r.returncode == 0, r.stderr
@@ -157,6 +171,7 @@ def test_invalid_answers_are_asked_again(fresh: Path) -> None:
     answers = (
         ["sometimes", "hybrid"]  # mode
         + ["10.0.0.1", "smp", "https://x.hu", "bad name", "smp.iskola.hu"]  # hostname: IP, one label, URL, space
+        + ["vpn", "frp"]  # public route
         + ["vps|1", "vps.example.org"]  # frp address
         + ["0", "70000", "x", "7000"]  # port
         + ["bad token&", "a b", "good-token"]  # token
@@ -178,7 +193,7 @@ def test_invalid_answers_are_asked_again(fresh: Path) -> None:
 
 def test_input_ending_midway_dies_and_writes_nothing(fresh: Path) -> None:
     before = (fresh / ".env").read_text()
-    r = run(fresh, "access_ask && access_save", ["hybrid", "smp.iskola.hu"])  # no frp address
+    r = run(fresh, "access_ask && access_save", ["hybrid", "smp.iskola.hu", ""])  # no frp address
     assert r.returncode != 0
     assert "input ended" in r.stderr
     assert (fresh / ".env").read_text() == before
@@ -210,8 +225,8 @@ def test_existing_env_with_the_key_is_untouched(tmp_path: Path, mode: str) -> No
 
 
 # ------------------------------------------------------------------ frp token and certificate check
-FLOW = ["hybrid", "smp.iskola.hu", "vps.example.org", ""]  # up to and including the port
-IP_FLOW = ["hybrid", "smp.iskola.hu", "203.0.113.7", ""]
+FLOW = ["hybrid", "smp.iskola.hu", "", "vps.example.org", ""]  # up to and including the port
+IP_FLOW = ["hybrid", "smp.iskola.hu", "", "203.0.113.7", ""]
 
 
 def test_token_prompt_names_frps_toml(fresh: Path) -> None:

@@ -9,7 +9,7 @@ import { api, errorText } from '../api/client'
 import type { Building, Group, Member, Page, User } from '../api/types'
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
-import { GROUP_KINDS, groupKindLabel, roleLabel, TEACHING_ROLES } from '../format'
+import { GROUP_KINDS, groupKindLabel, TEACHING_ROLES } from '../format'
 import { t } from '../i18n'
 import { usePage, useServerPage } from '../paging'
 import { can, canAnywhere, canInBuilding } from '../session'
@@ -98,20 +98,17 @@ async function remove(g: Group) {
 const teachersOf = ref<Group | null>(null)
 const selectedTeachers = ref(new Set<string>())
 const teacherFilter = ref('')
-// The users list filters by one role at a time: pick which kind of teacher to list.
-const teacherRole = ref<string>(TEACHING_ROLES[0])
 const teacherError = ref('')
 // Paged and searched on the server: a school can have any number of teachers.
 const teacherPage = useServerPage(
-  (limit, offset) => api.get<Page<User>>('/users', { role: teacherRole.value, q: teacherFilter.value.trim(), limit, offset }),
-  { key: 'groups.teachers', resetOn: [teacherFilter, teacherRole], onError: errorText },
+  (limit, offset) => api.get<Page<User>>('/users', { role: [...TEACHING_ROLES], q: teacherFilter.value.trim(), limit, offset }),
+  { key: 'groups.teachers', resetOn: [teacherFilter], onError: errorText },
 )
 
 function openTeachers(g: Group) {
   teachersOf.value = g
   teacherError.value = ''
   teacherFilter.value = ''
-  teacherRole.value = TEACHING_ROLES[0]
   selectedTeachers.value = new Set((g.teachers ?? []).map((t) => t.id))
   if (teacherPage.offset) teacherPage.offset = 0 // the page watcher loads
   else teacherPage.reload()
@@ -279,12 +276,6 @@ async function saveMembers() {
       <p class="muted small" style="margin: 0">{{ t('groups.teachers_intro') }}</p>
       <div v-if="teacherError || teacherPage.error" class="alert err">{{ teacherError || teacherPage.error }}</div>
       <div class="row">
-        <div class="field">
-          <label>{{ t('users.role') }}</label>
-          <select v-model="teacherRole">
-            <option v-for="r in TEACHING_ROLES" :key="r" :value="r">{{ roleLabel(r) }}</option>
-          </select>
-        </div>
         <div class="field">
           <label>{{ t('groups.filter') }}</label>
           <input v-model="teacherFilter" type="search" :placeholder="t('groups.filter_placeholder')" />

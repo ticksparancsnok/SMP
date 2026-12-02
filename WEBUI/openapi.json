@@ -7,7 +7,7 @@
    "name": "AGPL-3.0-or-later",
    "identifier": "AGPL-3.0-or-later"
   },
-  "version": "1.1.0 A"
+  "version": "1.1.0 B"
  },
  "paths": {
   "/api/v1/auth/login": {
@@ -195,7 +195,10 @@
       "schema": {
        "anyOf": [
         {
-         "$ref": "#/components/schemas/Role"
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/Role"
+         }
         },
         {
          "type": "null"
@@ -339,7 +342,10 @@
       "schema": {
        "anyOf": [
         {
-         "$ref": "#/components/schemas/Role"
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/Role"
+         }
         },
         {
          "type": "null"
@@ -432,7 +438,10 @@
       "schema": {
        "anyOf": [
         {
-         "$ref": "#/components/schemas/Role"
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/Role"
+         }
         },
         {
          "type": "null"
@@ -2567,7 +2576,7 @@
      "policies"
     ],
     "summary": "Resolve",
-    "description": "Debug/inspection endpoint: what applies to this IP / device / user at `at` (default now).",
+    "description": "Debug/inspection endpoint: what applies to this IP / device / user at `at` (default now).\nA building- or room-scoped reader may ask about devices/IPs in their rooms and users\nof their buildings (the same rule as listing assignments) only.",
     "operationId": "resolve_api_v1_policies_resolve_get",
     "parameters": [
      {
@@ -3008,6 +3017,25 @@
        ],
        "title": "Target Id"
       }
+     },
+     {
+      "name": "building_id",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string",
+         "format": "uuid"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "description": "only entries about this building",
+       "title": "Building Id"
+      },
+      "description": "only entries about this building"
      },
      {
       "name": "since",
@@ -5836,6 +5864,21 @@
       "type": "object",
       "title": "Details"
      },
+     "building_ids": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string",
+         "format": "uuid"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Building Ids"
+     },
      "ip": {
       "anyOf": [
        {
@@ -5859,6 +5902,7 @@
      "target_type",
      "target_id",
      "details",
+     "building_ids",
      "ip"
     ],
     "title": "AuditOut"

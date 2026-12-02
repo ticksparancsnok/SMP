@@ -59,7 +59,7 @@ die()  { printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
 ANSWERS=""
 declare -A ANS=() ANS_ASKED=()
 declare -A ANS_KEYS=(
-    [ACC_MODE]=SMP_ACCESS_MODE [ACC_HOST]=SMP_PUBLIC_HOSTNAME [ACC_FRP_ADDR]=SMP_FRP_SERVER_ADDR
+    [ACC_MODE]=SMP_ACCESS_MODE [ACC_HOST]=SMP_PUBLIC_HOSTNAME [ACC_ROUTE]=SMP_PUBLIC_ROUTE [ACC_FRP_ADDR]=SMP_FRP_SERVER_ADDR
     [ACC_FRP_PORT]=SMP_FRP_SERVER_PORT [ACC_FRP_TOKEN]=SMP_FRP_TOKEN [ca_path]=SMP_FRP_CA_FILE
     [ACC_FRP_TLS_NAME]=SMP_FRP_TLS_SERVER_NAME [ACC_CERT_MODE]=SMP_CERT_MODE [ACC_EMAIL]=SMP_ACME_EMAIL
     [ACC_CF_TOKEN]=CLOUDFLARE_API_TOKEN [DC_DOMAIN]=SMP_AD_DOMAIN [DC_NETBIOS]=SMP_AD_NETBIOS
@@ -132,7 +132,7 @@ add_name() {  # add_name LIST NAME -> LIST with NAME appended once (comma separa
 }
 
 # ------------------------------------------------------------------ access mode
-# local = the school network only; hybrid / online = also a public route (frp through a VPS).
+# local = the school network only; hybrid / online = also a public route (frp through a VPS, or direct).
 # Asked once, on a FRESH .env only; an existing .env is never asked anything new.
 env_nl() { [ ! -s .env ] || [ -z "$(tail -c 1 .env)" ] || printf '\n' >> .env; }  # end the last line before appending
 ask_secret() {  # ask_secret VAR "question": like ask, without echo; dies if input ends
@@ -171,7 +171,7 @@ is_email() { [[ $1 =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; }
 
 # access_ask: asks the access questions, answers in ACC_* (nothing is written yet)
 access_ask() {
-    ACC_MODE=local ACC_HOST="" ACC_FRP_ADDR="" ACC_FRP_PORT=7000 ACC_FRP_TOKEN=""
+    ACC_MODE=local ACC_HOST="" ACC_ROUTE=frp ACC_FRP_ADDR="" ACC_FRP_PORT=7000 ACC_FRP_TOKEN=""
     ACC_FRP_VERIFY=false ACC_FRP_CA_B64="" ACC_FRP_TLS_NAME=""
     local ca_path=""
     ACC_CERT_MODE=manual ACC_EMAIL="" ACC_CF_TOKEN=""
@@ -180,7 +180,7 @@ access_ask() {
     say "  local   the school network only (nothing is exposed to the internet)"
     say "  hybrid  the school network first, with a public route over the internet as the fallback"
     say "  online  the public route over the internet"
-    say "hybrid and online need a VPS running frps (frp's server); see the docs."
+    say "hybrid and online need a VPS running frps (frp's server; see the docs), or a public address of this server's own."
     while :; do
         ask ACC_MODE "Access mode (local, hybrid or online)" local
         ACC_MODE=${ACC_MODE,,}
@@ -195,42 +195,58 @@ access_ask() {
         is_public_name "$ACC_HOST" && break
         warn "not a valid public hostname: $ACC_HOST (a DNS name like smp.iskola.hu: no address, no https://)"
     done
-    while :; do
-        ask ACC_FRP_ADDR "frp server address (the VPS: its hostname or IP address)"
-        is_name "$ACC_FRP_ADDR" && break
-        warn "not a valid hostname or IP address: $ACC_FRP_ADDR"
-    done
-    while :; do
-        ask ACC_FRP_PORT "frp server port" 7000
-        is_port "$ACC_FRP_PORT" && break
-        warn "not a port number (1-65535): $ACC_FRP_PORT"
-    done
-    while :; do
-        ask_secret ACC_FRP_TOKEN "Paste the frp auth token you set as auth.token in frps.toml on the VPS (not shown, kept in .env)"
-        ACC_FRP_TOKEN=$(trim "$ACC_FRP_TOKEN")
-        is_secret "$ACC_FRP_TOKEN" && break
-        warn "use letters, digits and . _ ~ : @ / + = - only (e.g. one made with: openssl rand -hex 32)"
-    done
-
     say ""
-    say "frpc encrypts the link to frps either way; checking frps's certificate also proves it is YOUR frps"
-    say "(see docs/frps-vps.md, section 3, to give frps a certificate). It can be switched on later in .env."
-    if yesno "Verify the frps certificate? (recommended once frps has a certificate you can name; default n)" n SMP_FRP_TLS_VERIFY; then
-        ACC_FRP_VERIFY=true
+    say "The public route: how $ACC_HOST reaches this server."
+    say "  frp     through a VPS running frps (this server needs no public address; docs/frps-vps.md)"
+    say "  direct  this server is reachable itself: a public address of its own, or the router forwards"
+    say "          TCP 443 (and the WireGuard UDP port for the device tunnel) to it"
+    while :; do
+        ask ACC_ROUTE "Public route (frp or direct)" frp
+        ACC_ROUTE=${ACC_ROUTE,,}
+        case $ACC_ROUTE in frp | direct) break ;; esac
+        warn "type frp or direct"
+    done
+    if [ "$ACC_ROUTE" = direct ]; then
+        say "Point $ACC_HOST's DNS at that public address and forward ONLY TCP 443 -> this host's HTTPS port and"
+        say "the WireGuard UDP port (SMP_WG_PORT, default 51820; only for the device tunnel). Never forward 53 or 80."
+    else
         while :; do
-            ask ca_path "CA certificate file (PEM) that signed frps's certificate, e.g. ca.crt; empty = the system's trusted CAs (a public certificate)"
-            ca_path=$(trim "$ca_path")
-            ca_path=${ca_path/#\~\//$HOME/}
-            [ -n "$ca_path" ] || break
-            ca_to_b64 "$ca_path" && break
+            ask ACC_FRP_ADDR "frp server address (the VPS: its hostname or IP address)"
+            is_name "$ACC_FRP_ADDR" && break
+            warn "not a valid hostname or IP address: $ACC_FRP_ADDR"
         done
-        if is_ipv4 "$ACC_FRP_ADDR"; then
+        while :; do
+            ask ACC_FRP_PORT "frp server port" 7000
+            is_port "$ACC_FRP_PORT" && break
+            warn "not a port number (1-65535): $ACC_FRP_PORT"
+        done
+        while :; do
+            ask_secret ACC_FRP_TOKEN "Paste the frp auth token you set as auth.token in frps.toml on the VPS (not shown, kept in .env)"
+            ACC_FRP_TOKEN=$(trim "$ACC_FRP_TOKEN")
+            is_secret "$ACC_FRP_TOKEN" && break
+            warn "use letters, digits and . _ ~ : @ / + = - only (e.g. one made with: openssl rand -hex 32)"
+        done
+
+        say ""
+        say "frpc encrypts the link to frps either way; checking frps's certificate also proves it is YOUR frps"
+        say "(see docs/frps-vps.md, section 3, to give frps a certificate). It can be switched on later in .env."
+        if yesno "Verify the frps certificate? (recommended once frps has a certificate you can name; default n)" n SMP_FRP_TLS_VERIFY; then
+            ACC_FRP_VERIFY=true
             while :; do
-                ask ACC_FRP_TLS_NAME "Name in frps's certificate (empty = the address $ACC_FRP_ADDR itself, which must then be in the certificate)"
-                ACC_FRP_TLS_NAME=$(trim "$ACC_FRP_TLS_NAME")
-                [ -z "$ACC_FRP_TLS_NAME" ] || is_name "$ACC_FRP_TLS_NAME" && break
-                warn "not a valid host name: $ACC_FRP_TLS_NAME"
+                ask ca_path "CA certificate file (PEM) that signed frps's certificate, e.g. ca.crt; empty = the system's trusted CAs (a public certificate)"
+                ca_path=$(trim "$ca_path")
+                ca_path=${ca_path/#\~\//$HOME/}
+                [ -n "$ca_path" ] || break
+                ca_to_b64 "$ca_path" && break
             done
+            if is_ipv4 "$ACC_FRP_ADDR"; then
+                while :; do
+                    ask ACC_FRP_TLS_NAME "Name in frps's certificate (empty = the address $ACC_FRP_ADDR itself, which must then be in the certificate)"
+                    ACC_FRP_TLS_NAME=$(trim "$ACC_FRP_TLS_NAME")
+                    [ -z "$ACC_FRP_TLS_NAME" ] || is_name "$ACC_FRP_TLS_NAME" && break
+                    warn "not a valid host name: $ACC_FRP_TLS_NAME"
+                done
+            fi
         fi
     fi
 
@@ -268,16 +284,20 @@ access_ask() {
 }
 
 # access_save: writes the answers of access_ask into .env (which is chmod 600 by then).
-# COMPOSE_PROFILES makes `docker compose up -d` start frpc (and acme) by itself; local leaves it alone.
+# COMPOSE_PROFILES makes `docker compose up -d` start frpc (and acme) by itself; local and direct leave frpc out.
 access_save() {
-    local profiles=frp
+    local profiles=""
     env_nl
     env_set SMP_ACCESS_MODE "$ACC_MODE"
     [ "$ACC_MODE" != local ] || return 0
     env_set SMP_PUBLIC_HOSTNAME "$ACC_HOST"
-    env_set SMP_FRP_SERVER_ADDR "$ACC_FRP_ADDR"
-    env_set SMP_FRP_SERVER_PORT "$ACC_FRP_PORT"
-    env_set SMP_FRP_TOKEN "$ACC_FRP_TOKEN"
+    env_set SMP_PUBLIC_ROUTE "$ACC_ROUTE"
+    if [ "$ACC_ROUTE" = frp ]; then
+        profiles=frp
+        env_set SMP_FRP_SERVER_ADDR "$ACC_FRP_ADDR"
+        env_set SMP_FRP_SERVER_PORT "$ACC_FRP_PORT"
+        env_set SMP_FRP_TOKEN "$ACC_FRP_TOKEN"
+    fi
     if [ "$ACC_FRP_VERIFY" = true ]; then
         env_set SMP_FRP_TLS_VERIFY true
         [ -z "$ACC_FRP_CA_B64" ] || env_set SMP_FRP_CA_B64 "$ACC_FRP_CA_B64"
@@ -288,9 +308,9 @@ access_save() {
         env_set SMP_ACME_EMAIL "$ACC_EMAIL"
         env_set CLOUDFLARE_API_TOKEN "$ACC_CF_TOKEN"
         env_set SMP_CERT_RELOAD 1
-        profiles=frp,acme
+        profiles=$(add_name "$profiles" acme)
     fi
-    env_set COMPOSE_PROFILES "$profiles"
+    [ -z "$profiles" ] || env_set COMPOSE_PROFILES "$profiles"
 }
 
 # access_existing_env: an .env from before access modes (no SMP_ACCESS_MODE line) is local, as it
@@ -751,7 +771,7 @@ without the check: ./install.sh --local.
   -h, --help           this help
 
 --answers keys (those marked * are required when the question is asked):
-  SMP_ACCESS_MODE (local)  SMP_PUBLIC_HOSTNAME*  SMP_FRP_SERVER_ADDR*  SMP_FRP_SERVER_PORT (7000)
+  SMP_ACCESS_MODE (local)  SMP_PUBLIC_HOSTNAME*  SMP_PUBLIC_ROUTE (frp, or direct)  SMP_FRP_SERVER_ADDR*  SMP_FRP_SERVER_PORT (7000)
   SMP_FRP_TOKEN*  SMP_FRP_TLS_VERIFY (no)  SMP_FRP_CA_FILE  SMP_FRP_TLS_SERVER_NAME
   SMP_CERT_MODE (manual)  SMP_ACME_EMAIL*  CLOUDFLARE_API_TOKEN*     (the public route: hybrid, online)
   SMP_AD_DOMAIN (the domain controller is set up when it is given)  SMP_AD_NETBIOS  SMP_DC_LAN_ACCESS
@@ -1197,7 +1217,7 @@ https_port=${https_port:-443}
 access_mode=$(env_get SMP_ACCESS_MODE)
 public_host=$(env_get SMP_PUBLIC_HOSTNAME)
 bind_addr=$(env_get SMP_BIND_ADDR)
-# SMP_HTTPS_PORT is the port published on THIS host. The public name is reached through frp on 443, whatever it is; and a
+# SMP_HTTPS_PORT is the port published on THIS host. The public name is reached on 443 (frp, or the router's forward), whatever it is; and a
 # stack bound to 127.x (tools/new-school.sh) answers on this host only, not on the host's own names and addresses.
 url_port() {  # url_port NAME -> ":port" (or nothing) to put after NAME; status 1 if NAME can't be reached that way
     if [ "$access_mode" != local ] && [ "$1" = "$public_host" ]; then return 0; fi
@@ -1235,10 +1255,15 @@ if [ "$access_mode" = hybrid ] || [ "$access_mode" = online ]; then
     say ""
     say "Public route ($access_mode): https://$public_host/"
     say "             online PCs: smp-agent.exe install --server $public_host"
-    say "             frpc (container) connects this server to frps at $(env_get SMP_FRP_SERVER_ADDR):$(env_get SMP_FRP_SERVER_PORT)"
-    say "             check there: docker compose logs frpc   (\"login to server success\" / \"start proxy success\")"
-    say "             on the VPS: frps is running with the same token, its port $(env_get SMP_FRP_SERVER_PORT) and TCP 443 are open"
-    say "             in the firewall, and the DNS name $public_host points to the VPS"
+    if [ "$(env_get SMP_PUBLIC_ROUTE)" = direct ]; then
+        say "             direct (no frp): the DNS name $public_host points to this server's public address, which"
+        say "             forwards TCP 443 here (and UDP $(env_get SMP_WG_PORT | grep . || echo 51820) for the device tunnel); nothing else"
+    else
+        say "             frpc (container) connects this server to frps at $(env_get SMP_FRP_SERVER_ADDR):$(env_get SMP_FRP_SERVER_PORT)"
+        say "             check there: docker compose logs frpc   (\"login to server success\" / \"start proxy success\")"
+        say "             on the VPS: frps is running with the same token, its port $(env_get SMP_FRP_SERVER_PORT) and TCP 443 are open"
+        say "             in the firewall, and the DNS name $public_host points to the VPS"
+    fi
     if [ "$cert_mode" = letsencrypt-cloudflare ]; then
         say "             the certificate is issued and renewed by the acme container (a minute or two after the start);"
         say "             follow it with: docker compose logs -f acme"

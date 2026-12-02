@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1340 780" width="1340" height="780" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#334155"/></marker></defs>
+  <!-- white card so the picture reads the same in light and dark viewers -->
+  <rect x="0" y="0" width="1340" height="780" rx="14" fill="#ffffff"/>
+  <text x="30" y="42" font-size="22" font-weight="700" fill="#0f172a">Online mode: several units on one stack</text>
+  <text x="30" y="64" font-size="13" fill="#475569">One server, one database, one gateway and one frpc serve every school. Each unit adds its own DNS sinkhole and domain controller.</text>
+  <rect x="20" y="84" width="230" height="326" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="36" y="108" font-size="14" font-weight="700" fill="#334155">Schools (anywhere)</text>
+  <rect x="340" y="84" width="210" height="326" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="356" y="108" font-size="14" font-weight="700" fill="#334155">VPS</text>
+  <rect x="610" y="84" width="720" height="616" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="626" y="108" font-size="14" font-weight="700" fill="#334155">SMP host: one stack, Docker Compose</text>
+  <rect x="20" y="440" width="490" height="150" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="36" y="464" font-size="14" font-weight="700" fill="#334155">What keeps the units apart</text>
+  <rect x="36" y="124" width="198" height="120" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="50" y="148" font-size="15" font-weight="700" fill="#1e3a8a">Unit a</text>
+  <text x="50" y="168" font-size="12" fill="#1e293b">smp-agent.exe PCs and</text>
+  <text x="50" y="185" font-size="12" fill="#1e293b">browsers use the name</text>
+  <text x="50" y="202" font-size="12" fill="#1e293b">a.smp.tools</text>
+  <rect x="36" y="264" width="198" height="120" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="50" y="288" font-size="15" font-weight="700" fill="#1e3a8a">Unit b</text>
+  <text x="50" y="308" font-size="12" fill="#1e293b">smp-agent.exe PCs and</text>
+  <text x="50" y="325" font-size="12" fill="#1e293b">browsers use the name</text>
+  <text x="50" y="342" font-size="12" fill="#1e293b">b.smp.tools</text>
+  <path d="M234,184 H262 M234,324 H262 M262,160 V324" fill="none" stroke="#334155" stroke-width="2"/>
+  <path d="M262,160 L356,160" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <rect x="280" y="151" width="59" height="18" rx="3" fill="#ffffff"/>
+  <text x="309" y="164" font-size="12" fill="#334155" text-anchor="middle">443/tcp</text>
+  <path d="M262,205 L356,205" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <rect x="276" y="196" width="65" height="18" rx="3" fill="#ffffff"/>
+  <text x="309" y="209" font-size="12" fill="#334155" text-anchor="middle">UDP 7002</text>
+  <rect x="356" y="124" width="178" height="120" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="370" y="148" font-size="15" font-weight="700" fill="#9a3412">frps</text>
+  <text x="370" y="168" font-size="12" fill="#1e293b">one frps for all units;</text>
+  <text x="370" y="185" font-size="12" fill="#1e293b">the wildcard name</text>
+  <text x="370" y="202" font-size="12" fill="#1e293b">*.smp.tools reaches it</text>
+  <text x="370" y="220" font-size="11" fill="#9a3412">frp server (3rd-party)</text>
+  <text x="356" y="276" font-size="12" fill="#334155" font-weight="700">Nothing to change per unit:</text>
+  <text x="356" y="294" font-size="12" fill="#1e293b">the DNS record</text>
+  <text x="356" y="312" font-size="12" fill="#1e293b">*.smp.tools -&gt; VPS</text>
+  <text x="356" y="330" font-size="12" fill="#1e293b">(DNS only) covers all.</text>
+  <text x="36" y="482" font-size="12" fill="#1e293b">The server reads the hostname of every request</text>
+  <text x="36" y="500" font-size="12" fill="#1e293b">and picks the unit. An unknown hostname gets 404.</text>
+  <text x="36" y="518" font-size="12" fill="#1e293b">Each unit has its own Docker network, tunnel subnet</text>
+  <text x="36" y="536" font-size="12" fill="#1e293b">and software folder. The gateway drops traffic from</text>
+  <text x="36" y="554" font-size="12" fill="#1e293b">one unit's PCs to every other unit.</text>
+  <rect x="630" y="124" width="124" height="120" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="644" y="148" font-size="15" font-weight="700" fill="#9a3412">frpc</text>
+  <text x="644" y="168" font-size="12" fill="#1e293b">dials out</text>
+  <text x="644" y="185" font-size="12" fill="#1e293b">to the VPS</text>
+  <text x="644" y="203" font-size="11" fill="#9a3412">frp client</text>
+  <text x="644" y="216" font-size="11" fill="#9a3412">(3rd-party)</text>
+  <rect x="806" y="124" width="124" height="120" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="820" y="148" font-size="15" font-weight="700" fill="#9a3412">nginx</text>
+  <text x="820" y="168" font-size="12" fill="#1e293b">ends HTTPS</text>
+  <text x="820" y="185" font-size="12" fill="#1e293b">(wildcard cert)</text>
+  <text x="820" y="203" font-size="11" fill="#9a3412">nginx</text>
+  <text x="820" y="216" font-size="11" fill="#9a3412">(3rd-party)</text>
+  <rect x="982" y="124" width="124" height="120" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="996" y="148" font-size="15" font-weight="700" fill="#1e3a8a">server</text>
+  <text x="996" y="168" font-size="12" fill="#1e293b">API, rules,</text>
+  <text x="996" y="185" font-size="12" fill="#1e293b">all units</text>
+  <text x="996" y="203" font-size="11" fill="#1e40af">Python / FastAPI</text>
+  <rect x="1158" y="124" width="124" height="120" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="1172" y="148" font-size="15" font-weight="700" fill="#9a3412">db</text>
+  <text x="1172" y="168" font-size="12" fill="#1e293b">all units' data,</text>
+  <text x="1172" y="185" font-size="12" fill="#1e293b">org_id on every</text>
+  <text x="1172" y="202" font-size="12" fill="#1e293b">row</text>
+  <text x="1172" y="220" font-size="11" fill="#9a3412">PostgreSQL</text>
+  <text x="1172" y="233" font-size="11" fill="#9a3412">(3rd-party)</text>
+  <path d="M534,184 L630,184" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+  <rect x="550" y="169" width="65" height="18" rx="3" fill="#ffffff"/>
+  <text x="582" y="182" font-size="12" fill="#334155" text-anchor="middle">7000/tcp</text>
+  <rect x="533" y="191" width="98" height="18" rx="3" fill="#ffffff"/>
+  <text x="582" y="204" font-size="11" fill="#475569" text-anchor="middle">frpc dials out</text>
+  <path d="M754,184 L806,184" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <rect x="761" y="175" width="38" height="18" rx="3" fill="#ffffff"/>
+  <text x="780" y="188" font-size="12" fill="#334155" text-anchor="middle">8443</text>
+  <path d="M930,184 L982,184" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <rect x="937" y="175" width="38" height="18" rx="3" fill="#ffffff"/>
+  <text x="956" y="188" font-size="12" fill="#334155" text-anchor="middle">8000</text>
+  <path d="M1106,184 L1158,184" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <rect x="1116" y="175" width="32" height="18" rx="3" fill="#ffffff"/>
+  <text x="1132" y="188" font-size="12" fill="#334155" text-anchor="middle">SQL</text>
+  <rect x="814" y="300" width="224" height="210" rx="10" fill="#ffffff" stroke="#1a56db" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="828" y="322" font-size="14" fill="#1e3a8a" font-weight="700">Unit a: a.smp.tools</text>
+  <text x="828" y="339" font-size="11" fill="#475569">its own Docker network unit-a</text>
+  <rect x="826" y="350" width="200" height="70" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="840" y="374" font-size="14" font-weight="700" fill="#1e3a8a">dns-sinkhole-a</text>
+  <text x="840" y="394" font-size="12" fill="#1e293b">block-list DNS</text>
+  <text x="840" y="412" font-size="11" fill="#1e40af">SMP plugin on CoreDNS (3rd)</text>
+  <rect x="826" y="430" width="200" height="70" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="840" y="454" font-size="14" font-weight="700" fill="#9a3412">samba-dc-a</text>
+  <text x="840" y="474" font-size="12" fill="#1e293b">Windows domain of this unit</text>
+  <text x="840" y="492" font-size="11" fill="#9a3412">Samba AD (3rd-party), SMP scripts</text>
+  <rect x="1050" y="300" width="224" height="210" rx="10" fill="#ffffff" stroke="#1a56db" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="1064" y="322" font-size="14" fill="#1e3a8a" font-weight="700">Unit b: b.smp.tools</text>
+  <text x="1064" y="339" font-size="11" fill="#475569">its own Docker network unit-b</text>
+  <rect x="1062" y="350" width="200" height="70" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="1076" y="374" font-size="14" font-weight="700" fill="#1e3a8a">dns-sinkhole-b</text>
+  <text x="1076" y="394" font-size="12" fill="#1e293b">block-list DNS</text>
+  <text x="1076" y="412" font-size="11" fill="#1e40af">SMP plugin on CoreDNS (3rd)</text>
+  <rect x="1062" y="430" width="200" height="70" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="1076" y="454" font-size="14" font-weight="700" fill="#9a3412">samba-dc-b</text>
+  <text x="1076" y="474" font-size="12" fill="#1e293b">Windows domain of this unit</text>
+  <text x="1076" y="492" font-size="11" fill="#9a3412">Samba AD (3rd-party), SMP scripts</text>
+  <path d="M1010,244 L1010,300" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M1078,244 L1078,300" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <rect x="984" y="263" width="119" height="18" rx="3" fill="#ffffff"/>
+  <text x="1044" y="276" font-size="12" fill="#334155" text-anchor="middle">LDAPS 636 + 8080</text>
+  <rect x="982" y="560" width="124" height="120" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="996" y="584" font-size="15" font-weight="700" fill="#1e3a8a">wg</text>
+  <text x="996" y="604" font-size="12" fill="#1e293b">one gateway,</text>
+  <text x="996" y="621" font-size="12" fill="#1e293b">one UDP port</text>
+  <text x="996" y="639" font-size="11" fill="#1e40af">SMP scripts around</text>
+  <text x="996" y="652" font-size="11" fill="#9a3412">kernel WireGuard</text>
+  <text x="996" y="665" font-size="11" fill="#9a3412">(3rd-party)</text>
+  <rect x="1158" y="560" width="124" height="120" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="1172" y="584" font-size="15" font-weight="700" fill="#9a3412">acme</text>
+  <text x="1172" y="604" font-size="12" fill="#1e293b">wildcard cert</text>
+  <text x="1172" y="621" font-size="12" fill="#1e293b">via Cloudflare</text>
+  <text x="1172" y="639" font-size="11" fill="#9a3412">lego (3rd-party)</text>
+  <path d="M1010,560 L1010,510" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <path d="M1078,560 L1078,510" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <rect x="984" y="526" width="119" height="18" rx="3" fill="#ffffff"/>
+  <text x="1044" y="539" font-size="12" fill="#334155" text-anchor="middle">tunnel: DC + DNS</text>
+  <path d="M692,244 L692,620 L982,620" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <rect x="794" y="611" width="72" height="18" rx="3" fill="#ffffff"/>
+  <text x="830" y="624" font-size="12" fill="#334155" text-anchor="middle">UDP 51820</text>
+  <rect x="30" y="730" width="26" height="18" rx="4" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="64" y="744" font-size="13" fill="#1e293b">Built by SMP</text>
+  <rect x="190" y="730" width="26" height="18" rx="4" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="5 3"/>
+  <text x="224" y="744" font-size="13" fill="#1e293b">Third-party (SMP uses it, does not build it)</text>
+  <rect x="530" y="730" width="26" height="18" rx="4" fill="#f1f5f9" stroke="#64748b" stroke-width="1.5"/>
+  <text x="564" y="744" font-size="13" fill="#1e293b">Not part of SMP (yours)</text>
+  <rect x="740" y="730" width="26" height="18" rx="4" fill="#ffffff" stroke="#1a56db" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="774" y="744" font-size="13" fill="#1e293b">A group of containers</text>
+</svg>

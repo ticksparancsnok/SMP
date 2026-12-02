@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 190" width="1120" height="190" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#334155"/></marker>
+  </defs>
+  <rect x="0" y="0" width="1120" height="190" rx="14" fill="#ffffff"/>
+  <text x="24" y="36" font-size="20" font-weight="700" fill="#0f172a">The road to a working SMP</text>
+
+  <g font-size="12" fill="#1e293b">
+    <!-- chip pattern: x, width 122, gap 16 -->
+    <rect x="20" y="56" width="122" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+    <circle cx="42" cy="80" r="13" fill="#1a56db"/><text x="42" y="85" font-size="13" font-weight="700" fill="#ffffff" text-anchor="middle">1</text>
+    <text x="62" y="85" font-size="14" font-weight="700" fill="#1e3a8a">Prepare</text>
+    <text x="32" y="114">server, network,</text><text x="32" y="131">VPS if needed</text><text x="32" y="153" fill="#475569">section 2</text>
+
+    <line x1="143" y1="111" x2="157" y2="111" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <rect x="158" y="56" width="122" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+    <circle cx="180" cy="80" r="13" fill="#1a56db"/><text x="180" y="85" font-size="13" font-weight="700" fill="#ffffff" text-anchor="middle">2</text>
+    <text x="200" y="85" font-size="14" font-weight="700" fill="#1e3a8a">Install</text>
+    <text x="170" y="114">run install.sh,</text><text x="170" y="131">answer questions</text><text x="170" y="153" fill="#475569">section 3</text>
+
+    <line x1="281" y1="111" x2="295" y2="111" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <rect x="296" y="56" width="122" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+    <circle cx="318" cy="80" r="13" fill="#1a56db"/><text x="318" y="85" font-size="13" font-weight="700" fill="#ffffff" text-anchor="middle">3</text>
+    <text x="338" y="85" font-size="14" font-weight="700" fill="#1e3a8a">Sign in</text>
+    <text x="308" y="114">one-time password,</text><text x="308" y="131">set your own</text><text x="308" y="153" fill="#475569">section 4.1</text>
+
+    <line x1="419" y1="111" x2="433" y2="111" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <rect x="434" y="56" width="122" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+    <circle cx="456" cy="80" r="13" fill="#1a56db"/><text x="456" y="85" font-size="13" font-weight="700" fill="#ffffff" text-anchor="middle">4</text>
+    <text x="476" y="85" font-size="14" font-weight="700" fill="#1e3a8a">The unit</text>
+    <text x="446" y="114">buildings, rooms,</text><text x="446" y="131">DNS for the PCs</text><text x="446" y="153" fill="#475569">section 4.2</text>
+
+    <line x1="557" y1="111" x2="571" y2="111" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <rect x="572" y="56" width="122" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+    <circle cx="594" cy="80" r="13" fill="#1a56db"/><text x="594" y="85" font-size="13" font-weight="700" fill="#ffffff" text-anchor="middle">5</text>
+    <text x="614" y="85" font-size="14" font-weight="700" fill="#1e3a8a">Users</text>
+    <text x="584" y="114">staff, students,</text><text x="584" y="131">classes</text><text x="584" y="153" fill="#475569">section 4.3</text>
+
+    <line x1="695" y1="111" x2="709" y2="111" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <rect x="710" y="56" width="122" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+    <circle cx="732" cy="80" r="13" fill="#1a56db"/><text x="732" y="85" font-size="13" font-weight="700" fill="#ffffff" text-anchor="middle">6</text>
+    <text x="752" y="85" font-size="14" font-weight="700" fill="#1e3a8a">Computers</text>
+    <text x="722" y="114">agent on each PC,</text><text x="722" y="131">approve it</text><text x="722" y="153" fill="#475569">section 4.4</text>
+
+    <line x1="833" y1="111" x2="847" y2="111" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <rect x="848" y="56" width="122" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+    <circle cx="870" cy="80" r="13" fill="#1a56db"/><text x="870" y="85" font-size="13" font-weight="700" fill="#ffffff" text-anchor="middle">7</text>
+    <text x="890" y="85" font-size="14" font-weight="700" fill="#1e3a8a">Domain</text>
+    <text x="860" y="114">its own IP,</text><text x="860" y="131">join the PCs</text><text x="860" y="153" fill="#475569">section 4.5</text>
+
+    <line x1="971" y1="111" x2="985" y2="111" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <rect x="986" y="56" width="114" height="110" rx="10" fill="#ffffff" stroke="#1a56db" stroke-width="2" stroke-dasharray="6 4"/>
+    <circle cx="1008" cy="80" r="13" fill="#ffffff" stroke="#1a56db" stroke-width="2"/><text x="1008" y="85" font-size="13" font-weight="700" fill="#1a56db" text-anchor="middle">8</text>
+    <text x="1028" y="85" font-size="14" font-weight="700" fill="#1e3a8a">More units</text>
+    <text x="998" y="114">several schools</text><text x="998" y="131">(optional)</text><text x="998" y="153" fill="#475569">section 4.7</text>
+  </g>
+</svg>

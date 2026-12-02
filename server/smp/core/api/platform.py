@@ -174,6 +174,7 @@ class AuditOut(ORMModel):
     target_type: str | None
     target_id: str | None
     details: dict[str, Any]
+    building_ids: list[uuid.UUID] | None
     ip: str | None
 
 
@@ -184,6 +185,7 @@ async def list_audit(
     actor_id: str | None = None,
     target_type: str | None = None,
     target_id: str | None = None,
+    building_id: uuid.UUID | None = Query(None, description="only entries about this building"),
     since: datetime | None = None,
     until: datetime | None = None,
     before_id: int | None = Query(None, description="keyset pagination: pass the last id you received"),
@@ -193,6 +195,8 @@ async def list_audit(
     assert ctx.principal is not None
     if (in_scope := audit_in_scope(ctx.principal)) is not None:
         stmt = stmt.where(in_scope)  # building managers: entries about their buildings only
+    if building_id:  # on top of the scope above, so it can only narrow
+        stmt = stmt.where(AuditLog.building_ids.contains([building_id]))
     if action:
         stmt = stmt.where(AuditLog.action.startswith(action) if action.endswith(".") else AuditLog.action == action)
     if actor_id:

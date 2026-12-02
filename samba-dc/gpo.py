@@ -256,6 +256,8 @@ def wanted_computers(cfg, ctx):
         ("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", "CachedLogonsCount", REG_SZ, str(cfg["cached_logons"])),
         ("Software\\Policies\\Microsoft\\Windows NT\\DNSClient", "RegistrationEnabled", REG_DWORD, 0),
         ("Software\\Policies\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", "SyncForegroundPolicy", REG_DWORD, 1),
+        # DC locator: a failed DC lookup (tunnel still coming up) is remembered 5 s instead of 45 s.
+        ("Software\\Policies\\Microsoft\\Netlogon\\Parameters", "NegativeCachePeriod", REG_DWORD, 5),
     ]
     files["Machine/Registry.pol"] = reg_pol(entries)
 

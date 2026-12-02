@@ -11,7 +11,8 @@
 #
 # Why: a rebuild downloads whatever changed since the last build (Python packages from
 # PyPI, also setuptools itself for every server build; npm packages for the web UI;
-# Rust crates for the agent; Go modules for the DNS filter). Without internet access
+# Rust crates for the agent, and the Wintun DLL for its tunnel: without it the agent is
+# built with no tunnel; Go modules for the DNS filter). Without internet access
 # (DNS, firewall, proxy) the build fails halfway; upgrade.sh checks first, so it stops
 # before changing anything instead of failing and rolling back.
 
@@ -37,6 +38,7 @@ REGISTRIES = [
     ("Rust crates (agent)", "https://index.crates.io/config.json"),
     ("Rust crate files", "https://static.crates.io/"),
     ("Go modules (DNS filter)", "https://proxy.golang.org/"),
+    ("Wintun (agent tunnel)", "https://www.wintun.net/"),
 ]
 failed = 0
 for name, url in REGISTRIES:

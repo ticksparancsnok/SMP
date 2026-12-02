@@ -743,6 +743,8 @@ const en = {
   'audit.subtitle': 'Every change and login is logged. The log cannot be modified.',
   'audit.action_filter': 'Action (exact, or a prefix ending with a dot)',
   'audit.target_type': 'Target type',
+  'audit.building': 'Building',
+  'audit.all_buildings': 'All buildings',
   'audit.since': 'From',
   'audit.until': 'To',
   'audit.filter': 'Filter',

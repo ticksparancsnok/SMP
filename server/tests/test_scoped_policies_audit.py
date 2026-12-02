@@ -371,6 +371,13 @@ async def test_audit_is_building_scoped(app, admin, anon):
         assert older and all(e["id"] < only[0]["id"] for e in older)
         assert {e["id"] for e in await entries(m, target_type="policy")} <= {e["id"] for e in rows}
 
+    # building_id narrows; a building outside the reader's scope leaks nothing.
+    by_b = await entries(admin, building_id=b)
+    assert policy_names(by_b) == {"in-b"} and 0 < len(by_b) < len(all_admin)
+    async with login_scoped(app, "mgr_a2", [{"role": "manager", "building_id": a}]) as m:
+        assert policy_names(await entries(m, building_id=a)) == {"in-a"}
+        assert await entries(m, building_id=b) == []
+
     # A manager of a building with no entries sees an empty log (not an error).
     c, _ = await make_building("C", ["C1"])
     async with login_scoped(app, "mgr_c", [{"role": "manager", "building_id": c}]) as m2:
