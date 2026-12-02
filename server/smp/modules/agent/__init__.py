@@ -11,12 +11,14 @@ something they depend on changes. Protocol details: crypto.py and api.py.
 """
 
 import ipaddress
+import uuid
 
 from fastapi import APIRouter
 from pydantic import BaseModel, Field, field_validator
 from pydantic_core import PydanticCustomError
 
-from smp.core.module import EventSubject, Module
+from smp.core.module import EventSubject, Module, Permission
+from smp.core.roles import MANAGER, UNIT_MANAGER
 from smp.modules.agent.crypto import MAX_SKEW_SECONDS
 from smp.modules.agent.hub import AgentHub, ReplayGuard
 
@@ -62,12 +64,27 @@ class AgentSettings(BaseModel):
         return str(addr)
 
 
+class RolloutSettings(BaseModel):
+    """Staged rollout of agent updates. Stored apart from AgentSettings (ModuleSetting key
+    "agent_rollout", not a module name): the generic module-settings endpoint can't reach it,
+    so only agent.rollout.manage changes it."""
+
+    staged_rollout: bool = False  # off: every computer is offered the current build
+    pilot_room_ids: list[uuid.UUID] = []
+    pilot_device_ids: list[uuid.UUID] = []
+    promoted_version: str = ""  # the build version everyone else may install ("": none yet)
+
+
 class AgentModule(Module):
     name = "agent"
     title = "Device agents"
     description = "Join requests, device identity keys, heartbeats and agent configuration"
     # Approving machines uses core.devices.write; agents themselves sign requests.
     settings_model = AgentSettings
+    permissions = (
+        Permission("agent.rollout.manage", "Set the pilot computers of agent updates and promote a build to all", (UNIT_MANAGER,)),
+        Permission("agent.rollout.read", "See the pilot computers and agent versions of the staged rollout", (MANAGER,)),
+    )
     events = (
         EventSubject("agent.config.changed", "Something agents' configs depend on changed (wakes heartbeats)"),
     )

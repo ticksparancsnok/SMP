@@ -209,7 +209,7 @@ class ClassroomModule(Module):
             bus.subscribe(subject, user_changed)
 
     async def agent_config(self, db: AsyncSession, device) -> dict[str, Any] | None:
-        from smp.modules.classroom.staff_session import is_staff
+        from smp.modules.classroom.staff_session import is_staff, staff_group_sid
 
         exemption = await staff_exemption_enabled(db, device.org_id)
         if is_staff(device, exemption):
@@ -222,6 +222,8 @@ class ClassroomModule(Module):
                 section["remote"] = remote  # likewise: only the one PC being controlled
         if exemption and device.logged_in_user:
             section["session_user"] = device.logged_in_user  # whom this config was made for (the agent's session guard)
+        if exemption and (sid := await staff_group_sid(db, device.org_id)):
+            section["staff_group_sid"] = sid  # the agent's offline staff check (a stale config, a teacher just logged on)
         return section
 
     async def update_staff_session(self, db: AsyncSession, registry, device, user_name: str | None,

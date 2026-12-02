@@ -7,8 +7,10 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, errorText } from '../api/client'
+import type { components } from '../api/schema'
 import type { AgentDownload, ApproveIn, Building, Device, DeviceJoin, DeviceStatus, DeviceTunnel, InstallCommand, JoinRequest, Page, Room } from '../api/types'
 import { copyText } from '../clipboard'
+import AgentRollout from '../components/AgentRollout.vue'
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
 import RemotePicker from '../components/RemotePicker.vue'
@@ -58,6 +60,7 @@ async function load() {
   }
   loadTunnel()
   loadJoin()
+  loadDns()
 }
 
 // ---------------------------------------------------------------- device tunnel (optional extra)
@@ -125,6 +128,27 @@ async function loadJoin() {
   }
 }
 
+// ---------------------------------------------------------------- agent DNS (optional extra)
+// Same idea again: the state the agent reported, and whether staff resolve unfiltered there.
+type DeviceDns = components['schemas']['DeviceDns']
+const dnss = shallowRef<Map<string, DeviceDns>>(new Map())
+async function loadDns() {
+  if (!hasModule('agentdns')) return
+  try {
+    dnss.value = new Map((await api.get<DeviceDns[]>('/agentdns/status')).map((s) => [s.device_id, s]))
+  } catch {
+    dnss.value = new Map()
+  }
+}
+const DNS_BADGE: Record<string, string> = { active: 'ok', off: 'closed', bind_failed: 'danger', adapter_failed: 'danger' }
+const dnsOf = (d: Device) => dnss.value.get(d.id)
+function dnsLabel(i: DeviceDns): string {
+  if (!i.reported) return t('devices.dns_unreported')
+  const { state, route } = i.reported
+  return t('devices.dns_state', { state: tOr(`devices.dns.${state}`, state), route: route ? ` · ${route}` : '' })
+}
+const dnsBadge = (i: DeviceDns) => (i.reported ? (DNS_BADGE[i.reported.state] ?? 'warning') : 'closed')
+
 // What a retry may start over from (the server decides too: 409 domainjoin.not_retryable).
 const JOIN_RETRYABLE = ['requested', 'ready', 'failed', 'invalid_name', 'unsupported_edition', 'joined_other_domain']
 const JOIN_BADGE: Record<string, string> = {
@@ -140,6 +164,7 @@ const JOIN_BADGE: Record<string, string> = {
   trust_broken: 'danger',
   failed: 'danger',
   agent_outdated: 'closed',
+  needs_agent_dns: 'warning',
 }
 // States whose server-side detail (English text) is worth a line of its own.
 const JOIN_SHOWS_ERROR = ['requested', 'failed', 'invalid_name']  // invalid_name: the badge says only "Rename the PC"
@@ -565,6 +590,8 @@ async function showPolicies(d: Device) {
     </div>
   </details>
 
+  <AgentRollout v-if="canAnywhere('agent.rollout.read')" :rooms="rooms" />
+
   <div class="card table-wrap">
     <table>
       <thead>
@@ -608,6 +635,12 @@ async function showPolicies(d: Device) {
               <template v-if="joinOf(d)!.info.error && JOIN_SHOWS_ERROR.includes(joinOf(d)!.key)">
                 <br /><span class="muted small">{{ joinOf(d)!.info.error }}</span>
               </template>
+            </template>
+            <template v-if="dnsOf(d)?.enabled">
+              <br /><span class="badge" :class="dnsBadge(dnsOf(d)!)" :title="dnsOf(d)!.reported?.error ?? ''">{{ dnsLabel(dnsOf(d)!) }}</span>
+            </template>
+            <template v-if="dnsOf(d)?.unfiltered">
+              <br /><span class="badge warning" :title="t('devices.dns_unfiltered_hint')">{{ t('devices.dns_unfiltered') }}</span>
             </template>
           </td>
           <td>
@@ -697,6 +730,14 @@ async function showPolicies(d: Device) {
         <span class="small">
           <span class="badge" :class="TUNNEL_BADGE[tunnelOf(edit)!.state]">{{ tunnelText(edit) }}</span>
           <template v-if="tunnelOf(edit)!.info.address"> · <span class="mono">{{ tunnelOf(edit)!.info.address }}</span></template>
+        </span>
+      </div>
+      <div v-if="edit && dnsOf(edit)?.enabled" class="field">
+        <label>{{ t('devices.dns') }}</label>
+        <span class="small">
+          <span class="badge" :class="dnsBadge(dnsOf(edit)!)">{{ dnsLabel(dnsOf(edit)!) }}</span>
+          <span v-if="dnsOf(edit)!.unfiltered" class="badge warning" :title="t('devices.dns_unfiltered_hint')">{{ t('devices.dns_unfiltered') }}</span>
+          <template v-if="dnsOf(edit)!.reported?.error"> · {{ dnsOf(edit)!.reported!.error }}</template>
         </span>
       </div>
       <div v-if="edit" class="field">

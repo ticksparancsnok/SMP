@@ -12,13 +12,27 @@
 # name and removes the old one. An offline backup is a copy of the files, so putting the
 # files back is the whole restore.)
 #
+# dc-restore --rebuild: the TOTAL loss of a domain with more than one controller (every
+# controller, every volume gone; only a backup is left):
+#   docker compose --profile domain down
+#   docker volume rm <project>_sambadata        # a NEW, empty volume: this is the confirmation
+#   docker compose --profile domain run --rm --no-deps -T --entrypoint /smp/dc-restore samba-dc --rebuild < dc.tar.bz2
+# Only for a backup that knows MORE than one controller (for one, the normal restore above is
+# the right one) and only into a volume without a domain: it refuses a volume that holds a
+# database, so a controller that still lives is never overwritten. It gives the domain ONE new
+# controller called `dc` with a new identity (samba-tool domain backup restore --newservername:
+# the old controllers are removed from the database, the FSMO roles and the DNS roles are taken,
+# krbtgt's password is changed twice). NO old controller may ever come back or keep running: it
+# would be a second, unrelated copy of the domain. PCs whose machine password changed after the
+# backup must rejoin; users keep their passwords.
+#
 # NOT with a second domain controller (docs/domain-controller.md, "Second domain controller"):
 # this restore keeps the controller's identity (its replication invocation ID), so putting an old
 # copy of the database back while another controller holds newer changes made by this one is a
 # "USN rollback": the controllers disagree for good. It refuses when the volume's database, or
 # the backup's, knows more than one domain controller. A lost replica is re-joined instead
-# (demote it, start a new empty one), and a lost only-surviving primary is rebuilt from a backup
-# with `samba-tool domain backup restore --newservername`, which gives it a new identity.
+# (demote it, start a new empty one), and when no controller is left at all the domain is rebuilt
+# from a backup with --rebuild (below), which gives the new controller a new identity.
 #
 # Order: (1) read the stream into a temporary file, (2) check the volume has room, (3)
 # verify every checksum and unpack into a staging directory inside the volume, (4) check
@@ -26,7 +40,9 @@
 # keep the old files as /var/lib/samba/.before-restore.sock (replacing the one an earlier
 # restore left there). Any failure up to the end of (4) leaves the volume as it was; a
 # failure in (5) puts the old files back. .before-restore.sock costs disk space until the next
-# restore; Samba never looks at it.
+# restore; Samba never looks at it. With --rebuild, (3) unpacks only to count the controllers, then
+# samba-tool domain backup restore builds the new controller into the same staging directory
+# (backup-tool.py prep makes the archive it accepts), laid out as (3) lays it out.
 #
 # Why the names end in ".sock": `samba-tool domain backup offline` walks the whole of
 # /var/lib/samba and would put every file of these directories into the backup (and open
@@ -43,6 +59,13 @@ keep=$data/.before-restore.sock
 say() { echo "smp-dc: $*" >&2; }
 die() { echo "smp-dc: restore failed: $*" >&2; exit 1; }
 
+rebuild=0
+case ${1:-} in
+    '') ;;
+    --rebuild) rebuild=1 ;;
+    *) echo "usage: dc-restore [--rebuild] < dc.tar.bz2 (--rebuild: total loss of a domain with several controllers, see the top of this script)" >&2; exit 2 ;;
+esac
+
 [ -d "$data" ] && [ -w "$data" ] || die "$data is not the mounted sambadata volume"
 
 # dc_count DB: how many domain controllers (nTDSDSA objects in the configuration) the database knows;
@@ -53,9 +76,33 @@ dc_count() {
     ldbsearch -H "$1" -b "$_cfg" "(objectClass=nTDSDSA)" dn 2> /dev/null | grep -c '^dn: ' || true
 }
 refuse_multi() {
-    die "$1 knows $2 domain controllers: a second controller is part of the domain, and restoring one of them from a backup would roll its replication state back (USN rollback) and corrupt the domain on the other. Nothing was changed. Recover a lost replica by re-joining it (demote it, then start a new one on an empty volume); rebuild a lost only-surviving controller from a backup with 'samba-tool domain backup restore --newservername' (see \"Second domain controller\" in docs/domain-controller.md)"
+    die "$1 knows $2 domain controllers: a second controller is part of the domain, and restoring one of them from a backup would roll its replication state back (USN rollback) and corrupt the domain on the other. Nothing was changed. Recover a lost replica by re-joining it (demote it, then start a new one on an empty volume); when no controller is left at all, rebuild with 'dc-restore --rebuild' into an empty volume (see \"Restore with two controllers\" in docs/domain-controller.md)"
 }
+# rebuild_stage: replaces the unpacked backup in $stage by the domain as samba-tool domain backup restore
+# makes it: one new controller called dc, laid out the way unpack does (the volume's root is the state
+# directory; smb.conf's paths point into the volume, entrypoint.sh rewrites the file at every start anyway).
+rebuild_stage() {
+    say "rebuilding the domain as the single new controller dc: NO old controller of this domain may ever run again"
+    rm -rf "$stage"
+    python3 -I /smp/backup-tool.py prep "$tmp/in" "$tmp/prep.tar" dc >&2 || die "could not prepare the backup for samba-tool; the volume was not changed"
+    rm -f "$tmp/in"
+    samba-tool domain backup restore --backup-file="$tmp/prep.tar" --newservername=dc --targetdir="$stage" > "$tmp/restore.log" 2>&1 \
+        || { tail -n 25 "$tmp/restore.log" >&2; die "samba-tool domain backup restore failed (see above); the volume was not changed"; }
+    rm -f "$tmp/prep.tar"
+    mv "$stage/state/sysvol" "$stage/" || die "samba-tool's result has no SYSVOL; the volume was not changed"
+    find "$stage/state" -maxdepth 1 -name '*.tdb' -exec mv {} "$stage/" \;
+    sed "/cache directory/d; s#$stage/state#$data#g; s#$stage#$data#g" "$stage/etc/smb.conf" > "$tmp/smb.conf" || die "could not read samba-tool's smb.conf; the volume was not changed"
+    rm -rf "${stage:?}/etc" "$stage/state" "$stage/gencache.tdb" "$stage/SHA256SUM" "$stage/backup.txt"
+    mkdir "$stage/etc"
+    mv "$tmp/smb.conf" "$stage/etc/smb.conf"
+    mkdir -m 0750 "$stage/bind-dns"
+    ldbsearch -H "$stage/private/sam.ldb" -s base -b "" > /dev/null 2>&1 \
+        || die "the rebuilt sam.ldb cannot be opened; the volume was not changed"
+}
+
 [ ! -e "$old" ] || die "$old exists: an earlier restore stopped half way. The domain that was in the volume before it is in there; move its contents back into $data (or delete $old) and try again"
+[ "$rebuild" = 0 ] || [ ! -e "$data/private/sam.ldb" ] \
+    || die "--rebuild needs a volume without a domain, and this one holds a database (a controller that still lives must never be overwritten). Nothing was changed. If the whole domain is lost, remove the volume (docker compose --profile domain down, then docker volume rm <project>_sambadata) and run this again"
 if [ -s "$data/private/sam.ldb" ]; then
     n=$(dc_count "$data/private/sam.ldb" || echo 0)
     case $n in '' | *[!0-9]*) n=0 ;; esac
@@ -75,6 +122,7 @@ cat > "$tmp/in" || die "could not read stdin"
 # 10 percent and 64 MB for rounding and what the rebuild of SYSVOL's permissions adds.
 need=$(python3 -I /smp/backup-tool.py size "$tmp/in") || die "the input is not a valid domain backup; the volume was not changed"
 case $need in '' | *[!0-9]*) die "could not size the backup; the volume was not changed" ;; esac
+[ "$rebuild" = 0 ] || need=$((need * 2))   # shortcut: a guess (samba-tool unpacks the archive, then SYSVOL once more), upgrade if a rebuild runs out of space
 need=$((need + need / 10 + 64 * 1024 * 1024))
 free=$(df -Pk "$data" | awk 'NR == 2 { print $4 * 1024 }')
 case $free in '' | *[!0-9]*) die "could not read the free space of $data; the volume was not changed" ;; esac
@@ -86,13 +134,18 @@ fi
 
 rm -rf "$stage"
 python3 -I /smp/backup-tool.py unpack "$tmp/in" "$stage" >&2 || die "the input is not a valid domain backup; the volume was not changed"
-rm -f "$tmp/in"
+[ "$rebuild" = 1 ] || rm -f "$tmp/in"
 # the database must open and say whose it is
 ldbsearch -H "$stage/private/sam.ldb" -s base -b "" > /dev/null 2>&1 \
     || die "the backup's sam.ldb cannot be opened; the volume was not changed"
 n=$(dc_count "$stage/private/sam.ldb" || echo 0)
 case $n in '' | *[!0-9]*) n=0 ;; esac
-[ "$n" -le 1 ] || refuse_multi "the backup's domain" "$n"
+if [ "$rebuild" = 1 ]; then
+    [ "$n" -gt 1 ] || die "the backup knows $n domain controller: --rebuild is for a backup that knows more than one. Use dc-restore without --rebuild (it keeps the controller's name and identity). Nothing was changed"
+    rebuild_stage
+else
+    [ "$n" -le 1 ] || refuse_multi "the backup's domain" "$n"
+fi
 mkdir -p "$stage/etc"
 [ -s "$stage/etc/smb.conf" ] || die "the backup has no smb.conf; the volume was not changed"
 testparm -s "$stage/etc/smb.conf" > /dev/null 2>&1 || die "the backup's smb.conf is not valid; the volume was not changed"
@@ -140,4 +193,9 @@ if [ -n "$(ls -A "$old")" ]; then
 else
     rmdir "$old"
 fi
-say "restored domain $realm: start the controller with: docker compose --profile domain up -d samba-dc"
+if [ "$rebuild" = 1 ]; then
+    say "rebuilt domain $realm as the single controller dc: start it with: docker compose --profile domain up -d samba-dc"
+    say "now: never start an old controller of this domain again (a surviving replica must be demoted or its volume deleted); PCs whose machine password changed after the backup must rejoin (docs/domain-controller.md, \"Restore with two controllers\")"
+else
+    say "restored domain $realm: start the controller with: docker compose --profile domain up -d samba-dc"
+fi

@@ -8,7 +8,8 @@ without anyone touching them.
   policy     kind "domainjoin": whether approved PCs join, for an org, building, room or device
              (the usual most-specific-wins resolution; no assignment = off), and the nightly time
              a PC reboots at when someone stays logged on (P9-1, P9-2)
-  service    for each approved PC the policy applies to: check its name is a NetBIOS name (P9-3),
+  service    for each approved PC the policy applies to and agentdns applies to (without its resolver the
+             PC can't find the domain; until then the state shown is needs_agent_dns): check its name is a NetBIOS name (P9-3),
              ask the domain controller (dcqueue.py: a file queue, the DC runs `net offlinejoin
              provision` with the PC's room OU) for an offline-join blob, keep it encrypted, wake
              the agent. Failures are retried with a growing delay (service.py)
@@ -37,6 +38,7 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from smp.core.config import get_settings
 from smp.core.models import Device, DeviceStatus, Organization
 from smp.core.module import EventSubject, Module, Permission
 from smp.core.orgs import unit_of
@@ -79,6 +81,20 @@ async def domainjoin_policy(db: AsyncSession, device: Device) -> DomainJoinPolic
         log.warning("domainjoin: policy %s has invalid data; treated as off", ep.policy.id)
         return None
     return policy if policy.enabled else None
+
+
+async def agentdns_applies(db: AsyncSession, device: Device) -> bool:
+    """Does the agent's DNS resolver run on this PC? Without it Windows asks the LAN sinkhole, which has no AD
+    zone, so a domain user could not log on: joining waits for it. Without the agentdns module (not built or
+    not enabled here) it never applies."""
+    enabled = get_settings().enabled_module_names()
+    if enabled is not None and "agentdns" not in enabled:
+        return False
+    try:
+        from smp.modules.agentdns import agentdns_enabled
+    except ImportError:
+        return False
+    return await agentdns_enabled(db, device) is not None
 
 
 def initial_state(device: Device) -> str:
@@ -139,15 +155,20 @@ class DomainJoinModule(Module):
             return None
         if (policy := await domainjoin_policy(db, device)) is None:
             return None
-        from smp.modules.domainjoin.models import DomainJoin
+        from smp.modules.domainjoin.models import NEEDS_AGENT_DNS, NOT_JOINED, DomainJoin
 
         row = (await db.execute(select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
+        state = row.state if row is not None else initial_state(device)
+        blob = row is not None and row.blob_enc is not None
+        if state in NOT_JOINED and not await agentdns_applies(db, device):
+            # A deployed agent only logs `state` and joins when `blob` is true, so it simply waits.
+            state, blob = NEEDS_AGENT_DNS, False
         return {
             "enabled": True,
             "domain": info.domain,
             "netbios": info.netbios or info.domain.split(".")[0].upper(),
-            "state": row.state if row is not None else initial_state(device),
-            "blob": row is not None and row.blob_enc is not None,
+            "state": state,
+            "blob": blob,
             "reboot": {"nightly": policy.nightly_reboot},
         }
 

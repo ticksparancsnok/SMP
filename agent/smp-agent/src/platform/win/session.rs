@@ -101,7 +101,9 @@ impl Connection {
     fn send_state(&mut self, inner: &Inner, user: Option<&str>) -> std::io::Result<()> {
         self.set_indicator(inner.monitoring)?;
         self.set_controlled(inner.controlled, inner.block_local)?;
-        let applies = session_guard::applies(inner.session_user.as_deref(), user);
+        let applies = session_guard::applies(inner.session_user.as_deref(), user)
+            && !session_guard::stale_for_staff(
+                inner.session_user.as_deref(), user, inner.staff_group_sid.as_deref(), super::console_user_in_group);
         if inner.lock.is_some() && !applies {
             log::info!("not locking the screen of {user:?}: the lock was meant for {:?}", inner.session_user);
         }
@@ -119,6 +121,8 @@ struct Inner {
     lock: Option<LockScreen>,
     /// The user `lock` was decided for (the config's `session_user`; None: any user).
     session_user: Option<String>,
+    /// The config's `staff_group_sid` (the offline staff check).
+    staff_group_sid: Option<String>,
 }
 
 /// State shared by the manager thread and the capabilities.
@@ -147,7 +151,7 @@ pub fn start() -> HelperLink {
     static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
     let shared = SHARED.get_or_init(|| {
         let shared = Arc::new(Shared {
-            inner: Mutex::new(Inner { connection: None, monitoring: false, controlled: false, block_local: false, lock: None, session_user: None }),
+            inner: Mutex::new(Inner { connection: None, monitoring: false, controlled: false, block_local: false, lock: None, session_user: None, staff_group_sid: None }),
             input: Mutex::new(None),
         });
         let for_thread = shared.clone();
@@ -247,8 +251,10 @@ impl LockTarget for HelperLink {
         // No helper right now (login screen): the manager sends the lock when it starts one.
     }
 
-    fn set_session_user(&mut self, user: Option<&str>) {
-        self.shared.inner().session_user = user.map(str::to_string);
+    fn set_session_user(&mut self, user: Option<&str>, staff_group_sid: Option<&str>) {
+        let mut inner = self.shared.inner();
+        inner.session_user = user.map(str::to_string);
+        inner.staff_group_sid = staff_group_sid.map(str::to_string);
     }
 }
 

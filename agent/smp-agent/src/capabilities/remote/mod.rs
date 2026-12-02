@@ -104,6 +104,9 @@ pub struct RemoteConfig {
     /// Not part of "remote": the section's own `session_user`, set by `from_section`.
     #[serde(skip)]
     pub session_user: Option<String>,
+    /// The section's `staff_group_sid` (the guard's offline staff check), validated by `from_section`.
+    #[serde(skip)]
+    pub staff_group_sid: Option<String>,
 }
 
 fn default_interval() -> u64 {
@@ -130,6 +133,7 @@ impl RemoteConfig {
         c.width = c.width.clamp(640, 3840);
         c.quality = c.quality.clamp(20, 95);
         c.session_user = session_guard::session_user_of(section);
+        c.staff_group_sid = session_guard::staff_group_sid_of(section);
         Some(c)
     }
 }
@@ -255,7 +259,7 @@ impl FrameWorker {
 
     /// The session guard: is somebody else logged in than the user `config` was decided for?
     fn held_off(&mut self, config: &RemoteConfig) -> bool {
-        let held = self.guard.holds_off(config.session_user.as_deref());
+        let held = self.guard.holds_off_for(config.session_user.as_deref(), config.staff_group_sid.as_deref());
         if held {
             log::info!("another user logged on than remote control was meant for ({:?}): not controlling", config.session_user);
         }
@@ -355,7 +359,7 @@ fn input_loop(client: &Client, mut sink: Box<dyn InputSink>, inbox: &Receiver<Op
             current = config;
         }
         let Some(c) = &current else { continue };
-        if guard.holds_off(c.session_user.as_deref()) {
+        if guard.holds_off_for(c.session_user.as_deref(), c.staff_group_sid.as_deref()) {
             // Somebody else is logged in: the session is over here (see the top of this file).
             log::info!("another user logged on than remote control was meant for ({:?}): ending it", c.session_user);
             let_go(&mut *sink, &mut pressed);
@@ -367,7 +371,7 @@ fn input_loop(client: &Client, mut sink: Box<dyn InputSink>, inbox: &Receiver<Op
             Ok(batch) => {
                 let events = input::from_server(&batch.events);
                 // The user may have changed while we waited for the answer: don't replay it.
-                let held = guard.holds_off(c.session_user.as_deref());
+                let held = guard.holds_off_for(c.session_user.as_deref(), c.staff_group_sid.as_deref());
                 if !events.is_empty() && !held {
                     pressed.track(&events);
                     sink.inject(&events);
@@ -476,7 +480,7 @@ mod tests {
     fn config_for(session_user: Option<&str>) -> RemoteConfig {
         RemoteConfig {
             session: "s1".into(), interval_ms: 200, width: 1600, quality: 60, block_local: true,
-            frame_path: "/api/f".into(), input_path: "/api/i".into(), session_user: session_user.map(str::to_string),
+            frame_path: "/api/f".into(), input_path: "/api/i".into(), session_user: session_user.map(str::to_string), staff_group_sid: None,
         }
     }
 
@@ -590,7 +594,7 @@ mod tests {
         let mut w = FrameWorker::new(client, Box::new(Indicator(told.clone())), SessionGuard::new(Box::new(|| None), Duration::ZERO));
         let config = |block_local| RemoteConfig {
             session: "s1".into(), interval_ms: 200, width: 1600, quality: 60, block_local,
-            frame_path: "/api/f".into(), input_path: "/api/i".into(), session_user: None,
+            frame_path: "/api/f".into(), input_path: "/api/i".into(), session_user: None, staff_group_sid: None,
         };
         w.reconfigure(Some(config(false)));
         w.apply();

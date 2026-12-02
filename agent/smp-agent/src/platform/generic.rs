@@ -119,6 +119,11 @@ pub fn console_account() -> (Option<String>, Option<String>) {
     (user, sid)
 }
 
+/// There are no logon tokens here: nobody is in the staff group (the session guard's offline check).
+pub fn console_user_in_group(_group_sid: &str) -> bool {
+    false
+}
+
 /// No real screen capture here. SMP_AGENT_FAKE_SCREEN=1920x1080 gives a generated test
 /// picture of that size (development, and demo "PCs" in containers).
 pub fn screen_source() -> Box<dyn crate::capabilities::screen::source::ScreenSource> {

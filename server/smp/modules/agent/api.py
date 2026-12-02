@@ -62,13 +62,15 @@ from smp.core.events import Event
 from smp.core.models import AuditLog, Building, Device, DeviceStatus, ModuleSetting, Organization, Room
 from smp.core.orgs import require_org, unknown_unit
 from smp.core.policy import emit_policy_changed, room_for_ip
-from smp.modules.agent import AgentSettings, crypto, download
+from smp.modules.agent import AgentSettings, RolloutSettings, crypto, download
 from smp.modules.agent.models import AgentJoinRequest
 
 router = APIRouter()
 public = APIRouter()  # outside /api/v1/agent: the download link
 
 WRITE = "core.devices.write"
+RLWRITE, RLREAD = "agent.rollout.manage", "agent.rollout.read"
+ROLLOUT_KEY = "agent_rollout"  # ModuleSetting key of RolloutSettings (not a module: no generic settings endpoint)
 ROUTES = ("lan", "public")  # what an agent may report as the route it connects by (Device.route)
 JOIN_TTL = timedelta(days=7)
 # A rejected machine is remembered (by key and by MAC) this long after it last asked, so
@@ -417,16 +419,27 @@ async def agent_settings(s: AsyncSession, org_id: uuid.UUID) -> AgentSettings:
     return AgentSettings.model_validate(row.data if row else {})
 
 
-async def update_offer(settings: AgentSettings, platform: str | None) -> dict[str, Any] | None:
-    """The agent build this server offers for `platform`, if the school wants automatic updates."""
+async def rollout_settings(s: AsyncSession, org_id: uuid.UUID) -> RolloutSettings:
+    row = await s.get(ModuleSetting, (org_id, ROLLOUT_KEY))
+    return RolloutSettings.model_validate(row.data if row else {})
+
+
+async def update_offer(settings: AgentSettings, platform: str | None, device: Device,
+                       rollout: RolloutSettings) -> dict[str, Any] | None:
+    """The agent build this server offers `device` for `platform`, if the school wants automatic
+    updates. With a staged rollout only pilot computers get a new build; the rest get it once it
+    is promoted (no "update" key: the agent then just stays on its version)."""
     # TODO(evaluate, issue #17): whatever this returns, every PC installs and runs as
-    # SYSTEM within minutes; a compromised server can push anything. Options: offer a new
-    # version only after an admin approved it (audited), or to a test room/group first
-    # (staged rollout); on the agent: signed builds, a minimum version.
+    # SYSTEM within minutes; a compromised server can push anything. The staged rollout
+    # below is built; still open: an admin approval of each version (audited), and on
+    # the agent: signed builds, a minimum version.
     if not settings.auto_update:
         return None
     build = await run_in_threadpool(download.current_build, platform)
     if build is None or build.version is None:
+        return None
+    if rollout.staged_rollout and build.version != rollout.promoted_version \
+            and device.id not in rollout.pilot_device_ids and device.room_id not in rollout.pilot_room_ids:
         return None
     return {"version": build.version, "size": build.size, "sha256": build.sha256, "url": build.url,
             "spread_s": settings.update_spread_s}
@@ -436,7 +449,7 @@ async def agent_config(registry, s: AsyncSession, device: Device, platform: str 
     """Every module's section of this device's config, and its version (a hash)."""
     settings = await agent_settings(s, device.org_id)
     config: dict[str, Any] = {"agent": {"heartbeat_wait_s": get_settings().agent_longpoll_seconds}}
-    if (offer := await update_offer(settings, platform)) is not None:
+    if (offer := await update_offer(settings, platform, device, await rollout_settings(s, device.org_id))) is not None:
         config["agent"]["update"] = offer
     if settings.lan_address:  # hybrid HTTPS: the agent tries this first (Phase 3); no key = public route only
         config["agent"]["routes"] = {"lan": {"host": settings.lan_address, "port": settings.lan_port}}
@@ -784,3 +797,112 @@ async def reset_identity(device_id: uuid.UUID, ctx: Ctx = Depends(require(WRITE,
     device.status = DeviceStatus.PENDING
     ctx.emit("core.device.updated", {"id": str(device.id), "hostname": device.hostname})
     await ctx.commit()
+
+
+# --------------------------------------------------------------------------- staged rollout
+
+
+class RolloutIn(BaseModel):
+    staged_rollout: bool
+    pilot_room_ids: list[uuid.UUID] = Field(default=[], max_length=1000)
+    pilot_device_ids: list[uuid.UUID] = Field(default=[], max_length=1000)
+
+
+class PromoteIn(BaseModel):
+    version: str = Field(max_length=32)  # the build version the caller saw as current
+
+
+class PilotDevice(BaseModel):
+    id: uuid.UUID
+    hostname: str
+    room_id: uuid.UUID | None
+    agent_version: str | None
+    last_seen_at: datetime | None
+    on_current_build: bool
+
+
+class FleetVersion(BaseModel):
+    agent_version: str | None
+    devices: int
+
+
+class RolloutOut(BaseModel):
+    staged_rollout: bool
+    builds: dict[str, str]  # platform -> version of the build this server has (none built: absent)
+    promoted_version: str
+    pilot_room_ids: list[uuid.UUID]
+    pilot_device_ids: list[uuid.UUID]
+    pilot_devices: list[PilotDevice]  # computers with an agent that are pilots (their room or themselves)
+    fleet: list[FleetVersion]  # computers with an agent per agent version
+
+
+async def _builds() -> dict[str, str]:
+    found = {name: await run_in_threadpool(download.current_build, name) for name in download.PLATFORMS}
+    return {name: b.version for name, b in found.items() if b is not None and b.version}
+
+
+async def _rollout_out(ctx: Ctx) -> RolloutOut:
+    """The status as the caller may see it: a manager only the computers of their buildings."""
+    cfg, builds = await rollout_settings(ctx.db, ctx.org_id), await _builds()
+    scope = ctx.principal.rooms_with(RLREAD)
+    fleet = ctx.select(Device).where(Device.agent_id.is_not(None), Device.status != DeviceStatus.RETIRED)
+    if scope is not None:
+        fleet = fleet.where(Device.room_id.in_(scope))
+    pilots = (await ctx.db.execute(fleet.where(or_(
+        Device.id.in_(cfg.pilot_device_ids), Device.room_id.in_(cfg.pilot_room_ids))).order_by(Device.hostname))).scalars().all()
+    versions = (await ctx.db.execute(fleet.with_only_columns(Device.agent_version, func.count()).group_by(
+        Device.agent_version).order_by(Device.agent_version))).all()
+    seen = {d.id for d in pilots}
+    return RolloutOut(
+        staged_rollout=cfg.staged_rollout, builds=builds, promoted_version=cfg.promoted_version,
+        pilot_room_ids=[r for r in cfg.pilot_room_ids if scope is None or r in scope],
+        pilot_device_ids=[d for d in cfg.pilot_device_ids if scope is None or d in seen],
+        # shortcut: a device doesn't store its platform, so "current" is any platform's build; per platform when Linux agents ship
+        pilot_devices=[PilotDevice(id=d.id, hostname=d.hostname, room_id=d.room_id, agent_version=d.agent_version,
+                                   last_seen_at=d.last_seen_at, on_current_build=d.agent_version in builds.values()) for d in pilots],
+        fleet=[FleetVersion(agent_version=v, devices=n) for v, n in versions],
+    )
+
+
+async def _save_rollout(ctx: Ctx, new: RolloutSettings, action: str) -> None:
+    row = await ctx.db.get(ModuleSetting, (ctx.org_id, ROLLOUT_KEY))
+    if row is None:
+        row = ModuleSetting(org_id=ctx.org_id, module=ROLLOUT_KEY)
+        ctx.db.add(row)
+    old = dict(row.data or {})
+    row.data, row.updated_by = new.model_dump(mode="json"), ctx.principal.id
+    ctx.audit(action, target_type="module", target_id="agent", details={"old": old, "new": row.data})
+    ctx.emit("agent.config.changed", {"reason": "staged rollout"})  # the pilots' long polls get the offer at once
+    await ctx.commit()
+
+
+@router.get("/rollout", response_model=RolloutOut)
+async def rollout_status(ctx: Ctx = Depends(require(RLREAD, any_room=True))):
+    """Staged rollout: the builds, what is promoted, the pilot computers and the versions in the fleet."""
+    return await _rollout_out(ctx)
+
+
+@router.put("/rollout", response_model=RolloutOut)
+async def set_rollout(body: RolloutIn, ctx: Ctx = Depends(require(RLWRITE))):
+    """Staged rollout on or off, and its pilot rooms and computers (replaced as a whole)."""
+    rooms, devices = set(body.pilot_room_ids), set(body.pilot_device_ids)
+    for model, ids in ((Room, rooms), (Device, devices)):
+        if await ctx.db.scalar(select(func.count()).where(model.org_id == ctx.org_id, model.id.in_(ids))) != len(ids):
+            raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "agent.rollout_bad_target",
+                           f"unknown {model.__name__.lower()} in the pilot list")
+    cfg = await rollout_settings(ctx.db, ctx.org_id)
+    await _save_rollout(ctx, RolloutSettings(
+        staged_rollout=body.staged_rollout, pilot_room_ids=sorted(rooms, key=str),
+        pilot_device_ids=sorted(devices, key=str), promoted_version=cfg.promoted_version), "agent.rollout.update")
+    return await _rollout_out(ctx)
+
+
+@router.post("/rollout/promote", response_model=RolloutOut)
+async def promote_rollout(body: PromoteIn, ctx: Ctx = Depends(require(RLWRITE))):
+    """Offer a build to every computer. `version` must be a build the server has right now: a UI
+    that saw an older one (a new release came meanwhile) doesn't promote what it never saw."""
+    if body.version not in (await _builds()).values():
+        raise AppError(status.HTTP_409_CONFLICT, "agent.rollout_stale", "the server's agent build is no longer that version")
+    cfg = await rollout_settings(ctx.db, ctx.org_id)
+    await _save_rollout(ctx, cfg.model_copy(update={"promoted_version": body.version}), "agent.rollout.promote")
+    return await _rollout_out(ctx)

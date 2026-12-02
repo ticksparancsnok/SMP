@@ -176,6 +176,8 @@ docker compose --profile domain exec samba-dc samba-tool user unlock <username>
 
 Phase 9. To join a PC to the domain without any connection to the DC at join time, the SMP server needs a **computer account in the PC's room OU** and an **offline-join file** (the `djoin` blob). The server does not talk to Samba's RPC itself: it asks the DC through a small file queue on a second shared volume, like the gateway's `peers.json`. The worker is `samba-dc/dc-jobs.py`, started by the entrypoint next to Samba (in the background; restarted after a minute if it ever stops). It only runs when the volume is mounted.
 
+A PC is only provisioned (and only offered its blob) while an Agent DNS policy applies to it: without the agent's resolver Windows asks the LAN sinkhole, which has no AD zone, so no domain user could log on. Until then the join shows `needs_agent_dns`, and it goes on by itself once the policy is assigned. A PC that is already joined is not touched.
+
 **The volume `dcjobs`** is mounted **read-write** at **`/dc-jobs`** in `samba-dc` and in `server` (`SMP_AD_JOBS_DIR=/dc-jobs`). The DC creates, at every start:
 
 | Path | Owner, mode | Who writes | Content |
@@ -346,7 +348,7 @@ How it works and why not `samba-tool domain backup restore`: that command always
 Limits to know:
 
 - **Everything since the backup is lost**: accounts created, passwords changed, groups, join state. Windows PCs change their machine password about every 30 days; a PC whose password changed after the backup no longer matches ("trust relationship failed") and must be joined again. After a restore, let SMP re-sync the directory (Phase 7) before anything else.
-- **One controller only.** The restore keeps the DC's identity and does not reset the replication invocation ID, which is right for a single DC. With a second DC ("Second domain controller") `dc-restore` **refuses**, for the volume and for a backup that knew two DCs: the old copy would roll back the replication state and corrupt the domain. A lost replica is re-joined; a total loss is rebuilt with `samba-tool domain backup restore --newservername` (see "Restore with two controllers").
+- **One controller only.** The restore keeps the DC's identity and does not reset the replication invocation ID, which is right for a single DC. With a second DC ("Second domain controller") `dc-restore` **refuses**, for the volume and for a backup that knew two DCs: the old copy would roll back the replication state and corrupt the domain. A lost replica is re-joined; a total loss is rebuilt with `dc-restore --rebuild` (see "Restore with two controllers").
 - **SYSVOL's Windows permissions are rebuilt from the database** (`samba-tool ntacl sysvolreset`) rather than copied, so manual changes to SYSVOL permissions are not kept. The files themselves (group policy, scripts) are.
 - The restore reads the stream into the container's temporary storage first: it needs free space about the size of the backup there, and room for the unpacked backup in the volume (see above).
 - The archive's Samba version should not be newer than the image's (see below).
@@ -451,7 +453,7 @@ What this leaves:
 - **The domain works on the replica alone** (LAN PCs log on). The replica is now the only DC; do not start a second container with the old name.
 - **SMP's side is down.** The SMP server reaches `dc.<domain>`, which is gone: no directory sync, joins or baseline GPO changes. A new first DC cannot be joined (a joined DC is always a replica with its own name). Two ways:
   - **Add more replicas** for redundancy: new empty volume, a new name (`dc3`), the setup above with `SMP_DC_PRIMARY_IP` pointing at the surviving DC. This does not bring SMP's side back.
-  - **Rebuild a DC called `dc`** from a backup (below). It takes over the domain again.
+  - **Rebuild a DC called `dc`** from a backup with `dc-restore --rebuild` (below). It replaces the domain with the backup's: take the replica down for good first (delete its volume), and everything changed since the backup is lost.
 - **Re-adding the same name** (`dc2` again after losing it): first remove the old one from the survivor (`samba-tool domain demote --remove-other-dead-server=DC2`), then start the new replica on an **empty volume**.
 
 ### Restore with two controllers
@@ -459,11 +461,22 @@ What this leaves:
 `dc-restore` **refuses** when the volume's database or the backup's database has more than one DC (`nTDSDSA`). Putting an old copy of one DC back while the other holds newer changes is a "USN rollback": the two disagree for good. `upgrade.sh --rollback` will stop at this guard in a two-DC domain, by design.
 
 - **A broken replica:** do not restore it. Stop it, delete its volume, then on the first DC remove its old objects (`samba-tool domain demote --remove-other-dead-server=DC2`) and start a new replica on an empty volume. It copies everything again.
-- **The first DC's volume is lost, the replica lives:** seize (above), then rebuild from a backup.
-- **Total loss** (both hosts): rebuild a DC from the latest backup with Samba's own tool. `dc-backup` works on either DC.
-  - A backup that knew **one** DC restores with `dc-restore`, as in "Backups and restore".
-  - A backup of a **two-DC** domain: `samba-tool domain backup restore --backup-file=<file> --newservername=dc --targetdir=<dir>`. It gives the new DC a new identity, removes the old DCs from the database and names it `dc`. The archive's `etc/smb.conf` is a link that points outside the archive, and the tool stops on it: replace it with a copy of the archive's `state/etc/smb.conf` first. Then the result in `<dir>` has to be put into a new `sambadata` volume. **There is no script for that last step yet**, and it has not been tested end to end (only the `samba-tool` step).
-- Either way the PCs must trust the rebuilt DC: machine passwords changed since the backup do not match ("trust relationship failed", see "Backups and restore").
+- **The first DC's volume is lost, the replica lives:** seize (above); the domain works on the replica. Rebuilding `dc` from a backup (`--rebuild`, below) replaces the domain by the backup's, so it needs the replica gone for good first, and everything since the backup is lost.
+- **Total loss** (every controller and every volume): rebuild with `dc-restore --rebuild` from the latest backup. `dc-backup` works on either DC.
+  - A backup that knew **one** DC restores with `dc-restore`, as in "Backups and restore" (`--rebuild` refuses it and says so).
+  - A backup that knew **more than one** DC (the two-DC domain):
+
+    ```sh
+    docker compose --profile domain down
+    docker volume rm <project>_sambadata      # a NEW volume; this is the confirmation that nothing of the domain lives
+    docker compose --profile domain run --rm --no-deps -T --entrypoint /smp/dc-restore samba-dc --rebuild < dc-backup.tar.bz2
+    docker compose --profile domain up -d samba-dc
+    ```
+
+    `--rebuild` **refuses a volume that holds a database**, so a controller that still lives is never overwritten. It checks the backup like the normal restore, then uses Samba's own `samba-tool domain backup restore --newservername=dc` on a copy of it (your backup file is never changed): the archive's `etc/smb.conf` is a link that points outside the archive, which the tool stops on, so the copy gets a plain file there, and the old controller called `dc` is removed from the copy's database first (the tool stops at its account). The result is one **new** controller `dc` with a new identity: the old controllers are removed from the database, the FSMO and DNS roles are taken over, and the `krbtgt` password is changed twice (Kerberos tickets from before are void). Accounts, groups, Group Policy and users' passwords are those of the backup. It is laid out like a normal restore (SYSVOL's permissions rebuilt), and the container starts it as the single DC `dc`.
+
+    **No old controller may ever run again.** The rebuilt `dc` is a new, separate copy of the domain: a replica or a restored volume that comes back would replicate with a database that does not know it, or overwrite what was rebuilt. Delete the old volumes (or demote the old controllers) before the rebuilt `dc` goes on the network. A new replica is started like any other, on an empty volume ("Second domain controller").
+- Either way the PCs must trust the rebuilt DC: machine passwords changed since the backup do not match ("trust relationship failed", see "Backups and restore"): those PCs must be joined again.
 
 ### Upgrading
 

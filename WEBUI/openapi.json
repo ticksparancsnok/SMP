@@ -7,7 +7,7 @@
    "name": "AGPL-3.0-or-later",
    "identifier": "AGPL-3.0-or-later"
   },
-  "version": "1.0.5 A"
+  "version": "1.1.0 A"
  },
  "paths": {
   "/api/v1/auth/login": {
@@ -4165,6 +4165,110 @@
     }
    }
   },
+  "/api/v1/agent/rollout": {
+   "get": {
+    "tags": [
+     "agent"
+    ],
+    "summary": "Rollout Status",
+    "description": "Staged rollout: the builds, what is promoted, the pilot computers and the versions in the fleet.",
+    "operationId": "rollout_status_api_v1_agent_rollout_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RolloutOut"
+        }
+       }
+      }
+     }
+    }
+   },
+   "put": {
+    "tags": [
+     "agent"
+    ],
+    "summary": "Set Rollout",
+    "description": "Staged rollout on or off, and its pilot rooms and computers (replaced as a whole).",
+    "operationId": "set_rollout_api_v1_agent_rollout_put",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/RolloutIn"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RolloutOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/agent/rollout/promote": {
+   "post": {
+    "tags": [
+     "agent"
+    ],
+    "summary": "Promote Rollout",
+    "description": "Offer a build to every computer. `version` must be a build the server has right now: a UI\nthat saw an older one (a new release came meanwhile) doesn't promote what it never saw.",
+    "operationId": "promote_rollout_api_v1_agent_rollout_promote_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/PromoteIn"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RolloutOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/classroom/rooms": {
    "get": {
     "tags": [
@@ -5907,6 +6011,21 @@
        }
       ],
       "title": "Failure Mode"
+     },
+     "unfiltered": {
+      "type": "boolean",
+      "title": "Unfiltered",
+      "default": false
+     },
+     "reported": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/Reported"
+       },
+       {
+        "type": "null"
+       }
+      ]
      }
     },
     "type": "object",
@@ -6569,6 +6688,31 @@
     ],
     "title": "FileDetection",
     "description": "Installed = this file exists. %ProgramFiles%, %ProgramFiles(x86)%, %SystemRoot%\nand the like are expanded on the computer."
+   },
+   "FleetVersion": {
+    "properties": {
+     "agent_version": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Agent Version"
+     },
+     "devices": {
+      "type": "integer",
+      "title": "Devices"
+     }
+    },
+    "type": "object",
+    "required": [
+     "agent_version",
+     "devices"
+    ],
+    "title": "FleetVersion"
    },
    "FrameInfo": {
     "properties": {
@@ -8053,6 +8197,68 @@
     "type": "object",
     "title": "PasswordSet"
    },
+   "PilotDevice": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "hostname": {
+      "type": "string",
+      "title": "Hostname"
+     },
+     "room_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Room Id"
+     },
+     "agent_version": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Agent Version"
+     },
+     "last_seen_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Last Seen At"
+     },
+     "on_current_build": {
+      "type": "boolean",
+      "title": "On Current Build"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "hostname",
+     "room_id",
+     "agent_version",
+     "last_seen_at",
+     "on_current_build"
+    ],
+    "title": "PilotDevice"
+   },
    "PolicyIn": {
     "properties": {
      "kind": {
@@ -8287,6 +8493,20 @@
     "title": "PreferencesPatch",
     "description": "Merged into the stored preferences: only the fields sent change. A null page size\nremoves that list's choice; \"locale\": null forgets the language."
    },
+   "PromoteIn": {
+    "properties": {
+     "version": {
+      "type": "string",
+      "maxLength": 32,
+      "title": "Version"
+     }
+    },
+    "type": "object",
+    "required": [
+     "version"
+    ],
+    "title": "PromoteIn"
+   },
    "RegistryDetection": {
     "properties": {
      "type": {
@@ -8332,6 +8552,68 @@
     ],
     "title": "RegistryDetection",
     "description": "Installed = this key exists under HKEY_LOCAL_MACHINE (the agent looks in the 64-\nand the 32-bit view). With `value`: that value exists in it; with `equals` too: its\ndata is exactly that (e.g. DisplayVersion = 24.08, so a new version reinstalls)."
+   },
+   "Reported": {
+    "properties": {
+     "state": {
+      "type": "string",
+      "maxLength": 32,
+      "minLength": 1,
+      "title": "State"
+     },
+     "error": {
+      "anyOf": [
+       {
+        "type": "string",
+        "maxLength": 500
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Error"
+     },
+     "route": {
+      "anyOf": [
+       {
+        "type": "string",
+        "maxLength": 16
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Route"
+     },
+     "unfiltered": {
+      "type": "boolean",
+      "title": "Unfiltered",
+      "default": false
+     },
+     "config_version": {
+      "anyOf": [
+       {
+        "type": "string",
+        "maxLength": 64
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Config Version"
+     },
+     "received_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Received At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "state",
+     "received_at"
+    ],
+    "title": "Reported"
    },
    "Role": {
     "type": "string",
@@ -8419,6 +8701,99 @@
      "room_id"
     ],
     "title": "RoleOut"
+   },
+   "RolloutIn": {
+    "properties": {
+     "staged_rollout": {
+      "type": "boolean",
+      "title": "Staged Rollout"
+     },
+     "pilot_room_ids": {
+      "items": {
+       "type": "string",
+       "format": "uuid"
+      },
+      "type": "array",
+      "maxItems": 1000,
+      "title": "Pilot Room Ids",
+      "default": []
+     },
+     "pilot_device_ids": {
+      "items": {
+       "type": "string",
+       "format": "uuid"
+      },
+      "type": "array",
+      "maxItems": 1000,
+      "title": "Pilot Device Ids",
+      "default": []
+     }
+    },
+    "type": "object",
+    "required": [
+     "staged_rollout"
+    ],
+    "title": "RolloutIn"
+   },
+   "RolloutOut": {
+    "properties": {
+     "staged_rollout": {
+      "type": "boolean",
+      "title": "Staged Rollout"
+     },
+     "builds": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object",
+      "title": "Builds"
+     },
+     "promoted_version": {
+      "type": "string",
+      "title": "Promoted Version"
+     },
+     "pilot_room_ids": {
+      "items": {
+       "type": "string",
+       "format": "uuid"
+      },
+      "type": "array",
+      "title": "Pilot Room Ids"
+     },
+     "pilot_device_ids": {
+      "items": {
+       "type": "string",
+       "format": "uuid"
+      },
+      "type": "array",
+      "title": "Pilot Device Ids"
+     },
+     "pilot_devices": {
+      "items": {
+       "$ref": "#/components/schemas/PilotDevice"
+      },
+      "type": "array",
+      "title": "Pilot Devices"
+     },
+     "fleet": {
+      "items": {
+       "$ref": "#/components/schemas/FleetVersion"
+      },
+      "type": "array",
+      "title": "Fleet"
+     }
+    },
+    "type": "object",
+    "required": [
+     "staged_rollout",
+     "builds",
+     "promoted_version",
+     "pilot_room_ids",
+     "pilot_device_ids",
+     "pilot_devices",
+     "fleet"
+    ],
+    "title": "RolloutOut"
    },
    "RoomIn": {
     "properties": {
