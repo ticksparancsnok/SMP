@@ -424,7 +424,7 @@ async def test_auth_me_keeps_fields_and_adds_building_scope(app, admin):
     for key in ("id", "username", "display_name", "org_id", "org_name", "roles", "permissions", "room_permissions",
                 "must_change_password", "preferences"):
         assert key in me, key
-    assert me["roles"] == [{"role": "admin", "room_id": None, "building_id": None}]
+    assert me["roles"] == [{"role": "admin", "room_id": None, "building_id": None, "scope_name": None}]
     assert me["building_permissions"] == {} and me["room_buildings"] == {}
     async with db.sessionmaker()() as s:
         org = (await s.execute(select(Organization))).scalar_one()
@@ -444,7 +444,7 @@ async def test_auth_me_keeps_fields_and_adds_building_scope(app, admin):
         r = await c.post("/api/v1/auth/login", json={"username": "mgr", "password": "pw-pw-pw-12"})
         assert r.status_code == 200, r.text
         me = r.json()
-        assert me["roles"] == [{"role": "manager", "room_id": None, "building_id": bid}]
+        assert me["roles"] == [{"role": "manager", "room_id": None, "building_id": bid, "scope_name": "Main"}]
         assert me["room_buildings"] == {rid: bid}
         assert "core.devices.write" in me["building_permissions"][bid]
         assert "core.devices.write" not in me["permissions"]  # never org-wide

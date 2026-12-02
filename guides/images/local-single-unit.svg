@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 660" width="1180" height="660" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <!-- white card so the picture reads the same in light and dark viewers -->
+  <rect x="0" y="0" width="1180" height="660" rx="14" fill="#ffffff"/>
+  <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#334155"/></marker></defs>
+  <text x="30" y="42" font-size="22" font-weight="700" fill="#0f172a">Local mode: one school, everything on the school network</text>
+  <text x="30" y="64" font-size="13" fill="#475569">Nothing is open to the internet and there is no VPS. Dashed orange boxes are third-party software that SMP uses but does not build.</text>
+  <rect x="20" y="84" width="280" height="506" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="36" y="108" font-size="14" font-weight="700" fill="#334155">School network (LAN)</text>
+  <rect x="420" y="84" width="740" height="506" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="436" y="108" font-size="14" font-weight="700" fill="#334155">SMP server: one Linux host, Docker Compose</text>
+  <rect x="40" y="124" width="240" height="74" rx="10" fill="#f1f5f9" stroke="#64748b" stroke-width="1.5"/>
+  <text x="54" y="150" font-size="15" font-weight="700" fill="#334155">Web browser</text>
+  <text x="54" y="172" font-size="12" fill="#1e293b">teachers and admins open</text>
+  <text x="54" y="190" font-size="12" fill="#1e293b">the SMP web UI here</text>
+  <rect x="40" y="220" width="240" height="130" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="54" y="246" font-size="15" font-weight="700" fill="#1e3a8a">smp-agent.exe</text>
+  <text x="54" y="268" font-size="12" fill="#1e293b">on every Windows 10/11 PC</text>
+  <text x="54" y="286" font-size="12" fill="#1e293b">signs every request it sends</text>
+  <text x="54" y="304" font-size="12" fill="#1e293b">optional local DNS resolver</text>
+  <rect x="40" y="430" width="240" height="74" rx="10" fill="#f1f5f9" stroke="#64748b" stroke-width="1.5"/>
+  <text x="54" y="456" font-size="15" font-weight="700" fill="#334155">Router / DHCP</text>
+  <text x="54" y="478" font-size="12" fill="#1e293b">yours: hands every PC</text>
+  <text x="54" y="496" font-size="12" fill="#1e293b">the sinkhole as its DNS</text>
+  <text x="36" y="548" font-size="12" fill="#475569">No VPS, no public name:</text>
+  <text x="36" y="566" font-size="12" fill="#475569">nothing is open to the internet.</text>
+  <rect x="440" y="124" width="170" height="110" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="454" y="150" font-size="15" font-weight="700" fill="#9a3412">nginx</text>
+  <text x="454" y="172" font-size="12" fill="#1e293b">ports 80 and 443</text>
+  <text x="454" y="190" font-size="12" fill="#1e293b">SMP names: the portal</text>
+  <text x="454" y="208" font-size="12" fill="#1e293b">others: block page</text>
+  <text x="454" y="226" font-size="11" fill="#9a3412">3rd-party, SMP config</text>
+  <rect x="440" y="290" width="170" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="454" y="316" font-size="15" font-weight="700" fill="#1e3a8a">dns-sinkhole</text>
+  <text x="454" y="338" font-size="12" fill="#1e293b">DNS on port 53,</text>
+  <text x="454" y="356" font-size="12" fill="#1e293b">keeps its own lists</text>
+  <text x="454" y="374" font-size="11" fill="#1e40af">SMP plugin (Go) on</text>
+  <text x="454" y="391" font-size="11" fill="#9a3412">CoreDNS (3rd-party)</text>
+  <rect x="440" y="456" width="170" height="110" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="454" y="482" font-size="15" font-weight="700" fill="#9a3412">samba-dc</text>
+  <text x="454" y="504" font-size="12" fill="#1e293b">optional Windows</text>
+  <text x="454" y="522" font-size="12" fill="#1e293b">domain: logons, time</text>
+  <text x="454" y="540" font-size="11" fill="#9a3412">Samba AD + chrony (3rd)</text>
+  <text x="454" y="557" font-size="11" fill="#1e40af">SMP setup scripts</text>
+  <rect x="720" y="124" width="170" height="442" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="734" y="150" font-size="15" font-weight="700" fill="#1e3a8a">server</text>
+  <text x="734" y="172" font-size="12" fill="#1e293b">the brain: API, rules,</text>
+  <text x="734" y="190" font-size="12" fill="#1e293b">users, devices, audit</text>
+  <text x="734" y="208" font-size="12" fill="#1e293b">+ the web UI (Vue)</text>
+  <text x="734" y="226" font-size="11" fill="#1e40af">Python / FastAPI</text>
+  <text x="734" y="243" font-size="11" fill="#1e40af">port 8000, not published</text>
+  <rect x="970" y="124" width="170" height="110" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="984" y="150" font-size="15" font-weight="700" fill="#9a3412">db</text>
+  <text x="984" y="172" font-size="12" fill="#1e293b">all SMP data;</text>
+  <text x="984" y="190" font-size="12" fill="#1e293b">only the server</text>
+  <text x="984" y="208" font-size="12" fill="#1e293b">talks to it</text>
+  <text x="984" y="226" font-size="11" fill="#9a3412">PostgreSQL 17 (3rd-party)</text>
+  <rect x="970" y="456" width="170" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="984" y="482" font-size="15" font-weight="700" fill="#1e3a8a">backup timer</text>
+  <text x="984" y="504" font-size="12" fill="#1e293b">tools/backup.sh, daily</text>
+  <text x="984" y="522" font-size="12" fill="#1e293b">encrypted copies in</text>
+  <text x="984" y="540" font-size="12" fill="#1e293b">backups/scheduled/</text>
+  <text x="984" y="558" font-size="11" fill="#1e40af">stay on this host</text>
+  <line x1="280" y1="161" x2="440" y2="161" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="280" y1="250" x2="440" y2="215" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="280" y1="300" x2="440" y2="345" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="280" y1="335" x2="440" y2="500" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="160" y1="430" x2="160" y2="350" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="610" y1="179" x2="720" y2="179" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="525" y1="234" x2="525" y2="290" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="720" y1="345" x2="610" y2="345" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="720" y1="511" x2="610" y2="511" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="890" y1="179" x2="970" y2="179" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="1055" y1="456" x2="1055" y2="234" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="30" y="616" width="26" height="18" rx="4" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="64" y="630" font-size="13" fill="#1e293b">Built by SMP</text>
+  <rect x="190" y="616" width="26" height="18" rx="4" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="5 3"/>
+  <text x="224" y="630" font-size="13" fill="#1e293b">Third-party (SMP uses it, does not build it)</text>
+  <rect x="530" y="616" width="26" height="18" rx="4" fill="#f1f5f9" stroke="#64748b" stroke-width="1.5"/>
+  <text x="564" y="630" font-size="13" fill="#1e293b">Not part of SMP (yours)</text>
+  <rect x="324" y="152" width="71" height="18" rx="4" fill="#ffffff"/>
+  <text x="330" y="165" font-size="12" fill="#334155">HTTPS 443</text>
+  <rect x="301" y="224" width="118" height="18" rx="4" fill="#ffffff"/>
+  <text x="307" y="236" font-size="12" fill="#334155">signed HTTPS 443</text>
+  <rect x="334" y="314" width="52" height="18" rx="4" fill="#ffffff"/>
+  <text x="340" y="326" font-size="12" fill="#334155">DNS 53</text>
+  <rect x="295" y="408" width="131" height="18" rx="4" fill="#ffffff"/>
+  <text x="301" y="422" font-size="12" fill="#334155">domain logon, time</text>
+  <rect x="141" y="381" width="38" height="18" rx="4" fill="#ffffff"/>
+  <text x="147" y="394" font-size="12" fill="#334155">DHCP</text>
+  <rect x="642" y="170" width="45" height="18" rx="4" fill="#ffffff"/>
+  <text x="648" y="183" font-size="12" fill="#334155">:8000</text>
+  <rect x="466" y="253" width="118" height="18" rx="4" fill="#ffffff"/>
+  <text x="472" y="266" font-size="12" fill="#334155">block page :8080</text>
+  <rect x="626" y="336" width="78" height="18" rx="4" fill="#ffffff"/>
+  <text x="632" y="349" font-size="12" fill="#334155">push :8080</text>
+  <rect x="629" y="502" width="71" height="18" rx="4" fill="#ffffff"/>
+  <text x="635" y="515" font-size="12" fill="#334155">LDAPS 636</text>
+  <rect x="908" y="170" width="45" height="18" rx="4" fill="#ffffff"/>
+  <text x="914" y="183" font-size="12" fill="#334155">:5432</text>
+  <rect x="1036" y="336" width="38" height="18" rx="4" fill="#ffffff"/>
+  <text x="1042" y="349" font-size="12" fill="#334155">dump</text>
+</svg>

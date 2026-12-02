@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 700" width="1240" height="700" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#334155"/></marker>
+  </defs>
+  <!-- white card so the picture reads the same in light and dark viewers -->
+  <rect x="0" y="0" width="1240" height="700" rx="14" fill="#ffffff"/>
+  <text x="30" y="42" font-size="22" font-weight="700" fill="#0f172a">Hybrid mode, several schools: one SMP stack each, one shared VPS</text>
+  <text x="30" y="64" font-size="13" fill="#475569">Each school keeps its own server, LAN, database, users and certificate. Only the VPS is shared.</text>
+
+  <!-- school A -->
+  <rect x="20" y="84" width="330" height="480" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="36" y="108" font-size="14" font-weight="700" fill="#334155">School A (its own LAN)</text>
+  <rect x="40" y="130" width="290" height="90" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="54" y="156" font-size="15" font-weight="700" fill="#9a3412">frpc of school A</text>
+  <text x="54" y="178" font-size="12" fill="#1e293b">registers the name smp.school-a.hu</text>
+  <text x="54" y="196" font-size="12" fill="#1e293b">with the VPS</text>
+  <text x="54" y="212" font-size="11" fill="#9a3412">frp client (3rd-party)</text>
+  <rect x="40" y="270" width="290" height="100" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="54" y="296" font-size="15" font-weight="700" fill="#1e3a8a">SMP server A</text>
+  <text x="54" y="318" font-size="12" fill="#1e293b">nginx, server, database, DNS sinkhole</text>
+  <text x="54" y="336" font-size="12" fill="#1e293b">(and wg, samba-dc if used)</text>
+  <text x="54" y="356" font-size="11" fill="#1e40af">its own users, rooms, devices, rules</text>
+  <rect x="40" y="420" width="290" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="54" y="446" font-size="15" font-weight="700" fill="#1e3a8a">PCs of school A</text>
+  <text x="54" y="468" font-size="12" fill="#1e293b">In school: the LAN route to server A.</text>
+  <text x="54" y="486" font-size="12" fill="#1e293b">Away: the public name smp.school-a.hu,</text>
+  <text x="54" y="504" font-size="12" fill="#1e293b">through the VPS.</text>
+
+  <!-- school B -->
+  <rect x="890" y="84" width="330" height="480" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="906" y="108" font-size="14" font-weight="700" fill="#334155">School B (its own LAN)</text>
+  <rect x="910" y="130" width="290" height="90" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="924" y="156" font-size="15" font-weight="700" fill="#9a3412">frpc of school B</text>
+  <text x="924" y="178" font-size="12" fill="#1e293b">registers the name smp.school-b.hu</text>
+  <text x="924" y="196" font-size="12" fill="#1e293b">with the same VPS</text>
+  <text x="924" y="212" font-size="11" fill="#9a3412">frp client (3rd-party)</text>
+  <rect x="910" y="270" width="290" height="100" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="924" y="296" font-size="15" font-weight="700" fill="#1e3a8a">SMP server B</text>
+  <text x="924" y="318" font-size="12" fill="#1e293b">nginx, server, database, DNS sinkhole</text>
+  <text x="924" y="336" font-size="12" fill="#1e293b">(and wg, samba-dc if used)</text>
+  <text x="924" y="356" font-size="11" fill="#1e40af">its own users, rooms, devices, rules</text>
+  <rect x="910" y="420" width="290" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="924" y="446" font-size="15" font-weight="700" fill="#1e3a8a">PCs of school B</text>
+  <text x="924" y="468" font-size="12" fill="#1e293b">In school: the LAN route to server B.</text>
+  <text x="924" y="486" font-size="12" fill="#1e293b">Away: the public name smp.school-b.hu,</text>
+  <text x="924" y="504" font-size="12" fill="#1e293b">through the VPS.</text>
+
+  <!-- VPS -->
+  <rect x="450" y="84" width="340" height="250" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="466" y="108" font-size="14" font-weight="700" fill="#334155">One shared VPS</text>
+  <rect x="470" y="130" width="300" height="180" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="484" y="156" font-size="15" font-weight="700" fill="#9a3412">frps</text>
+  <text x="484" y="178" font-size="12" fill="#1e293b">TCP 7000: both frpc dial in here</text>
+  <text x="484" y="196" font-size="12" fill="#1e293b">TCP 443: one port for all schools;</text>
+  <text x="484" y="214" font-size="12" fill="#1e293b">the school is picked by the name</text>
+  <text x="484" y="232" font-size="12" fill="#1e293b">the PC asks for. TLS passes through.</text>
+  <text x="484" y="250" font-size="12" fill="#1e293b">Tunnel (optional): one UDP port per</text>
+  <text x="484" y="268" font-size="12" fill="#1e293b">school, for example 7002 and 7003.</text>
+  <text x="484" y="296" font-size="11" fill="#9a3412">frp server (3rd-party)</text>
+
+  <!-- outside users -->
+  <rect x="450" y="400" width="340" height="110" rx="10" fill="#f1f5f9" stroke="#64748b" stroke-width="1.5"/>
+  <text x="464" y="426" font-size="15" font-weight="700" fill="#334155">PCs and people outside</text>
+  <text x="464" y="448" font-size="12" fill="#1e293b">Home, hotel, mobile network. Each asks</text>
+  <text x="464" y="466" font-size="12" fill="#1e293b">for its own school's name, so it reaches</text>
+  <text x="464" y="484" font-size="12" fill="#1e293b">that school's server and no other.</text>
+
+  <!-- note -->
+  <rect x="30" y="584" width="1180" height="50" rx="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="44" y="606" font-size="12" fill="#1e293b">Careful: the VPS has one frp token for all schools. A school that knows it could take another school's name while that school is</text>
+  <text x="44" y="624" font-size="12" fill="#1e293b">offline. It could not read the traffic, but it could break that school's public route. Share a VPS only between people who trust each other.</text>
+
+  <!-- arrows -->
+  <line x1="330" y1="175" x2="468" y2="175" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="356" y="166" width="90" height="18" rx="3" fill="#ffffff"/>
+  <text x="401" y="179" font-size="12" fill="#334155" text-anchor="middle">TCP 7000 (out)</text>
+  <line x1="910" y1="175" x2="772" y2="175" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="796" y="166" width="90" height="18" rx="3" fill="#ffffff"/>
+  <text x="841" y="179" font-size="12" fill="#334155" text-anchor="middle">TCP 7000 (out)</text>
+
+  <line x1="185" y1="220" x2="185" y2="268" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="149" y="235" width="72" height="18" rx="3" fill="#ffffff"/>
+  <text x="185" y="248" font-size="12" fill="#334155" text-anchor="middle">8443 (nginx)</text>
+  <line x1="1055" y1="220" x2="1055" y2="268" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="1019" y="235" width="72" height="18" rx="3" fill="#ffffff"/>
+  <text x="1055" y="248" font-size="12" fill="#334155" text-anchor="middle">8443 (nginx)</text>
+
+  <line x1="185" y1="420" x2="185" y2="372" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="149" y="387" width="72" height="18" rx="3" fill="#ffffff"/>
+  <text x="185" y="400" font-size="12" fill="#334155" text-anchor="middle">HTTPS 443</text>
+  <line x1="1055" y1="420" x2="1055" y2="372" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="1019" y="387" width="72" height="18" rx="3" fill="#ffffff"/>
+  <text x="1055" y="400" font-size="12" fill="#334155" text-anchor="middle">HTTPS 443</text>
+
+  <line x1="620" y1="400" x2="620" y2="312" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="582" y="347" width="76" height="18" rx="3" fill="#ffffff"/>
+  <text x="620" y="360" font-size="12" fill="#334155" text-anchor="middle">TCP 443</text>
+
+  <!-- legend -->
+  <rect x="30" y="660" width="26" height="18" rx="4" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="64" y="674" font-size="13" fill="#1e293b">Built by SMP</text>
+  <rect x="190" y="660" width="26" height="18" rx="4" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="5 3"/>
+  <text x="224" y="674" font-size="13" fill="#1e293b">Third-party (SMP uses it, does not build it)</text>
+  <rect x="530" y="660" width="26" height="18" rx="4" fill="#f1f5f9" stroke="#64748b" stroke-width="1.5"/>
+  <text x="564" y="674" font-size="13" fill="#1e293b">Not part of SMP (yours)</text>
+</svg>

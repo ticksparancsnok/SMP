@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 640" width="1120" height="640" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#334155"/></marker>
+  </defs>
+  <!-- white card so the picture reads the same in light and dark viewers -->
+  <rect x="0" y="0" width="1120" height="640" rx="14" fill="#ffffff"/>
+  <text x="30" y="42" font-size="22" font-weight="700" fill="#0f172a">Hybrid mode: how a PC picks its route</text>
+  <text x="30" y="64" font-size="13" fill="#475569">The smp-agent on each PC decides by itself, and it never makes a request wait for the check.</text>
+
+  <!-- decision chain -->
+  <rect x="30" y="110" width="190" height="96" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="44" y="136" font-size="15" font-weight="700" fill="#1e3a8a">The agent</text>
+  <text x="44" y="158" font-size="12" fill="#1e293b">needs to talk to the</text>
+  <text x="44" y="176" font-size="12" fill="#1e293b">server (always by its</text>
+  <text x="44" y="194" font-size="12" fill="#1e293b">public hostname)</text>
+
+  <rect x="300" y="110" width="220" height="96" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="314" y="136" font-size="15" font-weight="700" fill="#1e3a8a">Is a LAN address set?</text>
+  <text x="314" y="158" font-size="12" fill="#1e293b">Settings, Device agents:</text>
+  <text x="314" y="176" font-size="12" fill="#1e293b">"Server address on the</text>
+  <text x="314" y="194" font-size="12" fill="#1e293b">school network"</text>
+
+  <rect x="600" y="110" width="220" height="96" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="614" y="136" font-size="15" font-weight="700" fill="#1e3a8a">Does it answer?</text>
+  <text x="614" y="158" font-size="12" fill="#1e293b">A TCP connect to that</text>
+  <text x="614" y="176" font-size="12" fill="#1e293b">address and port succeeds</text>
+  <text x="614" y="194" font-size="12" fill="#1e293b">within 1.5 seconds</text>
+
+  <rect x="880" y="110" width="210" height="150" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="894" y="136" font-size="15" font-weight="700" fill="#1e3a8a">LAN route</text>
+  <text x="894" y="158" font-size="12" fill="#1e293b">Connects to the server's</text>
+  <text x="894" y="176" font-size="12" fill="#1e293b">LAN address, but still</text>
+  <text x="894" y="194" font-size="12" fill="#1e293b">checks the certificate for</text>
+  <text x="894" y="212" font-size="12" fill="#1e293b">the public hostname.</text>
+  <text x="894" y="240" font-size="11" fill="#1e40af">traffic stays in school</text>
+
+  <rect x="400" y="320" width="420" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="414" y="346" font-size="15" font-weight="700" fill="#1e3a8a">Public route</text>
+  <text x="414" y="368" font-size="12" fill="#1e293b">Connects to the public hostname: internet, then the VPS,</text>
+  <text x="414" y="386" font-size="12" fill="#1e293b">then the school's frpc and nginx. With no LAN address set,</text>
+  <text x="414" y="404" font-size="12" fill="#1e293b">this is the only route (the same as online mode).</text>
+
+  <!-- arrows -->
+  <line x1="220" y1="158" x2="298" y2="158" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="520" y1="158" x2="598" y2="158" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="544" y="149" width="30" height="18" rx="3" fill="#ffffff"/>
+  <text x="559" y="162" font-size="12" fill="#334155" text-anchor="middle">yes</text>
+  <line x1="820" y1="158" x2="878" y2="158" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="834" y="149" width="30" height="18" rx="3" fill="#ffffff"/>
+  <text x="849" y="162" font-size="12" fill="#334155" text-anchor="middle">yes</text>
+
+  <line x1="450" y1="206" x2="450" y2="318" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="438" y="253" width="24" height="18" rx="3" fill="#ffffff"/>
+  <text x="450" y="266" font-size="12" fill="#334155" text-anchor="middle">no</text>
+  <line x1="710" y1="206" x2="710" y2="318" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="698" y="253" width="24" height="18" rx="3" fill="#ffffff"/>
+  <text x="710" y="266" font-size="12" fill="#334155" text-anchor="middle">no</text>
+
+  <!-- when it is checked again -->
+  <rect x="20" y="460" width="1080" height="130" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="36" y="484" font-size="14" font-weight="700" fill="#334155">The answer is remembered, and the check is repeated when</text>
+
+  <rect x="40" y="500" width="240" height="70" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="54" y="526" font-size="12" fill="#1e293b">the PC changes network</text>
+  <text x="54" y="544" font-size="12" fill="#1e293b">(Wi-Fi, cable, a new address)</text>
+
+  <rect x="300" y="500" width="240" height="70" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="314" y="526" font-size="12" fill="#1e293b">a request fails: a failed LAN</text>
+  <text x="314" y="544" font-size="12" fill="#1e293b">request switches to public</text>
+  <text x="314" y="562" font-size="12" fill="#1e293b">and rests the LAN for 5 min</text>
+
+  <rect x="560" y="500" width="240" height="70" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="574" y="526" font-size="12" fill="#1e293b">5 minutes pass while the PC</text>
+  <text x="574" y="544" font-size="12" fill="#1e293b">is on the public route</text>
+
+  <rect x="820" y="500" width="260" height="70" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="834" y="526" font-size="12" fill="#1e293b">the server sends a new LAN</text>
+  <text x="834" y="544" font-size="12" fill="#1e293b">address (or the PC restarts)</text>
+
+  <!-- legend -->
+  <rect x="30" y="608" width="26" height="18" rx="4" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="64" y="622" font-size="13" fill="#1e293b">Built by SMP (the agent's own logic)</text>
+</svg>

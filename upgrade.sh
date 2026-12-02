@@ -46,6 +46,10 @@
 # 7. summarizes: versions before -> after, files changed, where the backup is, and removes
 #    the older upgrade backups: only the newest one is kept
 #
+# Two domain controllers (docs/domain-controller.md "Upgrading"): the first one's host (SMP_DC_PEERS in .env)
+# runs samba-tool dbcheck --cross-ncs at the end and says to upgrade the replica next (a failure is only
+# reported: nothing is rolled back); on a replica's host (SMP_DC_ROLE=replica) it refuses and prints the manual steps.
+#
 # --rollback [backups/<dir>] undoes an upgrade later: puts the backed-up files back, builds
 # the old version, then (server stopped) imports the database from the backup, so
 # everything done in SMP since that upgrade is lost. The database it replaces is kept as
@@ -137,6 +141,8 @@ EOF
 # Everything runs from main(): bash has read the whole function before step 5 replaces
 # this file (which is also written next to the old one and renamed, never overwritten).
 main() {
+    # A replica's folder holds only docker-compose.dc-replica.yml's DC: install.sh --local would set up a server there.
+    [ "$(env_get SMP_DC_ROLE)" != replica ] || die "this is a replica domain controller: upgrade the first DC's host first (dbcheck clean), then here: update the SMP files, docker compose build samba-dc && docker compose up -d samba-dc (docs/domain-controller.md, \"Upgrading\")"
     local fetch_args=() assume_yes=no force=no components=no db_backup=yes rollback=no rollback_dir="" net_check=yes
     while [ $# -gt 0 ]; do
         case $1 in
@@ -360,6 +366,23 @@ main() {
     say "backup:   $backup/ (${db_size:+database $db_size, }${dc_size:+domain $dc_size, }${unit_n:+$unit_n unit domain(s), }the previous files; ./upgrade.sh --rollback goes back)"
     prune_backups "$backup"
     check_certificate "$cert_before" "$cert_after"
+    dc_dbcheck
+}
+
+# First domain controller of a two-DC domain: its .env lists the replica in SMP_DC_PEERS (a replica's
+# own SMP_DC_PEERS lists the first one, hence the role test). Only a warning on failure: the upgrade worked.
+dc_dbcheck() {
+    [ -n "$(env_get SMP_DC_PEERS)" ] && [ "$(env_get SMP_DC_ROLE)" != replica ] || return 0
+    step "Checking the domain database (a replica exists)"
+    local out
+    if out=$(docker compose exec -T samba-dc samba-tool dbcheck --cross-ncs </dev/null 2>&1); then
+        say "$out" | tail -n 3
+        say "${G}dbcheck is clean.${N} Now upgrade the replica host(s) (docs/domain-controller.md, \"Upgrading\")."
+    else
+        say "$out" | tail -n 20
+        printf '%sdbcheck reported errors (or could not run), see above.%s\n' "$R" "$N"
+        say "Nothing was rolled back. Do NOT upgrade the replica until this is clean: docs/domain-controller.md, \"Upgrading\"."
+    fi
 }
 
 # Only the newest upgrade backup is kept: a rollback can only go one upgrade back anyway

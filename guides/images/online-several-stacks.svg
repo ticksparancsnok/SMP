@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 570" width="1200" height="570" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#334155"/></marker></defs>
+  <!-- white card so the picture reads the same in light and dark viewers -->
+  <rect x="0" y="0" width="1200" height="570" rx="14" fill="#ffffff"/>
+  <text x="30" y="42" font-size="22" font-weight="700" fill="#0f172a">Online mode: one stack per school</text>
+  <text x="30" y="64" font-size="13" fill="#475569">Each school gets its own folder, containers, database and public name. They share only the host and the VPS.</text>
+  <rect x="20" y="84" width="230" height="400" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="36" y="108" font-size="14" font-weight="700" fill="#334155">Schools (anywhere)</text>
+  <rect x="300" y="84" width="210" height="400" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="316" y="108" font-size="14" font-weight="700" fill="#334155">VPS (one for all schools)</text>
+  <rect x="560" y="84" width="620" height="400" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="576" y="108" font-size="14" font-weight="700" fill="#334155">Hosting host: one Linux machine, Docker</text>
+  <rect x="36" y="144" width="198" height="120" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="50" y="168" font-size="15" font-weight="700" fill="#1e3a8a">School A</text>
+  <text x="50" y="188" font-size="12" fill="#1e293b">smp-agent.exe PCs and</text>
+  <text x="50" y="205" font-size="12" fill="#1e293b">browsers use the name</text>
+  <text x="50" y="222" font-size="12" fill="#1e293b">a.smp.tools</text>
+  <rect x="36" y="324" width="198" height="120" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="50" y="348" font-size="15" font-weight="700" fill="#1e3a8a">School B</text>
+  <text x="50" y="368" font-size="12" fill="#1e293b">smp-agent.exe PCs and</text>
+  <text x="50" y="385" font-size="12" fill="#1e293b">browsers use the name</text>
+  <text x="50" y="402" font-size="12" fill="#1e293b">b.smp.tools</text>
+  <rect x="316" y="124" width="178" height="320" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="330" y="148" font-size="15" font-weight="700" fill="#9a3412">frps</text>
+  <text x="330" y="168" font-size="12" fill="#1e293b">one frps for every</text>
+  <text x="330" y="185" font-size="12" fill="#1e293b">school: it picks the</text>
+  <text x="330" y="202" font-size="12" fill="#1e293b">stack by the name</text>
+  <text x="330" y="219" font-size="12" fill="#1e293b">asked for (SNI)</text>
+  <text x="330" y="236" font-size="12" fill="#1e293b"></text>
+  <text x="330" y="253" font-size="12" fill="#1e293b">443/tcp shared by all;</text>
+  <text x="330" y="270" font-size="12" fill="#1e293b">one UDP port per</text>
+  <text x="330" y="287" font-size="12" fill="#1e293b">school (7002, 7003)</text>
+  <text x="330" y="305" font-size="11" fill="#9a3412">frp server (3rd-party)</text>
+  <path d="M234,204 L316,204" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <rect x="246" y="183" width="59" height="18" rx="3" fill="#ffffff"/>
+  <text x="275" y="196" font-size="12" fill="#334155" text-anchor="middle">443/tcp</text>
+  <rect x="242" y="209" width="65" height="18" rx="3" fill="#ffffff"/>
+  <text x="275" y="222" font-size="12" fill="#334155" text-anchor="middle">UDP 7002</text>
+  <path d="M494,204 L580,204" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+  <rect x="504" y="183" width="65" height="18" rx="3" fill="#ffffff"/>
+  <text x="537" y="196" font-size="12" fill="#334155" text-anchor="middle">7000/tcp</text>
+  <rect x="488" y="209" width="98" height="18" rx="3" fill="#ffffff"/>
+  <text x="537" y="222" font-size="11" fill="#475569" text-anchor="middle">frpc dials out</text>
+  <rect x="580" y="144" width="120" height="120" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="594" y="168" font-size="15" font-weight="700" fill="#9a3412">frpc</text>
+  <text x="594" y="188" font-size="12" fill="#1e293b">dials out to</text>
+  <text x="594" y="205" font-size="12" fill="#1e293b">the VPS</text>
+  <text x="594" y="223" font-size="11" fill="#9a3412">frp client</text>
+  <text x="594" y="236" font-size="11" fill="#9a3412">(3rd-party)</text>
+  <path d="M700,204 L790,204" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <rect x="712" y="183" width="65" height="18" rx="3" fill="#ffffff"/>
+  <text x="745" y="196" font-size="12" fill="#334155" text-anchor="middle">internal</text>
+  <rect x="790" y="144" width="370" height="120" rx="10" fill="#ffffff" stroke="#1a56db" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="804" y="168" font-size="15" fill="#1e3a8a" font-weight="700">Stack for school A: /opt/smp-a</text>
+  <text x="804" y="188" font-size="12" fill="#1e293b">server, nginx, database, DNS sinkhole,</text>
+  <text x="804" y="205" font-size="12" fill="#1e293b">wg, samba-dc, acme: its own copy of each</text>
+  <text x="804" y="222" font-size="12" fill="#1e293b">own .env, secrets, tunnel key and backups</text>
+  <text x="804" y="244" font-size="11" fill="#1e40af">a.smp.tools, UDP port 7002, own database</text>
+  <path d="M234,384 L316,384" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <rect x="246" y="363" width="59" height="18" rx="3" fill="#ffffff"/>
+  <text x="275" y="376" font-size="12" fill="#334155" text-anchor="middle">443/tcp</text>
+  <rect x="242" y="389" width="65" height="18" rx="3" fill="#ffffff"/>
+  <text x="275" y="402" font-size="12" fill="#334155" text-anchor="middle">UDP 7003</text>
+  <path d="M494,384 L580,384" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+  <rect x="504" y="363" width="65" height="18" rx="3" fill="#ffffff"/>
+  <text x="537" y="376" font-size="12" fill="#334155" text-anchor="middle">7000/tcp</text>
+  <rect x="488" y="389" width="98" height="18" rx="3" fill="#ffffff"/>
+  <text x="537" y="402" font-size="11" fill="#475569" text-anchor="middle">frpc dials out</text>
+  <rect x="580" y="324" width="120" height="120" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="594" y="348" font-size="15" font-weight="700" fill="#9a3412">frpc</text>
+  <text x="594" y="368" font-size="12" fill="#1e293b">dials out to</text>
+  <text x="594" y="385" font-size="12" fill="#1e293b">the VPS</text>
+  <text x="594" y="403" font-size="11" fill="#9a3412">frp client</text>
+  <text x="594" y="416" font-size="11" fill="#9a3412">(3rd-party)</text>
+  <path d="M700,384 L790,384" fill="none" stroke="#334155" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)"/>
+  <rect x="712" y="363" width="65" height="18" rx="3" fill="#ffffff"/>
+  <text x="745" y="376" font-size="12" fill="#334155" text-anchor="middle">internal</text>
+  <rect x="790" y="324" width="370" height="120" rx="10" fill="#ffffff" stroke="#1a56db" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="804" y="348" font-size="15" fill="#1e3a8a" font-weight="700">Stack for school B: /opt/smp-b</text>
+  <text x="804" y="368" font-size="12" fill="#1e293b">server, nginx, database, DNS sinkhole,</text>
+  <text x="804" y="385" font-size="12" fill="#1e293b">wg, samba-dc, acme: its own copy of each</text>
+  <text x="804" y="402" font-size="12" fill="#1e293b">own .env, secrets, tunnel key and backups</text>
+  <text x="804" y="424" font-size="11" fill="#1e40af">b.smp.tools, UDP port 7003, own database</text>
+  <rect x="30" y="520" width="26" height="18" rx="4" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="64" y="534" font-size="13" fill="#1e293b">Built by SMP</text>
+  <rect x="190" y="520" width="26" height="18" rx="4" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="5 3"/>
+  <text x="224" y="534" font-size="13" fill="#1e293b">Third-party (SMP uses it, does not build it)</text>
+  <rect x="530" y="520" width="26" height="18" rx="4" fill="#f1f5f9" stroke="#64748b" stroke-width="1.5"/>
+  <text x="564" y="534" font-size="13" fill="#1e293b">Not part of SMP (yours)</text>
+  <rect x="740" y="520" width="26" height="18" rx="4" fill="#ffffff" stroke="#1a56db" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="774" y="534" font-size="13" fill="#1e293b">A group of containers</text>
+</svg>

@@ -251,7 +251,7 @@ Phase 10. At every start the DC makes **three SMP-managed Group Policy objects (
 |---|---|---|
 | `SMP Baseline - Students` | `OU=Students,OU=Users,OU=SMP` (user policy) | **Only** Control Panel and Settings are blocked: `HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer` `NoControlPanel` = 1. |
 | `SMP Baseline - Staff` | `OU=Staff,OU=Users,OU=SMP` (user policy) | The Windows session locks after `SMP_GPO_STAFF_LOCK_MINUTES` idle minutes: a password-protected screen saver (`HKCU\Software\Policies\Microsoft\Windows\Control Panel\Desktop`: `ScreenSaveActive` `1`, `ScreenSaverIsSecure` `1`, `ScreenSaveTimeOut` in seconds, `SCRNSAVE.EXE` `scrnsave.scr`, all `REG_SZ` as the ADMX says). With `0` the policy is empty. This is what protects a staff session left open on a shared PC (SMP's own lock does not apply to it). |
-| `SMP Baseline - Computers` | `OU=Computers,OU=SMP` (computer policy; the room and building OUs below it inherit) | `CachedLogonsCount` = `SMP_GPO_CACHED_LOGONS` (`HKLM\Software\Microsoft\Windows NT\CurrentVersion\Winlogon`, `REG_SZ`); dynamic DNS registration off (`HKLM\Software\Policies\Microsoft\Windows NT\DNSClient` `RegistrationEnabled` = 0: PCs need not be resolvable by name, and the agent's resolver drops the updates anyway); `SyncForegroundPolicy` = 1 (wait for the network at startup and logon; the agent sets it at join too); the **local administrators** entry; and two **startup scripts**. |
+| `SMP Baseline - Computers` | `OU=Computers,OU=SMP` (computer policy; the room and building OUs below it inherit) | `CachedLogonsCount` = `SMP_GPO_CACHED_LOGONS` (`HKLM\Software\Microsoft\Windows NT\CurrentVersion\Winlogon`, `REG_SZ`); dynamic DNS registration off (`HKLM\Software\Policies\Microsoft\Windows NT\DNSClient` `RegistrationEnabled` = 0: PCs need not be resolvable by name, and the agent's resolver drops the updates anyway); `SyncForegroundPolicy` = 1 (wait for the network at startup and logon; the agent sets it at join too); `NegativeCachePeriod` = 5 (`HKLM\Software\Policies\Microsoft\Netlogon\Parameters`: a failed DC lookup, for example while the tunnel is still coming up, is remembered for 5 s instead of Windows' 45 s); the **local administrators** entry; and two **startup scripts**. |
 
 Student restrictions are user policy on the student OU on purpose: on a shared PC a student is restricted and a teacher is not, whatever the computer.
 
@@ -481,6 +481,8 @@ What this leaves:
 ### Upgrading
 
 Upgrade the **first DC** first (`upgrade.sh`, see "Upgrading Samba"). Check `samba-tool dbcheck --cross-ncs` there (`0 errors`). Then upgrade the replica: update its copy of the SMP files, then `docker compose build samba-dc && docker compose up -d samba-dc`, and check `dbcheck` and `drs showrepl` there too. `upgrade.sh` works on the host it runs on and makes no backup of the replica; the first DC's backup is the one to keep.
+
+`upgrade.sh` guides this order. On the first DC's host (`SMP_DC_PEERS` set in `.env`) it runs `samba-tool dbcheck --cross-ncs` in `samba-dc` when the upgrade is done, reports clean or not, and on a clean result tells you to upgrade the replica host(s) next. A `dbcheck` with errors only gets a warning (nothing is rolled back, the exit status stays 0): fix it before touching the replica. On the replica's host (`SMP_DC_ROLE=replica`) it refuses and prints the manual steps above.
 
 ### Security
 

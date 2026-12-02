@@ -4,25 +4,29 @@
   Attribution required in modified versions: see NOTICE
 -->
 <script setup lang="ts">
-import { onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api, errorText } from '../api/client'
-import type { AuditEntry } from '../api/types'
+import type { AuditEntry, Building } from '../api/types'
 import Pager from '../components/Pager.vue'
 import { fmtDate, fromLocalInput } from '../format'
 import { t } from '../i18n'
 import { usePageSize } from '../paging'
+import { canAnywhere } from '../session'
 
 const route = useRoute()
 const filters = reactive({
   action: typeof route.query.action === 'string' ? route.query.action : '',
   target_type: '',
+  building_id: '',
   since: '',
   until: '',
 })
 const entries = shallowRef<AuditEntry[]>([])
 const more = ref(false)
 const error = ref('')
+const buildings = ref<Building[]>([])
+const buildingName = computed(() => new Map(buildings.value.map((b) => [b.id, b.name])))
 
 // Keyset paging (the log only grows, so there is no total/offset on the server):
 // cursors[i] is the before_id that fetches page i, learned while paging forward.
@@ -37,6 +41,7 @@ async function load() {
     const rows = await api.get<AuditEntry[]>('/audit', {
       action: filters.action.trim(),
       target_type: filters.target_type.trim(),
+      building_id: filters.building_id,
       since: fromLocalInput(filters.since),
       until: fromLocalInput(filters.until),
       before_id: cursors[index],
@@ -62,7 +67,10 @@ watch([limit, offset], ([l], [prevLimit]) => {
   if (l !== prevLimit) firstPage()
   else load()
 })
-onMounted(load)
+onMounted(async () => {
+  if (canAnywhere('core.buildings.read')) buildings.value = await api.get<Building[]>('/buildings').catch(() => [])
+  load()
+})
 </script>
 
 <template>
@@ -79,6 +87,13 @@ onMounted(load)
     <div class="field">
       <label>{{ t('audit.target_type') }}</label>
       <input v-model="filters.target_type" class="mono" placeholder="device" />
+    </div>
+    <div v-if="buildings.length > 1" class="field">
+      <label>{{ t('audit.building') }}</label>
+      <select v-model="filters.building_id">
+        <option value="">{{ t('audit.all_buildings') }}</option>
+        <option v-for="b in buildings" :key="b.id" :value="b.id">{{ b.name }}</option>
+      </select>
     </div>
     <div class="field">
       <label>{{ t('audit.since') }}</label>
@@ -101,6 +116,7 @@ onMounted(load)
           <th>{{ t('audit.who') }}</th>
           <th>{{ t('audit.action') }}</th>
           <th>{{ t('audit.target') }}</th>
+          <th>{{ t('audit.building') }}</th>
           <th>{{ t('audit.details') }}</th>
           <th>IP</th>
         </tr>
@@ -113,6 +129,7 @@ onMounted(load)
             <a href="#" class="mono" @click.prevent="(filters.action = e.action), firstPage()">{{ e.action }}</a>
           </td>
           <td class="mono small">{{ e.target_type }}<br />{{ e.target_id }}</td>
+          <td class="small">{{ (e.building_ids ?? []).map((id) => buildingName.get(id) ?? id).join(', ') }}</td>
           <td style="max-width: 360px">
             <details v-if="Object.keys(e.details).length">
               <summary>{{ t('audit.open') }}</summary>
@@ -122,7 +139,7 @@ onMounted(load)
           <td class="mono small">{{ e.ip }}</td>
         </tr>
         <tr v-if="!entries.length">
-          <td colspan="6" class="empty">{{ t('audit.empty') }}</td>
+          <td colspan="7" class="empty">{{ t('audit.empty') }}</td>
         </tr>
       </tbody>
     </table>

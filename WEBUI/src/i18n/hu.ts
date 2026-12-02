@@ -735,6 +735,8 @@ const hu: Dictionary = {
   'audit.subtitle': 'Minden változtatás és belépés naplózva van. A napló nem módosítható.',
   'audit.action_filter': 'Művelet (pontos, vagy ponttal végződő előtag)',
   'audit.target_type': 'Cél típusa',
+  'audit.building': 'Épület',
+  'audit.all_buildings': 'Összes épület',
   'audit.since': 'Ettől',
   'audit.until': 'Eddig',
   'audit.filter': 'Szűrés',

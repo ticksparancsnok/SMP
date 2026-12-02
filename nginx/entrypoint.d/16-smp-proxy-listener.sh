@@ -6,10 +6,11 @@
 # Opt-in second HTTPS listener for the tunnel client (frpc), which forwards the public
 # route's TCP connections with a PROXY protocol header so the real client IP reaches SMP.
 # envsubst can't do conditionals, so the server block is generated here, into conf.d,
-# and only when SMP_ACCESS_MODE is hybrid or online. With local (the default) nothing
-# is generated and the configuration is exactly the LAN-only one.
+# and only when SMP_ACCESS_MODE is hybrid or online over frp. With local (the default) or
+# a direct public route nothing is generated and the configuration is exactly the LAN-only one.
 #
 #   SMP_ACCESS_MODE    local (default) | hybrid | online
+#   SMP_PUBLIC_ROUTE   frp (default) | direct (the internet reaches 443 itself: no frpc)
 #   SMP_PROXY_PORT     the internal listener (default 8443); never published
 #   SMP_DOCKER_SUBNET  the docker network: the only source trusted to send PROXY headers
 #
@@ -23,6 +24,7 @@ subnet=${SMP_DOCKER_SUBNET:-}
 # A previous start (same container, restarted) may have left the file behind.
 rm -f "$conf"
 
+[ "${SMP_PUBLIC_ROUTE:-frp}" != direct ] || exit 0
 case $mode in
     local) exit 0 ;;
     hybrid | online) ;;

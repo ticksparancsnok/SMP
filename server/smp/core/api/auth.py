@@ -38,7 +38,9 @@ from smp.core.models import (
     AuditLog,
     AuthSession,
     AuthSource,
+    Building,
     Organization,
+    Room,
     User,
 )
 from smp.core.orgs import iter_orgs, match_org, unknown_unit
@@ -263,7 +265,7 @@ async def login(body: LoginIn, request: Request, response: Response, db: Annotat
     await _start_session(db, request, response, user)
     _audit_login(db, request, org.id, user, body.username, True)
     await db.commit()
-    return _me(await principal_for_user(db, user, registry), user, org, registry)
+    return await _me(db, await principal_for_user(db, user, registry), user, org, registry)
 
 
 @router.post("/logout", status_code=204)
@@ -300,7 +302,7 @@ async def me(ctx: Ctx = Depends(get_ctx)):
     assert p is not None
     org = await ctx.db.get(Organization, ctx.org_id)
     user = await ctx.db.get(User, p.id) if p.kind == "user" else None
-    return _me(p, user, org, ctx.registry)
+    return await _me(ctx.db, p, user, org, ctx.registry)
 
 
 @router.post("/password", status_code=204)
@@ -397,7 +399,12 @@ async def update_preferences(body: PreferencesPatch, ctx: Ctx = Depends(get_ctx)
     return updated
 
 
-def _me(p, user: User | None, org, registry) -> MeOut:
+async def _me(db: AsyncSession, p, user: User | None, org, registry) -> MeOut:
+    # Names of the caller's own role scopes: a student has no core.buildings.read to look them up.
+    names = {}
+    for model, ids in ((Building, {r.building_id for r in p.roles}), (Room, {r.room_id for r in p.roles})):
+        if ids := ids - {None}:
+            names |= dict((await db.execute(select(model.id, model.name).where(model.id.in_(ids)))).all())
     return MeOut(
         id=p.id,
         kind=p.kind,
@@ -410,6 +417,7 @@ def _me(p, user: User | None, org, registry) -> MeOut:
                 "role": r.role,
                 "room_id": str(r.room_id) if r.room_id else None,
                 "building_id": str(r.building_id) if r.building_id else None,
+                "scope_name": names.get(r.room_id or r.building_id),
             }
             for r in p.roles
         ],

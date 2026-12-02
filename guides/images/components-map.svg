@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 720" width="1120" height="720" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <!-- white card so the picture reads the same in light and dark viewers -->
+  <rect x="0" y="0" width="1120" height="720" rx="14" fill="#ffffff"/>
+  <text x="30" y="42" font-size="22" font-weight="700" fill="#0f172a">SMP: what runs where</text>
+  <text x="30" y="64" font-size="13" fill="#475569">Every box is one program. Dashed orange boxes are third-party software that SMP uses but does not build.</text>
+
+  <!-- zones -->
+  <rect x="20" y="84" width="260" height="560" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="36" y="108" font-size="14" font-weight="700" fill="#334155">School network (LAN)</text>
+
+  <rect x="300" y="84" width="530" height="560" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="316" y="108" font-size="14" font-weight="700" fill="#334155">SMP server: one Linux host, Docker Compose</text>
+
+  <rect x="850" y="84" width="250" height="190" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="866" y="108" font-size="14" font-weight="700" fill="#334155">VPS (hybrid / online only)</text>
+
+  <rect x="850" y="294" width="250" height="350" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="866" y="318" font-size="14" font-weight="700" fill="#334155">Internet services</text>
+
+  <!-- LAN -->
+  <rect x="40" y="124" width="220" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="54" y="150" font-size="15" font-weight="700" fill="#1e3a8a">smp-agent.exe</text>
+  <text x="54" y="172" font-size="12" fill="#1e293b">on every Windows 10/11 PC</text>
+  <text x="54" y="190" font-size="12" fill="#1e293b">service + tray/screen helper</text>
+  <text x="54" y="208" font-size="12" fill="#1e293b">DNS resolver, WireGuard tunnel</text>
+  <text x="54" y="226" font-size="11" fill="#9a3412">uses boringtun + Wintun (3rd-party)</text>
+
+  <rect x="40" y="254" width="220" height="74" rx="10" fill="#f1f5f9" stroke="#64748b" stroke-width="1.5"/>
+  <text x="54" y="280" font-size="15" font-weight="700" fill="#334155">Web browser</text>
+  <text x="54" y="302" font-size="12" fill="#1e293b">teachers and admins open</text>
+  <text x="54" y="319" font-size="12" fill="#1e293b">the SMP web UI here</text>
+
+  <rect x="40" y="348" width="220" height="92" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="54" y="374" font-size="15" font-weight="700" fill="#9a3412">samba-dc replica</text>
+  <text x="54" y="396" font-size="12" fill="#1e293b">optional second domain</text>
+  <text x="54" y="413" font-size="12" fill="#1e293b">controller, on another LAN host</text>
+  <text x="54" y="430" font-size="11" fill="#9a3412">Samba AD (3rd-party)</text>
+
+  <rect x="40" y="460" width="220" height="74" rx="10" fill="#f1f5f9" stroke="#64748b" stroke-width="1.5"/>
+  <text x="54" y="486" font-size="15" font-weight="700" fill="#334155">Router / DHCP</text>
+  <text x="54" y="508" font-size="12" fill="#1e293b">yours: hands the PCs</text>
+  <text x="54" y="525" font-size="12" fill="#1e293b">SMP's DNS address</text>
+
+  <!-- server row 1 -->
+  <rect x="318" y="124" width="156" height="110" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="332" y="150" font-size="15" font-weight="700" fill="#9a3412">nginx</text>
+  <text x="332" y="172" font-size="12" fill="#1e293b">the only web entry:</text>
+  <text x="332" y="190" font-size="12" fill="#1e293b">HTTPS, block page,</text>
+  <text x="332" y="208" font-size="12" fill="#1e293b">rate limits</text>
+  <text x="332" y="226" font-size="11" fill="#9a3412">3rd-party, SMP config</text>
+
+  <rect x="488" y="124" width="156" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="502" y="150" font-size="15" font-weight="700" fill="#1e3a8a">server</text>
+  <text x="502" y="172" font-size="12" fill="#1e293b">the brain: API, rules,</text>
+  <text x="502" y="190" font-size="12" fill="#1e293b">users, devices, audit</text>
+  <text x="502" y="208" font-size="12" fill="#1e293b">+ the web UI (Vue)</text>
+  <text x="502" y="226" font-size="11" fill="#1e40af">Python / FastAPI</text>
+
+  <rect x="658" y="124" width="156" height="110" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="672" y="150" font-size="15" font-weight="700" fill="#9a3412">db</text>
+  <text x="672" y="172" font-size="12" fill="#1e293b">all SMP data;</text>
+  <text x="672" y="190" font-size="12" fill="#1e293b">only the server</text>
+  <text x="672" y="208" font-size="12" fill="#1e293b">talks to it</text>
+  <text x="672" y="226" font-size="11" fill="#9a3412">PostgreSQL (3rd-party)</text>
+
+  <!-- server row 2 -->
+  <rect x="318" y="254" width="156" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="332" y="280" font-size="15" font-weight="700" fill="#1e3a8a">dns-sinkhole</text>
+  <text x="332" y="302" font-size="12" fill="#1e293b">the school's DNS:</text>
+  <text x="332" y="320" font-size="12" fill="#1e293b">blocks listed sites</text>
+  <text x="332" y="338" font-size="11" fill="#1e40af">SMP plugin (Go) on</text>
+  <text x="332" y="354" font-size="11" fill="#9a3412">CoreDNS (3rd-party)</text>
+
+  <rect x="488" y="254" width="156" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="502" y="280" font-size="15" font-weight="700" fill="#1e3a8a">wg</text>
+  <text x="502" y="302" font-size="12" fill="#1e293b">tunnel gateway: ends</text>
+  <text x="502" y="320" font-size="12" fill="#1e293b">the PCs' tunnels</text>
+  <text x="502" y="338" font-size="11" fill="#1e40af">SMP scripts around</text>
+  <text x="502" y="354" font-size="11" fill="#9a3412">kernel WireGuard (3rd)</text>
+
+  <rect x="658" y="254" width="156" height="110" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="672" y="280" font-size="15" font-weight="700" fill="#9a3412">samba-dc</text>
+  <text x="672" y="302" font-size="12" fill="#1e293b">Windows domain:</text>
+  <text x="672" y="320" font-size="12" fill="#1e293b">logons, Group Policy</text>
+  <text x="672" y="338" font-size="11" fill="#9a3412">Samba AD + chrony (3rd),</text>
+  <text x="672" y="354" font-size="11" fill="#1e40af">SMP setup scripts</text>
+
+  <!-- server row 3 -->
+  <rect x="318" y="384" width="156" height="110" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="332" y="410" font-size="15" font-weight="700" fill="#9a3412">frpc</text>
+  <text x="332" y="432" font-size="12" fill="#1e293b">dials out to the VPS</text>
+  <text x="332" y="450" font-size="12" fill="#1e293b">and carries public</text>
+  <text x="332" y="468" font-size="12" fill="#1e293b">traffic back in</text>
+  <text x="332" y="486" font-size="11" fill="#9a3412">frp client (3rd-party)</text>
+
+  <rect x="488" y="384" width="156" height="110" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="502" y="410" font-size="15" font-weight="700" fill="#9a3412">acme</text>
+  <text x="502" y="432" font-size="12" fill="#1e293b">gets and renews the</text>
+  <text x="502" y="450" font-size="12" fill="#1e293b">Let's Encrypt</text>
+  <text x="502" y="468" font-size="12" fill="#1e293b">certificate</text>
+  <text x="502" y="486" font-size="11" fill="#9a3412">lego (3rd-party)</text>
+
+  <rect x="658" y="384" width="156" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="672" y="410" font-size="15" font-weight="700" fill="#1e3a8a">SMP scripts</text>
+  <text x="672" y="432" font-size="12" fill="#1e293b">install.sh, upgrade.sh,</text>
+  <text x="672" y="450" font-size="12" fill="#1e293b">backup timer,</text>
+  <text x="672" y="468" font-size="12" fill="#1e293b">units.sh</text>
+  <text x="672" y="486" font-size="11" fill="#1e40af">bash, on the host</text>
+
+  <!-- server row 4: per-unit -->
+  <rect x="318" y="514" width="496" height="110" rx="10" fill="#ffffff" stroke="#1a56db" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <text x="332" y="540" font-size="15" font-weight="700" fill="#1e3a8a">Per extra school (several units on one stack only)</text>
+  <text x="332" y="564" font-size="12" fill="#1e293b">dns-sinkhole-&lt;school&gt;  and  samba-dc-&lt;school&gt;, one pair per extra school,</text>
+  <text x="332" y="582" font-size="12" fill="#1e293b">each on its own small Docker network. The server, db, nginx, wg and frpc</text>
+  <text x="332" y="600" font-size="12" fill="#1e293b">stay shared. Made by tools/units.sh.</text>
+
+  <!-- VPS -->
+  <rect x="868" y="124" width="214" height="110" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="882" y="150" font-size="15" font-weight="700" fill="#9a3412">frps</text>
+  <text x="882" y="172" font-size="12" fill="#1e293b">public front door: takes</text>
+  <text x="882" y="190" font-size="12" fill="#1e293b">connections and hands them</text>
+  <text x="882" y="208" font-size="12" fill="#1e293b">to frpc, still encrypted</text>
+  <text x="882" y="226" font-size="11" fill="#9a3412">frp server (3rd-party)</text>
+
+  <!-- internet -->
+  <rect x="868" y="334" width="214" height="74" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="882" y="360" font-size="15" font-weight="700" fill="#9a3412">Let's Encrypt</text>
+  <text x="882" y="382" font-size="12" fill="#1e293b">issues the trusted</text>
+  <text x="882" y="399" font-size="12" fill="#1e293b">certificate (optional)</text>
+
+  <rect x="868" y="424" width="214" height="74" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="882" y="450" font-size="15" font-weight="700" fill="#9a3412">Cloudflare DNS</text>
+  <text x="882" y="472" font-size="12" fill="#1e293b">holds your public name;</text>
+  <text x="882" y="489" font-size="12" fill="#1e293b">proves it to Let's Encrypt</text>
+
+  <rect x="868" y="514" width="214" height="74" rx="10" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <text x="882" y="540" font-size="15" font-weight="700" fill="#9a3412">GitHub + registries</text>
+  <text x="882" y="562" font-size="12" fill="#1e293b">SMP releases; PyPI, npm,</text>
+  <text x="882" y="579" font-size="12" fill="#1e293b">crates, Go (builds only)</text>
+
+  <!-- legend -->
+  <rect x="30" y="666" width="26" height="18" rx="4" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
+  <text x="64" y="680" font-size="13" fill="#1e293b">Built by SMP</text>
+  <rect x="190" y="666" width="26" height="18" rx="4" fill="#fff7ed" stroke="#d97706" stroke-width="2" stroke-dasharray="5 3"/>
+  <text x="224" y="680" font-size="13" fill="#1e293b">Third-party (SMP uses it, does not build it)</text>
+  <rect x="530" y="666" width="26" height="18" rx="4" fill="#f1f5f9" stroke="#64748b" stroke-width="1.5"/>
+  <text x="564" y="680" font-size="13" fill="#1e293b">Not part of SMP (yours)</text>
+</svg>

@@ -19,10 +19,11 @@ services:
       # anything else is a blocked site and gets the block page. ./install.sh fills it.
       SMP_SERVER_NAMES: ${SMP_SERVER_NAMES:-localhost,127.0.0.1}
       SMP_HTTPS_PORT: ${SMP_HTTPS_PORT:-443}
-      # Public access (see .env.example): local | hybrid | online. Only hybrid/online add
-      # a second, PROXY-protocol HTTPS listener for the frpc service (SMP_PROXY_PORT).
-      # It is reachable inside the docker network only and is never published below.
+      # Public access (see .env.example): local | hybrid | online. Only hybrid/online with
+      # SMP_PUBLIC_ROUTE=frp add a second, PROXY-protocol HTTPS listener for the frpc service
+      # (SMP_PROXY_PORT). It is reachable inside the docker network only and is never published below.
       SMP_ACCESS_MODE: ${SMP_ACCESS_MODE:-local}
+      SMP_PUBLIC_ROUTE: ${SMP_PUBLIC_ROUTE:-frp}
       SMP_PROXY_PORT: ${SMP_PROXY_PORT:-8443}
       # Where the PROXY protocol header is trusted from (frpc runs in this network).
       SMP_DOCKER_SUBNET: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}

@@ -641,6 +641,8 @@ export interface paths {
         /**
          * Resolve
          * @description Debug/inspection endpoint: what applies to this IP / device / user at `at` (default now).
+         *     A building- or room-scoped reader may ask about devices/IPs in their rooms and users
+         *     of their buildings (the same rule as listing assignments) only.
          */
         get: operations["resolve_api_v1_policies_resolve_get"];
         put?: never;
@@ -1871,6 +1873,8 @@ export interface components {
             details: {
                 [key: string]: unknown;
             };
+            /** Building Ids */
+            building_ids: string[] | null;
             /** Ip */
             ip: string | null;
         };
@@ -3987,7 +3991,7 @@ export interface operations {
         parameters: {
             query?: {
                 q?: string | null;
-                role?: components["schemas"]["Role"] | null;
+                role?: components["schemas"]["Role"][] | null;
                 group_id?: string | null;
                 limit?: number;
                 offset?: number;
@@ -4055,7 +4059,7 @@ export interface operations {
         parameters: {
             query?: {
                 q?: string | null;
-                role?: components["schemas"]["Role"] | null;
+                role?: components["schemas"]["Role"][] | null;
                 group_id?: string | null;
                 lang?: "en" | "hu";
             };
@@ -4089,7 +4093,7 @@ export interface operations {
         parameters: {
             query?: {
                 q?: string | null;
-                role?: components["schemas"]["Role"] | null;
+                role?: components["schemas"]["Role"][] | null;
                 group_id?: string | null;
                 lang?: "en" | "hu";
             };
@@ -5773,6 +5777,8 @@ export interface operations {
                 actor_id?: string | null;
                 target_type?: string | null;
                 target_id?: string | null;
+                /** @description only entries about this building */
+                building_id?: string | null;
                 since?: string | null;
                 until?: string | null;
                 /** @description keyset pagination: pass the last id you received */
