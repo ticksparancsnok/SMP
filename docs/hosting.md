@@ -1,6 +1,6 @@
 # Hosting schools (the runbook for the maintainers)
 
-This page is for the people who **run SMP for other schools** (goal 3 of the roadmap: "hosted by the maintainers over the internet"): many schools, each with its own SMP stack on a host you run, all reaching the internet through one small public server (the VPS). A school that runs SMP itself needs none of this; see the [readme](../readme.md).
+This page is for the people who **run SMP for other schools** (goal 3 of the roadmap: "hosted by the maintainers over the internet"): many schools, each with its own SMP stack on a host you run, all reaching the internet through one small public server (the VPS). A school that runs SMP itself needs none of this; see the [startup guide](../guides/startup-guide.md).
 
 ```
  school's PCs ──https 443 / udp <port>──▶ VPS (frps) ◀──frpc (outbound)── hosting host
@@ -94,7 +94,7 @@ The monitor can't tell you when the machine it runs on is dead: use a third, ind
 
 ## 5. Upgrades of many stacks
 
-Each stack upgrades itself, with the same backup and automatic rollback as a single install ([readme](../readme.md)). For many: a loop, one school at a time, and stop at the first failure.
+Each stack upgrades itself, with the same backup and automatic rollback as a single install ([operations reference](operations.md#updating)). For many: a loop, one school at a time, and stop at the first failure.
 
 ```sh
 for d in /opt/smp-*/; do
