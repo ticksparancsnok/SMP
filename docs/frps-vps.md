@@ -1,6 +1,6 @@
 # The VPS side of SMP's public route (`frps`)
 
-This page is for the person who sets up the small public server (the VPS) that makes an SMP server reachable from the internet. You need it only for the **hybrid** and **online** access modes (see "Access modes" in the [readme](../readme.md)); a school that runs SMP in **local** mode needs nothing here.
+This page is for the person who sets up the small public server (the VPS) that makes an SMP server reachable from the internet. You need it only for the **hybrid** and **online** access modes (see "Access modes" in the [operations reference](operations.md#access-modes)); a school that runs SMP in **local** mode needs nothing here.
 
 SMP's `frpc` container (compose profile `frp`) connects out from the school to a program called `frps` on the VPS. People and PCs on the internet connect to the VPS, and `frps` hands each connection through to the school. The VPS has a public address and nothing else of yours on it.
 
@@ -17,7 +17,7 @@ Everything on this page was written against **frp v0.72.0** (released 2026-11-04
 ## What you need
 
 - A VPS with a fixed public IPv4 address and a Linux distribution that gets security updates. A small one is enough: it carries encrypted web traffic, not the school's file serving. Check the provider's **internet bandwidth for the shape you pick**, not only the CPU: it is the limit for every online PC (monitoring, software installs, remote control all go through it).
-- A DNS name for the school's SMP (e.g. `smp.iskola.hu`) in a zone you control, which SMP's Let's Encrypt option (see the readme) can edit through the Cloudflare API. The record points at the VPS IP, **DNS only**.
+- A DNS name for the school's SMP (e.g. `smp.iskola.hu`) in a zone you control, which SMP's Let's Encrypt option (see the [operations reference](operations.md#access-modes)) can edit through the Cloudflare API. The record points at the VPS IP, **DNS only**.
 - SSH access to the VPS for you, ideally from a fixed address.
 
 ## 1. Install `frps` (pinned version)
@@ -259,7 +259,7 @@ SMP_FRP_CA_B64=<base64 -w0 ca.crt>   # empty: the system's CAs
 SMP_FRP_TLS_SERVER_NAME=             # empty: SMP_FRP_SERVER_ADDR
 ```
 
-The certificate for the public hostname is described in the readme (own certificate, or Let's Encrypt through Cloudflare DNS). The public route needs a certificate that browsers and the PC agents already trust; a self-signed one is not suitable for it.
+The certificate for the public hostname is described in the [operations reference](operations.md#access-modes) (own certificate, or Let's Encrypt through Cloudflare DNS). The public route needs a certificate that browsers and the PC agents already trust; a self-signed one is not suitable for it.
 
 ## Verify it end to end
 

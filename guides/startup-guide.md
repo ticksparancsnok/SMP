@@ -638,6 +638,6 @@ yourself, e.g. with rsync to a NAS. A backup opens only with the key in `.env`.
 | PCs aren't filtered | Their DNS server isn't the SMP server, or a second DNS server is configured. Check with `ipconfig /all` on the PC. |
 | Domain users can't log on | The PC needs both the **Agent DNS** and **Domain join** policies, and a valid name (15 characters max). |
 
-Deeper reading: [readme.md](../readme.md) for operations,
+Deeper reading: [docs/operations.md](../docs/operations.md) for operations,
 [docs/security.md](../docs/security.md) for the security checklist, and the
 [software chart](software-chart/README.md) for how the parts talk to each other.

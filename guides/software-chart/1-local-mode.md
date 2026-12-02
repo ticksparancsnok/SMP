@@ -298,5 +298,5 @@ Each has its own administrators, updates, certificate and backups.
 - [Directory sync](../../docs/directory.md): what SMP writes into the domain.
 - [Domain join](../../docs/domainjoin.md): how PCs join by themselves.
 - [Security](../../docs/security.md): certificates, backups and how the agent proves who it is.
-- [readme](../../readme.md): installing SMP.
+- [Operations reference](../../docs/operations.md): installing, updating and running SMP.
 - [Software chart](README.md): every component and a glossary.
