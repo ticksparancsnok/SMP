@@ -28,6 +28,7 @@ from smp.core.events import Event
 from smp.core.models import Device, DeviceStatus, Organization, Policy, PolicyAssignment, RoleAssignment, User
 from smp.core.orgs import unit_of
 from smp.core.security import decrypt_secret
+from smp.modules import agentdns
 from smp.modules.directory import ldapconn, lookup, passwords
 from smp.modules.directory import service as dirservice
 from smp.modules.directory.identity import LdapIdentityProvider
@@ -322,6 +323,11 @@ async def queues(units, monkeypatch):
         return f"OU=Lab,OU=Computers,{SMP_OU}"
 
     monkeypatch.setattr(djservice, "computer_ou", computer_ou)
+
+    async def agentdns_on(s, device):  # joining waits for agentdns (domainjoin.agentdns_applies)
+        return agentdns.AgentDnsPolicy()
+
+    monkeypatch.setattr(agentdns, "agentdns_enabled", agentdns_on)
     yield dcs
     for fake in dcs.values():
         fake.task.cancel()

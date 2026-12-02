@@ -39,6 +39,10 @@
 //! (platform/win/session.rs), which would otherwise replay the old user's lock to the
 //! new user's session.
 //!
+//! The same goes for a config made for the login screen (no `session_user`) with a
+//! `staff_group_sid`: once somebody logs on whose token holds that group, the lock is held
+//! off too (the offline staff check, core/session_guard.rs).
+//!
 //! Threads: like the screen capability, `apply_config` only hands the config to a
 //! worker thread, which downloads the logo and talks to the platform.
 
@@ -107,10 +111,10 @@ pub trait LockTarget: Send {
     /// unlock (None).
     fn set_lock(&mut self, lock: Option<&LockScreen>);
 
-    /// The config's `session_user` (the session guard), called before `set_lock` with
-    /// every config. Only the Windows service needs it: it checks the guard itself
-    /// when it replays the lock to a new session helper.
-    fn set_session_user(&mut self, _user: Option<&str>) {}
+    /// The config's `session_user` and `staff_group_sid` (the session guard), called before
+    /// `set_lock` with every config. Only the Windows service needs them: it checks the guard
+    /// itself when it replays the lock to a new session helper.
+    fn set_session_user(&mut self, _user: Option<&str>, _staff_group_sid: Option<&str>) {}
 }
 
 /// The school's logo as the config describes it.
@@ -179,7 +183,7 @@ fn clean_message(text: &str) -> String {
 }
 
 enum Message {
-    Config { lock: Option<LockConfig>, session_user: Option<String> },
+    Config { lock: Option<LockConfig>, session_user: Option<String>, staff_group_sid: Option<String> },
     Stop,
 }
 
@@ -216,6 +220,7 @@ impl Capability for Lock {
         let _ = self.to_worker.send(Message::Config {
             lock: LockConfig::from_section(section),
             session_user: session_guard::session_user_of(section),
+            staff_group_sid: session_guard::staff_group_sid_of(section),
         });
     }
 
@@ -246,6 +251,8 @@ struct Worker<F> {
     wanted: Option<LockConfig>,
     /// The user the server's decision was made for (the session guard), if it says.
     session_user: Option<String>,
+    /// The config's `staff_group_sid` (the guard's offline staff check).
+    staff_group_sid: Option<String>,
     guard: SessionGuard,
     /// `wanted` is held back because somebody else is logged in.
     held: bool,
@@ -259,14 +266,14 @@ struct Worker<F> {
 
 impl<F: FnMut(&LogoRef) -> Result<Vec<u8>, String>> Worker<F> {
     fn new(target: Box<dyn LockTarget>, fetch: F, guard: SessionGuard) -> Self {
-        Self { target, fetch, wanted: None, session_user: None, guard, held: false, shown: None, logo: None, logo_error: None }
+        Self { target, fetch, wanted: None, session_user: None, staff_group_sid: None, guard, held: false, shown: None, logo: None, logo_error: None }
     }
 
     fn run(mut self, inbox: Receiver<Message>) {
         loop {
             // While a logo is missing, wake up now and then to try it again; while the
             // session guard applies, to see who is logged in.
-            let guarded = self.wanted.is_some() && self.session_user.is_some();
+            let guarded = self.wanted.is_some() && (self.session_user.is_some() || self.staff_group_sid.is_some());
             let wait = match (self.logo_missing(), guarded) {
                 (true, true) => Some(LOGO_RETRY.min(GUARD_EVERY)),
                 (true, false) => Some(LOGO_RETRY),
@@ -278,10 +285,11 @@ impl<F: FnMut(&LogoRef) -> Result<Vec<u8>, String>> Worker<F> {
                 None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match message {
-                Ok(Message::Config { lock, session_user }) => {
-                    self.target.set_session_user(session_user.as_deref()); // before any set_lock
+                Ok(Message::Config { lock, session_user, staff_group_sid }) => {
+                    self.target.set_session_user(session_user.as_deref(), staff_group_sid.as_deref()); // before any set_lock
                     self.wanted = lock;
                     self.session_user = session_user;
+                    self.staff_group_sid = staff_group_sid;
                 }
                 Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
@@ -306,7 +314,7 @@ impl<F: FnMut(&LogoRef) -> Result<Vec<u8>, String>> Worker<F> {
 
     /// Bring the platform in line with `wanted`.
     fn update(&mut self) {
-        let held = self.wanted.is_some() && self.guard.holds_off(self.session_user.as_deref());
+        let held = self.wanted.is_some() && self.guard.holds_off_for(self.session_user.as_deref(), self.staff_group_sid.as_deref());
         if held != self.held {
             if held {
                 log::info!("another user logged on than the lock was meant for ({:?}): holding the lock off", self.session_user);
@@ -473,7 +481,7 @@ mod tests {
             let call = lock.map_or("unlock".to_string(), |l| format!("lock:{}", l.message));
             self.0.lock().unwrap().push(call);
         }
-        fn set_session_user(&mut self, user: Option<&str>) {
+        fn set_session_user(&mut self, user: Option<&str>, _staff_group_sid: Option<&str>) {
             self.0.lock().unwrap().push(format!("user:{}", user.unwrap_or("-")));
         }
     }
@@ -542,7 +550,7 @@ mod tests {
         let w = Worker::new(Box::new(calls.clone()), |_: &LogoRef| Err("unused".to_string()), guard_for(&console));
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::spawn(move || w.run(rx));
-        tx.send(Message::Config { lock: simple_lock(), session_user: Some("anna".into()) }).unwrap();
+        tx.send(Message::Config { lock: simple_lock(), session_user: Some("anna".into()), staff_group_sid: None }).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(*calls.0.lock().unwrap(), ["user:anna"], "told the platform whom the lock is for, not locked");
 
@@ -564,7 +572,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let w = Worker::new(Box::new(Recorder(shown.clone())), |_: &LogoRef| Err("unused".to_string()), no_guard());
         let lock = Some(LockConfig { message: "x".into(), language: "hu".into(), logo: None });
-        tx.send(Message::Config { lock, session_user: None }).unwrap();
+        tx.send(Message::Config { lock, session_user: None, staff_group_sid: None }).unwrap();
         tx.send(Message::Stop).unwrap();
         w.run(rx);
         let shown = shown.lock().unwrap();

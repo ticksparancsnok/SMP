@@ -22,7 +22,8 @@
 //!   resolver.rs   one query -> one answer: rules, cache, routes, blocked-answer rewrite
 //!   upstream.rs   the routes' transports: UDP/TCP to a server, DoH through `Client`
 //!   server.rs     the UDP/TCP listeners with their limits
-//!   worker.rs     the control thread: bind, self-test, adapters, restore, status
+//!   worker.rs     the control thread: bind, self-test, adapters, restore, status, the
+//!                 state report to the server, the session guard
 //!   backend.rs    the operating-system hooks (+ a fake for tests and for Linux)
 //!   adapters.rs   which adapters, what to set, the snapshot and the restore (plain logic)
 //!   policies.rs   the browsers' policy values: secure DNS off, the block lists (plain logic)
@@ -47,12 +48,13 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::core::api::Client;
 use crate::core::capability::Capability;
+use crate::core::session_guard::SessionGuard;
 use backend::DnsBackend;
 use config::Parsed;
 use packet::Name;
@@ -61,7 +63,7 @@ use upstream::Connector;
 use worker::{Parts, SharedStatus, Worker};
 
 pub(crate) enum Message {
-    Config(Parsed),
+    Config(Box<Parsed>),
     Stop,
 }
 
@@ -93,6 +95,7 @@ impl Dns {
     /// (`platform::dns_backend()`).
     pub fn new(client: Arc<Client>, state_dir: &Path, backend: Box<dyn DnsBackend>) -> Self {
         let epoch_client = client.clone();
+        let report_client = client.clone();
         let parts = Parts {
             backend,
             connector: Connector::real(client.clone()),
@@ -103,6 +106,8 @@ impl Dns {
             timing: worker::Timing::default(),
             limits: server::Limits::default(),
             kill_listeners: Arc::new(AtomicBool::new(false)),
+            guard: SessionGuard::real(Duration::from_secs(1)),
+            report: Arc::new(move |report| report_client.post_no_answer(worker::REPORT_PATH, report)),
         };
         Self::with_parts(parts, state_dir)
     }
@@ -161,7 +166,7 @@ impl Capability for Dns {
             },
             _ => {}
         }
-        let _ = self.to_worker.send(Message::Config(parsed));
+        let _ = self.to_worker.send(Message::Config(Box::new(parsed)));
     }
 
     /// The server doesn't accept this device (removed, identity reset) and so says
@@ -169,7 +174,7 @@ impl Capability for Dns {
     /// so that nothing the server never said is taken as "no resolver" (the agent
     /// starts from it again at the next boot, until the server answers).
     fn suspend(&mut self) {
-        let _ = self.to_worker.send(Message::Config(Parsed::Off));
+        let _ = self.to_worker.send(Message::Config(Box::new(Parsed::Off)));
     }
 
     /// Puts the PC's DNS back and stops the listeners before it returns.

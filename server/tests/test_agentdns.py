@@ -204,10 +204,11 @@ async def status_of(client) -> dict[str, dict]:
 
 
 async def test_settings_defaults_and_validation(admin):
-    assert (await admin.get(SETTINGS)).json() == {"lan_address": "", "lan_port": 0, "block_ip": "", "upstream": ""}
+    assert (await admin.get(SETTINGS)).json() == {"lan_address": "", "lan_port": 0, "block_ip": "", "upstream": "", "unfiltered_upstream": ""}
 
     ok = await configure(admin, lan_address=" 192.168.1.10 ", lan_port=5353, block_ip="0.0.0.0", upstream="DNS-Sinkhole:1053")
-    assert ok == {"lan_address": "192.168.1.10", "lan_port": 5353, "block_ip": "0.0.0.0", "upstream": "dns-sinkhole:1053"}
+    assert ok == {"lan_address": "192.168.1.10", "lan_port": 5353, "block_ip": "0.0.0.0", "upstream": "dns-sinkhole:1053",
+                  "unfiltered_upstream": ""}
 
     bad = [
         {"lan_address": "dns.local"}, {"lan_address": "0.0.0.0"}, {"lan_address": "127.0.0.1"}, {"lan_address": "169.254.1.1"},

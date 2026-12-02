@@ -118,6 +118,7 @@ class Module:
     events: ClassVar[Sequence[EventSubject]] = ()
     settings_model: ClassVar[type[BaseModel] | None] = None
     policy_model: ClassVar[type[BaseModel] | None] = None
+    registry: ModuleRegistry | None = None  # set by ModuleRegistry (for a module that needs to look at its siblings)
 
     def router(self) -> APIRouter | None:
         return None
@@ -206,6 +207,7 @@ class ModuleRegistry:
             if not e.subject.startswith(m.name + "."):
                 raise ValueError(f"event subject {e.subject!r} must start with '{m.name}.'")
         self._modules[m.name] = m
+        m.registry = self
 
     def __iter__(self):
         return iter(self._modules.values())

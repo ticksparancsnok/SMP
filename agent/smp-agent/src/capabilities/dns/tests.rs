@@ -25,7 +25,9 @@ use super::server::{Limits, Listeners, Sockets};
 use super::upstream::{Connector, DohUpstream, NetUpstream, Poster, Route, Upstream, UpstreamError};
 use super::worker::{self, Parts, SharedStatus, State};
 use super::Dns;
+use crate::core::api::ApiError;
 use crate::core::capability::{Capability, Registry};
+use crate::core::session_guard::SessionGuard;
 
 // ---- helpers ----------------------------------------------------------------------------
 
@@ -217,6 +219,9 @@ fn base_config() -> DnsConfig {
         browser_blocklist: vec![],
         browser_blocklist_truncated: false,
         browser_list_problem: None,
+        unfiltered: false,
+        session_user: None,
+        version: "v".into(),
     }
 }
 
@@ -1170,6 +1175,11 @@ struct Rig {
     lan: Arc<Fake>,
     dir: tempfile::TempDir,
     status: SharedStatus,
+    /// Who is logged in at the console.
+    console: Arc<Mutex<Option<String>>>,
+    /// The state reports "sent" to the server, as JSON; `report_404`: it answers like an older server.
+    reports: Arc<Mutex<Vec<Value>>>,
+    report_404: Arc<AtomicBool>,
 }
 
 fn fast() -> worker::Timing {
@@ -1182,6 +1192,7 @@ fn fast() -> worker::Timing {
         adapter_backoff_max: Duration::from_millis(200),
         selftest_timeout: Duration::from_millis(800),
         selftest_retry: Duration::from_millis(100),
+        report_every: Duration::from_millis(300),
     }
 }
 
@@ -1206,6 +1217,10 @@ impl Rig {
         let lan = Fake::serving([1, 2, 3, 4]);
         let (epoch, kill) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
         let epoch_for_parts = epoch.clone();
+        let console = Arc::new(Mutex::new(None));
+        let console_for_guard = console.clone();
+        let (reports, report_404) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        let (reports_for_parts, not_found) = (reports.clone(), report_404.clone());
         let parts = Parts {
             backend: Box::new(fake.clone()),
             connector: connector(vec![(LAN, lan.clone())], Fake::dead()),
@@ -1216,10 +1231,18 @@ impl Rig {
             timing: fast(),
             limits: Limits::default(),
             kill_listeners: kill.clone(),
+            guard: SessionGuard::new(Box::new(move || console_for_guard.lock().unwrap().clone()), Duration::ZERO),
+            report: Arc::new(move |report| {
+                reports_for_parts.lock().unwrap().push(serde_json::to_value(report).unwrap());
+                if not_found.load(Ordering::SeqCst) {
+                    return Err(ApiError::Http { status: 404, code: None, message: "not found".into(), retry_after: None });
+                }
+                Ok(())
+            }),
         };
         let dns = Dns::with_parts(parts, dir.path());
         let status = dns.status();
-        Rig { dns, fake, port, epoch, kill, lan, dir, status }
+        Rig { dns, fake, port, epoch, kill, lan, dir, status, console, reports, report_404 }
     }
 
     fn state(&self) -> State {
@@ -1240,6 +1263,10 @@ impl Rig {
 
     fn restores(&self) -> usize {
         self.fake.calls().iter().filter(|c| matches!(c, Call::Restore)).count()
+    }
+
+    fn reports(&self) -> Vec<Value> {
+        self.reports.lock().unwrap().clone()
     }
 
     fn saved(&self) -> bool {
@@ -1722,5 +1749,90 @@ fn the_saved_config_brings_the_list_back_at_boot() {
     let mut rig = Rig::in_dir(dir, port, |_| {});
     rig.wait_state(State::Active);
     eventually("the list", Duration::from_secs(5), || (block_calls(&rig) == vec![names(&["friv.com"])]).then_some(()));
+    rig.dns.stop();
+}
+
+// ---- the state report, the staff-unfiltered section, the session guard -----------------------------------------
+
+#[test]
+fn the_state_is_reported_when_it_changes_and_again_after_a_while() {
+    let mut rig = Rig::new();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    // exactly the body the server takes (the route follows once the first probe is through)
+    let first = eventually("an active report", Duration::from_secs(5), || rig.reports().into_iter().find(|r| r["state"] == "active"));
+    let keys: Vec<&str> = first.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["config_version", "error", "route", "state", "unfiltered"]);
+    assert!(first["config_version"].is_string() && first["error"].is_null() && first["unfiltered"] == false);
+    // the same state again is the periodic resend
+    eventually("a resend", Duration::from_secs(5), || rig.reports().windows(2).any(|w| w[0] == w[1]).then_some(()));
+    rig.dns.apply_config(None);
+    eventually("an off report", Duration::from_secs(5), || rig.reports().iter().any(|r| r["state"] == "off").then_some(()));
+    rig.dns.stop();
+}
+
+#[test]
+fn a_bind_failure_is_reported_as_bind_failed_with_the_error() {
+    let port = free_port();
+    let mut rig = Rig::in_dir(tempfile::tempdir().unwrap(), port, |fake| fake.with(|s| s.busy_ports.push(port)));
+    rig.dns.apply_config(Some(&section(port, "fail_open")));
+    let report = eventually("a bind_failed report", Duration::from_secs(5), || rig.reports().into_iter().find(|r| r["state"] == "bind_failed"));
+    assert!(report["error"].as_str().unwrap().contains("can't listen"), "{report}");
+    assert_eq!(rig.fake.servers(), ORIGINAL_SERVERS.to_vec(), "the adapters stay as they were");
+    rig.dns.stop();
+}
+
+#[test]
+fn a_404_stops_the_reports_until_the_config_changes() {
+    let mut rig = Rig::new();
+    rig.report_404.store(true, Ordering::SeqCst);
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    eventually("a first try", Duration::from_secs(5), || (!rig.reports().is_empty()).then_some(()));
+    std::thread::sleep(Duration::from_millis(900)); // three report_every periods
+    assert_eq!(rig.reports().len(), 1, "an older server: it is not asked again");
+    let mut changed = section(rig.port, "fail_open");
+    changed["block_ttl"] = json!(30);
+    rig.dns.apply_config(Some(&changed));
+    eventually("a try after the change", Duration::from_secs(5), || (rig.reports().len() >= 2).then_some(()));
+    rig.dns.stop();
+}
+
+#[test]
+fn the_whole_cache_is_cleared_whenever_the_config_changes() {
+    let mut rig = Rig::new();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    // (the route probe asks the LAN too: count only this name)
+    let asked = |rig: &Rig| rig.lan.seen().iter().filter(|q| packet::parse_query(q).is_ok_and(|q| q.question.name.to_text().starts_with("www."))).count();
+    assert!(rig.ask("www.example.org").is_some());
+    assert!(rig.ask("www.example.org").is_some());
+    assert_eq!(asked(&rig), 1, "the second answer came from the cache");
+    // the teacher's section differs in nothing but `unfiltered`: still no answer may be reused
+    let mut teacher = section(rig.port, "fail_open");
+    teacher["unfiltered"] = json!(true);
+    rig.dns.apply_config(Some(&teacher));
+    eventually("the teacher's section reported", Duration::from_secs(5), || rig.reports().iter().any(|r| r["unfiltered"] == true).then_some(()));
+    assert!(rig.ask("www.example.org").is_some());
+    assert_eq!(asked(&rig), 2, "asked again, not served from the old cache");
+    rig.dns.stop();
+}
+
+#[test]
+fn a_section_for_another_user_is_held_back_until_that_user_is_logged_on() {
+    let mut rig = Rig::new();
+    *rig.console.lock().unwrap() = Some("bela".into());
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    let mut teacher = section(rig.port, "fail_open");
+    teacher["unfiltered"] = json!(true);
+    teacher["session_user"] = json!("anna");
+    rig.dns.apply_config(Some(&teacher));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(rig.reports().iter().all(|r| r["unfiltered"] == false), "bela is logged on: anna's section is not applied");
+    *rig.console.lock().unwrap() = Some("Anna".into());
+    eventually("anna's section applied", Duration::from_secs(5), || rig.reports().iter().any(|r| r["unfiltered"] == true).then_some(()));
+    // anna logs off, bela logs on: back to the section without a user
+    *rig.console.lock().unwrap() = Some("bela".into());
+    eventually("back to the plain section", Duration::from_secs(5), || (rig.reports().last().unwrap()["unfiltered"] == false).then_some(()));
     rig.dns.stop();
 }

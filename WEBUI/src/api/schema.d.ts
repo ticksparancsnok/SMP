@@ -1216,6 +1216,51 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agent/rollout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Rollout Status
+         * @description Staged rollout: the builds, what is promoted, the pilot computers and the versions in the fleet.
+         */
+        get: operations["rollout_status_api_v1_agent_rollout_get"];
+        /**
+         * Set Rollout
+         * @description Staged rollout on or off, and its pilot rooms and computers (replaced as a whole).
+         */
+        put: operations["set_rollout_api_v1_agent_rollout_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent/rollout/promote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Promote Rollout
+         * @description Offer a build to every computer. `version` must be a build the server has right now: a UI
+         *     that saw an older one (a new release came meanwhile) doesn't promote what it never saw.
+         */
+        post: operations["promote_rollout_api_v1_agent_rollout_promote_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/classroom/rooms": {
         parameters: {
             query?: never;
@@ -1893,6 +1938,12 @@ export interface components {
             enabled: boolean;
             /** Failure Mode */
             failure_mode?: string | null;
+            /**
+             * Unfiltered
+             * @default false
+             */
+            unfiltered: boolean;
+            reported?: components["schemas"]["Reported"] | null;
         };
         /** DeviceJoin */
         DeviceJoin: {
@@ -2099,6 +2150,13 @@ export interface components {
             type: "file";
             /** Path */
             path: string;
+        };
+        /** FleetVersion */
+        FleetVersion: {
+            /** Agent Version */
+            agent_version: string | null;
+            /** Devices */
+            devices: number;
         };
         /** FrameInfo */
         FrameInfo: {
@@ -2687,6 +2745,24 @@ export interface components {
             /** Password */
             password?: string | null;
         };
+        /** PilotDevice */
+        PilotDevice: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Hostname */
+            hostname: string;
+            /** Room Id */
+            room_id: string | null;
+            /** Agent Version */
+            agent_version: string | null;
+            /** Last Seen At */
+            last_seen_at: string | null;
+            /** On Current Build */
+            on_current_build: boolean;
+        };
         /** PolicyIn */
         PolicyIn: {
             /** Kind */
@@ -2777,6 +2853,11 @@ export interface components {
             /** Locale */
             locale?: ("hu" | "en") | null;
         };
+        /** PromoteIn */
+        PromoteIn: {
+            /** Version */
+            version: string;
+        };
         /**
          * RegistryDetection
          * @description Installed = this key exists under HKEY_LOCAL_MACHINE (the agent looks in the 64-
@@ -2795,6 +2876,27 @@ export interface components {
             value?: string | null;
             /** Equals */
             equals?: string | null;
+        };
+        /** Reported */
+        Reported: {
+            /** State */
+            state: string;
+            /** Error */
+            error?: string | null;
+            /** Route */
+            route?: string | null;
+            /**
+             * Unfiltered
+             * @default false
+             */
+            unfiltered: boolean;
+            /** Config Version */
+            config_version?: string | null;
+            /**
+             * Received At
+             * Format: date-time
+             */
+            received_at: string;
         };
         /**
          * Role
@@ -2824,6 +2926,40 @@ export interface components {
             room_id: string | null;
             /** Building Id */
             building_id?: string | null;
+        };
+        /** RolloutIn */
+        RolloutIn: {
+            /** Staged Rollout */
+            staged_rollout: boolean;
+            /**
+             * Pilot Room Ids
+             * @default []
+             */
+            pilot_room_ids: string[];
+            /**
+             * Pilot Device Ids
+             * @default []
+             */
+            pilot_device_ids: string[];
+        };
+        /** RolloutOut */
+        RolloutOut: {
+            /** Staged Rollout */
+            staged_rollout: boolean;
+            /** Builds */
+            builds: {
+                [key: string]: string;
+            };
+            /** Promoted Version */
+            promoted_version: string;
+            /** Pilot Room Ids */
+            pilot_room_ids: string[];
+            /** Pilot Device Ids */
+            pilot_device_ids: string[];
+            /** Pilot Devices */
+            pilot_devices: components["schemas"]["PilotDevice"][];
+            /** Fleet */
+            fleet: components["schemas"]["FleetVersion"][];
         };
         /** RoomIn */
         RoomIn: {
@@ -6437,6 +6573,92 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rollout_status_api_v1_agent_rollout_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RolloutOut"];
+                };
+            };
+        };
+    };
+    set_rollout_api_v1_agent_rollout_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RolloutIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RolloutOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    promote_rollout_api_v1_agent_rollout_promote_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PromoteIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RolloutOut"];
+                };
             };
             /** @description Validation Error */
             422: {

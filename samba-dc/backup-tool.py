@@ -10,9 +10,15 @@
                                       running DC keeps them (STAGE must not exist yet)
   backup-tool.py size FILE            print how many bytes `unpack` would write (no checksums
                                       are verified: for the free-space check before it)
+  backup-tool.py prep FILE OUT NAME   verify, then write a copy of the archive (plain tar) that
+                                      `samba-tool domain backup restore --newservername=NAME`
+                                      accepts: the symlink etc/smb.conf becomes a regular file
+                                      (state/etc/smb.conf) and an old domain controller called
+                                      NAME is removed from the database; FILE is not changed
+                                      (dc-restore --rebuild)
 
 Used by dc-backup (check, before the stream leaves the container) and by dc-restore
-(size, then unpack). The archive is untrusted input: only plain files and directories under known
+(size, then unpack; prep for --rebuild). The archive is untrusted input: only plain files and directories under known
 top-level names are ever written, and nothing outside STAGE. Messages go to stderr.
 """
 import hashlib
@@ -22,6 +28,7 @@ import posixpath
 import shutil
 import sys
 import tarfile
+import tempfile
 
 REQUIRED = ["backup.txt", "SHA256SUM", "sysvol.tar.gz", "private/sam.ldb",
             "private/secrets.ldb", "state/etc/smb.conf"]
@@ -152,6 +159,86 @@ def unpack(tar, mem, stage):
     os.makedirs(os.path.join(stage, "bind-dns"), mode=0o750, exist_ok=True)
 
 
+def drop_dc(work, conf, name):
+    """Remove the domain controller NAME from the database copy in WORK/private (the restore
+    would stop at the account of that name it finds). True when it was there. The database is
+    opened like Samba's own restore does, with the Samba modules loaded. Its DNS records stay:
+    the new controller has the same name, and without the zone's NS record for it Samba's own
+    DNS update (nsupdate) cannot find a server to update and never registers the new one."""
+    import logging
+    import ldb
+    from samba.auth import system_session
+    from samba.param import LoadParm
+    from samba.remove_dc import DemoteException, offline_remove_ntds_dc
+    from samba.samdb import SamDB
+    lp = LoadParm()
+    lp.load(conf)
+    db = SamDB(url=os.path.join(work, "private", "sam.ldb"), session_info=system_session(), lp=lp,
+               flags=ldb.FLG_DONT_CREATE_DB)
+    ntds = [r.dn for r in db.search(base=db.get_config_basedn(), expression="(objectClass=nTDSDSA)", attrs=[])]
+    mine = [d for d in ntds if str(d).upper().startswith("CN=NTDS SETTINGS,CN=%s," % name.upper())]
+    others = [d for d in ntds if d not in mine]
+    if not mine:
+        db.disconnect()
+        return False
+    if not others:
+        fail("the backup has no other domain controller than %s" % name)
+    # the removal refuses to remove the database's own DC (dsServiceName): point that at another one
+    m = ldb.Message()
+    m.dn = ldb.Dn(db, "@ROOTDSE")
+    m["dsServiceName"] = ldb.MessageElement(str(others[0]), ldb.FLAG_MOD_REPLACE, "dsServiceName")
+    db.modify(m)
+    logger = logging.getLogger("drop_dc")
+    logger.propagate = False   # its progress messages (every FSMO role seized) are noise here
+    logger.addHandler(logging.NullHandler())
+    db.transaction_start()
+    try:
+        offline_remove_ntds_dc(db, logger, mine[0], remove_computer_obj=True, remove_server_obj=True,
+                               remove_connection_obj=True, seize_stale_fsmo=True, remove_sysvol_obj=True,
+                               remove_dns_names=False, remove_dns_account=True)
+    except (DemoteException, ldb.LdbError) as e:
+        db.transaction_cancel()
+        fail("could not remove the old domain controller %s: %s" % (name, e))
+    db.transaction_commit()
+    db.disconnect()
+    return True
+
+
+def prep(tar, mem, out_path, name):
+    """Write a copy of the archive to OUT_PATH that `samba-tool domain backup restore
+    --newservername=NAME` accepts: etc/smb.conf (a symlink out of the archive, which the tool
+    stops on) is a regular file holding state/etc/smb.conf, and the old domain controller
+    called NAME is gone from the database (the tool would stop at its account). Everything else
+    is copied as it is."""
+    conf = tar.extractfile(mem["state/etc/smb.conf"]).read()
+    # shortcut: the database copy is unpacked next to OUT_PATH (the container's /tmp), whose free
+    # space is not checked; upgrade when a domain database outgrows it (it is a few MB per 1000 accounts).
+    work = tempfile.mkdtemp(dir=os.path.dirname(os.path.abspath(out_path)))
+    try:
+        for n, m in mem.items():
+            if m.isreg() and n.startswith("private/sam.ldb"):
+                write_file(tar.extractfile(m), os.path.join(work, n), m.mode)
+        conf_path = os.path.join(work, "smb.conf")
+        with open(conf_path, "wb") as f:
+            f.write(conf)
+        dropped = drop_dc(work, conf_path, name)
+        with tarfile.open(out_path, "w") as out:
+            for m in tar.getmembers():
+                n = clean(m.name)
+                if n == "etc/smb.conf":
+                    continue
+                if m.isreg() and n.startswith("private/sam.ldb"):
+                    out.add(os.path.join(work, n), arcname=n)
+                else:
+                    out.addfile(m, tar.extractfile(m) if m.isreg() else None)
+            info = tarfile.TarInfo("etc/smb.conf")
+            info.size, info.mode, info.mtime = len(conf), 0o644, mem["state/etc/smb.conf"].mtime
+            out.addfile(info, io.BytesIO(conf))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("smp-dc: backup: prepared for the restore%s" % (" (old %s removed)" % name if dropped else ""), file=sys.stderr)
+
+
 def clear_backup_markers(path):
     """Samba's offline backup marks the database as "a backup" (attributes on @SAMBA_DSDB),
     and Samba refuses to start from it. Its own restore command removes the markers; since
@@ -178,8 +265,9 @@ def clear_backup_markers(path):
 
 
 def main():
-    if len(sys.argv) < 3 or sys.argv[1] not in ("check", "unpack", "size") or (sys.argv[1] == "unpack") != (len(sys.argv) == 4):
-        fail("usage: backup-tool.py check FILE | unpack FILE STAGE | size FILE")
+    argc = {"check": 3, "size": 3, "unpack": 4, "prep": 5}
+    if len(sys.argv) < 2 or argc.get(sys.argv[1]) != len(sys.argv):
+        fail("usage: backup-tool.py check FILE | unpack FILE STAGE | size FILE | prep FILE OUT NAME")
     tar = open_tar(sys.argv[2])
     try:
         mem = members(tar)
@@ -193,6 +281,8 @@ def main():
         if sys.argv[1] == "unpack":
             unpack(tar, mem, sys.argv[3])
             clear_backup_markers(os.path.join(sys.argv[3], "private", "sam.ldb"))
+        elif sys.argv[1] == "prep":
+            prep(tar, mem, sys.argv[3], sys.argv[4])
     except (tarfile.TarError, OSError, EOFError, zlib_error) as e:
         fail("damaged archive: %s" % e)
 

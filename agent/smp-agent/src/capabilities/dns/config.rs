@@ -16,8 +16,14 @@
 //!  "listen": {"port": 53},                              optional (tests use another port)
 //!  "rules": [{"zone": "ad.example.org", "servers": ["10.77.0.2"]}],  optional
 //!  "browser_blocklist": ["friv.com", ".exact.example.org"],            optional
-//!  "browser_blocklist_truncated": false}                              optional
+//!  "browser_blocklist_truncated": false,                              optional
+//!  "unfiltered": true, "session_user": "anna"}                        optional: a teacher's config
 //! ```
+//!
+//! `unfiltered` and `session_user` come with a logged-on teacher's section (routes: `doh`
+//! only, the server's proxy lets staff through): `unfiltered` is only reported back to the
+//! server, `session_user` is the session guard's (worker.rs) to hold the section back while
+//! somebody else is logged in.
 //!
 //! `browser_blocklist` is the school's blocked domains for the browsers' own policies
 //! (policies.rs): "example.com" blocks the domain and its subdomains, ".example.com" that exact
@@ -34,8 +40,11 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::packet::Name;
+use crate::core::identity::hex;
+use crate::core::session_guard;
 
 pub const DEFAULT_PORT: u16 = 53;
 pub const DEFAULT_BLOCK_TTL: u32 = 60;
@@ -94,6 +103,13 @@ pub struct DnsConfig {
     pub browser_blocklist_truncated: bool,
     /// Why the server's list was rejected (and so is empty).
     pub browser_list_problem: Option<String>,
+    /// The server lets this PC's lookups through unfiltered (a teacher is logged on).
+    pub unfiltered: bool,
+    /// The user the section was made for (the session guard).
+    pub session_user: Option<String>,
+    /// A fingerprint of the section, reported to the server as `config_version` (the
+    /// capability isn't told the heartbeat's version).
+    pub version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +119,16 @@ pub enum Parsed {
     /// A section we can't use (why): treated as off, and logged.
     Invalid(String),
     On(DnsConfig),
+}
+
+impl Parsed {
+    /// The user the section was made for, when it names one.
+    pub fn session_user(&self) -> Option<&str> {
+        match self {
+            Parsed::On(cfg) => cfg.session_user.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 pub fn parse(section: Option<&Value>) -> Parsed {
@@ -164,10 +190,16 @@ fn parse_enabled(section: &Value) -> Result<DnsConfig, String> {
         },
     };
     let browser_blocklist_truncated = section.get("browser_blocklist_truncated").and_then(Value::as_bool) == Some(true);
-    Ok(DnsConfig {
+    let unfiltered = section.get("unfiltered").and_then(Value::as_bool) == Some(true);
+    let session_user = session_guard::session_user_of(Some(section));
+    let mut config = DnsConfig {
         failure_mode, lan, tunnel, doh_path, block_ip, block_ttl, listen_port, rules,
         browser_blocklist, browser_blocklist_truncated, browser_list_problem,
-    })
+        unfiltered, session_user, version: String::new(),
+    };
+    // of what was understood, so that keys we ignore don't make a new version
+    config.version = hex(&Sha256::digest(format!("{config:?}").as_bytes())[..8]);
+    Ok(config)
 }
 
 fn parse_browser_list(list: &Value) -> Result<Vec<BrowserBlock>, String> {

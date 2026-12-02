@@ -19,8 +19,13 @@ from smp.core.config import get_settings
 from smp.core.models import Device, Organization, User
 from smp.core.orgs import Unit, unit_of
 from smp.modules.directory import naming
+from smp.modules.directory.desired import STAFF_GROUP_KEY
 from smp.modules.directory.ldapconn import DirectoryError
-from smp.modules.directory.models import KIND_USER, STATE_ACTIVE, DirectoryObject
+from smp.modules.directory.models import KIND_ROLEGROUP, KIND_USER, STATE_ACTIVE, DirectoryObject
+
+# org id -> objectSid of its SMP-Staff group. Only a found SID is kept: the group's SID never changes while it exists.
+# shortcut: a group deleted and re-made (new SID) is not noticed until the server restarts; upgrade when that happens.
+_staff_group_sids: dict[uuid.UUID, str] = {}
 
 
 async def unit_of_org_id(org_id: uuid.UUID, session: AsyncSession | None = None) -> Unit:
@@ -68,6 +73,20 @@ async def user_by_sid(db: AsyncSession, org_id: uuid.UUID, sid: str) -> User | N
     except ValueError:
         return None
     return user if user is not None and user.org_id == org_id else None
+
+
+async def staff_group_sid(db: AsyncSession, org_id: uuid.UUID) -> str | None:
+    """The objectSid of the SMP-Staff group (desired.py: every user with `classroom.staff_session`), from the mapping
+    table like the lookups above; None while the group isn't in the directory (no domain, no sync yet)."""
+    if (sid := _staff_group_sids.get(org_id)) is not None:
+        return sid
+    sid = (await db.execute(select(DirectoryObject.object_sid).where(
+        DirectoryObject.org_id == org_id, DirectoryObject.kind == KIND_ROLEGROUP,
+        DirectoryObject.smp_key == STAFF_GROUP_KEY, DirectoryObject.state == STATE_ACTIVE,
+    ))).scalar_one_or_none()
+    if sid:
+        _staff_group_sids[org_id] = sid = sid.strip().upper()
+    return sid or None
 
 
 async def computer_ou_dn(db: AsyncSession, device: Device) -> str:

@@ -32,7 +32,7 @@ from smp.core.orgs import Unit, iter_orgs, unit_of
 from smp.core.security import encrypt_secret
 from smp.modules.directory import ldapconn
 from smp.modules.directory.ldapconn import DirectoryError
-from smp.modules.domainjoin import KIND, NAME_HELP, dcqueue, domainjoin_policy, valid_netbios_name
+from smp.modules.domainjoin import KIND, NAME_HELP, agentdns_applies, dcqueue, domainjoin_policy, valid_netbios_name
 from smp.modules.domainjoin import models as m
 from smp.modules.domainjoin.models import DomainJoin
 
@@ -234,6 +234,8 @@ class DomainJoinService:
                 if not valid_netbios_name(device.hostname):
                     self._set_invalid_name(s, device, row, await building_ids_of(s, device))
                     continue
+                if not await agentdns_applies(s, device):
+                    continue  # not stored: the join goes on by itself once the agentdns policy is assigned (core.policy.changed)
                 if row is None:
                     s.add(DomainJoin(org_id=org_id, device_id=device.id, state=m.REQUESTED, machine_name=device.hostname))
                 elif row.state == m.INVALID_NAME:  # renamed since

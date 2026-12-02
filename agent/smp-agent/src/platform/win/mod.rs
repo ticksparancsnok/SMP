@@ -20,6 +20,7 @@
 //!   tray_visibility.rs  keeps that icon on the taskbar (not in the "^" overflow)
 //!   wts.rs       Windows sessions: which one is active, who is logged in, starting
 //!                a process in it.
+//!   token.rs     is the console user in a group (their token's TokenGroups): the offline staff check.
 //!   security.rs  DPAPI for the key file, and file permissions (SYSTEM + admins only).
 //!   tunnel.rs    the device tunnel's network adapter (Wintun, loaded at run time).
 //!   dns.rs       the DNS resolver's sockets, the adapters' DNS servers (with a snapshot to
@@ -41,6 +42,7 @@ mod security;
 mod session;
 mod software;
 pub mod service;
+mod token;
 mod tray;
 mod tray_visibility;
 mod tunnel;
@@ -162,6 +164,28 @@ pub fn console_account() -> (Option<String>, Option<String>) {
     let sid = wts::session_user_sid(session);
     *cache = sid.clone().map(|sid| (session, name.to_string(), sid));
     (user, sid)
+}
+
+/// Is the user at the computer in the domain group `group_sid`, according to their logon token (not the
+/// server)? Remembered per (session, user, group): the token's groups don't change during a logon, and the
+/// workers ask on every pass. A failed lookup isn't remembered (the token may not be ready during a logon).
+pub fn console_user_in_group(group_sid: &str) -> bool {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(u32, String, String, bool)>> = Mutex::new(None);
+
+    let session = wts::interactive_session();
+    let (Some(session), Some(name)) = (session, session.and_then(wts::session_user)) else { return false };
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((s, u, g, answer)) = cache.as_ref() {
+        if *s == session && *u == name && g == group_sid {
+            return *answer;
+        }
+    }
+    let answer = token::session_user_in_group(session, group_sid);
+    if let Some(answer) = answer {
+        *cache = Some((session, name, group_sid.to_string(), answer));
+    }
+    answer.unwrap_or(false)
 }
 
 /// Screen pictures come from the session helper (started here, once). Starting it

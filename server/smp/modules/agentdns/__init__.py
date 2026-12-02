@@ -30,6 +30,11 @@ This module is the control plane for that:
              alone; dns/browser.py says what is in the list and how big it may be)
   doh        POST /api/v1/agentdns/agent/query (api.py, proxy.py): a signed DNS query in,
              the sinkhole's answer out
+  staff      with the policy's `staff_unfiltered` and the setting `unfiltered_upstream`, a PC where a staff
+             member with the permission agentdns.unfiltered is logged in (device.staff_session, classroom
+             module) resolves through DoH only and the server forwards its queries to `unfiltered_upstream`
+             (unfiltered_target). Any condition missing = filtered as for everyone (fails closed).
+  state      POST /agent/state: what the agent says it is doing (api.py), shown in GET /status
 
 Security notes for the DoH endpoint (details in proxy.py): devices are cached in memory for up
 to 60 s, so a retired or switched-off PC can still resolve for up to 60 s (the events that
@@ -55,20 +60,23 @@ from typing import Any, Literal
 from fastapi import APIRouter
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from pydantic_core import PydanticCustomError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core import db as database
 from smp.core.config import get_settings
 from smp.core.events import Event
-from smp.core.models import Device, DeviceStatus, ModuleSetting, Organization
-from smp.core.module import Module
+from smp.core.models import AuditLog, Device, DeviceStatus, ModuleSetting, Organization, Room
+from smp.core.module import Module, Permission
 from smp.core.orgs import unit_of
 from smp.core.policy import effective_policies
+from smp.core.roles import TEACHER
 from smp.modules.dns.browser import BROWSER_LIST_MAX, BrowserList, browser_blocklist
 
 log = logging.getLogger(__name__)
 
 KIND = "agentdns"
+UNFILTERED = "agentdns.unfiltered"
 DOH_PATH = "/api/v1/agentdns/agent/query"
 # What a unit's own sinkhole (`dns-sinkhole-<slug>`, unit_sinkhole) answers for a blocked name: the unit
 # generator sets that container's SINKHOLE_IP to this. Hosted units have no school-network route and so no
@@ -164,6 +172,24 @@ class AgentDnsSettings(BaseModel):
             raise _invalid("upstream", str(e)) from None
         return f"{host}:{port}"
 
+    unfiltered_upstream: str = Field(
+        "", description="DNS server (IPv4 address or address:port, default port 53) that queries of computers with a "
+        "staff member logged in are forwarded to instead of the sinkhole, when the policy lets staff skip the filter. "
+        "The intended value is the host's own resolver. Empty: the feature is off and everybody is filtered",
+    )
+
+    @field_validator("unfiltered_upstream")
+    @classmethod
+    def _v_unfiltered_upstream(cls, v: str) -> str:
+        if not v.strip():
+            return ""
+        try:
+            host, port = parse_host_port(v) if ":" in v else (v.strip(), DEFAULT_DNS_PORT)
+            host = parse_ipv4(host)  # an address, not a name: it must not depend on a lookup the filter could answer
+        except ValueError as e:
+            raise _invalid("unfiltered_upstream", str(e)) from None
+        return f"{host}:{port}"
+
 
 class AgentDnsPolicy(BaseModel):
     """Per org / building / room / device. `enabled: false` switches the resolver off where a
@@ -174,6 +200,10 @@ class AgentDnsPolicy(BaseModel):
         "fail_open",
         description="When no route to the sinkhole works: fail_open keeps an unfiltered fallback DNS server on the "
         "computer so the internet still works; fail_closed removes it (no internet until a route works), for exams",
+    )
+    staff_unfiltered: bool = Field(
+        False, description="Staff members (permission agentdns.unfiltered) logged in at this computer resolve through "
+        "the server's unfiltered_upstream setting instead of the sinkhole. Needs that setting and staff sessions",
     )
 
 
@@ -258,6 +288,30 @@ async def _tunnel_gateway(db: AsyncSession, device: Device) -> str | None:
     return str(allocator.gateway_address(net))
 
 
+async def unfiltered_target(db: AsyncSession, registry, device: Device, policy: AgentDnsPolicy,
+                            settings: AgentDnsSettings) -> tuple[str, int] | None:
+    """Where this PC's queries go unfiltered, or None (filtered). Every condition must hold: the policy, the
+    setting, a staff session (the classroom module sets device.staff_session from the user's SID and keeps
+    device -> SID in memory) and the permission of that user. An unknown user, a restart before the next
+    heartbeat, or a missing classroom/directory module all mean None."""
+    if not (policy.staff_unfiltered and settings.unfiltered_upstream and device.staff_session) or registry is None:
+        return None
+    if (classroom := registry.get("classroom")) is None or (session := classroom._domain_sessions.get(device.id)) is None:
+        return None
+    from smp.core.context import principal_for_user  # ruff: ignore[import-outside-top-level]
+    from smp.modules.classroom import staff_exemption_enabled, staff_session  # ruff: ignore[import-outside-top-level]
+
+    if not staff_session.is_staff(device, await staff_exemption_enabled(db, device.org_id)):
+        return None
+    user = await staff_session._user_by_sid(db, device.org_id, session[1])
+    if user is None or user.disabled or not (await principal_for_user(db, user, registry)).can(UNFILTERED):
+        return None
+    try:
+        return parse_host_port(settings.unfiltered_upstream)
+    except ValueError:
+        return None
+
+
 class BrowserListCache:
     """The browser block list per school. Computing it reads up to ~1000 rows, and every agent's config
     asks for it (all of them again after each change), so it is kept until a change of the DNS lists
@@ -303,16 +357,28 @@ class AgentDnsModule(Module):
     name = KIND
     title = "Agent DNS"
     description = "Site blocking that follows the computer: the agent's DNS resolver, its routes to the sinkhole"
-    # No permissions of its own: the status list follows who may see devices (core.devices.read,
-    # scoped like the devices list); the settings are admin-only (core.settings.read / write).
+    # The status list follows who may see devices (core.devices.read, scoped like the devices list); the
+    # settings are admin-only (core.settings.read / write). The one permission is a property of the user
+    # logged in at a PC, not a power to use (like classroom.staff_session): see unfiltered_target.
+    permissions = (
+        Permission(UNFILTERED, "Skip the school's DNS filtering while logged in at a shared computer", (TEACHER,),
+                   org_wide=True),
+    )
     settings_model = AgentDnsSettings
     policy_model = AgentDnsPolicy
 
     def __init__(self) -> None:
         from smp.modules.agentdns.proxy import DohProxy
 
-        self.proxy = DohProxy()
+        self.proxy = DohProxy(self)
         self.browser_lists = BrowserListCache()
+        # device id -> what its agent last reported (api.py POST /agent/state), newest last. Memory only: the
+        # agent re-sends every 10 minutes. shortcut: not cleared when a device is deleted, only bounded
+        # (api.MAX_REPORTS, oldest dropped); give it a core.device.deleted handler if that ever matters.
+        self.reports: dict[uuid.UUID, Any] = {}
+        # Devices resolving unfiltered now -> their org, for the audit entry when that changes (_note_unfiltered).
+        # shortcut: lost on restart, so a PC already unfiltered is audited as switching on once more.
+        self._unfiltered: dict[uuid.UUID, uuid.UUID] = {}
 
     def router(self) -> APIRouter:
         from smp.modules.agentdns.api import router
@@ -322,8 +388,21 @@ class AgentDnsModule(Module):
     def subscribe(self, bus) -> None:
         # Whatever can change a PC's right to resolve (the proxy remembers it for a minute).
         # The same events wake the agents' config (AgentModule.WAKE_ON).
-        for subject in ("core.policy.changed", "core.settings.changed", "core.device.*", "core.room.*", "core.building.*"):
+        # agent.config.changed: a staff session started or ended (published after the commit).
+        for subject in ("core.policy.changed", "core.settings.changed", "core.device.*", "core.room.*", "core.building.*",
+                        "agent.config.changed"):
             bus.subscribe(subject, self.proxy.on_event)
+
+        async def user_changed(event: Event) -> None:
+            # A role change can take the permission from a logged-in teacher without ending the staff session
+            # (classroom wakes the agents only when that flag changes): forget the cached devices and wake the
+            # agents, so that a PC that was unfiltered gets its filtered config.
+            await self.proxy.on_event(event)
+            if event.org_id in self._unfiltered.values():  # nobody in this school to take it from: wake nobody
+                await bus.publish(Event(subject="agent.config.changed", org_id=event.org_id, payload={"reason": "user changed"}))
+
+        for subject in ("core.user.updated", "core.user.deleted"):
+            bus.subscribe(subject, user_changed)
 
         async def lists_changed(event: Event) -> None:
             # The block list the browsers get changed: forget the computed one, then wake the agents
@@ -339,13 +418,17 @@ class AgentDnsModule(Module):
         """The "agentdns" section: absent unless the policy switches the resolver on for this PC.
         The same state gives the same section (the agent module hashes the config)."""
         if device.status != DeviceStatus.ACTIVE or (policy := await agentdns_enabled(db, device)) is None:
+            await self._note_unfiltered(db, device, False)
             return None
         settings = await load_settings(db, device.org_id)
+        unfiltered = await unfiltered_target(db, self.registry, device, policy, settings) is not None
+        await self._note_unfiltered(db, device, unfiltered)
         section: dict[str, Any] = {"enabled": True, "failure_mode": policy.failure_mode}
         lan = lan_route(settings)
-        if lan is not None:
+        # A staff PC resolves through DoH only (the server forwards it, proxy.py), not by the sinkhole's own routes.
+        if lan is not None and not unfiltered:
             section["lan"] = {"host": lan[0], "port": lan[1]}
-        if (gateway := await _tunnel_gateway(db, device)) is not None:
+        if not unfiltered and (gateway := await _tunnel_gateway(db, device)) is not None:
             section["tunnel"] = {"host": gateway, "port": DEFAULT_DNS_PORT}
         section["doh"] = {"path": DOH_PATH}
         org = await db.get(Organization, device.org_id)
@@ -359,7 +442,29 @@ class AgentDnsModule(Module):
             section["browser_blocklist"] = list(browser.entries)
         if browser.truncated:
             section["browser_blocklist_truncated"] = True
+        if unfiltered:  # keys only these PCs get: everybody else's config is as it was
+            section["unfiltered"] = True
+            section["session_user"] = device.logged_in_user
         return section
+
+    async def _note_unfiltered(self, db: AsyncSession, device: Device, now: bool) -> None:
+        """One audit entry when a PC switches to or from unfiltered; nothing per query."""
+        if now == (device.id in self._unfiltered):
+            return
+        if now:
+            self._unfiltered[device.id] = device.org_id
+        else:
+            self._unfiltered.pop(device.id, None)
+        building_id = await db.scalar(select(Room.building_id).where(Room.id == device.room_id)) if device.room_id else None
+        # Its own session: this runs while a heartbeat builds the config, and a long poll's second pass never commits.
+        async with database.sessionmaker()() as s:
+            s.add(AuditLog(
+                org_id=device.org_id, actor_type="system", actor_name=KIND,
+                action="agentdns.unfiltered.start" if now else "agentdns.unfiltered.stop",
+                target_type="device", target_id=str(device.id), building_ids=[building_id] if building_id else None,
+                details={"hostname": device.hostname, "user": device.logged_in_user},
+            ))
+            await s.commit()
 
 
 def ad_rule(org: Organization) -> dict[str, Any] | None:

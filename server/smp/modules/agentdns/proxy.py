@@ -15,6 +15,9 @@ because a PC may send hundreds of lookups a minute:
     in this process (AgentDnsModule.subscribe), so in practice it is seconds.
   * The host name is remembered too (host -> unit, `ttl`): a device may only use the host name of
     its own unit (several units can share a server, smp/core/orgs.py).
+  * A staff PC (DeviceEntry.unfiltered) is forwarded to the unfiltered upstream, decided from the cached
+    entry; the staff-session event clears the cache like the other changes. If that upstream fails the
+    query takes the filtered path (fails closed), see api.query.
   * No replay guard. A replayed query only gets the same public DNS answer back; the guard
     keeps every signature for 10 minutes and gets slow above ~10 000 entries, which one
     school's lookups would reach in a minute. The signature and the clock-skew check stay.
@@ -57,6 +60,7 @@ class DeviceEntry:
     key: ec.EllipticCurvePublicKey
     enabled: bool
     upstream: tuple[str, int]
+    unfiltered: tuple[str, int] | None = None  # a staff PC's queries go here instead (agentdns.unfiltered_target)
 
 
 def unauthorized(why: str) -> AppError:
@@ -113,7 +117,8 @@ class _UdpQuery(asyncio.DatagramProtocol):
 
 
 class DohProxy:
-    def __init__(self) -> None:
+    def __init__(self, module=None) -> None:
+        self.module = module  # the AgentDnsModule: its registry decides who is unfiltered
         self.ttl = 60.0
         self.negative_ttl = 10.0
         self.max_entries = 8192
@@ -153,7 +158,7 @@ class DohProxy:
 
     async def _load(self, fingerprint: str) -> DeviceEntry | None:
         """The one database lookup per device per ttl."""
-        from smp.modules.agentdns import agentdns_enabled, load_settings, upstream_of
+        from smp.modules.agentdns import agentdns_enabled, load_settings, unfiltered_target, upstream_of
 
         async with db.sessionmaker()() as s:
             rows = (await s.execute(
@@ -165,14 +170,18 @@ class DohProxy:
             parsed = crypto.parse_public_key(device.agent_public_key or "")
             if parsed is None:
                 return None
-            enabled = await agentdns_enabled(s, device) is not None
+            policy = await agentdns_enabled(s, device)
+            enabled, unfiltered = policy is not None, None
             try:
-                upstream = upstream_of(await load_settings(s, device.org_id))
+                settings = await load_settings(s, device.org_id)
+                upstream = upstream_of(settings)
+                if policy is not None and self.module is not None:
+                    unfiltered = await unfiltered_target(s, self.module.registry, device, policy, settings)
             except ValueError:  # a bad SMP_DNS_UPSTREAM: nothing can be forwarded
                 log.warning("agentdns: SMP_DNS_UPSTREAM is not host:port")
                 enabled = False
                 upstream = ("", 0)
-            return DeviceEntry(device.id, device.org_id, parsed[0], enabled, upstream)
+            return DeviceEntry(device.id, device.org_id, parsed[0], enabled, upstream, unfiltered)
 
     async def device(self, fingerprint: str) -> DeviceEntry | None:
         now = self.clock()

@@ -31,7 +31,7 @@ from smp.core.events import Event
 from smp.core.models import Device, DeviceStatus, Policy, PolicyAssignment
 from smp.core.security import decrypt_secret
 from smp.modules.agent.api import _audit, authenticate_agent
-from smp.modules.domainjoin import KIND, MANAGE, NAME_HELP, domainjoin_policy, initial_state, valid_netbios_name
+from smp.modules.domainjoin import KIND, MANAGE, NAME_HELP, agentdns_applies, domainjoin_policy, initial_state, valid_netbios_name
 from smp.modules.domainjoin import models as m
 from smp.modules.domainjoin.models import DomainJoin
 from smp.modules.domainjoin.service import ERROR_MAX, DomainJoinService, building_ids_of
@@ -148,7 +148,8 @@ class DeviceJoin(BaseModel):
     device_id: uuid.UUID
     enabled: bool  # joining is on for it by policy
     # None: not on, or not approved yet and nothing happened. Otherwise one of requested, provisioning, ready,
-    # joined_pending_reboot, joined, unsupported_edition, invalid_name, joined_other_domain, trust_broken, failed.
+    # joined_pending_reboot, joined, unsupported_edition, invalid_name, joined_other_domain, trust_broken, failed,
+    # and needs_agent_dns (not joined yet, and agentdns does not apply to it: nothing is provisioned).
     state: str | None = None
     machine_name: str | None = None
     error: str | None = None  # why it failed or was refused (the UI translates the state; this is the detail)
@@ -161,10 +162,12 @@ class DeviceJoin(BaseModel):
     edition: str | None = None  # its Windows edition, as it reported
 
 
-def _entry(device: Device, row: DomainJoin | None, enabled: bool) -> DeviceJoin:
+async def _entry(s, device: Device, row: DomainJoin | None, enabled: bool) -> DeviceJoin:
     state = row.state if row is not None else (initial_state(device) if enabled and device.status == DeviceStatus.ACTIVE else None)
     if row is None and state == m.REQUESTED and "domain" not in (device.agent_capabilities or []):
         state = "agent_outdated"  # shown only: the service skips PCs whose agent can't join (no row is made)
+    elif enabled and state in m.NOT_JOINED and not await agentdns_applies(s, device):
+        state = m.NEEDS_AGENT_DNS  # shown only, like agent_outdated
     if row is None:
         return DeviceJoin(device_id=device.id, enabled=enabled, state=state,
                           error=NAME_HELP if state == m.INVALID_NAME else None)
@@ -187,7 +190,7 @@ async def join_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))) 
         select(PolicyAssignment.id).join(Policy, Policy.id == PolicyAssignment.policy_id)
         .where(PolicyAssignment.org_id == ctx.org_id, Policy.kind == KIND).limit(1)
     ) is not None
-    return [_entry(d, rows.get(d.id), any_policy and await domainjoin_policy(ctx.db, d) is not None) for d in devices]
+    return [await _entry(ctx.db, d, rows.get(d.id), any_policy and await domainjoin_policy(ctx.db, d) is not None) for d in devices]
 
 
 # --------------------------------------------------------------------------- retry
@@ -223,7 +226,7 @@ async def retry(device_id: uuid.UUID, ctx: Ctx = Depends(require(MANAGE, any_roo
     ctx.audit("domainjoin.retry", device, {"hostname": device.hostname, "from": old_state, "to": row.state})
     await ctx.commit()
     _service_of(ctx).kick_background()
-    return _entry(device, row, True)
+    return await _entry(ctx.db, device, row, True)
 
 
 def _service_of(ctx: Ctx) -> DomainJoinService:

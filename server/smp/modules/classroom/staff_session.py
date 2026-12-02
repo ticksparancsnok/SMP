@@ -9,6 +9,12 @@ screen lock, screen monitoring and remote control are off for that PC. The heart
 (modules/agent/api.py) asks ClassroomModule.update_staff_session() on every presence
 report; that asks decide() below and stores the answer in `device.staff_session`.
 
+Offline-proof (step 2): the server decides, but a PC the server can't reach when a teacher
+logs on keeps the old config. So while the exemption is on the classroom config also carries
+`staff_group_sid`, the objectSid of the directory's SMP-Staff group (staff_group_sid() below),
+and the agent (core/session_guard.rs) checks by itself whether the console user's token holds
+it; the group is exactly the users with `classroom.staff_session` (directory/desired.py).
+
 The whole thing is off until an admin sets the classroom module setting
 `staff_exemption`. While it is off, nothing here has any effect: the flag is never set,
 and the readers below ignore a stale flag.
@@ -16,6 +22,7 @@ and the readers below ignore a stale flag.
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from typing import TYPE_CHECKING
@@ -29,6 +36,7 @@ from smp.core.models import Device
 if TYPE_CHECKING:
     from smp.core.models import User
 
+log = logging.getLogger(__name__)
 STAFF_PERMISSION = "classroom.staff_session"
 # A user of a Windows domain: S-1-5-21-<three domain numbers>-<RID>. The SID of a local
 # account is S-1-5-21-<the PC's numbers>-<RID> and looks the same; it is told apart only by
@@ -53,6 +61,22 @@ async def _user_by_sid(db: AsyncSession, org_id: uuid.UUID, sid: str) -> User | 
     except ImportError:
         return None
     return await user_by_sid(db, org_id, sid)
+
+
+async def staff_group_sid(db: AsyncSession, org_id: uuid.UUID) -> str | None:
+    """The objectSid of the SMP-Staff group for the agents' offline check; None without the directory
+    module, a domain or a synced group. Read from the mapping table, so an unreachable domain controller
+    changes nothing; any failure means "no key", never a failed config."""
+    enabled = get_settings().enabled_module_names()
+    if enabled is not None and "directory" not in enabled:
+        return None
+    try:
+        from smp.modules.directory.lookup import staff_group_sid as lookup
+
+        return await lookup(db, org_id)
+    except Exception:  # noqa: BLE001 - the config of every agent hangs on this
+        log.warning("couldn't read the SMP-Staff group's SID", exc_info=True)
+        return None
 
 
 async def decide(db: AsyncSession, registry, device: Device, user_name: str | None, user_sid: str | None) -> bool:

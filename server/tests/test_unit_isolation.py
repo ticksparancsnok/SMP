@@ -167,6 +167,7 @@ AGENT_ROUTES = {
     ("PUT", "/api/v1/classroom/agent/remote/frame"), ("GET", "/api/v1/classroom/agent/remote/input"),
     ("GET", "/api/v1/software/agent/packages/{package_id}"), ("POST", "/api/v1/software/agent/status"),
     ("POST", "/api/v1/tunnel/agent/register"), ("POST", "/api/v1/agentdns/agent/query"),
+    ("POST", "/api/v1/agentdns/agent/state"),
     ("POST", "/api/v1/domainjoin/agent/blob"), ("POST", "/api/v1/domainjoin/agent/report"),
 }
 

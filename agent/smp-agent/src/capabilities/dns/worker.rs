@@ -23,6 +23,16 @@
 //! `fail_open`, the DNS settings are restored at once, so the PC isn't left without
 //! DNS; `fail_closed` leaves them as they are (that is what it is for).
 //!
+//! The state is reported to the server (`StateReport`, POST `REPORT_PATH`) whenever it
+//! changes and every `report_every`, from a short-lived thread so a slow server never holds
+//! the control thread (stopping, restoring the adapters) up; a 404 (an older server) stops
+//! the reports until the config changes.
+//!
+//! The session guard (core/session_guard.rs): a section that names a `session_user` is
+//! applied only while that user is logged in (`pick`). Until then the config in use stays,
+//! and when the console user changes away from the section's user, the last section without
+//! a `session_user` takes over again.
+//!
 //! Also here: the network-change hook (`epoch`: a counter of the network/route changes
 //! the HTTPS client saw, see `Client::net_epoch`) and the route re-probe thread.
 
@@ -33,7 +43,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
+
 use super::backend::DnsBackend;
+use crate::core::api::ApiError;
+use crate::core::session_guard::SessionGuard;
 use super::cache::Clock;
 use super::config::{BrowserBlock, DnsConfig, FailureMode, Parsed};
 use super::packet::{self, TYPE_A};
@@ -60,6 +74,8 @@ pub struct Timing {
     pub selftest_timeout: Duration,
     /// Before the next try after the self-test failed.
     pub selftest_retry: Duration,
+    /// Between repeats of an unchanged state report (the server keeps it in memory only).
+    pub report_every: Duration,
 }
 
 impl Default for Timing {
@@ -73,6 +89,7 @@ impl Default for Timing {
             adapter_backoff_max: Duration::from_secs(300),
             selftest_timeout: Duration::from_millis(800),
             selftest_retry: Duration::from_secs(5),
+            report_every: Duration::from_secs(600),
         }
     }
 }
@@ -115,6 +132,24 @@ pub struct Status {
 
 pub type SharedStatus = Arc<Mutex<Status>>;
 
+/// Where the state goes (an older server answers 404).
+pub const REPORT_PATH: &str = "/api/v1/agentdns/agent/state";
+
+/// The body of the report: what the server shows about this PC's resolver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StateReport {
+    /// "active" | "bind_failed" | "adapter_failed" | "off"
+    pub state: &'static str,
+    pub error: Option<String>,
+    /// "lan" | "tunnel" | "doh"
+    pub route: Option<&'static str>,
+    pub unfiltered: bool,
+    pub config_version: Option<String>,
+}
+
+/// Sends a report to the server (`Client::post_no_answer`; a test double in tests).
+pub type ReportFn = Arc<dyn Fn(&StateReport) -> Result<(), ApiError> + Send + Sync>;
+
 pub fn new_status() -> SharedStatus {
     Arc::new(Mutex::new(Status { state: State::Off, route: None, adapters_set: false, last_error: None }))
 }
@@ -133,6 +168,9 @@ pub struct Parts {
     pub limits: Limits,
     /// Set to make the worker behave as if the listeners had died (a test of that path).
     pub kill_listeners: Arc<AtomicBool>,
+    /// Who is logged in at the console (a section for another user is held back).
+    pub guard: SessionGuard,
+    pub report: ReportFn,
 }
 
 enum Adapters {
@@ -170,16 +208,27 @@ pub struct Worker {
     probing: Arc<AtomicBool>,
     /// Problems already said at warn level (the same one again goes to debug).
     said: HashSet<String>,
+    /// The last report tried (sent or not) and when.
+    last_report: Option<(StateReport, Instant)>,
+    report_busy: Arc<AtomicBool>,
+    /// The server answered 404: no reports until the config changes.
+    report_unsupported: Arc<AtomicBool>,
 }
 
 impl Worker {
     pub fn new(parts: Parts, status: SharedStatus) -> Self {
         let last_epoch = (parts.epoch)();
-        Self { parts, status, last_epoch, probing: Arc::new(AtomicBool::new(false)), said: HashSet::new() }
+        Self { parts, status, last_epoch, probing: Arc::new(AtomicBool::new(false)), said: HashSet::new(),
+            last_report: None, report_busy: Arc::new(AtomicBool::new(false)), report_unsupported: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     pub fn run(mut self, inbox: Receiver<Message>, initial: Parsed) {
-        let mut desired = initial;
+        let mut desired = initial.clone();
+        // `latest`: what the server said last. `plain`: the last of it without a
+        // `session_user` (what to fall back to). `desired`: what is applied.
+        let mut plain = (initial.session_user().is_none()).then(|| initial.clone());
+        let mut latest = initial;
         let mut live: Option<Live> = None;
         self.note_invalid(&desired);
         if !matches!(desired, Parsed::On(_)) {
@@ -189,9 +238,13 @@ impl Worker {
         loop {
             match inbox.recv_timeout(self.parts.timing.tick) {
                 Ok(Message::Config(new)) => {
-                    if new != desired {
+                    let new = *new;
+                    if new != latest {
                         self.note_invalid(&new);
-                        desired = new;
+                        if new.session_user().is_none() {
+                            plain = Some(new.clone());
+                        }
+                        latest = new;
                     }
                 }
                 Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => {
@@ -203,7 +256,80 @@ impl Worker {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
+            let want = self.pick(&latest, &plain, &desired);
+            if want != desired {
+                desired = want;
+                self.report_unsupported.store(false, Ordering::SeqCst);
+            }
             self.step(&desired, &mut live);
+            self.report(&desired);
+        }
+    }
+
+    /// The section to apply: the server's latest, unless it was made for somebody else
+    /// than the console user. Then the one in use stays (unless that is also for somebody
+    /// else: then the last one without a user), and with none of those the latest is applied
+    /// as it is: its routes are DoH only and the server's proxy checks who asks every time.
+    fn pick(&mut self, latest: &Parsed, plain: &Option<Parsed>, desired: &Parsed) -> Parsed {
+        if !self.parts.guard.holds_off(latest.session_user()) {
+            latest.clone()
+        } else if !self.parts.guard.holds_off(desired.session_user()) {
+            desired.clone()
+        } else {
+            plain.clone().unwrap_or_else(|| latest.clone())
+        }
+    }
+
+    /// Tell the server what the resolver is doing now (see the top of this file).
+    fn report(&mut self, desired: &Parsed) {
+        let (state, last_error, route) = {
+            let s = self.status.lock().unwrap();
+            (s.state, s.last_error.clone(), s.route)
+        };
+        let text = match state {
+            State::Active => "active",
+            State::Off => "off",
+            State::BindFailed => "bind_failed",
+            State::Degraded => "adapter_failed",
+            State::Starting => return,
+        };
+        let (unfiltered, config_version) = match desired {
+            Parsed::On(cfg) => (cfg.unfiltered, Some(cfg.version.clone())),
+            _ => (false, None),
+        };
+        let error = match desired {
+            Parsed::Invalid(why) => Some(why.clone()),
+            _ => last_error,
+        };
+        let report = StateReport {
+            state: text,
+            error: error.map(|e| e.chars().take(500).collect()),
+            route: route.map(Route::label),
+            unfiltered,
+            config_version,
+        };
+        // an agent whose resolver was never on has nothing to say
+        let nothing_yet = self.last_report.is_none() && state == State::Off;
+        let unchanged = self.last_report.as_ref().is_some_and(|(old, at)| *old == report && at.elapsed() < self.parts.timing.report_every);
+        if nothing_yet || unchanged || self.report_unsupported.load(Ordering::SeqCst) || self.report_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.last_report = Some((report.clone(), Instant::now()));
+        let (send, busy, unsupported) = (self.parts.report.clone(), self.report_busy.clone(), self.report_unsupported.clone());
+        let busy_after = busy.clone();
+        let spawned = std::thread::Builder::new().name("dns-report".into()).spawn(move || {
+            match send(&report) {
+                Ok(()) => {}
+                Err(ApiError::Http { status: 404, .. }) => {
+                    log::debug!("dns: the server doesn't take state reports; not sending them until the config changes");
+                    unsupported.store(true, Ordering::SeqCst);
+                }
+                Err(e) => log::debug!("dns: can't report the state to the server: {e}"),
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            busy_after.store(false, Ordering::SeqCst);
         }
     }
 
@@ -278,6 +404,8 @@ impl Worker {
                 log::info!("dns: the server's DNS settings changed; applying them");
                 let mode_changed = l.cfg.failure_mode != cfg.failure_mode;
                 l.cfg = cfg.clone();
+                // a new resolver has an empty cache: an answer cached under the old settings (a
+                // student's blocked one, a teacher's unfiltered one) is never served under these
                 *l.shared.write().unwrap() = self.build_resolver(cfg);
                 if mode_changed && l.listeners.is_some() {
                     l.adapters = Adapters::Pending(Instant::now());

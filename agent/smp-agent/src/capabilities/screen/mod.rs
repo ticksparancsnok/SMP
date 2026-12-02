@@ -62,6 +62,9 @@ pub struct ScreenConfig {
     /// Read from the section by `from_section` (a wrong type must not spoil the rest).
     #[serde(skip)]
     pub session_user: Option<String>,
+    /// The section's `staff_group_sid` (the guard's offline staff check), validated by `from_section`.
+    #[serde(skip)]
+    pub staff_group_sid: Option<String>,
 }
 
 impl Default for ScreenConfig {
@@ -76,6 +79,7 @@ impl Default for ScreenConfig {
             detail_interval_s: 2,
             upload_path: "/api/v1/classroom/frames".into(),
             session_user: None,
+            staff_group_sid: None,
         }
     }
 }
@@ -84,6 +88,7 @@ impl ScreenConfig {
     pub fn from_section(section: Option<&Value>) -> Self {
         let mut c: Self = section.and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         c.session_user = session_guard::session_user_of(section);
+        c.staff_group_sid = session_guard::staff_group_sid_of(section);
         c.interval_s = c.interval_s.clamp(1, 300);
         c.detail_interval_s = c.detail_interval_s.clamp(1, 60);
         c.width = c.width.clamp(160, 1280);
@@ -218,7 +223,7 @@ impl Worker {
 
     /// The session guard: is somebody else logged in than the user the config is for?
     fn held_off(&mut self) -> bool {
-        let held = self.config.active && self.guard.holds_off(self.config.session_user.as_deref());
+        let held = self.config.active && self.guard.holds_off_for(self.config.session_user.as_deref(), self.config.staff_group_sid.as_deref());
         if held != self.held {
             if held {
                 log::info!("another user logged on than monitoring was meant for ({:?}): no pictures", self.config.session_user);

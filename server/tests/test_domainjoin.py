@@ -23,6 +23,7 @@ from smp.core import db
 from smp.core.events import Event
 from smp.core.models import AuditLog, Device, DeviceStatus
 from smp.core.security import decrypt_secret
+from smp.modules import agentdns
 from smp.modules.agent.api import agent_config
 from smp.modules.directory import ldapconn
 from smp.modules.directory.ldapconn import DirInfo, Readiness
@@ -91,6 +92,13 @@ async def dc(tmp_path, monkeypatch, app):
         return OU
 
     monkeypatch.setattr(service, "computer_ou", computer_ou)
+    real_agentdns = agentdns.agentdns_enabled
+    fake.real_agentdns = False  # True: the real agentdns policy decides (the tests of the gate)
+
+    async def agentdns_enabled(s, device):
+        return await real_agentdns(s, device) if fake.real_agentdns else agentdns.AgentDnsPolicy()
+
+    monkeypatch.setattr(agentdns, "agentdns_enabled", agentdns_enabled)
     svc(app)._queued = False
     fake.task = asyncio.create_task(fake.run())
     yield fake
@@ -280,6 +288,44 @@ async def test_invalid_names_are_not_joined(app, admin, dc):
     await settle(app)
     assert (await row_of(device_id)).state == "ready" and [r["machine_name"] for r in dc.seen] == ["LAB-PC"]
     assert (await row_of(device_id)).last_error is None
+
+
+# --------------------------------------------------------------------------- the agentdns gate
+
+
+async def agentdns_policy(admin) -> None:
+    pol = await admin.post("/api/v1/policies", json={"kind": "agentdns", "name": f"dns-{uuid.uuid4().hex[:8]}", "data": {"enabled": True}})
+    assert pol.status_code == 201, pol.text
+    r = await admin.post("/api/v1/policy-assignments", json={"policy_id": pol.json()["id"], "target_type": "org", "priority": 0})
+    assert r.status_code == 201, r.text
+
+
+async def test_a_pc_waits_for_agentdns_and_joins_once_it_applies(app, admin, dc):
+    dc.real_agentdns = True
+    agent, device_id = await pc(app, admin, hostname="NODNS1")
+    await switch(admin, "org")
+    await settle(app)
+    assert dc.seen == [] and await row_of(device_id) is None  # nothing provisioned, nothing stored
+    assert await section(app, agent) == {"enabled": True, "domain": "ad.test", "netbios": "AD", "state": "needs_agent_dns",
+                                         "blob": False, "reboot": {"nightly": "02:00"}}
+    assert (await status_of(admin))[device_id]["state"] == "needs_agent_dns"
+
+    await agentdns_policy(admin)  # no retry: the policy change starts a pass
+    await settle(app)
+    assert (await row_of(device_id)).state == "ready" and [r["machine_name"] for r in dc.seen] == ["NODNS1"]
+    assert (await section(app, agent))["state"] == "ready" and (await section(app, agent))["blob"] is True
+    assert (await status_of(admin))[device_id]["state"] == "ready"
+
+
+async def test_a_joined_pc_stays_joined_without_agentdns(app, admin, dc):
+    await switch(admin, "org")
+    agent, device_id = await joined_pc(app, admin, hostname="NODNS2")
+    assert (await agent.post(REPORT, {"state": "joined", "domain": "ad.test"})).status_code == 200
+    dc.real_agentdns = True  # agentdns does not apply
+    assert (await section(app, agent))["state"] == "joined"
+    assert (await status_of(admin))[device_id]["state"] == "joined"
+    await settle(app)
+    assert (await row_of(device_id)).state == "joined"
 
 
 # --------------------------------------------------------------------------- the queue

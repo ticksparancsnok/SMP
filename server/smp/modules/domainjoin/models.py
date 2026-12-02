@@ -21,6 +21,11 @@ INVALID_NAME = "invalid_name"  # the PC's name is not a NetBIOS name: "rename th
 JOINED_OTHER_DOMAIN = "joined_other_domain"
 TRUST_BROKEN = "trust_broken"
 FAILED = "failed"  # the domain controller failed (no blob), or the PC failed to join with the blob (blob kept)
+# Shown (never stored): the PC is not in the domain yet and agentdns does not apply to it, so it would
+# find no domain controller (the LAN sinkhole has no AD zone). Nothing is provisioned until it applies.
+NEEDS_AGENT_DNS = "needs_agent_dns"
+# The states a PC is still on its way in from: only these are held back by NEEDS_AGENT_DNS.
+NOT_JOINED = (REQUESTED, PROVISIONING, READY, FAILED)
 
 # What the agent may report (its own view; the server adds requested, provisioning and ready).
 REPORTED_STATES = (UNSUPPORTED_EDITION, INVALID_NAME, JOINED_OTHER_DOMAIN, JOINED_PENDING_REBOOT, JOINED, TRUST_BROKEN, FAILED)
