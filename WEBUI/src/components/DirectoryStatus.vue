@@ -61,6 +61,11 @@ watch(
   },
 )
 
+// External domain controller: SMP only reads it; `external` is the result of the last read.
+const external = () => status.value?.mode === 'external'
+const externalCounts = () => (status.value?.external ?? {}) as Record<string, number>
+const externalErrors = () => ((status.value?.external ?? {}).errors ?? []) as string[]
+
 const configured = () => !!status.value && status.value.state !== 'not_configured' && status.value.state !== 'dc_not_ready'
 const canSync = () =>
   !!status.value && ['idle', 'ok', 'error'].includes(status.value.state) && !status.value.running && !syncing.value
@@ -79,7 +84,8 @@ async function syncNow() {
   result.value = null
   try {
     const run = await api.post<DirectoryRun>('/directory/sync')
-    if (run.ok) result.value = { kind: 'ok', text: t('directory.sync_ok', { writes: writesText(run.writes) }) }
+    if (run.ok)
+      result.value = { kind: 'ok', text: external() ? t('directory.sync_ok_external') : t('directory.sync_ok', { writes: writesText(run.writes) }) }
     else result.value = { kind: 'warn', text: runError(run) || t('directory.sync_problems') }
   } catch (e) {
     result.value = { kind: 'err', text: errorText(e) }
@@ -98,12 +104,14 @@ async function syncNow() {
     <template v-if="status">
       <div class="chips">
         <span class="badge" :class="STATE_CLASS[status.state]">{{ tOr(`directory.state.${status.state}`, status.state) }}</span>
+        <span v-if="external()" class="badge info">{{ t('directory.external.badge') }}</span>
         <span v-if="status.running" class="badge info">{{ t('directory.running') }}</span>
         <span v-if="status.domain" class="small">
           {{ t('directory.domain') }}: <span class="mono">{{ status.domain }}</span>
         </span>
       </div>
       <p class="muted small" style="margin: 0">{{ tOr(`directory.state_help.${status.state}`, '') }}</p>
+      <p v-if="external()" class="muted small" style="margin: 0">{{ t('directory.external.help') }}</p>
       <p v-if="status.detail" class="muted small" style="margin: 0">{{ t('directory.detail', { detail: status.detail }) }}</p>
 
       <template v-if="configured()">
@@ -125,7 +133,7 @@ async function syncNow() {
                 {{ status.last_run.ok ? t('directory.run_ok') : t('directory.run_failed') }}
               </span>
             </div>
-            <div class="small">{{ writesText(status.last_run.writes) }}</div>
+            <div v-if="!external()" class="small">{{ writesText(status.last_run.writes) }}</div>
             <div v-if="status.last_run.error" class="alert err" style="margin: 0">{{ runError(status.last_run) }}</div>
           </template>
           <div v-else class="small muted">{{ t('directory.no_run') }}</div>
@@ -134,7 +142,10 @@ async function syncNow() {
         <div class="small">{{ t('directory.last_success') }}: {{ status.last_success_at ? `${fmtDate(status.last_success_at)} (${fmtRelative(status.last_success_at)})` : '–' }}</div>
         <div v-if="status.next_run_at" class="small">{{ t('directory.next_run') }}: {{ fmtDate(status.next_run_at) }}</div>
 
-        <div class="chips">
+        <div v-if="external() && status.external" class="small">
+          {{ t('directory.external.last') }}: {{ t('directory.external.counts', externalCounts()) }}
+        </div>
+        <div v-else-if="!external()" class="chips">
           <span class="badge">{{ t('directory.count.users') }}: {{ status.mapped.users }}</span>
           <span v-if="status.mapped.pending_purge" class="badge">{{ t('directory.count.pending_purge') }}: {{ status.mapped.pending_purge }}</span>
           <span class="badge">{{ t('directory.count.computers') }}: {{ status.mapped.computers }}</span>
@@ -145,6 +156,16 @@ async function syncNow() {
           <span class="badge">{{ t('directory.count.ous') }}: {{ status.mapped.ous }}</span>
         </div>
 
+        <details v-if="external() && externalErrors().length" open>
+          <summary>{{ t('directory.errors', { count: externalErrors().length }) }}</summary>
+          <p class="muted small">{{ t('directory.english_only') }}</p>
+          <ul class="small" style="margin: 0; padding-left: 20px">
+            <li v-for="(e, i) in externalErrors().slice(0, LIST_LIMIT)" :key="i">{{ e }}</li>
+            <li v-if="externalErrors().length > LIST_LIMIT" class="muted">
+              {{ t('directory.more', { count: externalErrors().length - LIST_LIMIT }) }}
+            </li>
+          </ul>
+        </details>
         <details v-if="status.last_run?.errors.length" open>
           <summary>{{ t('directory.errors', { count: status.last_run.errors.length }) }}</summary>
           <p class="muted small">{{ t('directory.english_only') }}</p>

@@ -324,6 +324,25 @@ fn registers_when_no_address_is_known_and_not_again_once_it_is() {
 }
 
 #[test]
+fn a_peer_the_server_dropped_is_registered_again_while_running() {
+    let (dir, agent_public) = registered_state();
+    let gateway = Gateway::start(agent_public);
+    let backend = FakeBackend::recording();
+    let new_address: Ipv4Addr = "10.88.0.16".parse().unwrap();
+    let registrar = FakeRegistrar::new(vec![Ok(new_address)]);
+    let mut tunnel = tunnel(&registrar, Box::new(backend.clone()), dir.path(), None);
+    tunnel.apply_config(Some(&section(&gateway, Some("10.77.0.20"))));
+    let (spec, _os) = open_adapter(&backend);
+    assert_eq!((spec.address, registrar.calls()), (address(), 0), "registered: no request");
+
+    // a new subnet: the server's config has no address any more (the rest is the same)
+    tunnel.apply_config(Some(&section(&gateway, None)));
+    let (spec, _os) = open_adapter(&backend);
+    assert_eq!((spec.address, registrar.calls()), (new_address, 1), "registered again, the new address is used");
+    tunnel.stop();
+}
+
+#[test]
 fn a_key_another_pc_uses_is_replaced_and_registered_again() {
     let dir = tempfile::tempdir().unwrap();
     let gateway = Gateway::start([9u8; 32]);

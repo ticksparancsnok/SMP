@@ -26,6 +26,7 @@ from typing import Any
 from sqlalchemy import select
 
 from smp.core import db
+from smp.core.config import get_settings
 from smp.core.events import Event
 from smp.core.models import AuditLog, Device, DeviceStatus, Policy, PolicyAssignment, Room
 from smp.core.orgs import Unit, iter_orgs, unit_of
@@ -164,6 +165,8 @@ class DomainJoinService:
         # Housekeeping (blobs nobody fetched, restart leftovers) is the same whether or not the DC is there. A unit
         # without a domain has nothing to provision: it gets that and no more.
         await self._housekeeping(org_id, unit)
+        if get_settings().external_dc:
+            return  # an external domain controller is read only for SMP: no computer accounts, no join blobs
         if not dcqueue.dir_present(unit) or ldapconn.readiness(unit).info is None:
             return  # no domain controller (yet): nothing to ask
         todo = await self._plan(org_id)
@@ -230,7 +233,7 @@ class DomainJoinService:
                 if await domainjoin_policy(s, device) is None:
                     continue
                 if "domain" not in (device.agent_capabilities or []):
-                    continue  # an agent without the join capability would never pick the blob up
+                    continue  # the agent hasn't reported its capabilities yet (no heartbeat since approval)
                 if not valid_netbios_name(device.hostname):
                     self._set_invalid_name(s, device, row, await building_ids_of(s, device))
                     continue

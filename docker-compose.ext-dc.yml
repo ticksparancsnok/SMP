@@ -1,0 +1,21 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+# Override for an EXTERNAL domain controller (SMP_DC_MODE=external; the school's own Windows AD or
+# compatible DC, no samba-dc container). install.sh turns it on by putting
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.ext-dc.yml
+# in .env. It gives the server the bind password (and the CA, if any) that install.sh wrote into
+# ./secrets/ext_dc, read-only at /run/ext_dc (SMP_EXT_DC_BIND_PASSWORD_FILE, SMP_EXT_DC_CA_FILE).
+# A folder, not single files: docker would create a missing file as a directory. The files are mode
+# 644 behind ./secrets (mode 700): the server runs as uid 10001. docs/domain-controller.md.
+services:
+  server:
+    volumes:
+      - ./secrets/ext_dc:/run/ext_dc:ro
+  wg:
+    environment:
+      # The external DC is on the LAN: the gateway must not route SMP_DC_IP to a samba-dc container
+      # that does not exist (an address outside the tunnel subnet would stop the gateway). Whether
+      # tunnel PCs reach the DC is decided by the server's tunnel destinations.
+      SMP_DC_IP: ""

@@ -1672,7 +1672,8 @@ export interface paths {
         put?: never;
         /**
          * Directory Sync
-         * @description Sync now (waits for a run that is going on, then runs once more).
+         * @description Sync now (waits for a run that is going on, then runs once more). With an external domain controller: the read-only
+         *     sync of its users (nothing is written there).
          */
         post: operations["directory_sync_api_v1_directory_sync_post"];
         delete?: never;
@@ -2661,6 +2662,11 @@ export interface components {
              *     }
              */
             preferences: components["schemas"]["PreferencesOut"];
+            /**
+             * Guests Available
+             * @default false
+             */
+            guests_available: boolean;
         };
         /** MemberOut */
         MemberOut: {
@@ -2909,7 +2915,7 @@ export interface components {
          *     roles in the module manifests.
          * @enum {string}
          */
-        Role: "admin" | "unit_manager" | "manager" | "teacher" | "student";
+        Role: "admin" | "unit_manager" | "manager" | "teacher" | "student" | "guest";
         /**
          * RoleIn
          * @description One role assignment: org-wide (no scope), for a building or for a room (never
@@ -3431,6 +3437,16 @@ export interface components {
         };
         /** StatusOut */
         StatusOut: {
+            /**
+             * Mode
+             * @default samba
+             * @enum {string}
+             */
+            mode: "samba" | "external";
+            /** External */
+            external?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * State
              * @enum {string}

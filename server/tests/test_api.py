@@ -261,7 +261,7 @@ async def test_dashboard(app, admin):
     assert widgets["core.devices"]["value"] == 2
     assert "1 without a room" in widgets["core.devices"]["hint"]
     assert widgets["core.devices"]["data"] == {"online": 0, "unassigned": 1}  # the UI builds its hint from this
-    assert widgets["core.users"]["data"] == {"admin": 1, "unit_manager": 0, "manager": 0, "teacher": 0, "student": 0}
+    assert widgets["core.users"]["data"] == {"admin": 1, "unit_manager": 0, "manager": 0, "teacher": 0, "student": 0, "guest": 0}
     assert widgets["core.users"]["value"] == 1
     assert widgets["core.recent_activity"]["kind"] == "list"
     assert widgets["shortlinks.mine"]["value"] == 0

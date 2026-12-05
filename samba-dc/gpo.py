@@ -5,9 +5,10 @@
 
 """The domain controller's baseline Group Policy (roadmap Phase 10).
 
-Three SMP-MANAGED group policy objects (GPOs), made and kept equal to SMP's baseline here:
+Four SMP-MANAGED group policy objects (GPOs), made and kept equal to SMP's baseline here:
 
     SMP Baseline - Students    user policy, linked to OU=Students,OU=Users,OU=SMP
+    SMP Baseline - Guests      user policy, linked to OU=Guests,OU=Users,OU=SMP
     SMP Baseline - Staff       user policy, linked to OU=Staff,OU=Users,OU=SMP
     SMP Baseline - Computers   computer policy, linked to OU=Computers,OU=SMP
 
@@ -110,7 +111,7 @@ def read_settings(env):
     cfg = {
         "staff_lock_minutes": _int_setting(env, "SMP_GPO_STAFF_LOCK_MINUTES", 10, 0, 1440, "minutes of idle time before a staff session locks; 0 = off"),
         "cached_logons": _int_setting(env, "SMP_GPO_CACHED_LOGONS", 50, 0, 50, "logons Windows remembers per PC; Windows allows at most 50"),
-        "profile_max_age_days": _int_setting(env, "SMP_GPO_PROFILE_MAX_AGE_DAYS", 30, 0, 3650, "days a student profile may stay unused; 0 = off"),
+        "profile_max_age_days": _int_setting(env, "SMP_GPO_PROFILE_MAX_AGE_DAYS", 30, 0, 3650, "days a student profile may stay unused; 0 = off (guest profiles are cleaned regardless)"),
         "public_host": "",
         "notes": [],
     }
@@ -227,10 +228,19 @@ def template(name):
         return f.read()
 
 
+STUDENT_ENTRIES = [("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "NoControlPanel", REG_DWORD, 1)]
+
+
 def wanted_students(cfg, ctx):
     """Only: Control Panel and Settings are blocked."""
-    pol = reg_pol([("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "NoControlPanel", REG_DWORD, 1)])
-    return {"User/Registry.pol": pol}, [], [CSE_REGISTRY_USER]
+    return {"User/Registry.pol": reg_pol(STUDENT_ENTRIES)}, [], [CSE_REGISTRY_USER]
+
+
+def wanted_guests(cfg, ctx):
+    """The students' settings, and 'Change a password' is hidden on Ctrl+Alt+Del (a guest account's
+    password is shared and fixed)."""
+    entries = STUDENT_ENTRIES + [("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", "DisableChangePassword", REG_DWORD, 1)]
+    return {"User/Registry.pol": reg_pol(entries)}, [], [CSE_REGISTRY_USER]
 
 
 def wanted_staff(cfg, ctx):
@@ -269,10 +279,10 @@ def wanted_computers(cfg, ctx):
     ps = "powershell.exe"
     ps_args = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "
     commands = []
-    if cfg["profile_max_age_days"] > 0:
-        name = "smp-profile-cleanup.ps1"
-        files[GPT_PATH_SCRIPTS + name] = template(name)
-        commands.append((ps, '%s"%s%s" -MaxAgeDays %d -StudentsOu "%s"' % (ps_args, unc, name, cfg["profile_max_age_days"], ctx["students_ou"])))
+    # always: guest profiles are removed at every boot; -MaxAgeDays 0 only switches the student rule off
+    name = "smp-profile-cleanup.ps1"
+    files[GPT_PATH_SCRIPTS + name] = template(name)
+    commands.append((ps, '%s"%s%s" -MaxAgeDays %d -StudentsOu "%s" -GuestsOu "%s"' % (ps_args, unc, name, cfg["profile_max_age_days"], ctx["students_ou"], ctx["guests_ou"])))
     if cfg["public_host"]:
         name = "smp-agent-repair.ps1"
         files[GPT_PATH_SCRIPTS + name] = template(name)
@@ -286,6 +296,7 @@ def wanted_computers(cfg, ctx):
 # key, GPO name, builder, OU to link (below the SMP OU), which part of the GPO it fills
 SPECS = (
     ("students", "SMP Baseline - Students", wanted_students, "OU=Students,OU=Users"),
+    ("guests", "SMP Baseline - Guests", wanted_guests, "OU=Guests,OU=Users"),
     ("staff", "SMP Baseline - Staff", wanted_staff, "OU=Staff,OU=Users"),
     ("computers", "SMP Baseline - Computers", wanted_computers, "OU=Computers"),
 )
@@ -570,6 +581,7 @@ def settle(domain):
     sids = role_group_sids(db, smp_ou)
     ctx_base = {
         "domain": domain, "students_ou": "OU=Students,OU=Users,%s" % smp_ou,
+        "guests_ou": "OU=Guests,OU=Users,%s" % smp_ou,
         "admin_sids": [sids[n] for n in ADMIN_GROUP_NAMES if n in sids],
     }
     pending = []
@@ -652,13 +664,18 @@ def selftest():
     check(read_settings({"SMP_PUBLIC_HOSTNAME": "SMP.School.hu."})["public_host"] == "smp.school.hu", "host name normalised")
     check(read_settings({"SMP_PUBLIC_HOSTNAME": 'a" b'})["public_host"] == "", "bad host name dropped")
 
-    ctx = {"domain": "ad.x.lan", "guid": "{G}", "students_ou": "OU=Students,OU=Users,OU=SMP,DC=ad,DC=x,DC=lan", "admin_sids": ["S-1-5-21-1-2-3-1111"]}
+    ctx = {"domain": "ad.x.lan", "guid": "{G}", "students_ou": "OU=Students,OU=Users,OU=SMP,DC=ad,DC=x,DC=lan", "guests_ou": "OU=Guests,OU=Users,OU=SMP,DC=ad,DC=x,DC=lan", "admin_sids": ["S-1-5-21-1-2-3-1111"]}
     files, mext, uext = wanted_computers(dict(cfg, public_host="smp.x.hu"), ctx)
     check(sorted(files) == sorted([GPT_PATH_TMPL, GPT_PATH_SCRIPTS + "smp-agent-repair.ps1", GPT_PATH_SCRIPTS + "smp-profile-cleanup.ps1", GPT_PATH_SCRIPTS_INI, "Machine/Registry.pol"]), "computer files: %r" % sorted(files))
     ini = files[GPT_PATH_SCRIPTS_INI].decode("utf-16")
-    check('-MaxAgeDays 30 -StudentsOu "OU=Students' in ini and "-Server \"https://smp.x.hu\"" in ini and "\\\\ad.x.lan\\SysVol\\ad.x.lan\\Policies\\{G}\\Machine\\Scripts\\Startup\\" in ini, "scripts.ini")
+    check('-MaxAgeDays 30 -StudentsOu "OU=Students' in ini and '-GuestsOu "OU=Guests,OU=Users,OU=SMP' in ini and "-Server \"https://smp.x.hu\"" in ini and "\\\\ad.x.lan\\SysVol\\ad.x.lan\\Policies\\{G}\\Machine\\Scripts\\Startup\\" in ini, "scripts.ini")
     files, mext, _ = wanted_computers(dict(cfg, profile_max_age_days=0), dict(ctx, admin_sids=[]))
-    check(sorted(files) == ["Machine/Registry.pol"] and mext == [CSE_REGISTRY_MACHINE], "everything optional off")
+    check(sorted(files) == sorted(["Machine/Registry.pol", GPT_PATH_SCRIPTS + "smp-profile-cleanup.ps1", GPT_PATH_SCRIPTS_INI]) and mext == [CSE_REGISTRY_MACHINE, CSE_SCRIPTS], "guest cleanup stays when the student one is off")
+    check("-MaxAgeDays 0 -StudentsOu" in files[GPT_PATH_SCRIPTS_INI].decode("utf-16") and "-GuestsOu" in files[GPT_PATH_SCRIPTS_INI].decode("utf-16"), "students off = -MaxAgeDays 0, guests still passed")
+    files, _, uext = wanted_guests(cfg, ctx)
+    pol = parse_reg_pol(files["User/Registry.pol"])
+    check(pol[:1] == parse_reg_pol(wanted_students(cfg, ctx)[0]["User/Registry.pol"]) and ("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", "DisableChangePassword", REG_DWORD, 1) in pol and uext == [CSE_REGISTRY_USER], "guests = students + DisableChangePassword")
+    check([k for k, *_ in SPECS] == ["students", "guests", "staff", "computers"] and len({s[3] for s in SPECS}) == 4, "specs")
     files, _, _ = wanted_staff(dict(cfg, staff_lock_minutes=0), ctx)
     check(files["User/Registry.pol"] == reg_pol([]), "staff lock off = empty policy")
     files, _, _ = wanted_staff(cfg, ctx)

@@ -53,6 +53,7 @@ from smp.core.otp import clear_otp
 from smp.core.roles import ROLE_DEFS
 from smp.modules.directory import DirectorySettings
 from smp.modules.directory.desired import OU_UNASSIGNED, BuildContext, build
+from smp.modules.directory.external import sync_external
 from smp.modules.directory.ldapconn import DirectoryError, DirInfo, readiness, require_ready, service_connection
 from smp.modules.directory.ldapdir import LdapDir, LdapOpError
 from smp.modules.directory.lookup import unit_of_org_id
@@ -89,9 +90,23 @@ class RunInfo:
     only_users: bool = False
 
 
+@dataclass(frozen=True)
+class ExternalApp:
+    """What sync_external() gets of the app: the module registry and the event bus (None: no event)."""
+
+    registry: ModuleRegistry
+    bus: Any = None
+
+
+def external_refused() -> DirectoryError:
+    """What every write to the directory answers while an external domain controller is used (SMP only reads it)."""
+    return DirectoryError("directory.external", "the domain controller is external: SMP only reads it and never writes to it", 409)
+
+
 @dataclass
 class OrgState:
     last_run: RunInfo | None = None
+    external: dict[str, Any] | None = None  # what the last read-only sync (external.py) returned
     last_success_at: datetime | None = None
     next_due_at: datetime | None = None
     running: bool = False
@@ -269,6 +284,8 @@ class DirectoryService:
     @staticmethod
     async def _ready(org_id: uuid.UUID) -> bool:
         """Is this unit's domain configured and its DC's files there?"""
+        if get_settings().external_dc:
+            return False  # nothing SMP changes is written to an external AD; its sync runs on the timer
         unit = await _unit_or_none(org_id)
         return unit is not None and readiness(unit).info is not None
 
@@ -316,7 +333,13 @@ class DirectoryService:
         caller's, for reading the snapshot, so that its uncommitted changes (the user just created) are seen. `bus`: the
         event bus to publish `directory.synced` on (none: no event; the service keeps no bus of its own, as there may be
         several apps in one process, in tests). `only_ous`: with `only_users`, also these building/room OUs (by key) and their
-        parents (Phase 9 needs the OU of a room now)."""
+        parents (Phase 9 needs the OU of a room now).
+
+        External domain controller: a full run is the read-only sync (run_external), a partial one (a write) is refused."""
+        if get_settings().external_dc:
+            if only_users is not None:
+                raise external_refused()
+            return await self.run_external(org_id, reason=reason, registry=registry, bus=bus)
         unit = await unit_of_org_id(org_id)  # this school's domain and DC folder, never another's
         info = require_ready(unit)
         async with db.sessionmaker()() as s:
@@ -332,6 +355,56 @@ class DirectoryService:
                     return await self._run_locked(org_id, unit, info, reason, registry, only_users, session, bus, only_ous)
             finally:
                 st.running = False
+
+    async def run_external(self, org_id: uuid.UUID, *, reason: str = "manual", registry: ModuleRegistry | None = None,
+                           bus: Any = None) -> RunInfo:
+        """The external DC's run: external.sync_external() reads the AD and updates SMP; nothing is written to the AD.
+        Serialised and remembered like run(); the same errors (not configured, sync switched off, unreachable)."""
+        unit = await unit_of_org_id(org_id)
+        require_ready(unit)
+        async with db.sessionmaker()() as s:
+            settings = await load_settings(s, org_id)
+        if not settings.sync_enabled:
+            raise DirectoryError("directory.sync_disabled", "the directory sync is switched off in the settings", 409)
+        app = ExternalApp(self._registry(registry), bus)
+        async with self._locks.setdefault(org_id, asyncio.Lock()):
+            st = self.state(org_id)
+            st.running = True
+            try:
+                async with _advisory_lock(org_id):
+                    return await self._run_external_locked(org_id, unit, app, reason, settings, st)
+            finally:
+                st.running = False
+
+    async def _run_external_locked(self, org_id: uuid.UUID, unit: Unit, app: ExternalApp, reason: str,
+                                   settings: DirectorySettings, st: OrgState) -> RunInfo:
+        started, now = time.monotonic(), utcnow()
+        result: dict[str, Any] = {}
+        failure: DirectoryError | None = None
+        try:
+            result = await sync_external(app, unit)
+        except DirectoryError as e:
+            failure = e
+        except Exception as e:  # noqa: BLE001 - shown in the status, like any failed run
+            log.exception("directory: the read-only sync failed")
+            failure = DirectoryError("directory.internal", f"the read-only sync failed: {e}", 500)
+        ok = failure is None
+        run = RunInfo(at=now, reason=reason, ok=ok, duration_s=round(time.monotonic() - started, 2),
+                      error=failure.message if failure else None, error_code=failure.code if failure else None,
+                      counts={k: v for k, v in result.items() if isinstance(v, int) and not isinstance(v, bool)})
+        st.last_run = run
+        st.next_due_at = utcnow() + (timedelta(minutes=settings.reconcile_interval_minutes) if ok else timedelta(seconds=RETRY_S))
+        if ok:
+            st.external, st.last_success_at = result, utcnow()
+        if failure is not None and failure.code in ("directory.unavailable", "directory.bind_failed", "directory.internal"):
+            await self._audit_failure(org_id, st, failure.message)
+        if app.bus is not None:
+            await app.bus.publish(Event(subject="directory.synced", org_id=org_id, payload={
+                "ok": ok, "reason": reason, "writes": {}, "errors": 0 if ok else 1,
+            }))
+        if failure is not None:
+            raise failure
+        return run
 
     async def _run_locked(self, org_id: uuid.UUID, unit: Unit, info: DirInfo, reason: str, registry: ModuleRegistry,
                           only_users: set[uuid.UUID] | None, session: AsyncSession | None, bus: Any = None,
@@ -457,6 +530,8 @@ class DirectoryService:
         `directory.sync_failed` with the reason)."""
         if not users:
             return {}
+        if get_settings().external_dc:
+            raise external_refused()
         org_id = users[0].org_id
         ids = {u.id for u in users}
         for u in users:
@@ -487,6 +562,8 @@ class DirectoryService:
         that OU path only, seeing `session`'s uncommitted changes (a room just assigned). Raises DirectoryError when the
         directory can't be used (`directory.not_configured`, `dc_not_ready`, `sync_disabled`, `unavailable`, ...) or when the
         OU could not be made (`directory.sync_failed` with the reason)."""
+        if get_settings().external_dc:
+            raise external_refused()
         key = OU_UNASSIGNED
         if device.room_id is not None:
             room = await session.get(Room, device.room_id)

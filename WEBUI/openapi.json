@@ -7,7 +7,7 @@
    "name": "AGPL-3.0-or-later",
    "identifier": "AGPL-3.0-or-later"
   },
-  "version": "1.1.0 B"
+  "version": "1.1.0 C"
  },
  "paths": {
   "/api/v1/auth/login": {
@@ -5380,7 +5380,7 @@
      "directory"
     ],
     "summary": "Directory Sync",
-    "description": "Sync now (waits for a run that is going on, then runs once more).",
+    "description": "Sync now (waits for a run that is going on, then runs once more). With an external domain controller: the read-only\nsync of its users (nothing is written there).",
     "operationId": "directory_sync_api_v1_directory_sync_post",
     "responses": {
      "200": {
@@ -7992,6 +7992,11 @@
       "default": {
        "page_size": {}
       }
+     },
+     "guests_available": {
+      "type": "boolean",
+      "title": "Guests Available",
+      "default": false
      }
     },
     "type": "object",
@@ -8666,7 +8671,8 @@
      "unit_manager",
      "manager",
      "teacher",
-     "student"
+     "student",
+     "guest"
     ],
     "title": "Role",
     "description": "The role names. What each one is allowed (scopes, inheritance, who may hand it\nout) is the table in smp/core/roles.py; what it may do is the permissions' default\nroles in the module manifests."
@@ -10058,6 +10064,27 @@
    },
    "StatusOut": {
     "properties": {
+     "mode": {
+      "type": "string",
+      "enum": [
+       "samba",
+       "external"
+      ],
+      "title": "Mode",
+      "default": "samba"
+     },
+     "external": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "External"
+     },
      "state": {
       "type": "string",
       "enum": [

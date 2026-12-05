@@ -245,17 +245,15 @@ async def test_unapproved_pcs_are_not_joined(app, admin, dc):
     assert dc.seen == []
 
 
-async def test_agents_without_the_join_capability_are_not_joined(app, admin, dc):
+async def test_pcs_are_joined_only_once_their_agent_reports_the_capability(app, admin, dc):
     await switch(admin, "org")
     n = next(_n)
     agent = FakeAgent(app, hostname=f"DJ-OLD{n:03}", mac=f"aa:bb:cc:0e:fe:{n & 255:02x}", ip="10.21.9.10")
     await agent.join()
     device_id = await approve(admin, agent, room_mode="fixed")
-    assert (await agent.heartbeat(capabilities=["screen", "tunnel"])).status_code == 200  # an older agent
-    await settle(app)
+    await settle(app)  # approved, no heartbeat yet: capabilities unknown
     assert dc.seen == [] and await row_of(device_id) is None
-    assert (await status_of(admin))[device_id]["state"] == "agent_outdated"  # not "waiting for the DC"
-    assert (await agent.heartbeat(capabilities=["screen", "tunnel", "domain"])).status_code == 200  # updated
+    assert (await agent.heartbeat(capabilities=["screen", "tunnel", "domain"])).status_code == 200
     await settle(app)
     assert len(dc.seen) == 1
 
@@ -828,3 +826,12 @@ async def test_retry_states(app, admin, dc):
     assert (await admin.delete(f"/api/v1/policy-assignments/{assignment}")).status_code == 204
     r = await admin.post(url)
     assert r.status_code == 409 and r.json()["code"] == "domainjoin.not_enabled"
+
+
+async def test_external_dc_shows_external_dc_instead_of_pending(app, admin, dc, monkeypatch):
+    agent, device_id = await pc(app, admin, hostname="EXTDC1")
+    await switch(admin, "org")
+    await settle(app)
+    from types import SimpleNamespace
+    monkeypatch.setattr("smp.modules.domainjoin.api.get_settings", lambda: SimpleNamespace(external_dc=True))
+    assert (await status_of(admin))[device_id]["state"] == "external_dc"

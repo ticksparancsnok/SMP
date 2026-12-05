@@ -141,7 +141,7 @@ async def test_run_syncs_maps_audits_and_publishes(app, org, dc):  # noqa: F811
     r = users[f"user:{d['anna'].id}"]
     assert r.state == "active" and r.sam_account_name == "anna" and r.dn == f"CN=Anna Kiss,{STUDENTS}"
     assert r.object_sid.startswith("S-1-5-21-111-222-333-") and len(r.object_guid) == 36
-    assert len(await rows(org, "group")) == 1 and len(await rows(org, "rolegroup")) == 6 + 3 and len(await rows(org, "ou")) == 9 + 2  # the fixed ones, the building, the room
+    assert len(await rows(org, "group")) == 1 and len(await rows(org, "rolegroup")) == 7 + 3 and len(await rows(org, "ou")) == 10 + 2  # the fixed ones, the building, the room
 
     log = await audit(org, "directory.sync")
     assert len(log) == 1 and log[0].actor_type == "system" and log[0].actor_name == "directory"
@@ -545,7 +545,7 @@ async def test_status_before_and_after(app, org, admin, dc):  # noqa: F811
     assert (await admin.post(SYNC)).json()["writes"] == {}
     body = (await admin.get(STATUS)).json()
     assert body["state"] == "ok" and body["last_run"]["reason"] == "manual" and body["last_success_at"] and body["next_run_at"]
-    assert body["mapped"]["users"] == 4 and body["mapped"]["pending_purge"] == 0 and body["mapped"]["groups"] == 10
+    assert body["mapped"]["users"] == 4 and body["mapped"]["pending_purge"] == 0 and body["mapped"]["groups"] == 11
     assert [u["sam"] for u in body["not_managed_users"]] == ["student1"]
     assert body["unmanaged"] == [{"dn": stray, "kind": "ou"}] and body["kept_ous"] == []
 

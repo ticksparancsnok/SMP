@@ -103,5 +103,6 @@ export interface Manifest {
   ui_routes: UiRoute[]
   events: { subject: string; description: string }[]
   settings_schema: JsonSchema | null
+  settings_permission: string | null
   policy_schema: JsonSchema | null
 }

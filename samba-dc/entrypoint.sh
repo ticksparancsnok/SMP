@@ -19,7 +19,7 @@
 #     tls-cert.py), sets the domain's password and lockout policy, makes sure SMP's directory-sync
 #     account (OU=SMP, smp-sync) exists with the right limits, and publishes what the SMP
 #     server needs to use it in the shared volume /dc-share (see "The service account");
-#  7. makes SMP's baseline Group Policy (three SMP-managed GPOs, see gpo.py and "Group Policy
+#  7. makes SMP's baseline Group Policy (four SMP-managed GPOs, see gpo.py and "Group Policy
 #     baseline" in docs/domain-controller.md) equal to the settings from .env, and links
 #     them to the OUs the SMP server's directory sync makes; a background loop retries the
 #     parts that are not possible yet (the OUs and role groups appear after the first sync);

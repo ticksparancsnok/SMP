@@ -31,10 +31,10 @@ RESET = "core.users.reset_class_password"  # org-wide
 
 
 def test_role_table():
-    assert [r.value for r in Role] == ["admin", "unit_manager", "manager", "teacher", "student"]
+    assert [r.value for r in Role] == ["admin", "unit_manager", "manager", "teacher", "student", "guest"]
     assert set(roles.ROLE_DEFS) == {r.value for r in Role}
-    ranks = [roles.rank(r) for r in ("admin", "unit_manager", "manager", "teacher", "student")]
-    assert ranks == sorted(ranks, reverse=True) and len(set(ranks)) == 5
+    ranks = [roles.rank(r) for r in ("admin", "unit_manager", "manager", "teacher", "student", "guest")]
+    assert ranks == sorted(ranks, reverse=True) and len(set(ranks)) == 6
     assert roles.allowed_scope("manager", "building") and not roles.allowed_scope("manager", "org")
     assert roles.allowed_scope("teacher", "room") and not roles.allowed_scope("student", "room")
     assert roles.allowed_scope("unit_manager", "org") and not roles.allowed_scope("unit_manager", "building")

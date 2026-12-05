@@ -1,0 +1,402 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+"""The read-only sync from an external domain controller (modules/directory/external.py).
+
+ldap3's MOCK_SYNC does not know the transitive-membership matching rule the sync asks the DC for, so the directory is
+a hand-made stand-in for the connection: it answers the three searches the sync makes (a group by name, a group by DN,
+the users in a group, nested groups included)."""
+
+from __future__ import annotations
+
+import re
+import uuid
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import select
+
+from smp.core import db
+from smp.core.models import AuthSession, ModuleSetting, RoleAssignment, User
+from smp.core.orgs import unit_of
+from smp.modules.directory import ldapconn, lookup
+from smp.modules.directory.external import sync_external
+from smp.modules.directory.ldapconn import DirectoryError, DirInfo, Readiness
+from smp.modules.directory.ldapdir import norm_dn
+from smp.modules.directory.models import KIND_ROLEGROUP, KIND_USER, DirectoryObject
+from tests.conftest import make_building
+from tests.test_directory_support import BASE, sid_bytes
+
+STUDENTS_DN = f"CN=Students,OU=Groups,{BASE}"
+STAFF_DN = f"CN=Staff\\, All,OU=Groups,{BASE}"  # a comma in the CN: the DN needs escaping in a filter and in a path
+ONE_YEAR_DN = f"CN=Year 1,OU=Groups,{BASE}"  # nested in Students
+
+
+class FakeAD:
+    """Groups and users of an external domain; users are added with `user()`, groups with `group()`."""
+
+    def __init__(self) -> None:
+        self.groups: dict[str, dict] = {}
+        self.users: dict[str, dict] = {}
+        self._rid = 1000
+        self.group(STUDENTS_DN, "Students")
+        self.group(STAFF_DN, "Staff")
+        self.group(ONE_YEAR_DN, "Year1")
+        self.groups[STUDENTS_DN]["members"].append(ONE_YEAR_DN)  # a nested group
+
+    def _next(self) -> int:
+        self._rid += 1
+        return self._rid
+
+    def group(self, dn: str, sam: str) -> None:
+        self.groups[dn] = {"sam": sam, "guid": uuid.uuid4(), "rid": self._next(), "members": []}
+
+    def user(self, sam: str, *groups: str, name: str = "", mail: str = "", uac: int = 512) -> str:
+        dn = f"CN={sam},OU=People,{BASE}"
+        self.users[dn] = {"sam": sam, "guid": uuid.uuid4(), "rid": self._next(), "name": name or sam.title(), "mail": mail,
+                          "uac": uac}
+        for g in groups:
+            self.groups[g]["members"].append(dn)
+        return dn
+
+    def reachable(self, group_dn: str) -> set[str]:
+        out: set[str] = set()
+        todo = [group_dn]
+        while todo:
+            g = todo.pop()
+            for m in self.groups.get(g, {}).get("members", []):
+                if m in self.groups:
+                    todo.append(m)
+                else:
+                    out.add(m)
+        return out
+
+    # -- the connection the sync sees
+    def entry(self, dn: str, d: dict, attrs: dict[str, str]) -> dict:
+        raw = {k: [v.encode()] for k, v in attrs.items() if v != ""}
+        raw["objectGUID"] = [d["guid"].bytes_le]
+        raw["objectSid"] = [sid_bytes(d["rid"])]
+        return {"type": "searchResEntry", "dn": dn, "raw_attributes": raw}
+
+    def search(self, conn: SimpleNamespace, base: str, flt: str) -> list[dict]:
+        conn.result = {"result": 0}
+        if m := re.fullmatch(r"\(&\(objectClass=group\)\(sAMAccountName=(.*)\)\)", flt):
+            return [self.entry(dn, g, {"sAMAccountName": g["sam"]}) for dn, g in self.groups.items()
+                    if g["sam"].lower() == m.group(1).lower()]
+        if flt == "(objectClass=group)":
+            hit = [dn for dn in self.groups if norm_dn(dn) == norm_dn(base)]
+            if not hit:
+                conn.result = {"result": 32, "description": "noSuchObject"}
+            return [self.entry(dn, self.groups[dn], {"sAMAccountName": self.groups[dn]["sam"]}) for dn in hit]
+        if m := re.fullmatch(r"\(&\(objectCategory=person\)\(objectClass=user\)\(memberOf:1\.2\.840\.113556\.1\.4\.1941:=(.*)\)\)", flt):
+            gdn = m.group(1).replace("\\28", "(").replace("\\29", ")").replace("\\2a", "*").replace("\\5c", "\\")
+            return [self.entry(dn, u, {"sAMAccountName": u["sam"], "displayName": u["name"], "mail": u["mail"],
+                                       "userAccountControl": str(u["uac"])})
+                    for dn, u in self.users.items() if dn in self.reachable(gdn)]
+        raise AssertionError(f"unexpected search {flt!r}")
+
+    def connection(self) -> SimpleNamespace:
+        conn = SimpleNamespace(result={"result": 0})
+        conn.extend = SimpleNamespace(standard=SimpleNamespace(
+            paged_search=lambda base, flt, **kw: self.search(conn, base, flt)))
+        return conn
+
+
+@pytest.fixture
+def ad(monkeypatch, tmp_path):
+    fake = FakeAD()
+    info = DirInfo("ad.test", BASE, "AD", "smp-sync", f"OU=SMP,{BASE}", "ldaps://dc.ad.test:636", str(tmp_path / "ca"), str(tmp_path / "pw"))
+    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("ok", info))
+
+    @contextmanager
+    def connect(unit=None, *, patient=False):
+        yield fake.connection()
+
+    monkeypatch.setattr(ldapconn, "service_connection", connect)
+    lookup._staff_group_sids.clear()
+    yield fake
+    lookup._staff_group_sids.clear()
+
+
+class Bus:
+    def __init__(self) -> None:
+        self.events: list = []
+
+    async def publish(self, ev) -> None:
+        self.events.append(ev)
+
+
+async def settings(org, student: str = "Students", staff: str = "Staff") -> None:
+    async with db.sessionmaker()() as s:
+        await s.merge(ModuleSetting(org_id=org.id, module="directory",
+                                    data={"external_student_group": student, "external_staff_group": staff}))
+        await s.commit()
+
+
+async def sync(org, bus: Bus | None = None) -> dict:
+    return await sync_external(SimpleNamespace(bus=bus), unit_of(org))
+
+
+async def get_user(name: str) -> User | None:
+    async with db.sessionmaker()() as s:
+        return (await s.execute(select(User).where(User.username == name))).scalar_one_or_none()
+
+
+def roles_of(u: User) -> set[tuple[str, bool]]:
+    return {(r.role, r.building_id is None and r.room_id is None) for r in u.roles}
+
+
+async def mk_local(org, name: str, *, auth="local", external_id=None, local_only=False, roles=()) -> User:
+    async with db.sessionmaker()() as s:
+        u = User(org_id=org.id, username=name, display_name=name, auth_source=auth, external_id=external_id,
+                 local_only=local_only, password_hash="x" if auth == "local" else None,
+                 roles=[RoleAssignment(org_id=org.id, role=r, building_id=b) for r, b in roles])
+        s.add(u)
+        await s.commit()
+        return u
+
+
+async def test_creates_users_with_roles_and_mapping(app, org, ad):
+    ad.user("Anna", STUDENTS_DN, name="Kiss Anna", mail="anna@ad.test")
+    ad.user("bela", ONE_YEAR_DN)  # a student through the nested group
+    ad.user("Tanar1", STAFF_DN, name="Nagy Tanar")
+    await settings(org)
+    bus = Bus()
+    counts = await sync(org, bus)
+    assert counts | {"errors": []} == {"users": 3, "created": 3, "updated": 0, "disabled": 0, "enabled": 0, "skipped": 0,
+                                       "students": 2, "staff": 1, "errors": []}
+    anna, bela, tanar = await get_user("anna"), await get_user("bela"), await get_user("tanar1")
+    assert (anna.auth_source, anna.password_hash, anna.must_change_password, anna.otp_secret) == ("ldap", None, False, None)
+    assert (anna.display_name, anna.email, anna.disabled) == ("Kiss Anna", "anna@ad.test", False)
+    assert anna.external_id == str(ad.users[f"CN=Anna,OU=People,{BASE}"]["guid"])
+    assert roles_of(anna) == {("student", True)} == roles_of(bela)
+    assert roles_of(tanar) == {("teacher", True)}
+    assert sorted(e.subject for e in bus.events) == ["core.user.created"] * 3
+
+    async with db.sessionmaker()() as s:
+        rows = {r.sam_account_name: r for r in (await s.execute(select(DirectoryObject).where(DirectoryObject.kind == KIND_USER))).scalars()}
+        found = await lookup.user_by_sid(s, org.id, "S-1-5-21-111-222-333-" + str(ad.users[f"CN=Anna,OU=People,{BASE}"]["rid"]))
+    assert set(rows) == {"Anna", "bela", "Tanar1"} and rows["Anna"].smp_key == str(anna.id)
+    assert found is not None and found.username == "anna"
+
+
+async def test_second_run_changes_nothing_and_a_change_is_picked_up(app, org, ad):
+    ad.user("anna", STUDENTS_DN, name="Kiss Anna")
+    await settings(org)
+    await sync(org)
+    bus = Bus()
+    assert (await sync(org, bus)) | {"errors": []} == {"users": 1, "created": 0, "updated": 0, "disabled": 0, "enabled": 0,
+                                                       "skipped": 0, "students": 1, "staff": 0, "errors": []}
+    assert bus.events == []
+    ad.users[f"CN=anna,OU=People,{BASE}"]["name"] = "Kiss Anna Maria"
+    assert (await sync(org, bus))["updated"] == 1
+    assert (await get_user("anna")).display_name == "Kiss Anna Maria"
+    assert [e.subject for e in bus.events] == ["core.user.updated"]
+
+
+async def test_roles_follow_the_groups_and_only_those_roles(app, org, ad):
+    b, _ = await make_building("Main")
+    u1 = ad.user("anna", STUDENTS_DN)
+    ad.user("bela", STUDENTS_DN)
+    ad.user("tanar2", STAFF_DN)  # keeps the staff group from being empty
+    await settings(org)
+    await sync(org)
+    # anna gets, besides her synced role, assignments the sync must never touch
+    async with db.sessionmaker()() as s:
+        anna = (await s.execute(select(User).where(User.username == "anna"))).scalar_one()
+        s.add_all([RoleAssignment(org_id=org.id, user_id=anna.id, role="manager", building_id=uuid.UUID(b)),
+                   RoleAssignment(org_id=org.id, user_id=anna.id, role="student", building_id=uuid.UUID(b))])
+        await s.commit()
+    # anna moves from the students to the staff
+    ad.groups[STUDENTS_DN]["members"].remove(u1)
+    ad.groups[STAFF_DN]["members"].append(u1)
+    counts = await sync(org)
+    assert counts["updated"] == 1 and counts["disabled"] == 0
+    anna = await get_user("anna")
+    assert roles_of(anna) == {("teacher", True), ("manager", False), ("student", False)}  # school-wide student gone
+    assert roles_of(await get_user("bela")) == {("student", True)}
+
+    # she leaves the staff group too: the teacher role goes; she has other roles, so she stays enabled
+    ad.groups[STAFF_DN]["members"].remove(u1)
+    await sync(org)
+    anna = await get_user("anna")
+    assert roles_of(anna) == {("manager", False), ("student", False)} and anna.disabled is False
+
+
+async def test_a_user_who_left_both_groups_is_disabled_and_enabled_again(app, org, ad):
+    dn = ad.user("anna", STUDENTS_DN)
+    ad.user("keeper", STUDENTS_DN)  # a group that returns nobody removes nothing, so keep one member
+    await settings(org)
+    await sync(org)
+    async with db.sessionmaker()() as s:
+        anna = await get_user("anna")
+        s.add(AuthSession(org_id=org.id, user_id=anna.id, token_hash="h" * 64, expires_at=anna.created_at))
+        await s.commit()
+    ad.groups[STUDENTS_DN]["members"].remove(dn)
+    counts = await sync(org)
+    anna = await get_user("anna")
+    assert (counts["disabled"], anna.disabled, anna.roles) == (1, True, [])
+    async with db.sessionmaker()() as s:
+        assert (await s.execute(select(AuthSession))).first() is None  # logged out
+    assert (await sync(org))["disabled"] == 0  # not again
+
+    ad.groups[STUDENTS_DN]["members"].append(dn)  # back
+    counts = await sync(org)
+    anna = await get_user("anna")
+    assert (counts["enabled"], anna.disabled, roles_of(anna)) == (1, False, {("student", True)})
+
+
+async def test_a_user_disabled_in_the_directory_is_disabled(app, org, ad):
+    ad.user("anna", STUDENTS_DN)
+    ad.user("bela", STUDENTS_DN)
+    await settings(org)
+    await sync(org)
+    ad.users[f"CN=anna,OU=People,{BASE}"]["uac"] = 512 | 2
+    counts = await sync(org)
+    assert counts["disabled"] == 1 and (await get_user("anna")).disabled and not (await get_user("bela")).disabled
+    ad.users[f"CN=anna,OU=People,{BASE}"]["uac"] = 512
+    assert (await sync(org))["enabled"] == 1 and not (await get_user("anna")).disabled
+
+
+async def test_an_admin_disabled_user_is_not_enabled_by_the_sync_and_a_new_disabled_one_is_not_made(app, org, ad):
+    ad.user("anna", STUDENTS_DN)
+    ad.user("old", STUDENTS_DN, uac=514)  # disabled in the directory from the start
+    await settings(org)
+    counts = await sync(org)
+    assert counts["created"] == 1 and counts["skipped"] == 1 and await get_user("old") is None
+    async with db.sessionmaker()() as s:
+        anna = (await s.execute(select(User).where(User.username == "anna"))).scalar_one()
+        anna.disabled = True  # by hand
+        await s.commit()
+    await sync(org)
+    assert (await get_user("anna")).disabled is True
+
+
+async def test_a_local_user_with_the_same_name_is_not_taken_over(app, org, ad):
+    local = await mk_local(org, "anna", roles=[("student", None)])
+    ad.user("anna", STAFF_DN)
+    ad.user("bela", STUDENTS_DN)
+    await settings(org)
+    counts = await sync(org)
+    assert (counts["skipped"], counts["created"]) == (1, 1)
+    anna = await get_user("anna")
+    assert (anna.id, anna.auth_source, anna.external_id, anna.password_hash) == (local.id, "local", None, "x")
+    assert roles_of(anna) == {("student", True)}  # no teacher role from the directory
+    await sync(org)
+    assert (await get_user("anna")).external_id is None
+
+
+async def test_a_domain_user_is_found_by_name_and_local_only_users_are_never_touched(app, org, ad):
+    await mk_local(org, "anna", auth="ldap", roles=[("student", None)])  # a domain user from before, no external id yet
+    bg = ad.user("breakglass", STUDENTS_DN)
+    ad.user("anna", STUDENTS_DN)
+    await mk_local(org, "breakglass", auth="ldap", local_only=True, external_id=str(ad.users[bg]["guid"]))
+    await mk_local(org, "gone", auth="ldap", local_only=True, external_id=str(uuid.uuid4()), roles=[])
+    await settings(org)
+    counts = await sync(org)
+    assert (counts["created"], counts["skipped"]) == (0, 1)
+    assert (await get_user("anna")).external_id == str(ad.users[f"CN=anna,OU=People,{BASE}"]["guid"])
+    for name in ("breakglass", "gone"):
+        u = await get_user(name)
+        assert u.local_only and u.disabled is False and u.display_name == name
+    assert roles_of(await get_user("breakglass")) == set()
+
+
+async def test_a_missing_group_changes_nothing_for_its_role(app, org, ad):
+    anna = ad.user("anna", STUDENTS_DN)
+    ad.user("keeper", STUDENTS_DN)
+    ad.user("tanar1", STAFF_DN)
+    await settings(org)
+    await sync(org)
+    await settings(org, staff="Stafff")  # a typo
+    ad.groups[STUDENTS_DN]["members"].remove(anna)  # anna left the students; the staff group is unknown
+    counts = await sync(org)
+    assert len(counts["errors"]) == 1 and "Stafff" in counts["errors"][0]
+    tanar = await get_user("tanar1")
+    assert roles_of(tanar) == {("teacher", True)} and tanar.disabled is False  # not stripped, not disabled
+    anna = await get_user("anna")
+    assert anna.roles == [] and anna.disabled is False  # the student role followed; nobody is disabled while a group is missing
+
+    await settings(org, student="Nope", staff="Nope2")
+    counts = await sync(org)
+    assert len(counts["errors"]) == 2 and counts["users"] == 0
+    assert roles_of(await get_user("tanar1")) == {("teacher", True)}
+
+
+async def test_groups_by_dn_and_only_what_is_configured(app, org, ad):
+    ad.user("anna", STUDENTS_DN)
+    ad.user("tanar1", STAFF_DN)
+    await settings(org, student="", staff=STAFF_DN)  # the staff group by DN (with an escaped comma), no student mapping
+    counts = await sync(org)
+    assert (counts["users"], counts["students"], counts["staff"], counts["errors"]) == (1, 0, 1, [])
+    assert await get_user("anna") is None and roles_of(await get_user("tanar1")) == {("teacher", True)}
+    await settings(org, student="", staff="")
+    assert (await sync(org))["users"] == 0
+
+
+async def test_unusable_names_and_a_taken_address_are_skipped_not_fatal(app, org, ad):
+    ad.user("bad name", STUDENTS_DN)
+    ad.user("anna", STUDENTS_DN, mail="Shared@ad.test")
+    ad.user("bela", STUDENTS_DN, mail="shared@ad.test")
+    await settings(org)
+    counts = await sync(org)
+    assert (counts["skipped"], counts["created"]) == (1, 2)
+    mails = {(await get_user(n)).email for n in ("anna", "bela")}
+    assert mails == {None, "Shared@ad.test"} or mails == {None, "shared@ad.test"}  # one account per address
+
+
+async def test_the_staff_group_sid_is_stored_for_the_agents(app, org, ad):
+    ad.user("tanar1", STAFF_DN)
+    await settings(org)
+    await sync(org)
+    sid = "S-1-5-21-111-222-333-" + str(ad.groups[STAFF_DN]["rid"])
+    async with db.sessionmaker()() as s:
+        assert await lookup.staff_group_sid(s, org.id) == sid
+        row = (await s.execute(select(DirectoryObject).where(DirectoryObject.kind == KIND_ROLEGROUP))).scalar_one()
+        assert (row.smp_key, row.object_sid) == ("staff", sid)
+    await sync(org)  # idempotent
+    # the staff mapping is switched off: the SID is gone
+    await settings(org, staff="")
+    await sync(org)
+    async with db.sessionmaker()() as s:
+        assert await lookup.staff_group_sid(s, org.id) is None
+
+
+async def test_an_unreachable_directory_raises_and_changes_nothing(app, org, ad, monkeypatch):
+    ad.user("anna", STUDENTS_DN)
+    await settings(org)
+    await sync(org)
+
+    @contextmanager
+    def down(unit=None, *, patient=False):
+        raise DirectoryError("directory.unavailable", "cannot reach the domain controller")
+        yield
+
+    monkeypatch.setattr(ldapconn, "service_connection", down)
+    with pytest.raises(DirectoryError):
+        await sync(org)
+    assert roles_of(await get_user("anna")) == {("student", True)}
+
+
+async def test_a_group_that_returns_no_members_removes_nothing(app, org, ad):
+    ad.user("anna", STUDENTS_DN)
+    ad.user("tanar1", STAFF_DN)
+    await settings(org)
+    await sync(org)
+    ad.groups[STAFF_DN]["members"].clear()  # e.g. the bind account cannot read the members
+    counts = await sync(org)
+    assert len(counts["errors"]) == 1 and "no members" in counts["errors"][0] and "Staff" in counts["errors"][0]
+    tanar = await get_user("tanar1")
+    assert roles_of(tanar) == {("teacher", True)} and tanar.disabled is False
+    ad.groups[STUDENTS_DN]["members"].clear()
+    ad.groups[ONE_YEAR_DN]["members"].clear()
+    assert len((await sync(org))["errors"]) == 2
+    assert roles_of(await get_user("anna")) == {("student", True)}
+
+
+async def test_an_empty_group_nobody_holds_the_role_of_is_no_error(app, org, ad):
+    ad.user("anna", STUDENTS_DN)
+    await settings(org)
+    assert (await sync(org))["errors"] == []  # the staff group is empty and nobody is staff yet

@@ -22,7 +22,7 @@ const router = createRouter({
     { path: '/devices', component: () => import('./views/DevicesView.vue'), meta: { perm: 'core.devices.read' } },
     { path: '/policies', component: () => import('./views/PoliciesView.vue'), meta: { perm: 'core.policies.read' } },
     { path: '/audit', component: () => import('./views/AuditView.vue'), meta: { perm: 'core.audit.read' } },
-    { path: '/settings', component: () => import('./views/SettingsView.vue'), meta: { perm: 'core.settings.read' } },
+    { path: '/settings', component: () => import('./views/SettingsView.vue'), meta: { perm: 'core.settings.view' } },
     {
       path: '/shortlinks',
       component: () => import('./views/ShortlinksView.vue'),

@@ -11,6 +11,7 @@ its parents, and for the sinkhole sync Postgres builds the JSON itself; one sync
 school at a time."""
 
 import asyncio
+import json
 import re
 import uuid
 from dataclasses import dataclass
@@ -204,8 +205,12 @@ async def sync_payload(s: AsyncSession, org_id: uuid.UUID) -> SyncPayload:
     row = (await s.execute(_SYNC_SQL, {"org": org_id, "suffixes": list(plain_public_suffixes())})).one()
     n_block, block_json, n_allow, allow_json = row
     language = (await _dns_settings(s, org_id)).block_page_language  # "hu" | "en": safe to inline
+    # The internet DNS servers it forwards to (agentdns settings). Left out when unset, so the payload is
+    # then byte-for-byte what it was and a sinkhole without the feature (or an old one) is unaffected.
+    upstreams = (await _agentdns_settings(s, org_id)).internet_dns()
+    extra = b',"upstreams":' + json.dumps(upstreams).encode() if upstreams else b""
     body = (b'{"entries":' + block_json.encode() + b',"allowlist":' + allow_json.encode()
-            + b',"blockPageLanguage":"' + language.encode() + b'"}')
+            + b',"blockPageLanguage":"' + language.encode() + b'"' + extra + b'}')
     return SyncPayload(body=body, entries=n_block, allowlist=n_allow)
 
 
@@ -214,6 +219,13 @@ async def _dns_settings(s: AsyncSession, org_id: uuid.UUID):
 
     row = await s.get(ModuleSetting, (org_id, "dns"))
     return DnsSettings.model_validate(row.data if row else {})
+
+
+async def _agentdns_settings(s: AsyncSession, org_id: uuid.UUID):
+    from smp.modules.agentdns import AgentDnsSettings
+
+    row = await s.get(ModuleSetting, (org_id, "agentdns"))
+    return AgentDnsSettings.model_validate(row.data if row else {})
 
 
 @dataclass(frozen=True)
@@ -293,6 +305,10 @@ async def push_to_sinkhole(payload: SyncPayload, target: SinkholeTarget | None =
 
 
 _sync_locks: dict[uuid.UUID, asyncio.Lock] = {}
+# What each school's sinkhole was last sent as its internet DNS servers (sync_org), to tell an agentdns settings
+# change that matters to it from one that does not. shortcut: memory only; after a restart the first agentdns
+# settings change pushes once more.
+_pushed_upstreams: dict[uuid.UUID, list[str]] = {}
 
 
 async def sync_org(org_id: uuid.UUID) -> None:
@@ -301,9 +317,17 @@ async def sync_org(org_id: uuid.UUID) -> None:
     lock = _sync_locks.setdefault(org_id, asyncio.Lock())
     async with lock:
         async with db.sessionmaker()() as s:
+            upstreams = (await _agentdns_settings(s, org_id)).internet_dns()  # before the payload: a race errs towards one more push
             payload = await sync_payload(s, org_id)
             target = await sinkhole_target(s, org_id)
         await push_to_sinkhole(payload, target)
+        _pushed_upstreams[org_id] = upstreams
+
+
+async def upstreams_changed(org_id: uuid.UUID) -> bool:
+    """Do the school's internet DNS servers differ from what its sinkhole was last sent?"""
+    async with db.sessionmaker()() as s:
+        return (await _agentdns_settings(s, org_id)).internet_dns() != _pushed_upstreams.get(org_id)
 
 
 async def sync_sinkhole(ctx: Ctx) -> None:

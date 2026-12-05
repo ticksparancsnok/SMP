@@ -265,8 +265,8 @@ def test_room_ous_and_name_clashes():
     assert names[0] == "Main" and len({n.lower() for n in names}) == 3 and "No building" not in names
     assert ous[f"r:{r1.id}"].parent == f"b:{main.id}" and ous[f"r:{r3.id}"].parent == "nobuilding"
     assert ous[f"r:{r1.id}"].name != ous[f"r:{r2.id}"].name
-    assert [o.key for o in d.ous][:9] == ["users", "staff", "students", "disabled", "groups", "roles", "computers",
-                                          "nobuilding", "unassigned"]
+    assert [o.key for o in d.ous][:10] == ["users", "staff", "students", "guests", "disabled", "groups", "roles", "computers",
+                                           "nobuilding", "unassigned"]
 
 
 def test_user_names_collisions_and_stability():
@@ -349,7 +349,7 @@ def test_full_sync_builds_the_layout(dc):
     sim = Sim(dc, school())
     out = sim.clean()
     assert out.writes["add"] > 20 and out.counts["users"] == 4
-    assert dc.names_under(USERS) == ["OU=Disabled", "OU=Staff", "OU=Students"]
+    assert dc.names_under(USERS) == ["OU=Disabled", "OU=Guests", "OU=Staff", "OU=Students"]
     assert dc.names_under(STAFF) == ["CN=Tanar Tamas", "CN=Vezeto Viktor"]
     assert dc.names_under(STUDENTS) == ["CN=Anna Kiss", "CN=Bela Nagy"]
     assert dc.names_under(GROUPS) == ["CN=10.B"]
@@ -361,7 +361,7 @@ def test_full_sync_builds_the_layout(dc):
     roles = dc.names_under(ROLES)
     for cn in ("CN=SMP-Admins", "CN=SMP-Teachers", "CN=SMP-Staff", "CN=Main - Managers", "CN=Annex - Students"):
         assert cn in roles
-    assert len(roles) == 6 + 2 * 3
+    assert len(roles) == 7 + 2 * 3
     dn, attrs = dc.find("anna")
     assert dn == f"CN=Anna Kiss,{STUDENTS}" and attrs["userPrincipalName"] == ["anna@ad.test"]
     assert attrs["displayName"] == ["Anna Kiss"] and attrs["userAccountControl"] == ["512"]

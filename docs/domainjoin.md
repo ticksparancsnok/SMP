@@ -69,7 +69,7 @@ An install that hosts several schools (units, `docs/plans/phase11-multiunit-dc2.
 ## Limits
 
 - **Trust repair** (rejoining a PC whose machine password no longer matches) comes later (P9-4): a broken trust is only shown.
-- **Old agents.** A PC whose agent does not report the `domain` capability (an agent from before this feature) is skipped: nothing is requested for it, and it shows "Waiting for the domain controller" until it has updated itself (agents update automatically).
+- **Agents that haven't reported yet.** A PC is skipped until its agent's first heartbeat reports the `domain` capability (every 1.1.x agent has it).
 - One domain and one DC per unit; joining is for approved PCs that have an agent.
 - SMP never removes a PC from a domain, never renames a PC and never touches a PC that is already in another domain.
 - The reason text of a failure is English (it comes from the DC or the agent).

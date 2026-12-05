@@ -8,7 +8,8 @@
     POST /sync     run the sync now and answer with what it did
 
 Error codes (the UI translates them): directory.not_configured (409), directory.dc_not_ready (503),
-directory.sync_disabled (409), directory.unavailable / directory.bind_failed (503: the DC can't be
+directory.sync_disabled (409), directory.external (409: a write was asked of an external domain controller, which SMP only
+reads), directory.unavailable / directory.bind_failed (503: the DC can't be
 reached, or refused the sync account). What went wrong with single objects during a run is free English
 text in `errors`.
 """
@@ -16,12 +17,13 @@ text in `errors`.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy import func, select
 
+from smp.core.config import get_settings
 from smp.core.context import Ctx, require
 from smp.core.errors import AppError
 from smp.core.orgs import unit_of
@@ -76,6 +78,9 @@ class MappedOut(BaseModel):
 
 
 class StatusOut(BaseModel):
+    # "external": the domain controller is an external AD that SMP only reads (SMP_DC_MODE=external); "samba": SMP's own.
+    mode: Literal["samba", "external"] = "samba"
+    external: dict[str, Any] | None = None  # external mode: what the last read-only sync returned (counts)
     # not_configured: no domain on this install (SMP_AD_DOMAIN); dc_not_ready: the DC has not published its files
     # (it is starting, or the dcshare volume is missing); disabled: switched off in the settings; idle: configured,
     # no run since the server started; ok / error: the last run's result.
@@ -131,6 +136,7 @@ async def directory_status(ctx: Ctx = Depends(require(MANAGE))) -> StatusOut:
     else:
         state = "ok" if st.last_run.ok else "error"
     return StatusOut(
+        mode="external" if get_settings().external_dc else "samba", external=st.external,
         state=state, detail=ready.detail if ready.state != "ok" else "", domain=ready.info.domain if ready.info else None,
         sync_enabled=settings.sync_enabled, reconcile_interval_minutes=settings.reconcile_interval_minutes,
         deleted_retention_days=settings.deleted_retention_days, running=st.running,
@@ -143,7 +149,8 @@ async def directory_status(ctx: Ctx = Depends(require(MANAGE))) -> StatusOut:
 
 @router.post("/sync", response_model=RunOut)
 async def directory_sync(ctx: Ctx = Depends(require(MANAGE))) -> RunOut:
-    """Sync now (waits for a run that is going on, then runs once more)."""
+    """Sync now (waits for a run that is going on, then runs once more). With an external domain controller: the read-only
+    sync of its users (nothing is written there)."""
     try:
         result = await service.run(ctx.org_id, reason="manual", registry=ctx.registry, bus=ctx.bus)
     except DirectoryError as e:

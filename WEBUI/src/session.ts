@@ -131,8 +131,10 @@ export function isStaff(): boolean {
  *  table). An API token has no role, the server decides for it, so it is offered all. */
 export function grantableRoles(): RoleName[] {
   const mine = (session.me?.roles ?? []).map((r) => r.role as RoleName)
-  if (!mine.length) return [...ROLES]
-  return ROLES.filter((role) => mine.some((m) => ROLE_TABLE[m]?.grants.includes(role)))
+  // Guests exist only with SMP's own domain controller (guests_available).
+  const offered = ROLES.filter((role) => role !== 'guest' || session.me?.guests_available)
+  if (!mine.length) return [...offered]
+  return offered.filter((role) => mine.some((m) => ROLE_TABLE[m]?.grants.includes(role)))
 }
 
 export function hasModule(name: string): boolean {

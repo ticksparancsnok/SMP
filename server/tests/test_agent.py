@@ -668,5 +668,8 @@ async def test_the_install_command_names_the_public_host_when_there_is_one(app, 
                         "building_id": b1, "building_name": "Main", "server": "https://smp.school.hu"}
     monkeypatch.setattr(get_settings(), "public_hostname", "  SMP.School.hu ")  # a sloppy .env value
     assert (await admin.get("/api/v1/agent/install-command")).json()["server"] == "https://smp.school.hu"
+    monkeypatch.setattr(get_settings(), "public_port", 8443)  # the route isn't on 443
+    assert (await admin.get("/api/v1/agent/install-command")).json()["server"] == "https://smp.school.hu:8443"
+    monkeypatch.setattr(get_settings(), "public_port", 443)
     monkeypatch.setattr(get_settings(), "public_hostname", "")
     assert (await admin.get("/api/v1/agent/install-command")).json()["server"] == "http://test"

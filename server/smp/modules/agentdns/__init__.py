@@ -14,10 +14,13 @@ The agent runs a small resolver on 127.0.0.1 and sends the PC's lookups to the s
 
 This module is the control plane for that:
 
-  settings   admin-only: the sinkhole's LAN address and port, the address blocked names
-             resolve to, and the sinkhole's DNS address inside the docker network (where
+  settings   admins and unit managers (agentdns.settings.manage): the sinkhole's LAN address and port,
+             the address blocked names resolve to, and the sinkhole's DNS address inside the docker network (where
              the DoH endpoint forwards to). Each empty/0 = the deployment's environment
              (SMP_SINKHOLE_IP, SMP_DNS_PORT, SMP_DNS_UPSTREAM; core/config.py)
+  internet   dns_primary / dns_secondary (settings too): the DNS servers
+             the sinkhole itself forwards allowed lookups to (default 1.1.1.1), e.g. a school's own domain
+             controller. They travel with the lists in the sinkhole sync (dns/api.py sync_payload).
   policy     kind "agentdns": the resolver is on for an org, building, room or device, and
              what the PC does when no route works (fail_open: keep an unfiltered fallback
              DNS server; fail_closed: none, for exams). No assignment = off.
@@ -58,7 +61,7 @@ import uuid
 from typing import Any, Literal
 
 from fastapi import APIRouter
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -70,13 +73,14 @@ from smp.core.models import AuditLog, Device, DeviceStatus, ModuleSetting, Organ
 from smp.core.module import Module, Permission
 from smp.core.orgs import unit_of
 from smp.core.policy import effective_policies
-from smp.core.roles import TEACHER
+from smp.core.roles import TEACHER, UNIT_MANAGER
 from smp.modules.dns.browser import BROWSER_LIST_MAX, BrowserList, browser_blocklist
 
 log = logging.getLogger(__name__)
 
 KIND = "agentdns"
 UNFILTERED = "agentdns.unfiltered"
+SETTINGS_MANAGE = "agentdns.settings.manage"
 DOH_PATH = "/api/v1/agentdns/agent/query"
 # What a unit's own sinkhole (`dns-sinkhole-<slug>`, unit_sinkhole) answers for a blocked name: the unit
 # generator sets that container's SINKHOLE_IP to this. Hosted units have no school-network route and so no
@@ -106,6 +110,49 @@ def parse_ipv4(value: str, *, allow_unspecified: bool = False) -> str:
     if addr.is_unspecified and not allow_unspecified:
         raise ValueError("not a usable address")
     return str(addr)
+
+
+def parse_dns_server(value: str) -> tuple[str, int]:
+    """A DNS server literal as (ip, port): `a.b.c.d[:port]`, `[v6][:port]` or a bare `v6` (port default 53).
+    ValueError saying what is wrong. Never a name: the filter could answer the lookup of it."""
+    v = value.strip()
+    host, port = v, None
+    if v.startswith("["):
+        host, sep, rest = v[1:].partition("]")
+        if not sep or (rest and not rest.startswith(":")):
+            raise ValueError("expected an address such as 192.168.1.10, 192.168.1.10:53 or [2001:db8::1]:53")
+        port = rest[1:] if rest else None
+    elif v.count(":") == 1:  # more than one colon is a bare IPv6 address
+        host, _, port = v.partition(":")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        raise ValueError("expected an IPv4 or IPv6 address such as 192.168.1.10 or [2001:db8::1]:53 (not a host name)") from None
+    if v.startswith("[") and ip.version != 6:
+        raise ValueError("brackets are for IPv6 addresses only")
+    if "%" in host:
+        raise ValueError("an IPv6 address with a zone (%name) is not supported")
+    if ip.is_multicast or ip.is_unspecified or ip == ipaddress.IPv4Address("255.255.255.255"):
+        raise ValueError("not a usable address")
+    if port is None:
+        return str(ip), DEFAULT_DNS_PORT
+    if not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535:
+        raise ValueError("the port must be 1-65535")
+    return str(ip), int(port)
+
+
+def _dns_server(setting: str, v: str, *, loopback: bool = True) -> str:
+    """The DNS server setting as `ip:port` / `[v6]:port`; empty stays empty. `loopback=False` refuses
+    127.0.0.1 and ::1 (the sinkhole would ask itself)."""
+    if not v.strip():
+        return ""
+    try:
+        ip, port = parse_dns_server(v)
+    except ValueError as e:
+        raise _invalid(setting, str(e)) from None
+    if not loopback and ipaddress.ip_address(ip).is_loopback:
+        raise _invalid(setting, "not a usable address: the sinkhole would ask itself")
+    return f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
 
 
 def parse_host_port(value: str) -> tuple[str, int]:
@@ -173,7 +220,7 @@ class AgentDnsSettings(BaseModel):
         return f"{host}:{port}"
 
     unfiltered_upstream: str = Field(
-        "", description="DNS server (IPv4 address or address:port, default port 53) that queries of computers with a "
+        "", description="DNS server (IPv4 or IPv6 address, [ipv6]:port, default port 53) that queries of computers with a "
         "staff member logged in are forwarded to instead of the sinkhole, when the policy lets staff skip the filter. "
         "The intended value is the host's own resolver. Empty: the feature is off and everybody is filtered",
     )
@@ -181,14 +228,30 @@ class AgentDnsSettings(BaseModel):
     @field_validator("unfiltered_upstream")
     @classmethod
     def _v_unfiltered_upstream(cls, v: str) -> str:
-        if not v.strip():
-            return ""
-        try:
-            host, port = parse_host_port(v) if ":" in v else (v.strip(), DEFAULT_DNS_PORT)
-            host = parse_ipv4(host)  # an address, not a name: it must not depend on a lookup the filter could answer
-        except ValueError as e:
-            raise _invalid("unfiltered_upstream", str(e)) from None
-        return f"{host}:{port}"
+        return _dns_server("unfiltered_upstream", v)
+
+    dns_primary: str = Field(
+        "", description="Internet DNS server (IPv4 or IPv6 address, [ipv6]:port, default port 53) the sinkhole forwards "
+        "every allowed lookup to, e.g. the school's own domain controller. Empty: 1.1.1.1",
+    )
+    dns_secondary: str = Field(
+        "", description="Used when the primary does not answer. Needs a primary. Empty: none",
+    )
+
+    @field_validator("dns_primary", "dns_secondary")
+    @classmethod
+    def _v_internet_dns(cls, v: str, info) -> str:
+        return _dns_server(info.field_name, v, loopback=False)
+
+    @model_validator(mode="after")
+    def _v_secondary_needs_primary(self) -> AgentDnsSettings:
+        if self.dns_secondary and not self.dns_primary:
+            raise _invalid("dns_secondary", "set the primary DNS server first")
+        return self
+
+    def internet_dns(self) -> list[str]:
+        """What the sinkhole forwards to, in order (`ip:port`); empty = its built-in default."""
+        return [x for x in (self.dns_primary, self.dns_secondary) if x]
 
 
 class AgentDnsPolicy(BaseModel):
@@ -307,7 +370,7 @@ async def unfiltered_target(db: AsyncSession, registry, device: Device, policy: 
     if user is None or user.disabled or not (await principal_for_user(db, user, registry)).can(UNFILTERED):
         return None
     try:
-        return parse_host_port(settings.unfiltered_upstream)
+        return parse_dns_server(settings.unfiltered_upstream)
     except ValueError:
         return None
 
@@ -358,12 +421,15 @@ class AgentDnsModule(Module):
     title = "Agent DNS"
     description = "Site blocking that follows the computer: the agent's DNS resolver, its routes to the sinkhole"
     # The status list follows who may see devices (core.devices.read, scoped like the devices list); the
-    # settings are admin-only (core.settings.read / write). The one permission is a property of the user
-    # logged in at a PC, not a power to use (like classroom.staff_session): see unfiltered_target.
+    # settings are for admins (core.settings.read / write) and unit managers (SETTINGS_MANAGE) of their own unit.
+    # UNFILTERED is a property of the user logged in at a PC, not a power to use (like
+    # classroom.staff_session): see unfiltered_target.
     permissions = (
         Permission(UNFILTERED, "Skip the school's DNS filtering while logged in at a shared computer", (TEACHER,),
                    org_wide=True),
+        Permission(SETTINGS_MANAGE, "Change the Agent DNS settings of the unit (DNS servers, sinkhole address)", (UNIT_MANAGER,)),
     )
+    settings_permission = SETTINGS_MANAGE
     settings_model = AgentDnsSettings
     policy_model = AgentDnsPolicy
 

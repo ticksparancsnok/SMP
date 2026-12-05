@@ -7,7 +7,7 @@
 import { intlLocale, locale, t, tOr, type Locale, type Params } from './i18n'
 
 /** Roles, most powerful first. */
-export const ROLES = ['admin', 'unit_manager', 'manager', 'teacher', 'student'] as const
+export const ROLES = ['admin', 'unit_manager', 'manager', 'teacher', 'student', 'guest'] as const
 export type RoleName = (typeof ROLES)[number]
 export const roleLabel = (role: string | null | undefined) => tOr(`role.${role}`, role ?? '')
 
@@ -23,11 +23,12 @@ export const ROLE_TABLE: Record<
   RoleName,
   { scopes: readonly ScopeKind[]; grants: readonly RoleName[]; managesTokens: boolean }
 > = {
-  admin: { scopes: ['org'], grants: ['admin', 'unit_manager', 'manager', 'teacher', 'student'], managesTokens: true },
-  unit_manager: { scopes: ['org'], grants: ['manager', 'teacher', 'student'], managesTokens: true },
+  admin: { scopes: ['org'], grants: ['admin', 'unit_manager', 'manager', 'teacher', 'student', 'guest'], managesTokens: true },
+  unit_manager: { scopes: ['org'], grants: ['manager', 'teacher', 'student', 'guest'], managesTokens: true },
   manager: { scopes: ['building'], grants: ['teacher', 'student'], managesTokens: false },
   teacher: { scopes: ['org', 'building', 'room'], grants: [], managesTokens: false },
   student: { scopes: ['org', 'building'], grants: [], managesTokens: false },
+  guest: { scopes: ['org'], grants: [], managesTokens: false },
 }
 
 /** Roles that may be class teachers of a group (they include the teacher's powers). */

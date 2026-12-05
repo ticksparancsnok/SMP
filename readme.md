@@ -52,16 +52,18 @@ curl -fsSLO https://raw.githubusercontent.com/ticksparancsnok/SMP/main/install.s
 bash install.sh
 ```
 
+**On Windows** (Docker Desktop, Linux containers): install [Git for Windows](https://git-scm.com/download/win)
+(its bash runs the same scripts), make an empty folder such as `C:\smp`, save
+[install.cmd](https://raw.githubusercontent.com/ticksparancsnok/SMP/main/install.cmd) into it and
+double-click it. `upgrade.cmd` and `uninstall.cmd` in that folder do the same for `./upgrade.sh`
+and `./uninstall.sh`. Not on Windows: scheduled backups (no systemd or cron; run
+`tools/backup.sh` yourself) and the domain controller on the LAN (Windows itself holds its ports).
+
 The installer asks a few questions, builds and starts SMP, and ends by printing the
 administrator's **one-time password**. Sign in with it at the address it shows.
 
 👉 **First time?** Follow the [**startup guide**](guides/startup-guide.md). It covers
 the prerequisites, every installer question, and setting up your school step by step.
-
-> [!IMPORTANT]
-> **SMP 1.1.0 can't be installed over 1.0.x.** Set 1.1.0 up as a new installation, then
-> move the computers and users over. Details:
-> [operations reference](docs/operations.md#10x-and-11x).
 
 > [!WARNING]
 > Keep a copy of `.env` and `secrets/` **away from the server**. Without `.env` the

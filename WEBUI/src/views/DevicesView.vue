@@ -163,8 +163,8 @@ const JOIN_BADGE: Record<string, string> = {
   joined_other_domain: 'warning',
   trust_broken: 'danger',
   failed: 'danger',
-  agent_outdated: 'closed',
   needs_agent_dns: 'warning',
+  external_dc: 'closed',
 }
 // States whose server-side detail (English text) is worth a line of its own.
 const JOIN_SHOWS_ERROR = ['requested', 'failed', 'invalid_name']  // invalid_name: the badge says only "Rename the PC"

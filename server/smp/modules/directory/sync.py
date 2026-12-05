@@ -52,6 +52,7 @@ from smp.modules.directory.ldapdir import (
     GROUP_TYPE_GLOBAL_SECURITY,
     UAC_DISABLED,
     UAC_NORMAL,
+    UAC_PASSWD_CANT_CHANGE,
     AObj,
     Foreign,
     LdapDir,
@@ -335,18 +336,37 @@ class Reconciler:
             self._want(obj, changes, "displayName", d.display_name)
             self._want(obj, changes, "mail", d.mail)
             self._want(obj, changes, "description", d.description)
-            if bool(obj.uac & UAC_DISABLED) != d.disabled:
-                changes["userAccountControl"] = [((obj.uac or UAC_NORMAL) & ~UAC_DISABLED) | (UAC_DISABLED if d.disabled else 0)]
+            want_bits = (UAC_DISABLED if d.disabled else 0) | (UAC_PASSWD_CANT_CHANGE if d.guest else 0)
+            if obj.uac & (UAC_DISABLED | UAC_PASSWD_CANT_CHANGE) != want_bits:
+                changes["userAccountControl"] = [((obj.uac or UAC_NORMAL) & ~(UAC_DISABLED | UAC_PASSWD_CANT_CHANGE)) | want_bits]
             self._apply_changes(obj, changes)
         buildings = [str(b) for b in d.building_ids]
         if (last_set := obj.pwd_last_set) is not None:  # a user made in this run has no value here (it is "must change" anyway)
             self.out.pwd_last_set[d.key] = (last_set, buildings)
         m = self.mapping.get(key)
         data = {**(m.data if m else {}), "buildings": buildings}
+        if d.guest_password is not None and (set_at := self._keep_guest_password(d, obj, data.get("guest_pwd_set"))) is not None:
+            data["guest_pwd_set"] = set_at
         self._map(key, obj, state=STATE_ACTIVE, deleted_at=None, data=data)
 
+    def _keep_guest_password(self, d: DUser, obj: AObj, recorded: int | None) -> int | None:
+        """A guest's password is fixed, but "user cannot change password" is only a flag Samba may not enforce: if the
+        account's pwdLastSet is not the one recorded when SMP set the password (mapping data `guest_pwd_set`), someone
+        changed it in the domain, so SMP puts its stored password back. Returns the new pwdLastSet when it did.
+        An account made in this run is skipped (no pwdLastSet read; the next run sets the password if the API has not)."""
+        assert d.guest_password is not None  # ruff: ignore[assert]
+        if obj.pwd_last_set is None or obj.pwd_last_set == recorded:
+            return None
+        self.ld.modify(obj.dn, {"unicodePwd": [encode_password(d.guest_password)]})
+        self.ld.modify(obj.dn, {"pwdLastSet": ["-1"]})
+        now_set = self.ld.read_pwd_last_set(obj.dn)
+        obj.attrs["pwdlastset"] = [str(now_set)] if now_set is not None else []
+        self.out.audits.append(AuditItem("directory.guest_password_restored", "user", d.key, {"username": d.username},
+                                         [str(b) for b in d.building_ids] or None))
+        return now_set
+
     def _create_user(self, d: DUser, dn: str) -> AObj:
-        uac = UAC_NORMAL | (UAC_DISABLED if d.disabled else 0)
+        uac = UAC_NORMAL | (UAC_DISABLED if d.disabled else 0) | (UAC_PASSWD_CANT_CHANGE if d.guest else 0)
         password = encode_password(random_password())
         classes = ["top", "person", "organizationalPerson", "user"]
         attrs: dict[str, Any] = {

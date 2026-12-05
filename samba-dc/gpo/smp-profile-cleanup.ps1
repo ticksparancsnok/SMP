@@ -1,18 +1,21 @@
 # SMP baseline startup script (written by samba-dc/gpo.py; do not edit: SMP replaces it).
-# Deletes the local profiles of STUDENTS that were not used for -MaxAgeDays days.
+# Deletes stale local profiles: STUDENTS not used for -MaxAgeDays days (0 = this rule is off),
+# and GUESTS (-GuestsOu) whatever their age (a backstop: the agent wipes a guest's profile at
+# logoff; this catches what a crash or power cut left behind).
 #
 # A profile is deleted only when ALL of these hold:
 #   - it is not loaded (nobody is logged on with it) and not a system profile;
 #   - its SID is a domain SID that the domain resolves RIGHT NOW (computer account, ADSI), and
-#     that account is currently below -StudentsOu (OU=Students,...). Staff, disabled users, local
-#     accounts and every SID that cannot be resolved (no connection to the domain controller,
-#     deleted account) are never touched;
-#   - the newest of the signs of use we can read (the profile's own load and unload times, the
-#     last-use time Windows keeps) is older than the limit; no readable sign = kept.
+#     that account is currently below -StudentsOu (OU=Students,...) or -GuestsOu (OU=Guests,...).
+#     Staff, disabled users, local accounts and every SID that cannot be resolved (no connection
+#     to the domain controller, deleted account) are never touched;
+#   - students only: the newest of the signs of use we can read (the profile's own load and unload
+#     times, the last-use time Windows keeps) is older than the limit; no readable sign = kept.
 # Log: C:\ProgramData\SMP\gpo\profile-cleanup.log
 param(
-    [Parameter(Mandatory = $true)][ValidateRange(1, 3650)][int]$MaxAgeDays,
-    [Parameter(Mandatory = $true)][string]$StudentsOu
+    [Parameter(Mandatory = $true)][ValidateRange(0, 3650)][int]$MaxAgeDays,
+    [string]$StudentsOu = '',
+    [string]$GuestsOu = ''
 )
 $ErrorActionPreference = 'Stop'
 
@@ -46,6 +49,8 @@ try {
     $cutoff = (Get-Date).AddDays(-$MaxAgeDays)
     $usersRoot = (Join-Path $env:SystemDrive 'Users') + '\'
     $suffix = ',' + $StudentsOu
+    $guestSuffix = ',' + $GuestsOu
+    $studentsOn = ($MaxAgeDays -gt 0) -and $StudentsOu
     $deleted = 0
     $profiles = Get-CimInstance -ClassName Win32_UserProfile | Where-Object { -not $_.Special -and -not $_.Loaded }
     foreach ($p in $profiles) {
@@ -54,7 +59,18 @@ try {
             if ($sid -notmatch '^S-1-5-21-\d+-\d+-\d+-\d+$') { continue }
             if (-not ([string]$p.LocalPath).StartsWith($usersRoot, [StringComparison]::OrdinalIgnoreCase)) { continue }
 
-            # newest sign of use
+            # which kind of account it is NOW (resolution failure = skip)
+            $dn = $null
+            try {
+                $entry = [adsi]"LDAP://<SID=$sid>"
+                $dn = [string]$entry.Properties['distinguishedName'][0]
+            } catch { $dn = $null }
+            if (-not $dn) { continue }
+            $guest = $GuestsOu -and $dn.EndsWith($guestSuffix, [StringComparison]::OrdinalIgnoreCase)
+            $student = $studentsOn -and $dn.EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase)
+            if (-not $guest -and -not $student) { continue }
+
+            # newest sign of use (a guest's profile goes whatever its age: only for the log)
             $seen = @()
             if ($p.LastUseTime) { $seen += [DateTime]$p.LastUseTime }
             $key = Get-Item -LiteralPath "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" -ErrorAction SilentlyContinue
@@ -64,26 +80,22 @@ try {
                     if ($t) { $seen += $t }
                 }
             }
-            if ($seen.Count -eq 0) { continue }
-            $last = ($seen | Sort-Object -Descending | Select-Object -First 1)
-            if ($last -gt $cutoff) { continue }
-
-            # the account must be a student NOW (resolution failure = skip)
-            $dn = $null
-            try {
-                $entry = [adsi]"LDAP://<SID=$sid>"
-                $dn = [string]$entry.Properties['distinguishedName'][0]
-            } catch { $dn = $null }
-            if (-not $dn -or -not $dn.EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $last = $null
+            if ($seen.Count -gt 0) { $last = ($seen | Sort-Object -Descending | Select-Object -First 1) }
+            if (-not $guest) {
+                if (-not $last -or $last -gt $cutoff) { continue }
+            }
 
             Remove-CimInstance -InputObject $p
             $deleted++
-            Write-Log "deleted the profile $($p.LocalPath) ($sid), last used $($last.ToString('yyyy-MM-dd'))"
+            $lastText = if ($last) { $last.ToString('yyyy-MM-dd') } else { 'unknown' }
+            $kind = if ($guest) { 'guest' } else { 'student' }
+            Write-Log "deleted the $kind profile $($p.LocalPath) ($sid), last used $lastText"
         } catch {
             Write-Log "kept the profile of ${sid}: $($_.Exception.Message)"
         }
     }
-    Write-Log "profile cleanup finished: $deleted deleted (limit $MaxAgeDays days)"
+    Write-Log "profile cleanup finished: $deleted deleted (students: limit $MaxAgeDays days, 0 = off)"
 } catch {
     Write-Log "profile cleanup failed: $($_.Exception.Message)"
 }

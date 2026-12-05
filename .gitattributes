@@ -1,0 +1,5 @@
+# A Windows checkout (core.autocrlf) must not give the shell scripts, .env.example and the files
+# the containers mount CRLF line ends: bash and the containers break on them.
+* text=auto eol=lf
+# cmd.exe needs CRLF: kept byte for byte, so the raw download and the release archive have CRLF too.
+*.cmd -text

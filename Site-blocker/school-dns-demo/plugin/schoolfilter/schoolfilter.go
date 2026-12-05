@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coredns/caddy"
@@ -65,6 +66,10 @@ func (s *SchoolFilter) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dn
 	_, blocked := s.blocklist.Match(state.Name())
 	qtype := state.QType()
 	if !blocked || (qtype != dns.TypeA && qtype != dns.TypeAAAA && qtype != dns.TypeHTTPS && qtype != dns.TypeSVCB) {
+		// Upstreams set by the control plane: ask them here. None: the Corefile's forward, as before.
+		if upstreams := s.blocklist.Upstreams(); len(upstreams) > 0 {
+			return forwardTo(ctx, upstreams, w, r)
+		}
 		return plugin.NextOrFailure(s.Name(), s.Next, ctx, w, r)
 	}
 
@@ -91,6 +96,70 @@ func (s *SchoolFilter) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dn
 		return dns.RcodeServerFailure, err
 	}
 	return dns.RcodeSuccess, nil
+}
+
+// upstreamTimeout: per server, so a dead primary costs this much before the secondary is asked.
+const upstreamTimeout = 2 * time.Second
+
+// forwardTo asks the servers in order and answers with the first usable reply: no reply (timeout,
+// refused connection) or SERVFAIL/REFUSED moves on to the next, and the last reply is the answer if
+// none is usable. A server that gave no reply is asked last for upstreamDownFor, so a dead primary
+// doesn't cost its timeout on every query.
+func forwardTo(ctx context.Context, upstreams []string, w dns.ResponseWriter, r *dns.Msg) (int, error) {
+	state := request.Request{W: w, Req: r}
+	var reply *dns.Msg
+	var lastErr error
+	for _, addr := range healthyFirst(upstreams, time.Now()) {
+		got, err := exchange(ctx, state.Proto(), addr, r)
+		if err != nil {
+			upstreamDown.Store(addr, time.Now().Add(upstreamDownFor))
+			lastErr = err
+			continue
+		}
+		upstreamDown.Delete(addr)
+		reply = got
+		if got.Rcode != dns.RcodeServerFailure && got.Rcode != dns.RcodeRefused {
+			break
+		}
+	}
+	if reply == nil {
+		return dns.RcodeServerFailure, lastErr
+	}
+	if state.Proto() == "udp" {
+		reply.Truncate(state.Size())
+	}
+	if err := w.WriteMsg(reply); err != nil {
+		return dns.RcodeServerFailure, err
+	}
+	return dns.RcodeSuccess, nil
+}
+
+const upstreamDownFor = 30 * time.Second
+
+var upstreamDown sync.Map // addr -> time.Time until which it is asked last
+
+// healthyFirst: the servers in their order, those that recently gave no reply moved to the end (still asked).
+func healthyFirst(upstreams []string, now time.Time) []string {
+	var up, down []string
+	for _, addr := range upstreams {
+		if until, ok := upstreamDown.Load(addr); ok && now.Before(until.(time.Time)) {
+			down = append(down, addr)
+		} else {
+			up = append(up, addr)
+		}
+	}
+	return append(up, down...)
+}
+
+// exchange: over the client's transport; a truncated UDP answer is asked again over TCP.
+func exchange(ctx context.Context, proto, addr string, r *dns.Msg) (*dns.Msg, error) {
+	c := dns.Client{Net: proto, Timeout: upstreamTimeout}
+	reply, _, err := c.ExchangeContext(ctx, r, addr)
+	if err == nil && reply.Truncated && proto == "udp" {
+		c.Net = "tcp"
+		reply, _, err = c.ExchangeContext(ctx, r, addr)
+	}
+	return reply, err
 }
 
 func setup(c *caddy.Controller) error {
@@ -339,11 +408,16 @@ func (s *SchoolFilter) handleSync(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "blockPageLanguage must be \"hu\" or \"en\"", http.StatusBadRequest)
 		return
 	}
+	if err := validUpstreams(payload.Upstreams); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if err := s.blocklist.Replace(payload.Entries, payload.Allowlist); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	_ = s.blocklist.SetLanguage(payload.BlockPageLanguage) // checked above; "" = the default
+	_ = s.blocklist.SetUpstreams(payload.Upstreams)        // same; an old control plane sends none: the default
 	if err := s.blocklist.Save(s.blocklistPath); err != nil {
 		http.Error(w, "could not persist blocklist", http.StatusInternalServerError)
 		return
@@ -366,6 +440,7 @@ func (s *SchoolFilter) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"allowlist": s.blocklist.AllowCount(),
 		// the block page's default language (blockPageLanguage of the last sync)
 		"blockPageLanguage": s.blocklist.Language(),
+		"upstreams":         s.blocklist.Upstreams(),
 	})
 }
 

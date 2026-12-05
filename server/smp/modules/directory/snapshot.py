@@ -18,6 +18,8 @@ from sqlalchemy.orm import lazyload
 
 from smp.core.db import Base
 from smp.core.models import Building, Device, Group, GroupMember, Room, User
+from smp.core.roles import is_guest
+from smp.core.security import decrypt_secret
 from smp.modules.directory.models import KIND_COMPUTER, DirectoryObject
 
 log = logging.getLogger(__name__)
@@ -37,6 +39,7 @@ class SUser:
     created_at: datetime
     # (role, room_id, building_id) for every role assignment
     assignments: tuple[tuple[str, uuid.UUID | None, uuid.UUID | None], ...] = ()
+    guest_password: str | None = field(default=None, repr=False)  # a guest's fixed password, decrypted
 
 
 @dataclass(frozen=True)
@@ -130,6 +133,7 @@ async def load_snapshot(db: AsyncSession, org_id: uuid.UUID, *, computers: bool 
             id=u.id, username=u.username, display_name=u.display_name or "", email=u.email, disabled=bool(u.disabled),
             local_only=bool(u.local_only), created_at=u.created_at,
             assignments=tuple((a.role, a.room_id, a.building_id) for a in u.roles),
+            guest_password=decrypt_secret(u.guest_password) if u.guest_password and is_guest(a.role for a in u.roles) else None,
         )
         for u in (await db.execute(stmt)).scalars()
     ]
