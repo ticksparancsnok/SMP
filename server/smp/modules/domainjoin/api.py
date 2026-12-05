@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select
 
 from smp.core import db
+from smp.core.config import get_settings
 from smp.core.context import Ctx, require
 from smp.core.errors import AppError
 from smp.core.events import Event
@@ -149,7 +150,8 @@ class DeviceJoin(BaseModel):
     enabled: bool  # joining is on for it by policy
     # None: not on, or not approved yet and nothing happened. Otherwise one of requested, provisioning, ready,
     # joined_pending_reboot, joined, unsupported_edition, invalid_name, joined_other_domain, trust_broken, failed,
-    # and needs_agent_dns (not joined yet, and agentdns does not apply to it: nothing is provisioned).
+    # needs_agent_dns (not joined yet, and agentdns does not apply to it: nothing is provisioned) and external_dc
+    # (not joined yet, and the domain is an external DC: SMP provisions nothing).
     state: str | None = None
     machine_name: str | None = None
     error: str | None = None  # why it failed or was refused (the UI translates the state; this is the detail)
@@ -164,10 +166,10 @@ class DeviceJoin(BaseModel):
 
 async def _entry(s, device: Device, row: DomainJoin | None, enabled: bool) -> DeviceJoin:
     state = row.state if row is not None else (initial_state(device) if enabled and device.status == DeviceStatus.ACTIVE else None)
-    if row is None and state == m.REQUESTED and "domain" not in (device.agent_capabilities or []):
-        state = "agent_outdated"  # shown only: the service skips PCs whose agent can't join (no row is made)
+    if enabled and state in m.NOT_JOINED and get_settings().external_dc:
+        state = "external_dc"  # shown only: SMP provisions no joins with an external domain controller
     elif enabled and state in m.NOT_JOINED and not await agentdns_applies(s, device):
-        state = m.NEEDS_AGENT_DNS  # shown only, like agent_outdated
+        state = m.NEEDS_AGENT_DNS  # shown only, like external_dc
     if row is None:
         return DeviceJoin(device_id=device.id, enabled=enabled, state=state,
                           error=NAME_HELP if state == m.INVALID_NAME else None)

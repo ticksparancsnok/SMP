@@ -65,11 +65,6 @@ administrator's **one-time password**. Sign in with it at the address it shows.
 👉 **First time?** Follow the [**startup guide**](guides/startup-guide.md). It covers
 the prerequisites, every installer question, and setting up your school step by step.
 
-> [!IMPORTANT]
-> **SMP 1.1.0 can't be installed over 1.0.x.** Set 1.1.0 up as a new installation, then
-> move the computers and users over. Details:
-> [operations reference](docs/operations.md#10x-and-11x).
-
 > [!WARNING]
 > Keep a copy of `.env` and `secrets/` **away from the server**. Without `.env` the
 > database and every backup are unreadable.

@@ -10,6 +10,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from smp.core.module import EventSubject, Module, Permission, UiRoute, Widget
+from smp.core.roles import UNIT_MANAGER
 
 log = logging.getLogger(__name__)
 
@@ -42,7 +43,9 @@ class DnsModule(Module):
         Permission("dns.blocklist.read", "View the DNS blocklist and allowlist", ("teacher",), org_wide=True),
         Permission("dns.blocklist.write", "Edit the DNS blocklist and allowlist", ("teacher",), org_wide=True),
         Permission("dns.review.manage", "Manage the DNS AI review queue", ("admin", "teacher")),
+        Permission("dns.settings.manage", "Change the DNS settings of the unit (block page language)", (UNIT_MANAGER,)),
     )
+    settings_permission = "dns.settings.manage"
     ui_routes = (UiRoute("/dns", "Site blocker", "🌐", "dns.blocklist.read", "services"),)
     policy_model = DnsPolicy
     settings_model = DnsSettings
@@ -65,11 +68,15 @@ class DnsModule(Module):
 
     def subscribe(self, bus) -> None:
         async def settings_changed(event) -> None:
-            # The block page language travels with the lists: send them again.
-            if (event.payload or {}).get("module") != self.name or event.org_id is None:
+            # The block page language and the internet DNS servers (agentdns) travel with the lists: send them again.
+            module = (event.payload or {}).get("module")
+            if module not in (self.name, "agentdns") or event.org_id is None:
                 return
             from smp.modules.dns import api
 
+            # Any other agentdns setting (addresses of the PCs' routes) does not concern the sinkhole: no 15 MB push for it.
+            if module == "agentdns" and not await api.upstreams_changed(event.org_id):
+                return
             try:
                 await api.sync_org(event.org_id)
             except Exception as e:  # noqa: BLE001 - saved anyway; the next sync carries it

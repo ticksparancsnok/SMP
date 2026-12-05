@@ -11,7 +11,8 @@ module into its own process later.
 
 What a module declares (its "manifest"):
   - permissions   : RBAC permission codes it checks, with default role grants
-  - settings_model: pydantic model for per-school settings (edited in the portal)
+  - settings_model: pydantic model for per-school settings (edited in the portal; admins, and holders
+                    of settings_permission for this module's own)
   - policy_model  : pydantic model for Policy.data when Policy.kind == module name
   - ui_routes     : navigation entries for the web UI
   - events        : event subjects it publishes
@@ -117,6 +118,9 @@ class Module:
     ui_routes: ClassVar[Sequence[UiRoute]] = ()
     events: ClassVar[Sequence[EventSubject]] = ()
     settings_model: ClassVar[type[BaseModel] | None] = None
+    # A permission of this module that, besides core.settings.read/write, lets its holder read and change
+    # THIS module's settings of their own unit (GET/PUT /modules/<name>/settings), e.g. a unit manager's DNS servers.
+    settings_permission: ClassVar[str | None] = None
     policy_model: ClassVar[type[BaseModel] | None] = None
     registry: ModuleRegistry | None = None  # set by ModuleRegistry (for a module that needs to look at its siblings)
 
@@ -174,6 +178,7 @@ class Module:
             "ui_routes": [r.__dict__ for r in self.ui_routes],
             "events": [e.__dict__ for e in self.events],
             "settings_schema": self.settings_model.model_json_schema() if self.settings_model else None,
+            "settings_permission": self.settings_permission,
             "policy_schema": self.policy_model.model_json_schema() if self.policy_model else None,
         }
 

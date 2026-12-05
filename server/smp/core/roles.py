@@ -12,10 +12,15 @@ needs `if role == "manager"`. The hierarchy it describes:
 
     role          rank  assignable at         inherits     may grant
     admin          100  org                   -            every role
-    unit_manager    80  org                   manager      manager, teacher, student
+    unit_manager    80  org                   manager      manager, teacher, student, guest
     manager         60  building              teacher      teacher, student
     teacher         40  org, building, room   -            -
     student         10  org, building         -            -
+    guest            5  org                   -            -
+
+- `guest`: a shared account with a fixed password (set by an admin or unit manager, nobody
+  else may change it), for the domain PCs only: no web login, no permissions, and it is the
+  only role such a user has.
 
 - "org" means the whole unit (today the whole organization). A future split into an
   instance-level admin and unit-level roles is made here: add the instance role (scope
@@ -31,6 +36,7 @@ needs `if role == "manager"`. The hierarchy it describes:
 This module has no database code.
 """
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 SCOPE_ORG = "org"
@@ -43,6 +49,7 @@ UNIT_MANAGER = "unit_manager"
 MANAGER = "manager"
 TEACHER = "teacher"
 STUDENT = "student"
+GUEST = "guest"
 
 
 @dataclass(frozen=True)
@@ -57,17 +64,18 @@ class RoleDef:
 ROLE_DEFS: dict[str, RoleDef] = {
     d.name: d
     for d in (
-        RoleDef(ADMIN, 100, frozenset({SCOPE_ORG}), (), frozenset({ADMIN, UNIT_MANAGER, MANAGER, TEACHER, STUDENT})),
+        RoleDef(ADMIN, 100, frozenset({SCOPE_ORG}), (), frozenset({ADMIN, UNIT_MANAGER, MANAGER, TEACHER, STUDENT, GUEST})),
         RoleDef(
             UNIT_MANAGER,
             80,
             frozenset({SCOPE_ORG}),
             (MANAGER,),
-            frozenset({MANAGER, TEACHER, STUDENT}),
+            frozenset({MANAGER, TEACHER, STUDENT, GUEST}),
         ),
         RoleDef(MANAGER, 60, frozenset({SCOPE_BUILDING}), (TEACHER,), frozenset({TEACHER, STUDENT})),
         RoleDef(TEACHER, 40, frozenset({SCOPE_ORG, SCOPE_BUILDING, SCOPE_ROOM}), (), frozenset()),
         RoleDef(STUDENT, 10, frozenset({SCOPE_ORG, SCOPE_BUILDING}), (), frozenset()),
+        RoleDef(GUEST, 5, frozenset({SCOPE_ORG}), (), frozenset()),
     )
 }
 
@@ -108,3 +116,8 @@ def with_inherited(role: str) -> list[str]:
         if d:
             todo.extend(d.inherits)
     return seen
+
+
+def is_guest(roles: Iterable[str]) -> bool:
+    """Does this set of role names include the guest role?"""
+    return GUEST in roles

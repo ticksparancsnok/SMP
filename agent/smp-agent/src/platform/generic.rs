@@ -124,6 +124,24 @@ pub fn console_user_in_group(_group_sid: &str) -> bool {
     false
 }
 
+/// No logon tokens here either: nobody is a guest, so nothing is ever recorded or wiped (capabilities/guest).
+pub fn console_guest_sid(_group_sid: &str) -> Option<String> {
+    None
+}
+
+pub fn logged_on_sids() -> Option<Vec<String>> {
+    Some(console_account().1.into_iter().collect())
+}
+
+/// No profile list here: nothing is found, nothing is wiped (capabilities/guest).
+pub fn installed_profile_sids() -> Option<Vec<String>> {
+    Some(vec![])
+}
+
+pub fn delete_profile(_sid: &str) -> Result<(), String> {
+    Err("there are no profiles on this platform".into())
+}
+
 /// No real screen capture here. SMP_AGENT_FAKE_SCREEN=1920x1080 gives a generated test
 /// picture of that size (development, and demo "PCs" in containers).
 pub fn screen_source() -> Box<dyn crate::capabilities::screen::source::ScreenSource> {

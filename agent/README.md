@@ -422,7 +422,7 @@ server's CA key could then intercept HTTPS on every school PC). How it works and
   servers, iCloud Private Relay). It exists only while the agentdns policy is on for the PC, and
   changes to either list wake the agents' config at once (`dns.blocklist.updated`,
   `dns.allowlist.updated`; the server keeps the computed list per school until one of them, or
-  5 minutes). Older agents ignore the field.
+  5 minutes).
 - **Size.** At most **1000** entries: Chrome and Edge take 1000 per `URLBlocklist` (more are
   ignored), Firefox 1000 per `WebsiteFilter` array. When the school's list is longer (in practice:
   a hosts-file import with tens of thousands of domains), only the *hand-added* entries are sent
@@ -544,6 +544,19 @@ Linux with a fake PC and a fake server) and `src/platform/win/domain.rs` (the Wi
   For `trust_broken`: reset the computer account's password on the DC, then wait up to 30 minutes
   (and make one logon attempt, so the secure channel has a status).
 
+## Guest accounts
+
+Shared accounts with a fixed password must leave nothing on the PC. When the server's `classroom` section
+carries `"guest_group_sid"` (the SID of the SMP-Guests group; an older server sends none, then nothing happens),
+the agent checks the logged-on user's own logon token against that group, once per session. A user in the group
+is recorded in `C:\ProgramData\SMP\guest-profiles.json`; their Windows profile is deleted (`DeleteProfileW`) at
+the agent's start, about 10 s after they log off, and every minute while anything is still pending. Only users
+recorded that way are ever deleted, and never one who is logged on. A guest session the agent never saw (agent down,
+group not known yet) is caught by the optional `"guest_sids"` of the same section (the SIDs of all guest users of the
+school, at most 10000): in every pass a profile on the PC (`ProfileList`) with one of these SIDs is deleted too, unless
+that user is logged on. The list is kept in `guest-profiles.json` like the group, so a boot without the server still
+wipes; an answer without it clears it, and invalid entries are ignored. Log: `guest profile ... wiped` in agent.log.
+
 ## How it works
 
 ```
@@ -653,6 +666,7 @@ agent/
                                 (endpoint.rs), the adapter trait + a fake (tun.rs), the
                                 tunnel itself (session.rs), the control thread (worker.rs),
                                 embedded wintun.dll on disk (wintun_file.rs), tests (tests.rs)
+        guest/                  guest accounts: who to wipe (pending.rs), the worker (mod.rs)
         domain/                 domain join: config (config.rs), the join data (blob.rs, wiped after use),
                                 plain rules (rules.rs), domainjoin.json (store.rs), the signed requests
                                 (api.rs), the OS trait (backend.rs), the state machine (engine.rs),

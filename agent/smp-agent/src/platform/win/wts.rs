@@ -38,11 +38,11 @@ pub fn interactive_session() -> Option<u32> {
     if console != u32::MAX && session_user(console).is_some() {
         return Some(console);
     }
-    let remote = active_sessions().into_iter().find(|&id| id != 0 && id != console && session_user(id).is_some());
+    let remote = sessions(true).into_iter().find(|&id| id != 0 && id != console && session_user(id).is_some());
     remote.or((console != u32::MAX && console != 0).then_some(console))
 }
 
-fn active_sessions() -> Vec<u32> {
+fn sessions(only_active: bool) -> Vec<u32> {
     let mut list: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
     let mut count = 0u32;
     // SAFETY: Windows allocates the list; we copy what we need and free it.
@@ -52,7 +52,7 @@ fn active_sessions() -> Vec<u32> {
         }
         let ids = std::slice::from_raw_parts(list, count as usize)
             .iter()
-            .filter(|s| s.State == WTSActive)
+            .filter(|s| !only_active || s.State == WTSActive)
             .map(|s| s.SessionId)
             .collect();
         WTSFreeMemory(list.cast());
@@ -76,16 +76,24 @@ pub fn session_user(session: u32) -> Option<String> {
 /// "S-1-5-21-..." of the user logged in to `session` (needs SYSTEM). None: nobody is
 /// logged in there, or we may not ask.
 pub fn session_user_sid(session: u32) -> Option<String> {
-    // SAFETY: the token is closed below; the buffer is big enough (we ask for the size first).
+    // SAFETY: the token is closed right after reading it.
     unsafe {
         let mut token = HANDLE::default();
         WTSQueryUserToken(session, &mut token).ok()?;
+        let sid = token_user_sid(token);
+        let _ = CloseHandle(token);
+        sid
+    }
+}
+
+/// "S-1-5-21-..." of the user a token belongs to.
+pub fn token_user_sid(token: HANDLE) -> Option<String> {
+    // SAFETY: the buffer is big enough (we ask for the size first); `token` stays the caller's.
+    unsafe {
         let mut size = 0u32;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut size);
         let mut buf = vec![0u8; size as usize];
-        let got = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), size, &mut size);
-        let _ = CloseHandle(token);
-        got.ok()?;
+        GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), size, &mut size).ok()?;
         let user = &*(buf.as_ptr() as *const TOKEN_USER);
         let mut text = PWSTR::null();
         ConvertSidToStringSidW(user.User.Sid, &mut text).ok()?;
@@ -93,6 +101,18 @@ pub fn session_user_sid(session: u32) -> Option<String> {
         let _ = LocalFree(Some(HLOCAL(text.0.cast())));
         sid
     }
+}
+
+/// The SIDs of everybody logged on to any session (also disconnected ones), for capabilities/guest.
+/// None: a session has a user whose SID couldn't be read, so nobody may be called "not logged on".
+pub fn logged_on_sids() -> Option<Vec<String>> {
+    let mut sids = vec![];
+    for id in sessions(false).into_iter().filter(|&id| id != 0) {
+        if session_user(id).is_some() {
+            sids.push(session_user_sid(id)?);
+        }
+    }
+    Some(sids)
 }
 
 /// The session this process runs in (0 = we are a service).

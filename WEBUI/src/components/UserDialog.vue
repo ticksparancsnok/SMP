@@ -4,12 +4,12 @@
   Attribution required in modified versions: see NOTICE
 -->
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { api, errorText } from '../api/client'
-import type { Building, DirectoryWarning, Group, PasswordReset, Role, Room, User, UserCreated } from '../api/types'
+import type { Building, DirectoryStatus, DirectoryWarning, Group, PasswordReset, Role, Room, User, UserCreated } from '../api/types'
 import { groupKindLabel, passwordRules, roleLabel, ROLE_TABLE, ROLES, warningText } from '../format'
 import { t } from '../i18n'
-import { can, canAnywhere, grantableRoles } from '../session'
+import { can, canAnywhere, grantableRoles, hasModule } from '../session'
 import Modal from './Modal.vue'
 import OtpDisplay from './OtpDisplay.vue'
 
@@ -55,8 +55,10 @@ const scopeValues = (role: Role) => [
 ]
 const firstScope = (role: Role) => scopeValues(role)[0] ?? ''
 const scopeLocked = (role: Role) => scopeValues(role).length <= 1 && !scopeKinds(role).includes('room')
-/** Roles to offer in a row: the ones the caller may grant, plus the row's current one. */
-const roleChoices = (current: Role) => ROLES.filter((r) => r === current || grantable.includes(r))
+/** Roles to offer in a row: the ones the caller may grant, plus the row's current one. A guest can't be
+ *  combined with other roles, and an existing account never becomes (or stops being) one. */
+const roleChoices = (current: Role) =>
+  ROLES.filter((r) => r === current || (grantable.includes(r) && (r !== 'guest' || (isNew && roles.value.length === 1))))
 const scopeKnown = (r: { role: Role; scope: string }) => scopeValues(r.role).includes(r.scope)
 
 const roles = ref<{ role: Role; scope: string }[]>(
@@ -67,6 +69,26 @@ const roles = ref<{ role: Role; scope: string }[]>(
       }))
     : [{ role: 'student', scope: firstScope('student') }],
 )
+const isGuest = computed(() => roles.value.some((r) => r.role === 'guest'))
+const wasGuest = !isNew && props.user!.roles.some((r) => r.role === 'guest')
+// A guest's password is typed (no one-time password) and stays as set.
+const passwordTyped = computed(() => isGuest.value || passwordMode.value === 'custom')
+// External domain controller: SMP never changes a domain user's password. The status needs directory.manage;
+// without it the buttons stay and the server's error (auth.external_password) says it.
+const externalDc = ref(false)
+onMounted(async () => {
+  if (isNew || props.user!.auth_source !== 'ldap' || !hasModule('directory') || !can('directory.manage')) return
+  try {
+    externalDc.value = (await api.get<DirectoryStatus>('/directory/status')).mode === 'external'
+  } catch {
+    /* unknown: keep the buttons */
+  }
+})
+const canReset = computed(
+  () =>
+    !isNew && mayEdit && (props.user!.auth_source === 'local' || (props.user!.auth_source === 'ldap' && !externalDc.value)),
+)
+
 /** A new role may not fit the old scope (e.g. a manager only sits at a building). */
 function setRole(r: { role: Role; scope: string }, role: Role) {
   r.role = role
@@ -112,7 +134,7 @@ async function save() {
         display_name: form.display_name,
         email: form.email || null,
         // omitted -> the server generates a one-time password
-        ...(passwordMode.value === 'custom' ? { password: form.password } : {}),
+        ...(passwordTyped.value ? { password: form.password } : {}),
         roles: roleBody,
         group_ids: canEditGroups ? [...groupIds.value] : [],
       })
@@ -168,7 +190,7 @@ async function resetPassword(generate: boolean) {
     if (r.one_time_password) {
       issued.value = { username: props.user!.username, otp: r.one_time_password, until: r.otp_expires_at ?? null }
     } else {
-      info.value = t('userdlg.reset_done')
+      info.value = t(wasGuest ? 'userdlg.reset_done_guest' : 'userdlg.reset_done')
     }
     newPassword.value = ''
     emit('changed')
@@ -214,13 +236,13 @@ async function resetPassword(generate: boolean) {
         <input v-model="form.email" type="email" />
       </div>
       <div v-if="isNew" class="field">
-        <label>{{ t('userdlg.password_label') }}</label>
+        <label>{{ isGuest ? t('userdlg.guest_password_label') : t('userdlg.password_label') }}</label>
         <div class="stack" style="gap: 6px">
-          <label class="check">
+          <label v-if="!isGuest" class="check">
             <input v-model="passwordMode" type="radio" value="otp" /> {{ t('userdlg.password_otp') }}
           </label>
-          <label class="check"><input v-model="passwordMode" type="radio" value="custom" /> {{ t('userdlg.password_custom') }}</label>
-          <template v-if="passwordMode === 'custom'">
+          <label v-if="!isGuest" class="check"><input v-model="passwordMode" type="radio" value="custom" /> {{ t('userdlg.password_custom') }}</label>
+          <template v-if="passwordTyped">
             <input
               v-model="form.password"
               type="password"
@@ -230,6 +252,7 @@ async function resetPassword(generate: boolean) {
               :placeholder="t('userdlg.password_placeholder')"
             />
             <span class="muted small">{{ passwordRules() }}</span>
+            <span v-if="isGuest" class="muted small">{{ t('userdlg.guest_hint') }}</span>
           </template>
         </div>
       </div>
@@ -239,7 +262,7 @@ async function resetPassword(generate: boolean) {
         <label>{{ t('userdlg.roles_label') }}</label>
         <div class="stack" style="gap: 6px">
           <div v-for="(r, i) in roles" :key="i" class="row" style="align-items: center">
-            <select :value="r.role" style="flex: 1" @change="setRole(r, ($event.target as HTMLSelectElement).value as Role)">
+            <select :value="r.role" :disabled="wasGuest" style="flex: 1" @change="setRole(r, ($event.target as HTMLSelectElement).value as Role)">
               <option v-for="role in roleChoices(r.role)" :key="role" :value="role">{{ roleLabel(role) }}</option>
             </select>
             <select v-model="r.scope" :disabled="scopeLocked(r.role)" style="flex: 1">
@@ -252,9 +275,9 @@ async function resetPassword(generate: boolean) {
                 <option v-for="room in roomsFor(r.role)" :key="room.id" :value="`r:${room.id}`">{{ room.name }}</option>
               </optgroup>
             </select>
-            <button type="button" class="ghost small" @click="roles.splice(i, 1)">✕</button>
+            <button v-if="!wasGuest" type="button" class="ghost small" @click="roles.splice(i, 1)">✕</button>
           </div>
-          <div>
+          <div v-if="!isGuest">
             <button type="button" class="ghost small" @click="addRole">
               {{ t('userdlg.add_role') }}
             </button>
@@ -292,17 +315,17 @@ async function resetPassword(generate: boolean) {
     </form>
 
     <form
-      v-if="!issued && !isNew && mayEdit && (props.user!.auth_source === 'local' || props.user!.auth_source === 'ldap')"
+      v-if="!issued && canReset"
       class="row"
       style="margin-top: 16px"
       @submit.prevent="resetPassword(false)"
     >
       <div class="field">
-        <label>{{ t('userdlg.reset_label') }}</label>
+        <label>{{ wasGuest ? t('userdlg.reset_label_guest') : t('userdlg.reset_label') }}</label>
         <input v-model="newPassword" type="password" minlength="8" autocomplete="new-password" :placeholder="t('userdlg.reset_placeholder')" />
       </div>
       <button class="ghost">{{ t('userdlg.reset_set') }}</button>
-      <button type="button" class="ghost" @click="resetPassword(true)">{{ t('users.new_otp') }}</button>
+      <button v-if="!wasGuest" type="button" class="ghost" @click="resetPassword(true)">{{ t('users.new_otp') }}</button>
     </form>
   </Modal>
 </template>

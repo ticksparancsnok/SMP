@@ -16,8 +16,11 @@ import { t, tOr } from '../i18n'
 import { usePage } from '../paging'
 import { can, hasModule, session } from '../session'
 
-const canWrite = computed(() => can('core.settings.write'))
-const withSettings = computed(() => session.modules.filter((m) => m.settings_schema))
+// A module may also name its own settings permission (unit managers get that, not core.settings.*).
+type Mod = (typeof session.modules)[number]
+const canRead = (m: Mod) => can('core.settings.read') || (!!m.settings_permission && can(m.settings_permission))
+const canWrite = (m: Mod) => can('core.settings.write') || (!!m.settings_permission && can(m.settings_permission))
+const withSettings = computed(() => session.modules.filter((m) => m.settings_schema && canRead(m)))
 
 // ---------------------------------------------------------------- module settings
 const values = reactive<Record<string, Record<string, unknown>>>({})
@@ -110,15 +113,17 @@ async function revoke(token: Token) {
     <p>{{ t('settings.subtitle') }}</p>
   </div>
 
+  <p v-if="!withSettings.length && !can('core.tokens.manage')" class="muted">{{ t('settings.nothing') }}</p>
+
   <div class="grid">
     <form v-for="m in withSettings" :key="m.name" class="card stack" @submit.prevent="saveSettings(m.name)">
       <h2>{{ moduleTitle(m) }} <span class="badge mono">{{ m.name }}</span></h2>
       <div v-if="status[m.name]" class="alert" :class="status[m.name]!.ok ? 'ok' : 'err'">{{ status[m.name]!.text }}</div>
       <div v-if="m.name === 'tunnel' && gateway?.problem" class="alert err">{{ tOr(`settings.tunnel.problem.${gateway.problem}`, gateway.problem) }}</div>
-      <SchemaForm v-if="values[m.name]" v-model="values[m.name]!" :schema="m.settings_schema!" :disabled="!canWrite" :i18n-prefix="`settings.${m.name}`" :required="m.name === 'tunnel' ? tunnelRequired : []" />
-      <div v-if="canWrite"><button>{{ t('common.save') }}</button></div>
+      <SchemaForm v-if="values[m.name]" v-model="values[m.name]!" :schema="m.settings_schema!" :disabled="!canWrite(m)" :i18n-prefix="`settings.${m.name}`" :required="m.name === 'tunnel' ? tunnelRequired : []" />
+      <div v-if="canWrite(m)"><button>{{ t('common.save') }}</button></div>
       <!-- not a setting field: its own upload, saved at once (the buttons don't submit this form) -->
-      <LockLogoSettings v-if="m.name === 'classroom'" :disabled="!canWrite" />
+      <LockLogoSettings v-if="m.name === 'classroom'" :disabled="!canWrite(m)" />
       <DirectoryStatus v-if="m.name === 'directory' && can('directory.manage')" :reload="directoryReload" />
       <div v-if="m.name === 'tunnel' && gateway" class="stack">
         <h3>{{ t('settings.tunnel.gateway') }}</h3>

@@ -5,8 +5,9 @@
 import os
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 MIN_SECRET_KEY_LENGTH = 32
@@ -49,6 +50,9 @@ class Settings(BaseSettings):
     # (Device agents: LAN address first, then the public route) needs. Empty = the address
     # the browser used. install.sh writes it (SMP_PUBLIC_HOSTNAME).
     public_hostname: str = ""
+    # The HTTPS port the public name is reached on, when the route (VPS or router forward) isn't on 443;
+    # only the install command uses it. SMP_PUBLIC_PORT in .env.
+    public_port: int = 443
     # Folder with the Windows agent (smp-agent.exe + smp-agent.version) offered at
     # /downloads/smp-agent.exe. The Docker image builds it and sets this.
     agent_download_dir: str | None = None
@@ -150,6 +154,57 @@ class Settings(BaseSettings):
     # section B): published to the PCs as a second AD server. Single-unit installs only; a unit
     # with its own dc_ip column has the one DC. Empty = none.
     dc2_ip: str = ""
+    # An external domain controller (a Windows AD DC, or another AD-compatible one) instead of the Samba DC. "" or
+    # "samba": SMP's own DC (compose profile "domain"). "external": SMP only READS that AD (users and roles come from
+    # it) and never writes to it: no OU/user/group/computer push, no passwords, no domain join. Single-unit installs
+    # only (shortcut: one external DC per install, a per-unit DC when a school with several units needs it).
+    # SMP_AD_DOMAIN and SMP_DC_IP keep their meaning.
+    dc_mode: str = ""
+    # ldaps://host[:636], or ldap://host[:389] (StartTLS is then mandatory). Plain LDAP is refused.
+    ext_dc_url: str = ""
+    # The name the DC's certificate must carry when the URL holds an IP address; empty = the URL's host.
+    ext_dc_tls_name: str = ""
+    # PEM bundle that signs the DC's certificate; empty = the system's CAs.
+    ext_dc_ca_file: str = ""
+    # The read-only bind account: a UPN (smp-read@school.lan) or a DN. Its password is in the file below.
+    ext_dc_bind_user: str = ""
+    ext_dc_bind_password_file: str = ""
+    # Search base; empty = made from SMP_AD_DOMAIN (DC=a,DC=b).
+    ext_dc_base_dn: str = ""
+
+    @field_validator("dc_mode")
+    @classmethod
+    def _dc_mode_known(cls, v: str) -> str:
+        v = v.strip().lower()
+        if v not in ("", "samba", "external"):
+            raise ValueError('SMP_DC_MODE must be empty, "samba" or "external"')
+        return v
+
+    @property
+    def external_dc(self) -> bool:
+        return self.dc_mode == "external"
+
+    def ext_dc_problem(self) -> str | None:
+        """Why the external DC settings are unusable, or None if they are fine (also None when the mode is not external)."""
+        if not self.external_dc:
+            return None
+        if not self.ad_domain.strip():
+            return "SMP_AD_DOMAIN is not set"
+        url = urlsplit(self.ext_dc_url)
+        try:
+            url.port  # noqa: B018 - a bad port raises here
+            bad_url = url.scheme.lower() not in ("ldaps", "ldap") or not url.hostname
+        except ValueError:
+            bad_url = True
+        if bad_url:
+            return "SMP_EXT_DC_URL must be ldaps://host[:port] or ldap://host[:port] (StartTLS)"
+        if not self.ext_dc_bind_user.strip():
+            return "SMP_EXT_DC_BIND_USER is not set"
+        if not self.ext_dc_bind_password_file or not os.access(self.ext_dc_bind_password_file, os.R_OK):
+            return "SMP_EXT_DC_BIND_PASSWORD_FILE is not set or not readable"
+        if self.ext_dc_ca_file and not os.access(self.ext_dc_ca_file, os.R_OK):
+            return "SMP_EXT_DC_CA_FILE is not readable"
+        return None
 
     def enabled_module_names(self) -> set[str] | None:
         names = {n.strip() for n in self.enabled_modules.split(",") if n.strip()}

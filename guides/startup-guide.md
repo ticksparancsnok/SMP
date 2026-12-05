@@ -605,10 +605,6 @@ version fails, it goes back by itself; `./upgrade.sh --rollback` goes back later
 Running `./install.sh` again **never upgrades**: when a newer version exists it stops
 and points you to `./upgrade.sh`.
 
-> [!CAUTION]
-> SMP 1.1.0 can't be installed over 1.0.x. Set 1.1.0 up as a new installation, then
-> move the computers and users over.
-
 **Backups.** SMP backs up the database (and the domain controller) on the schedule
 you chose, encrypted, into `backups/scheduled/`. Two commands to know:
 

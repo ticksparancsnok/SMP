@@ -6,7 +6,7 @@
 
 install.sh can be sourced (it then only defines its helpers), so the functions the installer
 calls are driven here through bash with piped answers: access_ask (asks), access_save (fresh
-.env) and access_existing_env (an .env from before access modes: never asked anything)."""
+.env)."""
 
 import base64
 import os
@@ -199,31 +199,6 @@ def test_input_ending_midway_dies_and_writes_nothing(fresh: Path) -> None:
     assert (fresh / ".env").read_text() == before
 
 
-def test_existing_env_without_the_key_gets_local_silently(tmp_path: Path) -> None:
-    (tmp_path / ".env").write_text(OLD_ENV + "COMPOSE_PROFILES=\n")
-    r = run(tmp_path, "access_existing_env", [])  # nothing to answer with
-    assert r.returncode == 0, r.stderr
-    assert r.stdout == "" and r.stderr == ""
-    assert (tmp_path / ".env").read_text() == OLD_ENV + "COMPOSE_PROFILES=\nSMP_ACCESS_MODE=local\n"
-
-
-def test_existing_env_without_the_key_stdin_closed_and_no_final_newline(tmp_path: Path) -> None:
-    (tmp_path / ".env").write_text(OLD_ENV.rstrip("\n"))  # must not glue the new line onto the last one
-    r = run(tmp_path, "access_existing_env", None)
-    assert r.returncode == 0, r.stderr
-    assert (tmp_path / ".env").read_text() == OLD_ENV + "SMP_ACCESS_MODE=local\n"
-
-
-@pytest.mark.parametrize("mode", ["local", "hybrid", "online", ""])
-def test_existing_env_with_the_key_is_untouched(tmp_path: Path, mode: str) -> None:
-    text = OLD_ENV + f"SMP_ACCESS_MODE={mode}\nCOMPOSE_PROFILES=frp\n"
-    (tmp_path / ".env").write_text(text)
-    r = run(tmp_path, "access_existing_env", None)
-    assert r.returncode == 0, r.stderr
-    assert r.stdout == "" and r.stderr == ""
-    assert (tmp_path / ".env").read_text() == text
-
-
 # ------------------------------------------------------------------ frp token and certificate check
 FLOW = ["hybrid", "smp.iskola.hu", "", "vps.example.org", ""]  # up to and including the port
 IP_FLOW = ["hybrid", "smp.iskola.hu", "", "203.0.113.7", ""]
@@ -400,15 +375,6 @@ def test_ca_question_dies_when_input_ends_and_writes_nothing(fresh: Path) -> Non
     assert (fresh / ".env").read_text() == before
 
 
-def test_existing_env_is_never_asked_about_the_certificate(tmp_path: Path) -> None:
-    text = OLD_ENV + "SMP_ACCESS_MODE=hybrid\nSMP_FRP_SERVER_ADDR=vps.example.org\nSMP_FRP_TOKEN=abc\n"
-    (tmp_path / ".env").write_text(text)
-    r = run(tmp_path, "access_existing_env", None)
-    assert r.returncode == 0, r.stderr
-    assert r.stdout == "" and r.stderr == ""
-    assert (tmp_path / ".env").read_text() == text
-
-
 # ---- scheduled backups (backup_ask / backup_save) and the domain Administrator's secret file
 
 def test_backup_defaults_by_enter(fresh: Path) -> None:
@@ -452,3 +418,162 @@ def test_dc_password_goes_to_a_secret_file_not_to_env(fresh: Path) -> None:
 def test_no_dc_writes_no_secret(fresh: Path) -> None:
     r = run(fresh, "DC_ON=no; dc_save", None)
     assert r.returncode == 0 and not (fresh / "secrets").exists()
+
+
+def test_several_schools_never_asks_dc_lan_access(fresh: Path) -> None:
+    # yes to the DC, Enter for the domain and NetBIOS defaults; a LAN-access question would eat a missing answer and die
+    r = run(fresh, 'ACC_MODE=online ACC_HOST=s.example.org UNITS_BASE=example.org\ndc_ask && echo "LAN=$DC_LAN IP=$DC_IP"', ["y", "", ""])
+    assert r.returncode == 0, r.stderr
+    assert "Who on the school network" not in r.stdout
+    assert "LAN=off IP=10.77." in r.stdout
+
+
+def test_single_school_online_still_asks_dc_lan_access(fresh: Path) -> None:
+    r = run(fresh, 'ACC_MODE=online ACC_HOST=s.example.org\ndc_ask && echo "LAN=$DC_LAN"', ["y", "", "", ""])
+    assert r.returncode == 0, r.stderr
+    assert "Who on the school network" in r.stdout and "LAN=off" in r.stdout
+
+
+# ---- the domain question's third way: an external domain controller (option 2)
+EXT_FLOW = 'ACC_MODE={mode} ACC_HOST=smp.iskola.hu {extra}\ndc_ask && echo "EXT=$DC_EXT ON=$DC_ON" && dc_save'
+
+
+def ext_answers(ca: str = "", password: str = "s3cret pw") -> list[str]:
+    # mode 2, domain, IP, encryption (Enter = ldaps), host name, CA, account, password
+    return ["2", "School.LAN", "192.168.1.10", "", "DC1.school.lan", ca, "smp-read@school.lan", password]
+
+
+def test_external_dc_is_offered_only_for_local_and_hybrid(fresh: Path) -> None:
+    for mode, extra in (("online", ""), ("hybrid", "UNITS_BASE=iskola.hu")):
+        r = run(fresh, EXT_FLOW.format(mode=mode, extra=extra), ["2", "3"])  # 2 is refused and asked again, 3 = no DC
+        assert r.returncode == 0, r.stderr
+        assert "an external domain controller is for" in r.stdout and "EXT=no ON=no" in r.stdout
+        assert "EXTERNAL" not in r.stdout
+    r = run(fresh, EXT_FLOW.format(mode="hybrid", extra=""), ["3"])
+    assert "EXTERNAL domain controller" in r.stdout
+
+
+@pytest.mark.parametrize("mode", ["local", "hybrid"])
+def test_external_dc_writes_the_connection_and_the_secret(fresh: Path, mode: str) -> None:
+    r = run(fresh, EXT_FLOW.format(mode=mode, extra=""), ext_answers())
+    assert r.returncode == 0, r.stderr
+    assert "EXT=yes ON=no" in r.stdout and "SMP never changes this domain" in r.stdout
+    env = env_of(fresh)
+    assert env["SMP_DC_MODE"] == "external" and env["SMP_AD_DOMAIN"] == "school.lan" and env["SMP_DC_IP"] == "192.168.1.10"
+    assert env["SMP_EXT_DC_URL"] == "ldaps://192.168.1.10" and env["SMP_EXT_DC_TLS_NAME"] == "dc1.school.lan"
+    assert env["SMP_EXT_DC_CA_FILE"] == "" and env["SMP_EXT_DC_BIND_USER"] == "smp-read@school.lan"
+    assert env["SMP_EXT_DC_BIND_PASSWORD_FILE"] == "/run/ext_dc/bind_password"
+    assert "COMPOSE_PROFILES" not in env and "SMP_AD_NETBIOS" not in env
+    assert env["COMPOSE_FILE"] == "docker-compose.yml:docker-compose.ext-dc.yml"
+    assert "s3cret" not in (fresh / ".env").read_text()
+    secrets = fresh / "secrets"
+    assert (secrets / "ext_dc" / "bind_password").read_text() == "s3cret pw"
+    assert not (secrets / "ad_admin_password").exists() and not (secrets / "ext_dc" / "ca.pem").exists()
+    assert stat.S_IMODE(secrets.stat().st_mode) == 0o700 and stat.S_IMODE((secrets / "ext_dc").stat().st_mode) == 0o755
+
+
+def test_external_dc_with_a_ca_and_starttls(fresh: Path) -> None:
+    ca = fresh / "ca.crt"
+    ca.write_text(CA_PEM)
+    answers = ext_answers(str(ca))
+    answers[3] = "StartTLS"
+    r = run(fresh, EXT_FLOW.format(mode="local", extra=""), answers)
+    assert r.returncode == 0, r.stderr
+    env = env_of(fresh)
+    assert env["SMP_EXT_DC_URL"] == "ldap://192.168.1.10" and env["SMP_EXT_DC_CA_FILE"] == "/run/ext_dc/ca.pem"
+    assert (fresh / "secrets" / "ext_dc" / "ca.pem").read_text() == CA_PEM
+
+
+def test_external_dc_refuses_a_bad_ca_and_asks_again(fresh: Path) -> None:
+    bad, key, good = fresh / "bad.crt", fresh / "key.pem", fresh / "ca.crt"
+    bad.write_text(FAKE_PEM)
+    key.write_text("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")
+    good.write_text(CA_PEM)
+    answers = ext_answers("/nonexistent/ca.crt")
+    answers[5:6] = ["/nonexistent/ca.crt", str(bad), str(key), str(good)]
+    r = run(fresh, EXT_FLOW.format(mode="local", extra=""), answers)
+    assert r.returncode == 0, r.stderr
+    assert "cannot read the file" in r.stdout and "not a PEM certificate" in r.stdout and "holds a private key" in r.stdout
+    assert (fresh / "secrets" / "ext_dc" / "ca.pem").read_text() == CA_PEM
+
+
+def test_external_dc_asks_again_on_bad_input(fresh: Path) -> None:
+    answers = ["2", "school", "School.LAN", "10.0.0.999", "192.168.1.10", "tls", "ldaps", "1.2.3.4", "dc1.school.lan", "", "a|b", "smp-read", "pw"]
+    r = run(fresh, EXT_FLOW.format(mode="local", extra=""), answers)
+    assert r.returncode == 0, r.stderr
+    for text in ("not a valid domain name: school", "not an IPv4 address: 10.0.0.999", "type ldaps or starttls", "not a valid host name: 1.2.3.4", "can't hold"):
+        assert text in r.stdout
+    assert env_of(fresh)["SMP_EXT_DC_BIND_USER"] == "smp-read"
+
+
+def test_dot_local_domain_is_accepted_for_external_but_not_for_samba(fresh: Path) -> None:
+    answers = ext_answers()
+    answers[1] = "corp.local"
+    r = run(fresh, EXT_FLOW.format(mode="local", extra=""), answers)
+    assert r.returncode == 0, r.stderr
+    assert "not a valid domain name" not in r.stdout and "clashes with mDNS" in r.stdout
+    assert env_of(fresh)["SMP_AD_DOMAIN"] == "corp.local"
+    r = run(fresh, 'ACC_MODE=local\ndc_ask && echo "DOMAIN=$DC_DOMAIN"', ["1", "corp.local", "ad.iskola.hu", "", "off"])
+    assert "not a valid domain name: corp.local" in r.stdout
+
+
+def test_no_dc_option_writes_nothing(fresh: Path) -> None:
+    r = run(fresh, EXT_FLOW.format(mode="local", extra=""), ["3"])
+    assert r.returncode == 0 and "EXT=no ON=no" in r.stdout
+    assert not (fresh / "secrets").exists() and env_of(fresh) == {"SMP_SECRET_KEY": "x", "SMP_SERVER_NAMES": ""}
+
+
+def answers_flow(cwd: Path, lines: list[str], mode: str = "local") -> subprocess.CompletedProcess[str]:
+    (cwd / "answers.env").write_text("\n".join(lines) + "\n")
+    return run(cwd, "ANSWERS=answers.env; answers_load answers.env; " + EXT_FLOW.format(mode=mode, extra=""), None)
+
+
+EXT_KEYS = ["SMP_DC_MODE=external", "SMP_AD_DOMAIN=school.lan", "SMP_DC_IP=192.168.1.10", "SMP_EXT_DC_TLS_NAME=dc1.school.lan", "SMP_EXT_DC_BIND_USER=smp-read@school.lan", "SMP_EXT_DC_BIND_PASSWORD=pw-1"]
+
+
+def test_answers_external_dc(fresh: Path) -> None:
+    ca = fresh / "ca.crt"
+    ca.write_text(CA_PEM)
+    r = answers_flow(fresh, [*EXT_KEYS, f"SMP_EXT_DC_CA_FILE={ca}", "SMP_EXT_DC_ENCRYPTION=starttls"])
+    assert r.returncode == 0, r.stderr
+    env = env_of(fresh)
+    assert env["SMP_EXT_DC_URL"] == "ldap://192.168.1.10" and env["SMP_DC_MODE"] == "external"
+    assert (fresh / "secrets" / "ext_dc" / "bind_password").read_text() == "pw-1"
+    assert "pw-1" not in r.stdout and "SMP_EXT_DC_BIND_PASSWORD, not shown" in r.stdout
+
+
+def test_answers_external_dc_refused_in_online_mode_and_with_a_missing_key(fresh: Path) -> None:
+    r = answers_flow(fresh, EXT_KEYS, mode="online")
+    assert r.returncode != 0 and "SMP_DC_MODE" in r.stderr
+    r = answers_flow(fresh, [k for k in EXT_KEYS if "BIND_USER" not in k])
+    assert r.returncode != 0 and "SMP_EXT_DC_BIND_USER is missing" in r.stderr
+    r = answers_flow(fresh, ["SMP_DC_MODE=maybe"])
+    assert r.returncode != 0 and "must be samba, external or none" in r.stderr
+
+
+def test_answers_dc_mode_absent_keeps_the_old_rule(fresh: Path) -> None:
+    r = answers_flow(fresh, ["SMP_AD_DOMAIN=ad.iskola.hu", "SMP_DC_LAN_ACCESS=off"])
+    assert "EXT=no ON=yes" in r.stdout and r.returncode == 0, r.stderr
+    r = answers_flow(fresh, ["SMP_DC_MODE=none", "SMP_AD_DOMAIN=ad.iskola.hu", "SMP_DC_LAN_ACCESS=off"])
+    assert "EXT=no ON=no" in r.stdout
+    r = answers_flow(fresh, [])
+    assert "EXT=no ON=no" in r.stdout
+
+
+@pytest.mark.parametrize(("env", "lan", "want"), [
+    ("SMP_ACCESS_MODE=local\nSMP_PUBLIC_HOSTNAME=smp.iskola.hu\n", "lan.school:8443", "lan.school:8443"),  # a stale name doesn't count
+    ("SMP_ACCESS_MODE=hybrid\nSMP_PUBLIC_HOSTNAME=smp.iskola.hu\n", "lan.school", "smp.iskola.hu"),
+    ("SMP_ACCESS_MODE=online\nSMP_PUBLIC_HOSTNAME=smp.iskola.hu\nSMP_PUBLIC_PORT=8443\n", "lan.school", "smp.iskola.hu:8443"),
+    ("SMP_ACCESS_MODE=hybrid\nSMP_PUBLIC_HOSTNAME=smp.iskola.hu\nSMP_PUBLIC_PORT=443\n", "lan.school", "smp.iskola.hu"),
+    ("SMP_ACCESS_MODE=hybrid\n", "lan.school", "lan.school"),
+])
+def test_pc_server_is_the_public_name_on_hybrid_and_online(tmp_path: Path, env: str, lan: str, want: str) -> None:
+    (tmp_path / ".env").write_text(env)
+    r = run(tmp_path, f"pc_server {lan}", [])
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == want
+
+
+def test_answers_public_port_must_be_a_port(fresh: Path) -> None:
+    r = answers_flow(fresh, ["SMP_PUBLIC_PORT=https"])
+    assert r.returncode != 0 and "SMP_PUBLIC_PORT is not a port number" in r.stderr

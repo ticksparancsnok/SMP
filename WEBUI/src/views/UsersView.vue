@@ -159,7 +159,7 @@ function saved() {
       <label>{{ t('users.role') }}</label>
       <select v-model="role">
         <option value="">{{ t('common.all') }}</option>
-        <option v-for="r in ROLES" :key="r" :value="r">{{ roleLabel(r) }}</option>
+        <option v-for="r in ROLES.filter((x) => x !== 'guest' || session.me?.guests_available)" :key="r" :value="r">{{ roleLabel(r) }}</option>
       </select>
     </div>
     <div v-if="groups.length" class="field">

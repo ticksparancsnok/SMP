@@ -79,6 +79,7 @@ services:
       SMP_SECRET_KEY: ${SMP_SECRET_KEY:?set SMP_SECRET_KEY in .env (see .env.example)}
       # The public host name: the install command enrols agents with it (hybrid routing).
       SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
+      SMP_PUBLIC_PORT: ${SMP_PUBLIC_PORT:-443}  # the public route's HTTPS port, if not 443
       SMP_DNS_SINKHOLE_URL: ${SMP_DNS_SINKHOLE_URL:-http://dns-sinkhole:8080}
       # The sinkhole's LAN address and port, which agents are told (agentdns module:
       # "agent DNS everywhere"). The sinkhole's address inside the docker network is
@@ -104,6 +105,16 @@ services:
       # The offline-join queue (read-write on both sides, see docs/domain-controller.md):
       # the server writes requests/<id>.json, the DC answers in results/<id>.json.
       SMP_AD_JOBS_DIR: /dc-jobs
+      # An EXTERNAL domain controller (SMP_DC_MODE=external, install.sh): the server only reads it over
+      # LDAP. The password and CA files are in ./secrets/ext_dc, mounted at /run/ext_dc by
+      # docker-compose.ext-dc.yml (added to COMPOSE_FILE by install.sh).
+      SMP_DC_MODE: ${SMP_DC_MODE:-}
+      SMP_EXT_DC_URL: ${SMP_EXT_DC_URL:-}
+      SMP_EXT_DC_TLS_NAME: ${SMP_EXT_DC_TLS_NAME:-}
+      SMP_EXT_DC_CA_FILE: ${SMP_EXT_DC_CA_FILE:-}
+      SMP_EXT_DC_BIND_USER: ${SMP_EXT_DC_BIND_USER:-}
+      SMP_EXT_DC_BIND_PASSWORD_FILE: ${SMP_EXT_DC_BIND_PASSWORD_FILE:-}
+      SMP_EXT_DC_BASE_DN: ${SMP_EXT_DC_BASE_DN:-}
     volumes:
       - softwaredata:/app/data/software
       - wgshared:/wg-shared

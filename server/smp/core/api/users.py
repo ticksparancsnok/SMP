@@ -14,6 +14,7 @@ from sqlalchemy import ColumnElement, delete, false, func, or_, select
 
 from smp.core import roles as role_table
 from smp.core.api import ORMModel, Page
+from smp.core.config import get_settings
 from smp.core.context import Ctx, Principal, get_ctx, require
 from smp.core.errors import AppError
 from smp.core.identity import LDAP_SOURCE, password_directory
@@ -34,7 +35,7 @@ from smp.core.models import (
 from smp.core.otp import clear_otp, issue_otps, otp_state, readable_otp
 from smp.core.passwords import password_problem
 from smp.core.policy import emit_policy_changed, remove_assignments_for
-from smp.core.security import hash_password_async, require_secret_key
+from smp.core.security import encrypt_secret, hash_password_async, require_secret_key
 from smp.core.tokens import delete_tokens_of
 from smp.core.uploads import read_limited
 from smp.core.usernames import check_username
@@ -157,6 +158,8 @@ async def _to_domain(ctx: Ctx, accounts: list[tuple[User, str]], *, typed: bool 
     error, as the person who typed it can fix it. Nothing is committed here."""
     directory = password_directory(ctx.request.app)
     todo = [(u, p) for u, p in accounts if u.auth_source == AuthSource.LOCAL and not u.local_only]
+    if get_settings().external_dc:  # an external domain controller is read only for SMP: local users stay local
+        return []
     if directory is None or directory.directory_state(await ctx.get_org()) == "not_configured" or not todo:
         return []
     failures = await directory.adopt(ctx.db, todo)
@@ -401,6 +404,13 @@ async def _check_email_free(ctx: Ctx, email: str | None, except_user: uuid.UUID 
         raise AppError(status.HTTP_409_CONFLICT, "users.email_taken", "This e-mail address already belongs to another user.")
 
 
+def guests_available(app, org) -> bool:
+    """Guests need SMP's own domain controller (the fixed password, the profile wipe): the directory module is on, the
+    unit has a domain, and the DC is not an external one. Also what the portal reads (/auth/me) to offer the role."""
+    directory = password_directory(app)
+    return directory is not None and not get_settings().external_dc and directory.directory_state(org) != "not_configured"
+
+
 async def _grant(ctx: Ctx, acc: _Access, roles: list[RoleIn]) -> list[Assignment]:
     """Check the requested assignments and turn them into rows. A caller limited to
     buildings (a manager) gives a role without a scope to every one of their
@@ -417,6 +427,15 @@ async def _grant(ctx: Ctx, acc: _Access, roles: list[RoleIn]) -> list[Assignment
             raise AppError(
                 status.HTTP_403_FORBIDDEN, "users.role_not_grantable", f"you may not grant the {role} role", role=role
             )
+        if role == role_table.GUEST:
+            if not guests_available(ctx.request.app, await ctx.get_org()):
+                raise AppError(
+                    status.HTTP_409_CONFLICT, "users.guest_needs_smp_dc", "the guest role needs SMP's own domain controller"
+                )
+            if len(roles) > 1:
+                raise AppError(
+                    status.HTTP_422_UNPROCESSABLE_CONTENT, "users.guest_only_role", "a guest has no other role", role=role
+                )
         if kind == role_table.SCOPE_ORG and acc.write_b is not None and role_table.allowed_scope(role, role_table.SCOPE_BUILDING):
             out.update({(role, None, b): None for b in sorted(acc.write_b)})
             continue
@@ -483,6 +502,11 @@ def _event(u: User) -> dict:
     return {"id": str(u.id), "username": u.username}
 
 
+def _guest_event(u: User) -> dict:
+    """For created / deleted: marks a guest, as the classroom module wakes the agents then (their SIDs are in the config)."""
+    return _event(u) | ({"guest": True} if role_table.is_guest(ra.role for ra in u.roles) else {})
+
+
 def _filtered_users(
     ctx: Ctx, q: str | None, role: list[Role] | None, group_id: uuid.UUID | None, within: set[uuid.UUID] | None = None
 ):
@@ -544,6 +568,11 @@ async def create_user(body: UserCreate, ctx: Ctx = Depends(require(USERS_WRITE, 
     await _check_email_free(ctx, body.email)
     if body.group_ids:
         _check_groups_anywhere(ctx)
+    guest = any(role == role_table.GUEST for role, _, _ in assignments)
+    if guest and body.password is None:
+        raise AppError(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "users.guest_password_required", "a guest needs a password (no one-time password)"
+        )
     if body.password is not None:
         _check_admin_password(body.password, body.username)
     user = User(
@@ -552,7 +581,8 @@ async def create_user(body: UserCreate, ctx: Ctx = Depends(require(USERS_WRITE, 
         display_name=body.display_name or body.username,
         email=body.email,
         auth_source=AuthSource.LOCAL,
-        must_change_password=True,
+        must_change_password=not guest,  # a guest's password is fixed: nobody changes it at logon
+        guest_password=encrypt_secret(body.password) if guest and body.password is not None else None,
         roles=[RoleAssignment(org_id=ctx.org_id, role=role, room_id=room, building_id=b) for role, room, b in assignments],
     )
     otp = None
@@ -578,7 +608,7 @@ async def create_user(body: UserCreate, ctx: Ctx = Depends(require(USERS_WRITE, 
         },
         building_ids=_building_ids(acc.user_buildings(user)),
     )
-    ctx.emit("core.user.created", _event(user))
+    ctx.emit("core.user.created", _guest_event(user))
     await ctx.commit()
     await ctx.db.refresh(user, ["groups"])
     return _out(acc, user, UserCreated, one_time_password=otp, warnings=warnings)
@@ -916,6 +946,10 @@ async def set_roles(user_id: uuid.UUID, body: list[RoleIn], ctx: Ctx = Depends(r
     user = await _load_user(ctx, user_id, acc, edit=True)
     assignments = await _grant(ctx, acc, body)
     before = [(ra.role, ra.room_id, ra.building_id) for ra in user.roles]
+    if role_table.is_guest(r for r, _, _ in before) != role_table.is_guest(r for r, _, _ in assignments):
+        raise AppError(  # its password is fixed and was typed for a guest: make a new account instead
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "users.guest_role_fixed", "an account becomes (or stops being) a guest only by being created anew"
+        )
     p = ctx.principal
     assert p is not None
     if p.kind == "user" and user.id == p.id:
@@ -991,6 +1025,8 @@ async def set_password(user_id: uuid.UUID, body: PasswordSet, ctx: Ctx = Depends
     await acc.load_users([user])
     if user.auth_source not in (AuthSource.LOCAL, LDAP_SOURCE):
         raise AppError(status.HTTP_400_BAD_REQUEST, "auth.external_password", "password is managed by an external directory")
+    if user.auth_source == LDAP_SOURCE and get_settings().external_dc:  # its password is changed in the external AD
+        raise AppError(status.HTTP_400_BAD_REQUEST, "auth.external_password", "password is managed by an external directory")
     is_editor = acc.may_edit(user)
     if body.password is not None and not is_editor:
         raise AppError(
@@ -1004,6 +1040,11 @@ async def set_password(user_id: uuid.UUID, body: PasswordSet, ctx: Ctx = Depends
         raise AppError(
             status.HTTP_403_FORBIDDEN, "users.reset_own_students_only", "you can only reset students of groups you teach"
         )
+    guest = role_table.is_guest(ra.role for ra in user.roles)
+    if guest and body.password is None:
+        raise AppError(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "users.guest_password_required", "a guest needs a password (no one-time password)"
+        )
     otp = None
     domain = user.auth_source == LDAP_SOURCE  # the password is in the domain, and set there
     directory = password_directory(ctx.request.app)
@@ -1015,22 +1056,35 @@ async def set_password(user_id: uuid.UUID, body: PasswordSet, ctx: Ctx = Depends
             "directory.unavailable",
             "The domain controller cannot be reached right now, so the password was not changed. Try again in a moment.",
         )
+    old_guest_password = user.guest_password
     if body.password is not None:
         secret = body.password
-        user.must_change_password = True
+        user.must_change_password = not guest  # a guest's password is fixed
+        if guest:
+            user.guest_password = encrypt_secret(secret)
         clear_otp(user)
         if not domain:
             user.password_hash = await hash_password_async(secret)
     else:
         (otp,) = await issue_otps(ctx, [user])
         secret = otp
+    if guest:
+        # Stored before the domain is touched: a reconcile that runs in between sees the new pwdLastSet and restores
+        # this (new) password, never the old one.
+        await ctx.db.commit()
     warnings: list[DirectoryWarning] = []
-    if domain:
-        assert directory is not None  # ruff: ignore[assert]
-        await directory.set_password(ctx.db, user, secret, must_change=True)
-    else:
-        # A user from before the domain, or while it is down: switched now if possible (see _to_domain).
-        warnings = await _to_domain(ctx, [(user, secret)], typed=body.password is not None)
+    try:
+        if domain:
+            assert directory is not None  # ruff: ignore[assert]
+            await directory.set_password(ctx.db, user, secret, must_change=not guest)
+        else:
+            # A user from before the domain, or while it is down: switched now if possible (see _to_domain).
+            warnings = await _to_domain(ctx, [(user, secret)], typed=body.password is not None)
+    except AppError:
+        if guest:  # refused: the password in the domain is the old one, so is the one SMP would restore
+            user.guest_password = old_guest_password
+            await ctx.db.commit()
+        raise
     await ctx.db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
     ctx.audit(
         "core.user.password_reset",
@@ -1060,7 +1114,7 @@ async def delete_user(user_id: uuid.UUID, ctx: Ctx = Depends(require(USERS_WRITE
         {"username": user.username, "removed_assignments": removed},
         building_ids=_building_ids(acc.user_buildings(user)),
     )
-    ctx.emit("core.user.deleted", _event(user))
+    ctx.emit("core.user.deleted", _guest_event(user))
     if removed:
         emit_policy_changed(ctx, user_id=user.id)
     await ctx.db.delete(user)

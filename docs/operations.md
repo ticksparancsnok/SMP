@@ -17,14 +17,6 @@ password**: sign in at https://localhost (or the LAN address it lists) with it, 
 SMP asks you to choose your own. Keep a backup of `.env`; without it the database can't
 be opened.
 
-## 1.0.x and 1.1.x
-
-**SMP 1.1.0 can't be installed over 1.0.x.** It adds a Windows domain (Samba Active
-Directory) that owns the users' passwords and changes how computers connect, and there is
-no migration between the two (`./upgrade.sh` of any version refuses it and changes nothing). Set 1.1.0 up as a new installation, then move the computers
-(re-enrol their agents) and the users over by hand. Within 1.1.x, `./upgrade.sh` works as
-below.
-
 ## Updating
 
 **Updating:** `./upgrade.sh` in the same folder. It downloads the newest version and, if

@@ -67,6 +67,8 @@ class CoreModule(Module):  # ruff: ignore[undocumented-public-class]
         Permission("core.audit.read", "Read the audit log", MANAGER),
         Permission("core.settings.read", "Read module settings", ADMIN),
         Permission("core.settings.write", "Change module settings", ADMIN),
+        # Shows the Settings page; what is on it depends on core.settings.* or the module's settings_permission.
+        Permission("core.settings.view", "Open the Settings page", UNIT_MANAGER),
         Permission("core.tokens.manage", "Create and revoke API tokens", UNIT_MANAGER),
     )
 
@@ -81,7 +83,7 @@ class CoreModule(Module):  # ruff: ignore[undocumented-public-class]
         UiRoute("/devices", "Devices", "💻", "core.devices.read", "admin"),
         UiRoute("/policies", "Policies", "📋", "core.policies.read", "admin"),
         UiRoute("/audit", "Audit log", "📜", "core.audit.read", "admin"),
-        UiRoute("/settings", "Settings", "⚙️", "core.settings.read", "admin"),
+        UiRoute("/settings", "Settings", "⚙️", "core.settings.view", "admin"),
     )
 
     events = (

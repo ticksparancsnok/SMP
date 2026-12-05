@@ -50,6 +50,16 @@ class DirectorySettings(BaseModel):
         30, ge=1, le=3650, description="A user deleted in SMP is disabled at once; the account is deleted for good after this "
         "many days",
     )
+    external_student_group: str = Field(
+        "", title="Student group (external domain)",
+        description="Only with an external domain controller: the group (sAMAccountName or full DN) whose members, nested "
+        "groups included, become SMP students. Empty: no student mapping",
+    )
+    external_staff_group: str = Field(
+        "", title="Staff group (external domain)",
+        description="Only with an external domain controller: the group (sAMAccountName or full DN) whose members, nested "
+        "groups included, become SMP teachers (school-wide). Empty: no staff mapping",
+    )
 
 
 class DirectoryModule(Module):

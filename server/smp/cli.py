@@ -579,6 +579,9 @@ async def _directory_sync(args) -> None:
             sys.exit(f"directory-sync: {e.message}")
     finally:
         await db.dispose_engine()
+    if get_settings().external_dc:  # a read-only sync of an external AD: nothing is written there
+        print("directory-sync: external domain controller (read only): " + (", ".join(f"{n} {k}" for k, n in sorted(result.counts.items())) or "done"))  # ruff: ignore[line-too-long, print]
+        return
     writes = ", ".join(f"{n} {k}" for k, n in sorted(result.writes.items())) or "nothing to change"
     print(f"directory-sync: {result.counts.get('users', 0)} user(s), {result.counts.get('groups', 0)} group(s): {writes}")  # ruff: ignore[print]
     for w in result.warnings:
@@ -610,6 +613,8 @@ def _preflight_problems() -> list[tuple[str, str]]:
             "SMP_SECRET_KEY=<that value> in .env (./install.sh does this for you), then\n"  # ruff: ignore[line-too-long]
             "docker compose up -d",
         ))
+    if p := settings.ext_dc_problem():  # None unless SMP_DC_MODE=external
+        problems.append((p, "Fix the SMP_EXT_DC_* settings in .env (docs/domain-controller.md), then\ndocker compose up -d"))
 
     url = make_url(settings.database_url)
     dsn = url.set(drivername="postgresql").render_as_string(hide_password=False)
@@ -693,7 +698,7 @@ async def _create_token(args) -> None:
 
 async def _reencrypt_otps(_args) -> None:
     """After rotating SMP_SECRET_KEY (old key in SMP_SECRET_KEY_PREVIOUS): re-encrypt
-    every stored one-time password with the new key."""
+    every stored one-time password and guest password with the new key."""
     from smp.core import db
     from smp.core.config import get_settings
     from smp.core.models import User
@@ -705,20 +710,23 @@ async def _reencrypt_otps(_args) -> None:
     done = unreadable = 0
     async with db.sessionmaker()() as s:
         users = (await s.execute(
-            select(User).where(User.otp_secret.is_not(None))
+            select(User).where(User.otp_secret.is_not(None) | User.guest_password.is_not(None))
         )).scalars().all()
         for u in users:
-            new = reencrypt_secret(u.otp_secret)
-            if new is None:
-                unreadable += 1
-            else:
-                u.otp_secret = new
-                done += 1
+            for field in ("otp_secret", "guest_password"):
+                if (old := getattr(u, field)) is None:
+                    continue
+                new = reencrypt_secret(old)
+                if new is None:
+                    unreadable += 1
+                else:
+                    setattr(u, field, new)
+                    done += 1
         await s.commit()
     await db.dispose_engine()
-    print(f"re-encrypted {done} one-time password(s) with the current key")  # ruff: ignore[print]
+    print(f"re-encrypted {done} stored password(s) with the current key")  # ruff: ignore[print]
     if unreadable:
-        print(f"{unreadable} could not be decrypted with any configured key: issue new ones for those users")  # ruff: ignore[line-too-long, print]
+        print(f"{unreadable} could not be decrypted with any configured key: issue new one-time passwords, or set guests' passwords again")  # ruff: ignore[line-too-long, print]
     else:
         print("you can now remove SMP_SECRET_KEY_PREVIOUS")  # ruff: ignore[print]
 

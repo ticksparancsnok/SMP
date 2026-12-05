@@ -34,6 +34,7 @@ that user is logged in (recheck_staff_sessions).
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Any
 
@@ -44,6 +45,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core.events import Event
 from smp.core.module import EventSubject, Module, Permission, UiRoute
+
+log = logging.getLogger(__name__)
 
 
 class ClassroomSettings(BaseModel):
@@ -115,6 +118,26 @@ async def staff_exemption_enabled(db: AsyncSession, org_id) -> bool:
 
     row = await db.get(ModuleSetting, (org_id, "classroom"))
     return ClassroomSettings.model_validate(row.data if row else {}).staff_exemption
+
+
+async def _guest_config(db: AsyncSession, org_id) -> dict[str, Any]:
+    """The guest keys of the classroom section: `guest_group_sid` (the SMP-Guests group's objectSid) and `guest_sids` (the
+    objectSids of the guests that have a domain account, for a profile no agent saw logged on). Each only when there is a
+    value, and none without the directory module or a domain. Any failure means "no keys", never a failed config (every
+    agent's config hangs on this). shortcut: one small query per config build, cache per org when heartbeats get heavy."""
+    from smp.core.config import get_settings
+
+    enabled = get_settings().enabled_module_names()
+    if enabled is not None and "directory" not in enabled:
+        return {}
+    try:
+        from smp.modules.directory.lookup import guest_group_sid, guest_sids
+
+        found = {"guest_group_sid": await guest_group_sid(db, org_id), "guest_sids": await guest_sids(db, org_id)}
+    except Exception:  # noqa: BLE001
+        log.warning("couldn't read the guests' SIDs", exc_info=True)
+        return {}
+    return {k: v for k, v in found.items() if v}
 
 
 async def lock_config(db: AsyncSession, device) -> dict[str, Any] | None:
@@ -208,6 +231,14 @@ class ClassroomModule(Module):
         for subject in ("core.user.updated", "core.user.deleted"):
             bus.subscribe(subject, user_changed)
 
+        async def guest_changed(event: Event) -> None:
+            # A guest made or deleted changes `guest_sids` in the agents' config.
+            if event.payload.get("guest"):
+                await bus.publish(Event(subject="agent.config.changed", org_id=event.org_id, payload={"reason": "guest changed"}))
+
+        for subject in ("core.user.created", "core.user.deleted"):
+            bus.subscribe(subject, guest_changed)
+
     async def agent_config(self, db: AsyncSession, device) -> dict[str, Any] | None:
         from smp.modules.classroom.staff_session import is_staff, staff_group_sid
 
@@ -217,13 +248,15 @@ class ClassroomModule(Module):
         else:
             section = await self._screen_config(db, device)
             if (lock := await lock_config(db, device)) is not None:
-                section["lock"] = lock  # unlocked PCs get no "lock" key at all (older agents: same config as before)
+                section["lock"] = lock  # unlocked PCs get no "lock" key at all
             if (remote := await self._remote_config(db, device)) is not None:
                 section["remote"] = remote  # likewise: only the one PC being controlled
         if exemption and device.logged_in_user:
             section["session_user"] = device.logged_in_user  # whom this config was made for (the agent's session guard)
         if exemption and (sid := await staff_group_sid(db, device.org_id)):
             section["staff_group_sid"] = sid  # the agent's offline staff check (a stale config, a teacher just logged on)
+        # The agent wipes the profile of a guest after logoff (not tied to the exemption), and any it finds of a listed SID.
+        section |= await _guest_config(db, device.org_id)
         return section
 
     async def update_staff_session(self, db: AsyncSession, registry, device, user_name: str | None,

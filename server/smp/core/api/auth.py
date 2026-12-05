@@ -23,6 +23,8 @@ from sqlalchemy.ext.asyncio import (
     AsyncSession,  # FastAPI resolves endpoint parameter types at runtime
 )
 
+from smp.core import roles as role_table
+from smp.core.api.users import guests_available
 from smp.core.config import get_settings
 from smp.core.context import (
     Ctx,
@@ -123,6 +125,7 @@ class MeOut(BaseModel):  # ruff: ignore[undocumented-public-class]
     room_buildings: dict[str, str] = {}
     must_change_password: bool = False
     preferences: PreferencesOut = PreferencesOut()
+    guests_available: bool = False  # the guest role can be given (the unit has SMP's own domain); the role picker hides it else
 
 
 class PasswordChangeIn(BaseModel):  # ruff: ignore[undocumented-public-class]
@@ -252,6 +255,10 @@ async def login(body: LoginIn, request: Request, response: Response, db: Annotat
 
     # This should be the case :D
     assert user is not None  # ruff: ignore[assert]
+    if role_table.is_guest(ra.role for ra in user.roles):  # shared accounts for the domain PCs only
+        _audit_login(db, request, org.id, user, body.username, False, "guest accounts have no web login")
+        await db.commit()
+        raise AppError(status.HTTP_403_FORBIDDEN, "auth.guest_no_web", "guest accounts cannot sign in to the web portal")
     throttle.record_success(body.username, org=org.id)
 
     user.last_login_at = now
@@ -265,7 +272,7 @@ async def login(body: LoginIn, request: Request, response: Response, db: Annotat
     await _start_session(db, request, response, user)
     _audit_login(db, request, org.id, user, body.username, True)
     await db.commit()
-    return await _me(db, await principal_for_user(db, user, registry), user, org, registry)
+    return await _me(db, await principal_for_user(db, user, registry), user, org, registry, request.app)
 
 
 @router.post("/logout", status_code=204)
@@ -302,7 +309,7 @@ async def me(ctx: Ctx = Depends(get_ctx)):
     assert p is not None
     org = await ctx.db.get(Organization, ctx.org_id)
     user = await ctx.db.get(User, p.id) if p.kind == "user" else None
-    return await _me(ctx.db, p, user, org, ctx.registry)
+    return await _me(ctx.db, p, user, org, ctx.registry, ctx.request.app)
 
 
 @router.post("/password", status_code=204)
@@ -311,9 +318,13 @@ async def change_password(body: PasswordChangeIn, response: Response, ctx: Ctx =
     if p is None or p.kind != "user":
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "only users have passwords")
     user = await ctx.get(User, p.id)
+    if role_table.is_guest(ra.role for ra in user.roles):
+        raise AppError(status.HTTP_403_FORBIDDEN, "auth.guest_password_fixed", "a guest's password is fixed")
     domain = user.auth_source == LDAP_SOURCE  # the password is in the domain, and changed there
     directory = password_directory(ctx.request.app)
     if user.auth_source not in (AuthSource.LOCAL, LDAP_SOURCE):
+        raise AppError(status.HTTP_400_BAD_REQUEST, "auth.external_password", "password is managed by an external directory")
+    if domain and get_settings().external_dc:  # the password is changed in the external AD, never by SMP
         raise AppError(status.HTTP_400_BAD_REQUEST, "auth.external_password", "password is managed by an external directory")
     if domain and directory is None:
         raise AppError(
@@ -399,7 +410,7 @@ async def update_preferences(body: PreferencesPatch, ctx: Ctx = Depends(get_ctx)
     return updated
 
 
-async def _me(db: AsyncSession, p, user: User | None, org, registry) -> MeOut:
+async def _me(db: AsyncSession, p, user: User | None, org, registry, app) -> MeOut:
     # Names of the caller's own role scopes: a student has no core.buildings.read to look them up.
     names = {}
     for model, ids in ((Building, {r.building_id for r in p.roles}), (Room, {r.room_id for r in p.roles})):
@@ -427,4 +438,5 @@ async def _me(db: AsyncSession, p, user: User | None, org, registry) -> MeOut:
         room_buildings={str(k): str(v) for k, v in p.room_buildings.items()},
         must_change_password=bool(user and user.must_change_password),
         preferences=_preferences(user),
+        guests_available=guests_available(app, org),
     )

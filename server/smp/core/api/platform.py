@@ -61,15 +61,29 @@ def _settings_model(ctx: Ctx, name: str):
     return mod.settings_model
 
 
+def settings_access(core_perm: str):
+    """Dependency: core.settings.read/write, or the module's own settings_permission (it only ever
+    reaches the caller's unit: settings are stored per ctx.org_id). Unknown module: 404 as before."""
+
+    async def dep(name: str, ctx: Ctx = Depends(get_ctx)) -> Ctx:
+        mod = ctx.registry.get(name)
+        extra = mod.settings_permission if mod is not None else None
+        if not ctx.principal.can(core_perm) and not (extra and ctx.principal.can(extra)):
+            ctx.check(core_perm)  # raises the usual 403
+        return ctx
+
+    return dep
+
+
 @router.get("/modules/{name}/settings")
-async def get_module_settings(name: str, ctx: Ctx = Depends(require("core.settings.read"))) -> dict[str, Any]:
+async def get_module_settings(name: str, ctx: Ctx = Depends(settings_access("core.settings.read"))) -> dict[str, Any]:
     _settings_model(ctx, name)
     return (await ctx.settings(name)).model_dump(mode="json")
 
 
 @router.put("/modules/{name}/settings")
 async def put_module_settings(
-    name: str, body: dict[str, Any], ctx: Ctx = Depends(require("core.settings.write"))
+    name: str, body: dict[str, Any], ctx: Ctx = Depends(settings_access("core.settings.write"))
 ) -> dict[str, Any]:
     model = _settings_model(ctx, name)
     await ctx.registry.get(name).validate_settings(ctx.db, ctx.org_id, body)

@@ -378,6 +378,25 @@ async def test_changing_the_subnet_readdresses_on_the_next_registration(app, adm
     assert entry["details"]["reason"] == "address outside the tunnel network"
 
 
+async def test_a_peer_the_server_lost_leaves_no_address_and_registers_again(app, admin, gateway_dir):
+    """What the agent reacts to: the config stops carrying the address (and its version moves), and the
+    same key registers again for a fresh address."""
+    (agent,), (device_id,) = await ready(app, admin, gateway_dir)
+    key = wg_key()
+    assert (await register(agent, key)).json() == {"address": "10.77.0.16"}
+    before = (await agent.heartbeat()).json()
+    assert before["config"]["tunnel"]["address"] == "10.77.0.16"
+
+    async with db.sessionmaker()() as s:  # the row is gone (a restored backup, say)
+        peer = (await s.execute(select(TunnelPeer).where(TunnelPeer.device_id == uuid.UUID(device_id)))).scalar_one()
+        await s.delete(peer)
+        await s.commit()
+    after = (await agent.heartbeat()).json()
+    assert "address" not in after["config"]["tunnel"] and after["config_version"] != before["config_version"]
+    assert (await register(agent, key)).json() == {"address": "10.77.0.16"}
+    assert (await agent.heartbeat()).json()["config"]["tunnel"]["address"] == "10.77.0.16"
+
+
 # --------------------------------------------------------------------------- peers.json
 
 

@@ -64,16 +64,18 @@ declare -A ANS_KEYS=(
     [ACC_FRP_TLS_NAME]=SMP_FRP_TLS_SERVER_NAME [ACC_CERT_MODE]=SMP_CERT_MODE [ACC_EMAIL]=SMP_ACME_EMAIL
     [ACC_CF_TOKEN]=CLOUDFLARE_API_TOKEN [DC_DOMAIN]=SMP_AD_DOMAIN [DC_NETBIOS]=SMP_AD_NETBIOS
     [DC_LAN]=SMP_DC_LAN_ACCESS [DC_ALLOW]=SMP_DC_LAN_ALLOW [DC_IP]=SMP_DC_IP
+    [DC_MODE]=SMP_DC_MODE [EXT_ENC]=SMP_EXT_DC_ENCRYPTION [EXT_TLS_NAME]=SMP_EXT_DC_TLS_NAME [EXT_CA]=SMP_EXT_DC_CA_FILE
+    [EXT_USER]=SMP_EXT_DC_BIND_USER [EXT_PASS]=SMP_EXT_DC_BIND_PASSWORD
     [BK_INTERVAL]=SMP_BACKUP_INTERVAL [BK_KEEP]=SMP_BACKUP_KEEP_DAYS
     [extra]=SMP_EXTRA_SERVER_NAMES [sinkhole]=SMP_SINKHOLE_IP [school]=SMP_SCHOOL_NAME [admin]=SMP_ADMIN_USERNAME
     [UNITS_BASE]=SMP_UNITS_BASE
     [RD_NAME]=SMP_DC_NAME [RD_PRIMARY]=SMP_DC_PRIMARY_IP [RD_PRIMARY_HOST]=SMP_DC_PRIMARY_HOST [RD_HOST]=SMP_DC_HOST_ADDR
     [RD_PASS]=SMP_AD_ADMIN_PASSWORD
 )
-ANS_OPTIONAL=" ca_path ACC_FRP_TLS_NAME "  # questions an empty answer is fine for: no key = empty
+ANS_OPTIONAL=" ca_path ACC_FRP_TLS_NAME EXT_CA "  # questions an empty answer is fine for: no key = empty
 # Not questions: settings of the stack that are written into .env as they are (checked when loaded)
-ANS_SETTINGS=(SMP_DOCKER_SUBNET SMP_HTTP_PORT SMP_HTTPS_PORT SMP_DNS_PORT SMP_WG_PORT SMP_WG_SUBNET SMP_WG_PUBLIC_UDP_PORT SMP_DB_PORT SMP_BIND_ADDR SMP_ACME_STAGING)
-ANS_YESNO=(SMP_FRP_TLS_VERIFY SMP_UNITS)  # the yes/no questions that have a key (the domain controller's is SMP_AD_DOMAIN)
+ANS_SETTINGS=(SMP_DOCKER_SUBNET SMP_HTTP_PORT SMP_HTTPS_PORT SMP_DNS_PORT SMP_WG_PORT SMP_WG_SUBNET SMP_WG_PUBLIC_UDP_PORT SMP_PUBLIC_PORT SMP_DB_PORT SMP_BIND_ADDR SMP_ACME_STAGING)
+ANS_YESNO=(SMP_FRP_TLS_VERIFY SMP_UNITS)  # the yes/no questions that have a key (the domain controller's is SMP_DC_MODE / SMP_AD_DOMAIN)
 
 ans_ask() {  # ans_ask VAR "question" [default] [secret]: the same contract as ask
     local key=${ANS_KEYS[$1]:-} v
@@ -153,9 +155,8 @@ trim() {  # trim "  text \r" -> text: leading and trailing whitespace, a pasted 
     s=${s#"${s%%[![:space:]]*}"}
     printf '%s' "${s%"${s##*[![:space:]]}"}"
 }
-# ca_to_b64 FILE: the PEM CA certificate in FILE as one line of base64 in ACC_FRP_CA_B64; else says why not.
-# It lands in .env: a certificate is public, a private key must never get there.
-ca_to_b64() {
+# ca_check FILE: succeeds when FILE is a readable PEM CA certificate (never a key); else says why not.
+ca_check() {
     local f=$1
     if [ ! -f "$f" ] || [ ! -r "$f" ]; then warn "cannot read the file: $f"; return 1; fi
     if [ "$(wc -c < "$f")" -gt 65536 ]; then warn "that file is too large for a certificate: $f"; return 1; fi
@@ -165,7 +166,12 @@ ca_to_b64() {
     else
         grep -q -e '-----BEGIN CERTIFICATE-----' "$f" || { warn "not a PEM certificate (no BEGIN CERTIFICATE line): $f"; return 1; }
     fi
-    ACC_FRP_CA_B64=$(base64 < "$f" | tr -d '\n\r')
+}
+# ca_to_b64 FILE: the PEM CA certificate in FILE as one line of base64 in ACC_FRP_CA_B64; else says why not.
+# It lands in .env: a certificate is public, a private key must never get there.
+ca_to_b64() {
+    ca_check "$1" || return 1
+    ACC_FRP_CA_B64=$(base64 < "$1" | tr -d '\n\r')
 }
 is_email() { [[ $1 =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; }
 
@@ -313,15 +319,6 @@ access_save() {
     [ -z "$profiles" ] || env_set COMPOSE_PROFILES "$profiles"
 }
 
-# access_existing_env: an .env from before access modes (no SMP_ACCESS_MODE line) is local, as it
-# always was: that one line is written, silently, and nothing is asked or changed.
-access_existing_env() {
-    if ! grep -q '^SMP_ACCESS_MODE=' .env; then
-        env_nl
-        env_set SMP_ACCESS_MODE local
-    fi
-}
-
 # ------------------------------------------------------------------ several schools on one stack
 # Asked once, on a FRESH .env of an online install only (default no): this install is the base of several schools,
 # each at <name>.<base domain>. It writes the wildcard names; tools/units.sh adds docker-compose.units.yml to
@@ -359,10 +356,10 @@ units_save() {
 # An optional Samba AD domain controller (compose service samba-dc, profile "domain"). Asked once,
 # on a FRESH .env only, like the access mode; an existing .env's DC keys are never asked or changed.
 # The container provisions the domain by itself on its first start, from the keys written here.
-is_ad_domain() {  # a DNS name of at least 2 labels (each 1-63 of a-z 0-9 -), at most 253 characters, no trailing dot, not .local
+is_ad_domain() {  # is_ad_domain NAME [local_ok]: a DNS name of at least 2 labels (each 1-63 of a-z 0-9 -), at most 253 characters, no trailing dot, not .local (unless local_ok)
     local d=$1 l
     [ ${#d} -le 253 ] && [[ $d == *.* ]] && [[ $d != *. ]] || return 1
-    [[ $d != *.local ]] || return 1  # .local is mDNS's: it breaks Kerberos and DNS on Windows and Linux
+    [[ $d != *.local ]] || [ -n "${2:-}" ] || return 1  # .local is mDNS's: it breaks Kerberos and DNS on Windows and Linux
     local IFS=.
     # shellcheck disable=SC2086  # (splitting on the dots is the point)
     for l in $d; do
@@ -452,17 +449,105 @@ dc_ask_ip() {
     fi
 }
 
+# dc_ask_external: the questions for a domain controller the school already has (answers in DC_DOMAIN / DC_IP and
+# EXT_*; nothing is written yet). SMP only reads it over LDAP: it never provisions or changes that domain.
+dc_ask_external() {
+    DC_EXT=yes EXT_ENC=ldaps EXT_TLS_NAME="" EXT_CA="" EXT_USER="" EXT_PASS=""
+    say ""
+    say "The external domain controller: the school's own (Windows Server AD or compatible). SMP reads its users"
+    say "and groups over LDAP with a read-only account. It needs the DC's address and a certificate SMP can check."
+    while :; do
+        ask DC_DOMAIN "AD domain name of that domain (e.g. school.lan)"
+        DC_DOMAIN=$(trim "${DC_DOMAIN,,}")
+        if ! is_ad_domain "$DC_DOMAIN" local_ok; then  # an existing domain: .local is accepted (SMP's own DC refuses it)
+            warn "not a valid domain name: $DC_DOMAIN (2 or more labels of letters, digits and -, e.g. school.lan)"
+            continue
+        fi
+        if [ "$DC_DOMAIN" = "${ACC_HOST:-}" ] || [ "$DC_DOMAIN" = "${host_fqdn:-}" ]; then
+            warn "that is the name of SMP / this server itself: give the domain's own name"
+            continue
+        fi
+        [[ $DC_DOMAIN != *.local ]] || warn "$DC_DOMAIN ends in .local, which clashes with mDNS: the PCs must use the DC's DNS (set the DNS upstream in Settings) for it to work"
+        break
+    done
+    ext_dc_ask_ip "${lan:-}"
+    while :; do
+        ask EXT_ENC "Encryption of the LDAP connection: ldaps (TLS on port 636) or starttls (port 389)" ldaps
+        EXT_ENC=$(trim "${EXT_ENC,,}")
+        case $EXT_ENC in ldaps | starttls) break ;; esac
+        warn "type ldaps or starttls"
+    done
+    while :; do
+        ask EXT_TLS_NAME "The DC's DNS host name, as in its certificate (e.g. dc1.$DC_DOMAIN)"
+        EXT_TLS_NAME=$(trim "${EXT_TLS_NAME,,}")
+        is_name "$EXT_TLS_NAME" && ! is_ipv4 "$EXT_TLS_NAME" && break
+        warn "not a valid host name: $EXT_TLS_NAME"
+    done
+    while :; do
+        ask EXT_CA "CA certificate file (PEM) that signed the DC's certificate; empty = the system's trusted CAs"
+        EXT_CA=$(trim "$EXT_CA")
+        EXT_CA=${EXT_CA/#\~\//$HOME/}
+        [ -n "$EXT_CA" ] || break
+        ca_check "$EXT_CA" && break
+    done
+    while :; do
+        ask EXT_USER "Read-only bind account (e.g. smp-read@$DC_DOMAIN, or its DN)"
+        EXT_USER=$(trim "$EXT_USER")
+        case $EXT_USER in '' | *[\|\&\\\$\#\"\'\`]*) ;; *) break ;; esac
+        warn "empty, or has a character that .env can't hold (| & \\ \$ # quotes)"
+    done
+    while :; do
+        ask_secret EXT_PASS "The bind account's password (not shown, kept in secrets/ext_dc/bind_password)"
+        [ -n "$EXT_PASS" ] && break
+        warn "the password is empty"
+    done
+    say ""
+    say "SMP never changes this domain. Its users come from the AD groups you set in Settings -> Directory"
+    say "(the student group and the staff group). Domain join and group policies (GPO) are not available."
+    say "If the PCs must use the DC's DNS, set the DNS upstream in Settings."
+}
+# ext_dc_ask_ip EXCLUDE: the external DC's IPv4 address in DC_IP; never EXCLUDE (this server's own: the DNS sinkhole's)
+ext_dc_ask_ip() {
+    while :; do
+        ask DC_IP "The external domain controller's IPv4 address (the PCs use it as the DNS server of the domain)"
+        DC_IP=$(trim "$DC_IP")
+        if ! ip_to_int "$DC_IP" >/dev/null; then warn "not an IPv4 address: $DC_IP"; continue; fi
+        [ "$DC_IP" != "$1" ] || { warn "$DC_IP is this server's own address: the external DC is another machine"; continue; }
+        break
+    done
+}
+
 # dc_ask: the questions, answers in DC_* (nothing is written yet). Needs ACC_MODE / ACC_HOST from access_ask.
+# DC_MODE: samba (SMP's own DC, DC_ON=yes), external (a DC the school has, DC_EXT=yes, only for local / hybrid, not several schools) or none.
 dc_ask() {
-    DC_ON=no DC_DOMAIN="" DC_NETBIOS="" DC_IP="" DC_LAN=off DC_ALLOW=""
-    local def="" subnet d
+    DC_ON=no DC_EXT=no DC_MODE=none DC_DOMAIN="" DC_NETBIOS="" DC_IP="" DC_LAN=off DC_ALLOW=""
+    local def="" subnet d ext_ok=yes
+    [ "${ACC_MODE:-local}" != online ] && [ -z "${UNITS_BASE:-}" ] || ext_ok=no
     say ""
     say "SMP can run a Windows domain controller (Samba AD) for the school's PCs: domain accounts and logon."
-    if [ -n "$ANSWERS" ]; then  # --answers: the domain controller is wanted when SMP_AD_DOMAIN is given
-        [ -n "${ANS[SMP_AD_DOMAIN]:-}" ] || return 0
+    if [ -n "$ANSWERS" ] && [[ ! -v ANS[SMP_DC_MODE] ]]; then  # --answers without SMP_DC_MODE: the DC is wanted when SMP_AD_DOMAIN is given
+        [ -z "${ANS[SMP_AD_DOMAIN]:-}" ] || DC_MODE=samba
     else
-        yesno "Set up the Windows domain controller (Samba AD)?" n || return 0
+        say "  1  yes: SMP's own domain controller (Samba AD)"
+        [ $ext_ok = no ] || say "  2  no: connect to an EXTERNAL domain controller the school already has (Windows AD or compatible)"
+        say "  3  no domain controller"
+        while :; do
+            ask DC_MODE "Windows domain controller (1, 2 or 3)" 3
+            case ${DC_MODE,,} in
+                1 | samba | y | yes) DC_MODE=samba ;;
+                2 | external)
+                    if [ $ext_ok = no ]; then warn "an external domain controller is for the school-network-only and hybrid access modes (not online, not several schools)"; continue; fi
+                    DC_MODE=external ;;
+                3 | none | n | no | "") DC_MODE=none ;;
+                *) warn "type 1, 2 or 3"; continue ;;
+            esac
+            break
+        done
     fi
+    case $DC_MODE in
+        none) return 0 ;;
+        external) dc_ask_external; return 0 ;;
+    esac
     DC_ON=yes
     say ""
     say "The domain name must be a subdomain of a name the school owns (e.g. ad.iskola.hu), never .local,"
@@ -489,19 +574,25 @@ dc_ask() {
         warn "not valid: $DC_NETBIOS (1-15 characters A-Z 0-9 -, not only digits)"
     done
 
-    say ""
-    say "Who on the school network may reach the DC? (PCs outside it always use the tunnel.)"
-    say "  off        only through the tunnel; nothing on the LAN can reach it (the default with a public route)"
-    say "  allowlist  also the addresses you list (printers, Linux machines, admin tests), never a student or guest network"
-    say "  on         everything on the school network (the default for a school-network-only install: the LAN must be trusted)"
-    def=off
-    [ "$ACC_MODE" != local ] || def=on
-    while :; do
-        ask DC_LAN "LAN access to the DC (off, allowlist or on)" "$def"
-        DC_LAN=${DC_LAN,,}
-        case $DC_LAN in off | allowlist | on) break ;; esac
-        warn "type off, allowlist or on"
-    done
+    if [ -n "${UNITS_BASE:-}" ]; then  # the base of several schools is online-only: the DC is reached through the tunnel
+        case ${ANS[SMP_DC_LAN_ACCESS]:-off} in off) ;; *) die "--answers: SMP_DC_LAN_ACCESS must be off with SMP_UNITS=yes (several schools are online-only)" ;; esac
+        DC_LAN=off
+        say "Several schools: the DC is reached only through the tunnel (no LAN access)."
+    else
+        say ""
+        say "Who on the school network may reach the DC? (PCs outside it always use the tunnel.)"
+        say "  off        only through the tunnel; nothing on the LAN can reach it (the default with a public route)"
+        say "  allowlist  also the addresses you list (printers, Linux machines, admin tests), never a student or guest network"
+        say "  on         everything on the school network (the default for a school-network-only install: the LAN must be trusted)"
+        def=off
+        [ "$ACC_MODE" != local ] || def=on
+        while :; do
+            ask DC_LAN "LAN access to the DC (off, allowlist or on)" "$def"
+            DC_LAN=${DC_LAN,,}
+            case $DC_LAN in off | allowlist | on) break ;; esac
+            warn "type off, allowlist or on"
+        done
+    fi
     if [ "$DC_LAN" = allowlist ]; then
         while :; do
             ask DC_ALLOW "Addresses allowed to reach the DC (IPv4 addresses or CIDR ranges, comma separated)"
@@ -529,8 +620,33 @@ write_secret() {  # write_secret NAME VALUE -> secrets/NAME (the folder mode 700
     if ! { (umask 077 && printf '%s' "$2" >"secrets/$1") && chmod 600 "secrets/$1"; }; then die "can't write secrets/$1"; fi
 }
 
+# dc_save_external: the external DC's connection into .env, its bind password (and CA) into secrets/ext_dc/. That
+# folder is mounted read-only into the server by docker-compose.ext-dc.yml (COMPOSE_FILE, /run/ext_dc): the server runs
+# as uid 10001, so the files are world-readable, behind secrets/ (mode 700). A folder, not single files: a missing file would become a directory.
+dc_save_external() {
+    local url=ldaps://$DC_IP
+    [ "$EXT_ENC" = ldaps ] || url=ldap://$DC_IP
+    env_nl
+    mkdir -p secrets/ext_dc && chmod 755 secrets/ext_dc
+    write_secret ext_dc/bind_password "$EXT_PASS"
+    chmod 644 secrets/ext_dc/bind_password
+    if [ -n "$EXT_CA" ]; then
+        cp "$EXT_CA" secrets/ext_dc/ca.pem && chmod 644 secrets/ext_dc/ca.pem || die "can't write secrets/ext_dc/ca.pem"
+    fi
+    env_set COMPOSE_FILE docker-compose.yml:docker-compose.ext-dc.yml
+    env_set SMP_DC_MODE external
+    env_set SMP_AD_DOMAIN "$DC_DOMAIN"
+    env_set SMP_DC_IP "$DC_IP"
+    env_set SMP_EXT_DC_URL "$url"
+    env_set SMP_EXT_DC_TLS_NAME "$EXT_TLS_NAME"
+    env_set SMP_EXT_DC_CA_FILE "${EXT_CA:+/run/ext_dc/ca.pem}"
+    env_set SMP_EXT_DC_BIND_USER "$EXT_USER"
+    env_set SMP_EXT_DC_BIND_PASSWORD_FILE /run/ext_dc/bind_password
+}
+
 # dc_save: writes the answers of dc_ask into .env (and the Administrator password into secrets/) (after access_save: COMPOSE_PROFILES keeps its profiles).
 dc_save() {
+    [ "${DC_EXT:-no}" != yes ] || { dc_save_external; return; }
     [ "$DC_ON" = yes ] || return 0
     local profiles
     env_nl
@@ -715,9 +831,10 @@ answers_load() {
         case $key in
             SMP_DOCKER_SUBNET | SMP_WG_SUBNET) is_cidr "$val" || die "--answers: $key is not an IPv4 range like 172.31.255.0/24: $val" ;;
             SMP_HTTP_PORT | SMP_HTTPS_PORT | SMP_DNS_PORT | SMP_WG_PORT | SMP_DB_PORT) is_port "$val" || die "--answers: $key is not a port number: $val" ;;
-            SMP_WG_PUBLIC_UDP_PORT) [ -z "$val" ] || is_port "$val" || die "--answers: $key is not a port number: $val" ;;
+            SMP_PUBLIC_PORT | SMP_WG_PUBLIC_UDP_PORT) [ -z "$val" ] || is_port "$val" || die "--answers: $key is not a port number: $val" ;;
             SMP_BIND_ADDR) is_ipv4 "$val" || die "--answers: $key is not an IPv4 address: $val" ;;
             SMP_ACME_STAGING) [[ $val =~ ^[01]$ ]] || die "--answers: $key must be 0 or 1: $val" ;;
+            SMP_DC_MODE) case ${val,,} in samba | external | none | "") ;; *) die "--answers: $key must be samba, external or none: $val" ;; esac ;;
         esac
         ANS[$key]=$val
     done <"$f"
@@ -731,6 +848,15 @@ answers_save() {
     for k in "${ANS_SETTINGS[@]}"; do
         if [[ -v ANS[$k] ]] && [ -n "${ANS[$k]}" ]; then env_set "$k" "${ANS[$k]}"; fi
     done
+}
+
+# The public route's HTTPS port as the PCs must write it: ":port", or nothing for 443 (SMP_PUBLIC_PORT; no question for it: the
+# router's/VPS's port is not something the installer can see, so it is an --answers key or a line in .env).
+public_port_suffix() { local p; p=$(env_get SMP_PUBLIC_PORT); [ -z "$p" ] || [ "$p" = 443 ] || printf ':%s' "$p"; }
+# pc_server LAN_ADDRESS: the address PCs use for the server: the public name (with its port) on a hybrid/online install, else LAN_ADDRESS.
+pc_server() {
+    local mode host; mode=$(env_get SMP_ACCESS_MODE); host=$(env_get SMP_PUBLIC_HOSTNAME)
+    if { [ "$mode" = hybrid ] || [ "$mode" = online ]; } && [ -n "$host" ]; then printf '%s%s' "$host" "$(public_port_suffix)"; else printf '%s' "$1"; fi
 }
 
 # Sourced (the tests do that): only the helpers above are wanted, not an installation.
@@ -774,8 +900,10 @@ without the check: ./install.sh --local.
   SMP_ACCESS_MODE (local)  SMP_PUBLIC_HOSTNAME*  SMP_PUBLIC_ROUTE (frp, or direct)  SMP_FRP_SERVER_ADDR*  SMP_FRP_SERVER_PORT (7000)
   SMP_FRP_TOKEN*  SMP_FRP_TLS_VERIFY (no)  SMP_FRP_CA_FILE  SMP_FRP_TLS_SERVER_NAME
   SMP_CERT_MODE (manual)  SMP_ACME_EMAIL*  CLOUDFLARE_API_TOKEN*     (the public route: hybrid, online)
-  SMP_AD_DOMAIN (the domain controller is set up when it is given)  SMP_AD_NETBIOS  SMP_DC_LAN_ACCESS
-  SMP_DC_LAN_ALLOW*  SMP_DC_IP*                            (the domain controller; * where that applies)
+  SMP_DC_MODE (samba, external or none; absent: samba when SMP_AD_DOMAIN is given, else none)
+  SMP_AD_DOMAIN*  SMP_AD_NETBIOS  SMP_DC_LAN_ACCESS  SMP_DC_LAN_ALLOW*  SMP_DC_IP*   (SMP's own domain controller; * where that applies)
+  with SMP_DC_MODE=external (local or hybrid only): SMP_AD_DOMAIN*  SMP_DC_IP*  SMP_EXT_DC_ENCRYPTION (ldaps, or starttls)
+  SMP_EXT_DC_TLS_NAME*  SMP_EXT_DC_CA_FILE (empty: the system CAs)  SMP_EXT_DC_BIND_USER*  SMP_EXT_DC_BIND_PASSWORD*
   SMP_UNITS (no: the base of several schools, online with letsencrypt only)  SMP_UNITS_BASE*  (e.g. smp.tools)
   with --replica-dc: SMP_AD_DOMAIN*  SMP_AD_NETBIOS  SMP_DC_HOST_ADDR (this host's main address)  SMP_DC_IP*  SMP_DC_NAME (dc2)
   SMP_DC_PRIMARY_IP*  SMP_DC_PRIMARY_HOST*  SMP_AD_ADMIN_PASSWORD*  SMP_DC_LAN_ACCESS (on)  SMP_DC_LAN_ALLOW  SMP_DOCKER_SUBNET
@@ -856,7 +984,7 @@ fetch_release() {
         root=$(find "$tmp/x" -mindepth 1 -maxdepth 1)
     fi
     if [ ! -f "$root/Version.toml" ] || [ ! -f "$root/tools/release.sh" ]; then
-        warn "the download is not an SMP release this installer can use (no Version.toml / tools/release.sh: SMP before 1.0.2 C?)"
+        warn "the download is not an SMP release this installer can use (no Version.toml / tools/release.sh)"
         rm -rf "$tmp"; return 1
     fi
     mkdir -p "$(dirname "$dest")"
@@ -982,7 +1110,6 @@ if [ ! -f .env ]; then
     [ "${DC_ON:-no}" != yes ] || say "the domain's Administrator password is in secrets/ad_admin_password (keep a copy away from this server too)"
 else
     say "using the existing .env"
-    access_existing_env
     # With the domain on, compose needs secrets/ad_admin_password to exist (an empty file is fine once
     # the DC is provisioned). Builds before it kept the password in .env: move it into the file.
     if [[ ,$(env_get COMPOSE_PROFILES), == *,domain,* ]] && [ ! -f secrets/ad_admin_password ]; then
@@ -1065,6 +1192,11 @@ if [ -z "$sinkhole" ]; then
     if [ "${DC_ON:-no}" = yes ] && [ "$DC_LAN" != off ] && [ "$DC_IP" = "$sinkhole" ]; then
         warn "The DC's address $DC_IP is the DNS sinkhole's address: the DC needs a different one."
         dc_ask_ip "$sinkhole"
+        env_set SMP_DC_IP "$DC_IP"
+    fi
+    if [ "${DC_EXT:-no}" = yes ] && [ "$DC_IP" = "$sinkhole" ]; then  # an external DC is another machine
+        warn "The external DC's address $DC_IP is the DNS sinkhole's address (this server)."
+        ext_dc_ask_ip "$sinkhole"
         env_set SMP_DC_IP "$DC_IP"
     fi
 else
@@ -1219,10 +1351,10 @@ https_port=${https_port:-443}
 access_mode=$(env_get SMP_ACCESS_MODE)
 public_host=$(env_get SMP_PUBLIC_HOSTNAME)
 bind_addr=$(env_get SMP_BIND_ADDR)
-# SMP_HTTPS_PORT is the port published on THIS host. The public name is reached on 443 (frp, or the router's forward), whatever it is; and a
+# SMP_HTTPS_PORT is the port published on THIS host. The public name is reached on SMP_PUBLIC_PORT (default 443: frp, or the router's forward); and a
 # stack bound to 127.x (tools/new-school.sh) answers on this host only, not on the host's own names and addresses.
 url_port() {  # url_port NAME -> ":port" (or nothing) to put after NAME; status 1 if NAME can't be reached that way
-    if [ "$access_mode" != local ] && [ "$1" = "$public_host" ]; then return 0; fi
+    if [ "$access_mode" != local ] && [ "$1" = "$public_host" ]; then public_port_suffix; return 0; fi
     case $1 in *'*'*) return 1 ;; esac  # a wildcard (several schools) is no address
     case $bind_addr in 127.*) case $1 in localhost|127.0.0.1) ;; *) return 1 ;; esac ;; esac
     [ "$https_port" = 443 ] || printf ':%s' "$https_port"
@@ -1240,8 +1372,9 @@ for n in ${names//,/ }; do
     fi
 done
 say ""
-say "PC agent:    https://$first_name$first_port/downloads/smp-agent.exe   (Windows 10/11; built with this server)"
-say "             on each PC, as administrator: smp-agent.exe install --server $first_name$first_port"
+pc_addr=$(pc_server "$first_name$first_port")  # the public name on hybrid/online, else the first LAN name
+say "PC agent:    https://$pc_addr/downloads/smp-agent.exe   (Windows 10/11; built with this server)"
+say "             on each PC, as administrator: smp-agent.exe install --server $pc_addr"
 say "             (also in SMP: Devices -> Agent for Windows)"
 say ""
 if [ "$dns_port" = 53 ]; then
@@ -1255,8 +1388,8 @@ fi
 cert_mode=$(env_get SMP_CERT_MODE)
 if [ "$access_mode" = hybrid ] || [ "$access_mode" = online ]; then
     say ""
-    say "Public route ($access_mode): https://$public_host/"
-    say "             online PCs: smp-agent.exe install --server $public_host"
+    say "Public route ($access_mode): https://$public_host$(public_port_suffix)/"
+    say "             online PCs: smp-agent.exe install --server $public_host$(public_port_suffix)"
     if [ "$(env_get SMP_PUBLIC_ROUTE)" = direct ]; then
         say "             direct (no frp): the DNS name $public_host points to this server's public address, which"
         say "             forwards TCP 443 here (and UDP $(env_get SMP_WG_PORT | grep . || echo 51820) for the device tunnel); nothing else"
@@ -1292,6 +1425,10 @@ if [ $dc_on = yes ]; then
         allowlist) say "             only through the tunnel, and from the LAN addresses in SMP_DC_LAN_ALLOW: $(env_get SMP_DC_LAN_ALLOW)" ;;
         *) say "             PCs reach it only through the tunnel (WireGuard gateway, UDP port ${wg_port:-51820}); nothing on the LAN can" ;;
     esac
+elif [ "$(env_get SMP_DC_MODE)" = external ]; then
+    say ""
+    say "Domain:      $(env_get SMP_AD_DOMAIN), external DC $(env_get SMP_EXT_DC_URL) (at $(env_get SMP_DC_IP)), read with $(env_get SMP_EXT_DC_BIND_USER)"
+    say "             SMP never changes that domain: set the student and staff groups in Settings -> Directory"
 fi
 bk_interval=$(env_get SMP_BACKUP_INTERVAL)
 bk_keep=$(env_get SMP_BACKUP_KEEP_DAYS)

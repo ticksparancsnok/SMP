@@ -28,6 +28,7 @@ from typing import Any
 from sqlalchemy import select
 
 from smp.core import db
+from smp.core.config import get_settings
 from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import AuditLog, Device, DeviceStatus, Organization, Room
@@ -182,7 +183,8 @@ def unit_entry(plan: Plan) -> dict[str, Any]:
     """The plan as one `units[]` member of peers.json v2 (docs/tunnel-gateway.md, "Several units")."""
     assert plan.unit is not None and plan.net is not None
     entry: dict[str, Any] = {"id": plan.unit.slug, **{k: plan.doc[k] for k in ("subnet", "gateway_address", "peers", "allow")}}
-    if plan.unit.dc_ips and _dc_fits(plan.net, plan.unit.dc_ips[0]):
+    # No samba-dc-<slug> container with an external DC; its address is still allowed (tunnel/__init__.py allowed_destinations).
+    if plan.unit.dc_ips and not get_settings().external_dc and _dc_fits(plan.net, plan.unit.dc_ips[0]):
         entry["dc_ip"] = plan.unit.dc_ips[0]
         entry["dc_host"] = f"samba-dc-{plan.unit.slug}"
     from smp.modules.agentdns import unit_sinkhole  # ruff: ignore[import-outside-top-level]

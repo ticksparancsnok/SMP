@@ -13,7 +13,9 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -238,5 +240,168 @@ func TestBlockPageLanguage(t *testing.T) {
 	}
 	if s.blocklist.Language() != "en" {
 		t.Error("a refused sync changed the language")
+	}
+}
+
+// fakeUpstream answers every A query with ip (rcode as given) on a local UDP port and counts the queries.
+func fakeUpstream(t *testing.T, ip string, rcode int) (addr string, queries *atomic.Int32) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	queries = new(atomic.Int32)
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		queries.Add(1)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Rcode = rcode
+		if rcode == dns.RcodeSuccess {
+			m.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP(ip)}}
+		}
+		_ = w.WriteMsg(m)
+	})}
+	started := make(chan struct{})
+	srv.NotifyStartedFunc = func() { close(started) }
+	go func() { _ = srv.ActivateAndServe() }()
+	<-started
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return pc.LocalAddr().String(), queries
+}
+
+type nextHandler struct{ called bool }
+
+func (n *nextHandler) Name() string { return "next" }
+func (n *nextHandler) ServeDNS(context.Context, dns.ResponseWriter, *dns.Msg) (int, error) {
+	n.called = true
+	return dns.RcodeSuccess, nil
+}
+
+func ask(t *testing.T, s *SchoolFilter, name string) *dns.Msg {
+	t.Helper()
+	q := new(dns.Msg)
+	q.SetQuestion(name, dns.TypeA)
+	w := &testDNSResponseWriter{}
+	if _, err := s.ServeDNS(context.Background(), w, q); err != nil {
+		t.Fatalf("ServeDNS: %v", err)
+	}
+	return w.msg
+}
+
+func TestForwardsToTheSyncedUpstreamsInOrder(t *testing.T) {
+	s := &SchoolFilter{blocklist: &Blocklist{entries: map[string]Entry{}, allow: map[string]Entry{}}}
+	if err := s.blocklist.Add(Entry{Domain: "blocked.example", IncludeSubdomains: true}); err != nil {
+		t.Fatal(err)
+	}
+	next := &nextHandler{}
+	s.Next = next
+
+	// Nothing set: the Corefile's forward (the next plugin), as before the feature.
+	ask(t, s, "ok.example.")
+	if !next.called {
+		t.Fatal("no upstreams set: the next plugin (forward 1.1.1.1) must be used")
+	}
+
+	primary, primaryHits := fakeUpstream(t, "10.0.0.1", dns.RcodeSuccess)
+	secondary, secondaryHits := fakeUpstream(t, "10.0.0.2", dns.RcodeSuccess)
+	next.called = false
+	if err := s.blocklist.SetUpstreams([]string{primary, secondary}); err != nil {
+		t.Fatal(err)
+	}
+	if m := ask(t, s, "ok.example."); next.called || len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != "10.0.0.1" {
+		t.Errorf("primary up: %v (next called %v), want the primary's 10.0.0.1", m, next.called)
+	}
+	if secondaryHits.Load() != 0 {
+		t.Error("the secondary was asked although the primary answered")
+	}
+
+	// Blocked names never leave the sinkhole.
+	before := primaryHits.Load()
+	if m := ask(t, s, "www.blocked.example."); len(m.Answer) != 1 || primaryHits.Load() != before {
+		t.Errorf("blocked name: %v, upstream asked %d times", m, primaryHits.Load()-before)
+	}
+
+	// A primary that fails (SERVFAIL here; a dead port behaves the same, after the timeout) falls back.
+	failing, _ := fakeUpstream(t, "", dns.RcodeServerFailure)
+	if err := s.blocklist.SetUpstreams([]string{failing, secondary}); err != nil {
+		t.Fatal(err)
+	}
+	if m := ask(t, s, "ok.example."); len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != "10.0.0.2" {
+		t.Errorf("primary SERVFAIL: %v, want the secondary's 10.0.0.2", m)
+	}
+}
+
+func TestDeadPrimaryFallsBackToTheSecondary(t *testing.T) {
+	dead, err := net.ListenPacket("udp", "127.0.0.1:0") // bound, never answers
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dead.Close()
+	secondary, _ := fakeUpstream(t, "10.0.0.2", dns.RcodeSuccess)
+	s := &SchoolFilter{blocklist: &Blocklist{entries: map[string]Entry{}, allow: map[string]Entry{}}}
+	if err := s.blocklist.SetUpstreams([]string{dead.LocalAddr().String(), secondary}); err != nil {
+		t.Fatal(err)
+	}
+	if m := ask(t, s, "ok.example."); len(m.Answer) != 1 {
+		t.Errorf("dead primary: %v, want the secondary's answer", m)
+	}
+}
+
+func TestUpstreamsSyncStatusPersistAndValidation(t *testing.T) {
+	s, h := newTestFilter(t, testToken)
+	if rec := syncLists(t, h, `,"upstreams":["10.1.2.3:53","10.1.2.4:5353"]`); rec.Code != http.StatusOK {
+		t.Fatalf("sync: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := s.blocklist.Upstreams(); len(got) != 2 || got[0] != "10.1.2.3:53" {
+		t.Errorf("upstreams after sync: %v", got)
+	}
+	reloaded, err := LoadBlocklist(s.blocklistPath)
+	if err != nil || len(reloaded.Upstreams()) != 2 {
+		t.Errorf("after a restart: %v, err %v", reloaded.Upstreams(), err)
+	}
+
+	// Bad values are refused and change nothing.
+	for _, bad := range []string{`["dns.school.example:53"]`, `["10.0.0.1"]`, `["10.0.0.1:0"]`, `["1.1.1.1:53","1.0.0.1:53","8.8.8.8:53"]`} {
+		if rec := syncLists(t, h, `,"upstreams":`+bad); rec.Code != http.StatusBadRequest {
+			t.Errorf("upstreams %s: status %d, want 400", bad, rec.Code)
+		}
+	}
+	if len(s.blocklist.Upstreams()) != 2 {
+		t.Error("a refused sync changed the upstreams")
+	}
+
+	// A sync without the key (an old control plane, or the setting cleared) is back to the default.
+	if rec := syncLists(t, h, ""); rec.Code != http.StatusOK {
+		t.Fatalf("sync: %d", rec.Code)
+	}
+	if len(s.blocklist.Upstreams()) != 0 {
+		t.Errorf("upstreams after a sync without them: %v", s.blocklist.Upstreams())
+	}
+}
+
+func TestUpstreamsAcceptBracketedIPv6(t *testing.T) {
+	for _, ok := range [][]string{{"[2001:db8::1]:53"}, {"[2001:db8::1]:5353", "10.0.0.1:53"}} {
+		if err := validUpstreams(ok); err != nil {
+			t.Errorf("%v: %v", ok, err)
+		}
+	}
+	// A bare v6 literal has no port the plugin could tell apart: the control plane always sends [v6]:port.
+	for _, bad := range []string{"2001:db8::1", "[2001:db8::1]", "[2001:db8::1]:0", "[dns.example]:53"} {
+		if err := validUpstreams([]string{bad}); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestHealthyFirstMovesARecentlyDeadServerLast(t *testing.T) {
+	now := time.Now()
+	upstreamDown.Store("10.0.0.1:53", now.Add(upstreamDownFor))
+	upstreamDown.Store("10.0.0.3:53", now.Add(-time.Second)) // expired
+	defer upstreamDown.Delete("10.0.0.1:53")
+	defer upstreamDown.Delete("10.0.0.3:53")
+	got := healthyFirst([]string{"10.0.0.1:53", "10.0.0.2:53", "10.0.0.3:53"}, now)
+	want := []string{"10.0.0.2:53", "10.0.0.3:53", "10.0.0.1:53"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }

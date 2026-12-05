@@ -27,7 +27,7 @@ from smp.modules.agentdns import DOH_PATH
 from smp.modules.dns.browser import browser_blocklist
 from smp.modules.dns.imports import IMPORTED_BY
 from smp.modules.dns.models import DnsBlocklistEntry
-from tests.conftest import login_scoped, make_building, make_client
+from tests.conftest import login_as, login_scoped, make_building, make_client
 from tests.test_agent import FakeAgent, approve
 
 SETTINGS = "/api/v1/modules/agentdns/settings"
@@ -126,6 +126,11 @@ def fresh_proxy(app, monkeypatch):
     monkeypatch.setattr(settings, "sinkhole_ip", "")
     monkeypatch.setattr(settings, "dns_port", 53)
     monkeypatch.setattr(settings, "dns_upstream", "dns-sinkhole:1053")
+
+    async def no_sync(org_id) -> None:  # a settings change syncs the sinkhole in the background (dns module)
+        return None
+
+    monkeypatch.setattr("smp.modules.dns.api.sync_org", no_sync)
     return proxy
 
 
@@ -204,11 +209,12 @@ async def status_of(client) -> dict[str, dict]:
 
 
 async def test_settings_defaults_and_validation(admin):
-    assert (await admin.get(SETTINGS)).json() == {"lan_address": "", "lan_port": 0, "block_ip": "", "upstream": "", "unfiltered_upstream": ""}
+    assert (await admin.get(SETTINGS)).json() == {"lan_address": "", "lan_port": 0, "block_ip": "", "upstream": "", "unfiltered_upstream": "",
+                                                   "dns_primary": "", "dns_secondary": ""}
 
     ok = await configure(admin, lan_address=" 192.168.1.10 ", lan_port=5353, block_ip="0.0.0.0", upstream="DNS-Sinkhole:1053")
     assert ok == {"lan_address": "192.168.1.10", "lan_port": 5353, "block_ip": "0.0.0.0", "upstream": "dns-sinkhole:1053",
-                  "unfiltered_upstream": ""}
+                  "unfiltered_upstream": "", "dns_primary": "", "dns_secondary": ""}
 
     bad = [
         {"lan_address": "dns.local"}, {"lan_address": "0.0.0.0"}, {"lan_address": "127.0.0.1"}, {"lan_address": "169.254.1.1"},
@@ -224,10 +230,13 @@ async def test_settings_defaults_and_validation(admin):
     assert (await admin.get(SETTINGS)).json() == ok  # nothing of that was saved
 
 
-async def test_only_admins_edit_the_settings(app, admin):
-    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as unit:
-        assert (await unit.put(SETTINGS, json={"lan_port": 53})).status_code == 403
-        assert (await unit.get(SETTINGS)).status_code == 403
+async def test_only_admins_and_unit_managers_edit_the_settings(app, admin):
+    async with login_as(app, admin, "teacher1", [{"role": "teacher"}]) as teacher:
+        assert (await teacher.put(SETTINGS, json={"lan_port": 53})).status_code == 403
+        assert (await teacher.get(SETTINGS)).status_code == 403
+    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as unit:  # agentdns.settings.manage
+        assert (await unit.put(SETTINGS, json={"lan_port": 53})).status_code == 200
+        assert (await unit.get(SETTINGS)).status_code == 200
 
 
 # --------------------------------------------------------------------------- the policy

@@ -38,6 +38,7 @@ TREE_ATTRS = [
     "mail", "userAccountControl", "cn", "ou", "pwdLastSet",
 ]
 UAC_DISABLED = 0x2
+UAC_PASSWD_CANT_CHANGE = 0x40
 UAC_NORMAL = 0x200
 GROUP_TYPE_GLOBAL_SECURITY = -2147483646  # 0x80000002
 
@@ -159,6 +160,17 @@ class AObj:
             return int(self.one("pwdLastSet") or "")
         except ValueError:
             return None
+
+
+def read_pwd_last_set(conn: Connection, dn: str) -> int | None:
+    """The account's pwdLastSet now (see AObj.pwd_last_set), None when it can't be read."""
+    try:
+        conn.search(dn, "(objectClass=*)", search_scope=BASE, attributes=["pwdLastSet"])
+        entries = [e for e in conn.response or [] if e.get("type") == "searchResEntry"]
+        decoded, _ = parse_entry(entries[0]) if entries else ({}, {})
+        return int((decoded.get("pwdlastset") or [""])[0])
+    except (LDAPException, ValueError):
+        return None
 
 
 def _kind(classes: set[str]) -> str:
@@ -346,6 +358,9 @@ class LdapDir:
             raise LdapOpError("search", dn, {"result": -1, "message": "the new object has no objectGUID"})
         sid_raw = (raw.get("objectsid") or [b""])[0]
         return parse_guid(guid_raw), (parse_sid(sid_raw) if len(sid_raw) >= 8 else None), entries[0]["dn"]
+
+    def read_pwd_last_set(self, dn: str) -> int | None:
+        return read_pwd_last_set(self.conn, dn)
 
     # -- writing
 

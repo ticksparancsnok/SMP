@@ -35,8 +35,7 @@ pub struct State {
     /// Which building of the school this PC is in, as the installer typed it (an id or
     /// a name as SMP shows it). Only a hint sent with the join request, so that
     /// building's manager sees the PC waiting; the admin still chooses the room.
-    /// Optional in the file: states written by older agents don't have it, and an older
-    /// agent reading a newer state file ignores it.
+    /// Optional in the file: it is left out when no building was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub building: Option<String>,
     /// The server's LAN address (hybrid HTTPS, core/route.rs), as the server's config

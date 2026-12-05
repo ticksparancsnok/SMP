@@ -23,8 +23,7 @@
 //!
 //! They are separate so a slow upload never delays a click, and a waiting input
 //! request never delays a picture. The user is told by the tray icon (a third state:
-//! "a teacher is controlling this computer"). Old agents ignore the "remote" key; SMP
-//! only offers control to agents that report this capability.
+//! "a teacher is controlling this computer"). SMP only offers control to agents that report this capability.
 //!
 //! "block_local": true when the teacher blocked the student's own keyboard and mouse;
 //! then only the teacher's input gets through (platform/win/input_block.rs explains

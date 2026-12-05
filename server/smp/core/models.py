@@ -115,6 +115,8 @@ class User(UUIDPk, Timestamps, OrgScoped, Base):
     # fields are cleared when the user sets their own password.
     otp_secret: Mapped[str | None] = mapped_column(Text)
     otp_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # A guest's fixed password, Fernet-encrypted: SMP puts it back in the domain when someone else changed it there.
+    guest_password: Mapped[str | None] = mapped_column(Text)
 
     # No account in the domain (Samba AD): the directory module skips this user. For the
     # break-glass admin made by `smp bootstrap`, who must still log in when the DC is down.
@@ -205,6 +207,7 @@ class Role(enum.StrEnum):
     MANAGER = "manager"
     TEACHER = "teacher"
     STUDENT = "student"
+    GUEST = "guest"
 
 
 class RoleAssignment(UUIDPk, OrgScoped, Base):
@@ -301,14 +304,14 @@ class Device(UUIDPk, Timestamps, OrgScoped, Base):
     agent_version: Mapped[str | None] = mapped_column(String(32))
     # What the PC's agent can do, as it reports in each heartbeat (e.g. ["classroom",  # ruff: ignore[line-too-long]
     # "lock", "remote", ...]): the UI offers a feature only to agents that have it.  # ruff: ignore[line-too-long]
-    # None: an agent from before 1.0.4 (it doesn't report them).
+    # None: the agent hasn't sent a heartbeat since it was approved.
     agent_capabilities: Mapped[list[Any] | None] = mapped_column(JSONType)
     # A staff member (a user with classroom.staff_session) is logged in at this PC, so the
     # classroom module's screen lock, monitoring and remote control are off for it (Phase S).
     # Set only by the heartbeat, only while the classroom setting staff_exemption is on.
     staff_session: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     # How the agent reaches the server, as it reports in each heartbeat: "lan" or "public"
-    # (hybrid HTTPS). None: no LAN address is configured for it, or an older agent.
+    # (hybrid HTTPS). None: no LAN address is configured for it.
     route: Mapped[str | None] = mapped_column(String(8))
     cert_fingerprint: Mapped[str | None] = mapped_column(String(128))
     os_name: Mapped[str | None] = mapped_column(String(64))

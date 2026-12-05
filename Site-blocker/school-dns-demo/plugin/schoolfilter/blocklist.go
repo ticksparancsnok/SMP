@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +34,9 @@ type blocklistFile struct {
 	// The block page's language unless the visitor picks one ("hu" or "en"; the school
 	// chooses it on SMP's Site blocker page). Empty: DefaultLanguage.
 	BlockPageLanguage string `json:"blockPageLanguage,omitempty"`
+	// The internet DNS servers, "ip:port", tried in this order (the school's own domain
+	// controller, say). Empty: the Corefile's forward (1.1.1.1).
+	Upstreams []string `json:"upstreams,omitempty"`
 }
 
 // The block page languages (blockpage.html, blockpage.en.html).
@@ -43,10 +48,11 @@ func validLanguage(lang string) bool { return lang == "hu" || lang == "en" }
 // (see Match). Public suffixes (com, co.uk, ...) are kept off both lists by the
 // control plane (server/smp/modules/dns/domains.py).
 type Blocklist struct {
-	mu       sync.RWMutex
-	entries  map[string]Entry
-	allow    map[string]Entry
-	language string // the block page's default language
+	mu        sync.RWMutex
+	entries   map[string]Entry
+	allow     map[string]Entry
+	language  string // the block page's default language
+	upstreams []string
 }
 
 // Public DNS-over-HTTPS servers and iCloud Private Relay: blocked by default, because
@@ -97,6 +103,42 @@ func (b *Blocklist) Language() string {
 		return DefaultLanguage
 	}
 	return b.language
+}
+
+// validUpstreams: at most 2 "ip:port" (IPv4 or IPv6 literal, port 1-65535). A name would need a lookup
+// this server cannot make before it can resolve anything.
+func validUpstreams(upstreams []string) error {
+	if len(upstreams) > 2 {
+		return errors.New("upstreams: at most 2")
+	}
+	for _, u := range upstreams {
+		host, port, err := net.SplitHostPort(u)
+		if err != nil || net.ParseIP(host) == nil {
+			return fmt.Errorf("upstreams: %q is not ip:port", u)
+		}
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("upstreams: bad port in %q", u)
+		}
+	}
+	return nil
+}
+
+// SetUpstreams sets the internet DNS servers; none = the Corefile's forward.
+func (b *Blocklist) SetUpstreams(upstreams []string) error {
+	if err := validUpstreams(upstreams); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.upstreams = append([]string(nil), upstreams...)
+	b.mu.Unlock()
+	return nil
+}
+
+// Upstreams is what SetUpstreams set (the slice is never changed afterwards).
+func (b *Blocklist) Upstreams() []string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.upstreams
 }
 
 func (b *Blocklist) Add(entry Entry) error {
@@ -152,7 +194,7 @@ func sortedEntries(m map[string]Entry) []Entry {
 func (b *Blocklist) Snapshot() blocklistFile {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return blocklistFile{Entries: sortedEntries(b.entries), Allowlist: sortedEntries(b.allow), BlockPageLanguage: b.language}
+	return blocklistFile{Entries: sortedEntries(b.entries), Allowlist: sortedEntries(b.allow), BlockPageLanguage: b.language, Upstreams: b.upstreams}
 }
 
 func (b *Blocklist) Count() int {
@@ -212,6 +254,9 @@ func LoadBlocklist(path string) (*Blocklist, error) {
 		return nil, err
 	}
 	if err := blocklist.SetLanguage(file.BlockPageLanguage); err != nil {
+		return nil, err
+	}
+	if err := blocklist.SetUpstreams(file.Upstreams); err != nil {
 		return nil, err
 	}
 	return blocklist, nil

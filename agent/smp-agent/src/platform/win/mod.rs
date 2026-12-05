@@ -21,6 +21,7 @@
 //!   wts.rs       Windows sessions: which one is active, who is logged in, starting
 //!                a process in it.
 //!   token.rs     is the console user in a group (their token's TokenGroups): the offline staff check.
+//!   profile.rs   deleting a user's profile (capabilities/guest).
 //!   security.rs  DPAPI for the key file, and file permissions (SYSTEM + admins only).
 //!   tunnel.rs    the device tunnel's network adapter (Wintun, loaded at run time).
 //!   dns.rs       the DNS resolver's sockets, the adapters' DNS servers (with a snapshot to
@@ -37,6 +38,7 @@ pub mod helper;
 mod input_block;
 mod input_inject;
 mod lock_window;
+mod profile;
 mod registry;
 mod security;
 mod session;
@@ -186,6 +188,44 @@ pub fn console_user_in_group(group_sid: &str) -> bool {
         *cache = Some((session, name, group_sid.to_string(), answer));
     }
     answer.unwrap_or(false)
+}
+
+/// The SID of the user at the computer if their logon token holds the guest group `group_sid`
+/// (capabilities/guest); None: not a guest, nobody there, or couldn't tell. Remembered per (session, user,
+/// group) like `console_user_in_group`; the SID and the group come from the same token.
+pub fn console_guest_sid(group_sid: &str) -> Option<String> {
+    use std::sync::Mutex;
+    /// (session, user name, group, the user's SID if they are in the group)
+    type Answer = (u32, String, String, Option<String>);
+    static CACHE: Mutex<Option<Answer>> = Mutex::new(None);
+
+    let session = wts::interactive_session()?;
+    let name = wts::session_user(session)?;
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((s, u, g, answer)) = cache.as_ref() {
+        if *s == session && *u == name && g == group_sid {
+            return answer.clone();
+        }
+    }
+    let (sid, found) = token::session_user_sid_in_group(session, group_sid)?;
+    let answer = found.then_some(sid);
+    *cache = Some((session, name, group_sid.to_string(), answer.clone()));
+    answer
+}
+
+/// The SIDs of everybody logged on (any session). None: couldn't tell.
+pub fn logged_on_sids() -> Option<Vec<String>> {
+    wts::logged_on_sids()
+}
+
+/// The SIDs that have a profile on this PC (the ProfileList). None: couldn't tell.
+pub fn installed_profile_sids() -> Option<Vec<String>> {
+    profile::installed_sids()
+}
+
+/// Delete a user's profile: Ok when it is gone or never existed (see profile.rs).
+pub fn delete_profile(sid: &str) -> Result<(), String> {
+    profile::delete_profile(sid)
 }
 
 /// Screen pictures come from the session helper (started here, once). Starting it

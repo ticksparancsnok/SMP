@@ -7,7 +7,7 @@
 Pure: no database, no LDAP. The layout is the one of roadmap section 14.1:
 
     OU=SMP
-    +- OU=Users: OU=Staff | OU=Students | OU=Disabled
+    +- OU=Users: OU=Staff | OU=Students | OU=Guests | OU=Disabled
     +- OU=Groups                 one security group per SMP group (class)
     +- OU=Roles                  SMP-<Role>s, SMP-Staff, and per building B<hex6>-<Role>s
     +- OU=Computers: OU=<building> / OU=<room>, OU=No building / OU=<room>, OU=Unassigned
@@ -23,12 +23,13 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from smp.core.roles import ROLE_DEFS, SCOPE_BUILDING, SCOPE_ROOM
+from smp.core.roles import GUEST, ROLE_DEFS, SCOPE_BUILDING, SCOPE_ROOM
 from smp.modules.directory import naming
 from smp.modules.directory.snapshot import Snapshot, SUser
 
 # Keys of the fixed OUs
 OU_USERS, OU_STAFF, OU_STUDENTS, OU_DISABLED = "users", "staff", "students", "disabled"
+OU_GUESTS = "guests"
 OU_GROUPS, OU_ROLES, OU_COMPUTERS = "groups", "roles", "computers"
 OU_NO_BUILDING, OU_UNASSIGNED = "nobuilding", "unassigned"
 NO_BUILDING_NAME = "No building"
@@ -47,7 +48,7 @@ class DOu:
 class DUser:
     key: str  # the SMP user's id
     username: str
-    ou: str  # key of the OU: staff | students | disabled
+    ou: str  # key of the OU: staff | students | guests | disabled
     name: str  # CN
     sam: str
     upn: str
@@ -56,6 +57,9 @@ class DUser:
     description: str
     disabled: bool  # the account is disabled (SMP says so, or the user has no role)
     building_ids: tuple[uuid.UUID, ...] = ()
+    guest: bool = False  # a guest: "user cannot change password" is set
+    # The guest's fixed password (decrypted), put back when someone changes it in the domain; never logged.
+    guest_password: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -110,11 +114,13 @@ def computer_ou_key(room_id: uuid.UUID | None, room_keys: set[uuid.UUID] | froze
 
 
 def placement(user: SUser, staff_roles: frozenset[str]) -> str:
-    """Which OU a user lives in: Staff when a role of theirs carries the staff permission, Students when they
-    have any other role, Disabled when they have none."""
+    """Which OU a user lives in: Staff when a role of theirs carries the staff permission, Guests when they are a guest,
+    Students when they have any other role, Disabled when they have none."""
     roles = {a[0] for a in user.assignments}
     if roles & staff_roles:
         return OU_STAFF
+    if GUEST in roles:
+        return OU_GUESTS
     return OU_STUDENTS if roles else OU_DISABLED
 
 
@@ -135,7 +141,7 @@ def build(snap: Snapshot, ctx: BuildContext) -> Desired:  # noqa: PLR0915
     # ---- OUs
     out.ous += [
         DOu(OU_USERS, None, "Users"), DOu(OU_STAFF, OU_USERS, "Staff"), DOu(OU_STUDENTS, OU_USERS, "Students"),
-        DOu(OU_DISABLED, OU_USERS, "Disabled"), DOu(OU_GROUPS, None, "Groups"), DOu(OU_ROLES, None, "Roles"),
+        DOu(OU_GUESTS, OU_USERS, "Guests"), DOu(OU_DISABLED, OU_USERS, "Disabled"), DOu(OU_GROUPS, None, "Groups"), DOu(OU_ROLES, None, "Roles"),
         DOu(OU_COMPUTERS, None, "Computers"), DOu(OU_NO_BUILDING, OU_COMPUTERS, NO_BUILDING_NAME),
         DOu(OU_UNASSIGNED, OU_COMPUTERS, UNASSIGNED_NAME),
     ]
@@ -240,6 +246,7 @@ def build(snap: Snapshot, ctx: BuildContext) -> Desired:  # noqa: PLR0915
             key=key, username=u.username, ou=ou, name=cn_alloc[ou].take(naming.clean_rdn(display), key), sam=sam, upn=upn,
             display_name=display, mail=(u.email or None), description=u.username[:1000],
             disabled=u.disabled or ou == OU_DISABLED, building_ids=_user_buildings(u, room_building),
+            guest=ou == OU_GUESTS, guest_password=u.guest_password if ou == OU_GUESTS else None,
         ))
     return out
 

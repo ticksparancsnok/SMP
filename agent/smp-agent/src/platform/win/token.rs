@@ -19,17 +19,24 @@ const DENY_ONLY: u32 = 0x10;
 /// Does the token of the user logged in to `session` hold the group `group_sid` ("S-1-5-21-...") as an
 /// enabled group? None: couldn't tell (nobody logged in there, we aren't SYSTEM, a SID that doesn't parse).
 pub fn session_user_in_group(session: u32, group_sid: &str) -> Option<bool> {
+    session_user_sid_in_group(session, group_sid).map(|(_, found)| found)
+}
+
+/// `session_user_in_group`, with the user's own SID read from the same token (so the two belong together).
+pub fn session_user_sid_in_group(session: u32, group_sid: &str) -> Option<(String, bool)> {
     // SAFETY: every handle and allocation made here is released before returning; the buffer is
     // 8-byte aligned and sized by the first GetTokenInformation call, and `GroupCount` entries of
     // TOKEN_GROUPS.Groups lie inside it (that is how Windows lays the variable-length struct out).
     unsafe {
         let mut token = HANDLE::default();
         WTSQueryUserToken(session, &mut token).ok()?;
+        let user_sid = super::wts::token_user_sid(token);
         let mut size = 0u32;
         let _ = GetTokenInformation(token, TokenGroups, None, 0, &mut size);
         let mut buf = vec![0u64; (size as usize).div_ceil(8)];
         let got = GetTokenInformation(token, TokenGroups, Some(buf.as_mut_ptr().cast()), size, &mut size);
         let _ = CloseHandle(token);
+        let user_sid = user_sid?;
         got.ok()?;
         let mut wanted = PSID::default();
         ConvertStringSidToSidW(&HSTRING::from(group_sid), &mut wanted).ok()?;
@@ -38,6 +45,6 @@ pub fn session_user_in_group(session: u32, group_sid: &str) -> Option<bool> {
             g.Attributes & ENABLED != 0 && g.Attributes & DENY_ONLY == 0 && EqualSid(g.Sid, wanted).is_ok()
         });
         let _ = LocalFree(Some(HLOCAL(wanted.0)));
-        Some(found)
+        Some((user_sid, found))
     }
 }

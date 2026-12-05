@@ -43,10 +43,26 @@ pub fn session_user_of(section: Option<&Value>) -> Option<String> {
 /// The `staff_group_sid` of a "classroom" section, if it is a domain SID (S-1-5-21-a-b-c-rid, digits
 /// only): it ends up in a Windows API call, so anything else is "no staff check".
 pub fn staff_group_sid_of(section: Option<&Value>) -> Option<String> {
-    let sid = section?.get("staff_group_sid")?.as_str()?;
-    let numbers: Vec<&str> = sid.strip_prefix("S-1-5-21-")?.split('-').collect();
+    group_sid_of(section, "staff_group_sid")
+}
+
+/// The `guest_group_sid` of a "classroom" section (the SMP-Guests group, capabilities/guest), validated
+/// like `staff_group_sid_of`. None: an older server, or no guest accounts: nothing is recorded or wiped.
+pub fn guest_group_sid_of(section: Option<&Value>) -> Option<String> {
+    group_sid_of(section, "guest_group_sid")
+}
+
+fn group_sid_of(section: Option<&Value>, key: &str) -> Option<String> {
+    let sid = section?.get(key)?.as_str()?;
+    is_domain_sid(sid).then(|| sid.to_string())
+}
+
+/// Is this "S-1-5-21-a-b-c-rid" (digits only)? SIDs end up in Windows API calls and in files.
+pub fn is_domain_sid(sid: &str) -> bool {
+    let Some(rest) = sid.strip_prefix("S-1-5-21-") else { return false };
+    let numbers: Vec<&str> = rest.split('-').collect();
     let digits = |n: &&str| (1..=10).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
-    (numbers.len() == 4 && numbers.iter().all(digits)).then(|| sid.to_string())
+    numbers.len() == 4 && numbers.iter().all(digits)
 }
 
 /// Should a decision the server made for `session_user` be applied while `console_user`

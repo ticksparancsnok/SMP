@@ -25,14 +25,19 @@ from collections.abc import Sequence
 
 from ldap3 import MODIFY_REPLACE
 from ldap3.core.exceptions import LDAPException
+from sqlalchemy import select
 
+from smp.core.config import get_settings
 from smp.core.identity import LDAP_SOURCE
 from smp.core.models import User
 from smp.core.orgs import Unit
+from smp.core.roles import is_guest
 from smp.modules.directory import ldapconn
 from smp.modules.directory.ldapconn import DirectoryError, encode_password
+from smp.modules.directory.ldapdir import read_pwd_last_set
 from smp.modules.directory.lookup import dn_of_user, unit_of_org_id, upn_of
-from smp.modules.directory.service import ensure_users
+from smp.modules.directory.models import KIND_USER, DirectoryObject
+from smp.modules.directory.service import ensure_users, external_refused
 
 log = logging.getLogger(__name__)
 
@@ -110,21 +115,24 @@ def _reset(conn, dn: str, password: str, *, must_change: bool, unlock: bool) -> 
     _modify(conn, dn, flags, "the password flags")
 
 
-def _reset_one(unit: Unit, dn: str, password: str, *, must_change: bool, unlock: bool) -> None:
+def _reset_one(unit: Unit, dn: str, password: str, *, must_change: bool, unlock: bool) -> int | None:
+    """Returns pwdLastSet after the reset when the account is not left "must change" (else None)."""
     with ldapconn.service_connection(unit) as conn:
         _reset(conn, dn, password, must_change=must_change, unlock=unlock)
+        return None if must_change else read_pwd_last_set(conn, dn)
 
 
-def _reset_many(unit: Unit, items: list[tuple[str, str]]) -> list[DirectoryError | None]:
-    """One connection (to the unit's DC) for many accounts (an import): None where it worked, the error where it didn't."""
-    out: list[DirectoryError | None] = []
+def _reset_many(unit: Unit, items: list[tuple[str, str, bool]]) -> list[tuple[DirectoryError | None, int | None]]:
+    """One connection (to the unit's DC) for many accounts (an import; `must_change` False for a guest): per account the
+    error where it didn't work, else None and pwdLastSet (when not "must change")."""
+    out: list[tuple[DirectoryError | None, int | None]] = []
     with ldapconn.service_connection(unit) as conn:
-        for dn, password in items:
+        for dn, password, must_change in items:
             try:
-                _reset(conn, dn, password, must_change=True, unlock=True)
-                out.append(None)
+                _reset(conn, dn, password, must_change=must_change, unlock=True)
+                out.append((None, None if must_change else read_pwd_last_set(conn, dn)))
             except DirectoryError as e:
-                out.append(e)
+                out.append((e, None))
     return out
 
 
@@ -134,6 +142,12 @@ def _reset_many(unit: Unit, items: list[tuple[str, str]]) -> list[DirectoryError
 def _check_domain_user(user: User) -> None:
     if user.local_only:
         raise DirectoryError("directory.local_only", f"{user.username}: this user is not part of the domain (local only)", 409)
+
+
+def _refuse_external() -> None:
+    """An external domain controller is read-only for SMP: its passwords are changed there, never here."""
+    if get_settings().external_dc:
+        raise external_refused()
 
 
 def _become_domain_user(user: User) -> None:
@@ -151,15 +165,27 @@ async def _dn(db, user: User, *, refresh: bool = False) -> str:
     return (await ensure_users(db, [user]))[user.id]
 
 
+async def _record_guest_password(db, user: User, last_set: int | None) -> None:
+    """A guest's password was just set: remember the account's pwdLastSet in the mapping row, so the sync can tell a later
+    change in the domain from this one (sync.py, _keep_guest_password)."""
+    row = (await db.execute(select(DirectoryObject).where(
+        DirectoryObject.org_id == user.org_id, DirectoryObject.kind == KIND_USER, DirectoryObject.smp_key == str(user.id),
+    ))).scalar_one_or_none()
+    if row is not None and last_set is not None:
+        row.data = {**(row.data or {}), "guest_pwd_set": last_set}  # a new dict: JSON columns do not see in-place changes
+
+
 async def _reset_account(db, user: User, password: str, *, must_change: bool, unlock: bool) -> None:
     dn = await _dn(db, user)
     unit = await unit_of_org_id(user.org_id, db)
     try:
-        await asyncio.to_thread(_reset_one, unit, dn, password, must_change=must_change, unlock=unlock)
+        last_set = await asyncio.to_thread(_reset_one, unit, dn, password, must_change=must_change, unlock=unlock)
     except _NoSuchObject:
         # The remembered DN is stale (the account moved, or was removed by hand): find or make it again.
         dn = await _dn(db, user, refresh=True)
-        await asyncio.to_thread(_reset_one, unit, dn, password, must_change=must_change, unlock=unlock)
+        last_set = await asyncio.to_thread(_reset_one, unit, dn, password, must_change=must_change, unlock=unlock)
+    if is_guest(ra.role for ra in user.roles):
+        await _record_guest_password(db, user, last_set)
 
 
 async def set_password(db, user: User, password: str, *, must_change: bool) -> None:
@@ -167,6 +193,7 @@ async def set_password(db, user: User, password: str, *, must_change: bool) -> N
     account, and make the user a domain user. Makes the account first when it is not there yet. The caller commits.
 
     Raises PasswordRejected (the domain's policy said no) or another DirectoryError (the directory can't be used)."""
+    _refuse_external()
     _check_domain_user(user)
     await _reset_account(db, user, password, must_change=must_change, unlock=True)
     _become_domain_user(user)
@@ -177,6 +204,7 @@ async def change_password(db, user: User, old: str, new: str) -> None:
     the forced change after a one-time password), then the new one is set. The caller commits.
 
     Raises WrongPassword, AccountLocked, PasswordRejected, or another DirectoryError."""
+    _refuse_external()
     _check_domain_user(user)
     unit = await unit_of_org_id(user.org_id, db)
     match await ldapconn.user_bind_async(upn_of(user, unit), old, unit):
@@ -197,6 +225,8 @@ async def adopt_users(db, accounts: Sequence[tuple[User, str]]) -> list[tuple[Us
     ("must change at next logon", the one-time password) and make them domain users. One directory read and one
     connection for all of them. A user that can't be switched stays as it was; the returned list says which and why."""
     todo = [(u, p) for u, p in accounts if not u.local_only]
+    if todo and get_settings().external_dc:
+        return [(u, external_refused()) for u, _ in todo]  # nothing is written, nobody is switched
     if not todo:
         return []
     failed: list[tuple[User, DirectoryError]] = []
@@ -217,12 +247,15 @@ async def adopt_users(db, accounts: Sequence[tuple[User, str]]) -> list[tuple[Us
         return failed
     try:
         unit = await unit_of_org_id(todo[0][0].org_id, db)
-        results = await asyncio.to_thread(_reset_many, unit, [(dns[u.id], p) for u, p in todo])
+        results = await asyncio.to_thread(
+            _reset_many, unit, [(dns[u.id], p, not is_guest(ra.role for ra in u.roles)) for u, p in todo])
     except DirectoryError as e:
         return failed + [(u, e) for u, _ in todo]
-    for (user, _), error in zip(todo, results, strict=True):
+    for (user, _), (error, last_set) in zip(todo, results, strict=True):
         if error is None:
             _become_domain_user(user)
+            if is_guest(ra.role for ra in user.roles):
+                await _record_guest_password(db, user, last_set)
         else:
             failed.append((user, error))
     return failed

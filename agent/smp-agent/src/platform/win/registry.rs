@@ -8,7 +8,7 @@
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteKeyValueW, RegDeleteKeyW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW, HKEY,
+    RegCloseKey, RegDeleteKeyValueW, RegDeleteKeyW, RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW, HKEY,
     KEY_READ, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 
@@ -113,5 +113,27 @@ pub(super) fn delete_key(root: HKEY, path: &str) {
     // SAFETY: plain registry call with a valid string.
     unsafe {
         let _ = RegDeleteKeyW(root, &HSTRING::from(path));
+    }
+}
+
+/// The names of the subkeys of a key; None if the key can't be opened (it doesn't exist).
+pub(super) fn list_subkeys(root: HKEY, path: &str) -> Option<Vec<String>> {
+    let mut key = HKEY::default();
+    // SAFETY: the key is closed before returning; the name buffer is ours and its size is passed.
+    unsafe {
+        if RegOpenKeyExW(root, &HSTRING::from(path), None, KEY_READ, &mut key) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut names = Vec::new();
+        let mut name = vec![0u16; 256]; // a key name is at most 255 characters
+        for index in 0.. {
+            let mut name_len = name.len() as u32;
+            if RegEnumKeyExW(key, index, Some(PWSTR(name.as_mut_ptr())), &mut name_len, None, None, None, None) != ERROR_SUCCESS {
+                break; // ERROR_NO_MORE_ITEMS
+            }
+            names.push(String::from_utf16_lossy(&name[..name_len as usize]));
+        }
+        let _ = RegCloseKey(key);
+        Some(names)
     }
 }

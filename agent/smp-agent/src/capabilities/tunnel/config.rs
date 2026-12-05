@@ -120,10 +120,11 @@ pub struct TunnelConfig {
 }
 
 impl TunnelConfig {
-    /// The same settings, ignoring whether the address is known yet: a config that only
-    /// adds (or repeats) the address of a PC that is already registering/running isn't news.
+    /// Can `self` (a new config) replace `other` (the one running) without a restart? Same
+    /// settings, and the address may only be added or repeated: one that is gone means the
+    /// server dropped this PC's peer (a new subnet, say), which needs a new registration.
     pub fn compatible_with(&self, other: &TunnelConfig) -> bool {
-        let same_address = self.address.is_none() || other.address.is_none() || self.address == other.address;
+        let same_address = other.address.is_none() || self.address == other.address;
         same_address && Self { address: None, ..self.clone() } == Self { address: None, ..other.clone() }
     }
 
@@ -334,6 +335,19 @@ mod tests {
         assert_eq!(on(&s).keepalive, 5);
         s["keepalive"] = json!(100_000);
         assert_eq!(on(&s).keepalive, 600);
+    }
+
+    #[test]
+    fn a_dropped_or_changed_address_is_news_but_an_added_one_is_not() {
+        let with = on(&full());
+        let mut without = with.clone();
+        without.address = None;
+        let mut other = with.clone();
+        other.address = Some("10.88.0.16".parse().unwrap());
+        assert!(with.compatible_with(&with) && with.compatible_with(&without), "repeated, or added to a PC that had none");
+        assert!(!without.compatible_with(&with), "the server forgot this PC");
+        assert!(!other.compatible_with(&with), "readdressed");
+        assert!(without.compatible_with(&without));
     }
 
     #[test]

@@ -311,7 +311,8 @@ struct Control<'a> {
 
 impl Control<'_> {
     /// True when what is running (`running`) must end. A new config that only adds the
-    /// address this PC is about to get doesn't count.
+    /// address this PC is about to get doesn't count; one that drops it does (the PC
+    /// registers again: the answer is its old address if the server still has it).
     fn should_end(&mut self, running: &TunnelConfig) -> bool {
         if self.interrupt.is_some() {
             return true;

@@ -31,7 +31,7 @@ class AgentJoinRequest(UUIDPk, Timestamps, OrgScoped, Base):
     building_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("buildings.id", ondelete="SET NULL"))
     # ip: the address SMP sees the request come from (the per-address limit on pending
     # requests uses it: it can't be made up). reported_ip: the machine's own address, as
-    # its agent says (differs behind a NAT); None from agents before 1.0.3.
+    # its agent says (differs behind a NAT); None when the agent can't tell.
     ip: Mapped[str | None] = mapped_column(String(45))
     reported_ip: Mapped[str | None] = mapped_column(String(45))
     # Set when an admin rejected it: then it's a memory (by fingerprint and MAC) that

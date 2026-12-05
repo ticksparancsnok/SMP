@@ -468,7 +468,7 @@ async def test_dashboard_has_no_other_building_data(app, admin, anon):
         w = await widgets(m)
         # Users of building A: itself, the building student and the teacher of room A1.
         assert w["core.users"]["value"] == 3
-        assert w["core.users"]["data"] == {"admin": 0, "unit_manager": 0, "manager": 1, "teacher": 1, "student": 1}
+        assert w["core.users"]["data"] == {"admin": 0, "unit_manager": 0, "manager": 1, "teacher": 1, "student": 1, "guest": 0}
         assert "3 users" not in w["core.users"]["hint"] and "manager" in w["core.users"]["hint"]
         assert w["core.rooms"]["value"] == 1 and w["core.devices"]["value"] == 1
         # Temporary policies: the org one and building A's room; B's room and building are hidden.

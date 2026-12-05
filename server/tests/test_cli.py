@@ -49,6 +49,13 @@ def test_preflight_ok_and_explains_problems(org):
     assert "not-the-password" not in r.stderr  # never echo secrets
 
 
+def test_preflight_reports_a_broken_external_dc(org):
+    r = smp("preflight", "--fail-delay", "0", SMP_DC_MODE="external", SMP_AD_DOMAIN="school.test", SMP_EXT_DC_URL="http://dc.school.test")
+    assert r.returncode == 1 and "SMP_EXT_DC_URL must be ldaps://" in r.stderr and "SMP_EXT_DC_*" in r.stderr
+    # another mode is not affected by the external settings
+    assert smp("preflight", "--fail-delay", "0", SMP_DC_MODE="samba", SMP_EXT_DC_URL="http://x").returncode == 0
+
+
 async def test_bootstrap_with_otp_then_status(app, org):
     before = smp("status", "--org-slug", "cli-school")
     assert before.returncode == 0 and kv(before.stdout)["bootstrapped"] == "no"

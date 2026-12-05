@@ -24,6 +24,7 @@ ROLE_LABELS = {
     "manager": ("manager", "managers"),
     "teacher": ("teacher", "teachers"),
     "student": ("student", "students"),
+    "guest": ("guest", "guests"),
 }
 
 

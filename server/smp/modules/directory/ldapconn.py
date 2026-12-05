@@ -26,6 +26,11 @@ All TLS settings are in _server(): that is the one place to change how the DC's 
 verified (a pinned CA, hostname check included).
 
 Plain LDAP (389) simple binds are refused by the DC: this module never uses them.
+
+External domain controller (SMP_DC_MODE=external, core/config.py): the DC is a Windows AD (or another AD-compatible
+one) that SMP only reads. There is no /dc-share: readiness() makes the DirInfo from the SMP_EXT_DC_* settings, the
+bind account is the configured read-only one, and the connection is LDAPS or ldap:// with a mandatory StartTLS
+(a failed StartTLS fails the bind; nothing is ever sent unencrypted). Everything else here is shared.
 """
 
 from __future__ import annotations
@@ -44,7 +49,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ldap3 import NONE, SIMPLE, SYNC, Connection, Server, Tls
-from ldap3.core.exceptions import LDAPException
+from ldap3.core.exceptions import LDAPException, LDAPStartTLSError
 
 from smp.core.config import get_settings
 from smp.core.orgs import Unit
@@ -90,16 +95,21 @@ class DirInfo:
     ca_file: str  # path of ca.pem
     password_file: str  # path of sync-password
     connect_timeout: float = CONNECT_TIMEOUT_S  # seconds to open the connection
+    # External DC only (all empty/False for the Samba DC): the bind account as configured (a UPN or a DN), the name
+    # the certificate must carry besides the URL's host, and the flag. ca_file "" = the system's CAs.
+    bind_user: str = ""
+    tls_name: str = ""
+    external: bool = False
 
     @property
     def sync_upn(self) -> str:
-        return f"{self.sync_user}@{self.domain}"
+        return self.bind_user or f"{self.sync_user}@{self.domain}"
 
 
 @dataclass(frozen=True)
 class Readiness:
-    """`state` is "ok", "not_configured" (no SMP_AD_DOMAIN: the module is off) or "dc_not_ready"
-    (the DC's files are not there yet)."""
+    """`state` is "ok", "not_configured" (no SMP_AD_DOMAIN, or the external DC's settings are unusable: the module is off;
+    `detail` says why) or "dc_not_ready" (the DC's files are not there yet)."""
 
     state: str
     info: DirInfo | None = None
@@ -123,6 +133,8 @@ def readiness(unit: Unit | None = None) -> Readiness:
     if not configured:
         return Readiness("not_configured", detail="SMP_AD_DOMAIN is not set" if unit is None
                          else "no AD domain is set for this school (SMP_AD_DOMAIN or the unit's ad_domain)")
+    if get_settings().external_dc:
+        return _external_readiness(configured)
     try:
         doc = json.loads((d / "info.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -150,6 +162,27 @@ def readiness(unit: Unit | None = None) -> Readiness:
     return Readiness("ok", info)
 
 
+def _external_readiness(domain: str) -> Readiness:
+    """The external DC's DirInfo, from the settings (SMP_EXT_DC_*); not_configured, with the reason, when they are unusable."""
+    s = get_settings()
+    if problem := s.ext_dc_problem():
+        return Readiness("not_configured", detail=problem)
+    bind = s.ext_dc_bind_user.strip()
+    return Readiness("ok", DirInfo(
+        domain=domain,
+        base_dn=s.ext_dc_base_dn.strip() or ",".join(f"DC={part}" for part in domain.split(".")),
+        netbios="",
+        sync_user="" if "=" in bind else bind.split("@")[0],  # a UPN's logon name; a DN has none
+        smp_ou="",  # SMP owns no OU there
+        ldap_url=s.ext_dc_url.strip(),
+        ca_file=s.ext_dc_ca_file,
+        password_file=s.ext_dc_bind_password_file,
+        bind_user=bind,
+        tls_name=s.ext_dc_tls_name.strip(),
+        external=True,
+    ))
+
+
 def require_ready(unit: Unit | None = None) -> DirInfo:
     """The DirInfo, or DirectoryError (directory.not_configured / directory.dc_not_ready)."""
     r = readiness(unit)
@@ -174,14 +207,35 @@ def _server(info: DirInfo) -> Server:
     """The DC, reached over LDAPS and trusted only through its own CA (ca.pem). The host name in the
     URL (dc.<domain>) is checked against the certificate: the DC's certificate has to name it."""
     u = urlsplit(info.ldap_url)
+    if info.external:
+        # ldaps:// = TLS from the first byte; ldap:// = StartTLS (see _StartTlsConnection). Either way the certificate must
+        # chain to the CA (the system's when none is configured) and carry the URL's host or SMP_EXT_DC_TLS_NAME (ldap3
+        # accepts either name: the tls name is for a URL that holds an IP).
+        ssl_on = u.scheme.lower() == "ldaps"
+        tls = Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=info.ca_file or None, version=ssl.PROTOCOL_TLS_CLIENT,
+                  valid_names=[info.tls_name] if info.tls_name else None)
+        return Server(u.hostname, port=u.port or (636 if ssl_on else 389), use_ssl=ssl_on, tls=tls, get_info=NONE,
+                      connect_timeout=info.connect_timeout)
     host = u.hostname or f"dc.{info.domain}"
     tls = Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=info.ca_file, version=ssl.PROTOCOL_TLS_CLIENT)
     return Server(host, port=u.port or 636, use_ssl=True, tls=tls, get_info=NONE, connect_timeout=info.connect_timeout)
 
 
+class _StartTlsConnection(Connection):
+    """A connection to an ldap:// server that upgrades to TLS before the bind: a failed StartTLS (or a certificate that
+    does not verify) raises, so the credentials are never sent unencrypted."""
+
+    def bind(self, *args, **kwargs):
+        if not self.tls_started:  # start_tls() opens the socket first
+            if not self.start_tls(read_server_info=False):
+                raise LDAPStartTLSError("StartTLS was refused by the domain controller")
+        return super().bind(*args, **kwargs)
+
+
 def _default_factory(info: DirInfo, user: str, password: str) -> Connection:
-    return Connection(
-        _server(info), user=user, password=password, authentication=SIMPLE, client_strategy=SYNC,
+    server = _server(info)
+    return (_StartTlsConnection if info.external and not server.ssl else Connection)(
+        server, user=user, password=password, authentication=SIMPLE, client_strategy=SYNC,
         auto_bind=False, raise_exceptions=False, receive_timeout=RECEIVE_TIMEOUT_S,
     )
 

@@ -318,7 +318,7 @@ async def join(request: Request):
         req.hostname, req.mac, req.ip = body.hostname, mac, ip  # ip: observed (the limit above)
         req.reported_ip = reported_address(body.address)
         req.os_name, req.os_version, req.agent_version = body.os_name, body.os_version, body.agent_version
-        if hint is not None:  # an agent that sends none (older, or told nothing) leaves what it said before
+        if hint is not None:  # an agent that sends none (it was told nothing) leaves what it said before
             req.building_hint, req.building_id = hint, building_id
         req.expires_at = now + JOIN_TTL
         await s.commit()
@@ -395,7 +395,7 @@ class HeartbeatIn(BaseModel):
     platform: str | None = Field(default=None, max_length=32)  # e.g. "windows-x86_64": which build updates it
     # The machine's own IP (the one its system uses to reach SMP); see reported_address().
     address: str | None = Field(default=None, max_length=64)
-    # What this agent can do (its capabilities' names); None from agents before 1.0.4.
+    # What this agent can do (its capabilities' names); every 1.1.x agent sends it.
     capabilities: list[Annotated[str, Field(max_length=32)]] | None = Field(default=None, max_length=32)
     # The console user's Windows SID (Phase S step 2: matched against the directory user's
     # objectSid, classroom/staff_session.py); None from agents that don't report it. Not stored on
@@ -482,7 +482,7 @@ async def heartbeat(request: Request):
         await _check_unit(s, request, device)
         await _verify(request, device.agent_public_key, raw)
         device.last_seen_at = datetime.now(UTC)
-        device.last_ip = reported or observed  # older agents don't report theirs
+        device.last_ip = reported or observed  # None when the agent can't tell its own
         device.observed_ip = observed
         device.logged_in_user = body.user or None
         # Phase S: is the user a staff member (classroom module; skipped when it isn't installed)?
@@ -765,7 +765,8 @@ async def install_command(request: Request, building_id: uuid.UUID | None = None
     # The public name when the install has one (hybrid routing needs agents enrolled with it:
     # the LAN route presents it to TLS); else the address as the proxy in front passed it on.
     public = get_settings().public_hostname.strip().lower()
-    server = f"https://{public}" if public else str(request.base_url).rstrip("/")
+    port = get_settings().public_port
+    server = (f"https://{public}" + (f":{port}" if port != 443 else "")) if public else str(request.base_url).rstrip("/")
     command = f"smp-agent.exe install --server {server}"
     if building is not None:
         command += f" --building {building.id}"
