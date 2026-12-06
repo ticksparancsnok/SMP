@@ -95,25 +95,25 @@ def manifest(root):
             with open(p, "rb") as f:
                 for chunk in iter(lambda: f.read(1 << 20), b""):
                     h.update(chunk)
-            entries.append("f\t%d\t%s\t%s" % (st.st_size, h.hexdigest(), rel))
+            entries.append(f"f\t{st.st_size}\t{h.hexdigest()}\t{rel}")
             files += 1
     entries.sort()
     return hashlib.sha256("\n".join(entries).encode("utf-8", "surrogateescape")).hexdigest(), files
 
 
 def stamp_text(digest):
-    return "%s %s\n" % (STAMP_VERSION, digest)
+    return f"{STAMP_VERSION} {digest}\n"
 
 
 def parse_stamp(text):
     """The digest in a stamp file's content, or None when it is not a stamp of ours."""
-    m = re.fullmatch(r"%s ([0-9a-f]{64})\s*" % STAMP_VERSION, text or "")
+    m = re.fullmatch(rf"{STAMP_VERSION} ([0-9a-f]{{64}})\s*", text or "")
     return m.group(1) if m else None
 
 
 def read_stamp(path):
     try:
-        with open(path, "r", encoding="ascii") as f:
+        with open(path, encoding="ascii") as f:
             return parse_stamp(f.read(200))
     except (OSError, UnicodeError):
         return None
@@ -132,7 +132,7 @@ def write_stamp(domain, digest=None, settled=None):
     when the content is that digest). Returns the digest when it wrote, else None."""
     root = os.path.join(SYSVOL, domain)
     if not os.path.isdir(root):
-        raise RuntimeError("%s does not exist" % root)
+        raise RuntimeError(f"{root} does not exist")
     digest = digest or manifest(root)[0]
     if settled is not None and settled != digest:
         return None
@@ -142,7 +142,7 @@ def write_stamp(domain, digest=None, settled=None):
     # 0644: readable by the replica's machine account through the permissions Samba derives from
     # the mode (a file without a Windows ACL); the next sysvolreset gives it the standard ones.
     write_atomic(path, stamp_text(digest).encode("ascii"), 0o644)
-    log("stamp written (%s): SYSVOL is complete" % digest[:12])
+    log(f"stamp written ({digest[:12]}): SYSVOL is complete")
     return digest
 
 
@@ -154,7 +154,7 @@ def stamp_loop(domain):
             write_stamp(domain, digest, settled=seen)
             seen = digest
         except Exception as e:  # keep going: the next round tries again
-            warn("stamp failed: %s: %s" % (type(e).__name__, e))
+            warn(f"stamp failed: {type(e).__name__}: {e}")
         time.sleep(STABLE_SECONDS)
 
 
@@ -167,8 +167,8 @@ class Skip(Exception):
 
 def smb(primary, extra, timeout):
     """smbclient to the primary's SYSVOL share as this controller's machine account (Kerberos)."""
-    cmd = ["smbclient", "//%s/sysvol" % primary, "-P", "--use-kerberos=required", "-t", "60"] + extra
-    return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    cmd = ["smbclient", f"//{primary}/sysvol", "-P", "--use-kerberos=required", "-t", "60"] + extra
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
 
 
 def fetch_stamp(domain, primary):
@@ -176,15 +176,15 @@ def fetch_stamp(domain, primary):
     with tempfile.TemporaryDirectory(prefix="sysvol-stamp.") as d:
         dst = os.path.join(d, "stamp")
         try:
-            r = smb(primary, ["-c", "get %s/%s %s" % (domain, STAMP, dst)], 90)
+            r = smb(primary, ["-c", f"get {domain}/{STAMP} {dst}"], 90)
         except subprocess.TimeoutExpired:
-            raise Skip("the primary %s does not answer (SMB timed out); SYSVOL stays as it is" % primary) from None
+            raise Skip(f"the primary {primary} does not answer (SMB timed out); SYSVOL stays as it is") from None
         out = (r.stdout + r.stderr).decode("utf-8", "replace")
         if r.returncode != 0 or not os.path.exists(dst):
             if "NT_STATUS_OBJECT_NAME_NOT_FOUND" in out or "NT_STATUS_NO_SUCH_FILE" in out:
                 raise Skip("the primary has not published a SYSVOL stamp yet (is SMP_DC_PEERS set on it, and is it up to date?); SYSVOL stays as it is")
             first = next((ln.strip() for ln in out.splitlines() if ln.strip() and "NT_STATUS" in ln), out.strip()[:120])
-            raise Skip("cannot read SYSVOL on the primary %s (%s); SYSVOL stays as it is" % (primary, first[:160]))
+            raise Skip(f"cannot read SYSVOL on the primary {primary} ({first[:160]}); SYSVOL stays as it is")
         digest = read_stamp(dst)
     if digest is None:
         raise Skip("the primary's SYSVOL stamp is not one this version understands; SYSVOL stays as it is")
@@ -195,13 +195,13 @@ def safe_member(name, domain):
     """name inside the tar (as smbclient writes it: ./<domain>/...) -> the path below the domain
     folder, or None for the domain folder itself. Raises ValueError for anything else."""
     if "\0" in name or "\\" in name or "\n" in name:
-        raise ValueError("odd file name %r" % name)
+        raise ValueError(f"odd file name {name!r}")
     parts = [p for p in name.split("/") if p not in ("", ".")]
     if not parts or parts[0].lower() != domain:
-        raise ValueError("%r is not below %s" % (name, domain))
+        raise ValueError(f"{name!r} is not below {domain}")
     parts = parts[1:]
     if any(p == ".." for p in parts):
-        raise ValueError("%r leaves the folder" % name)
+        raise ValueError(f"{name!r} leaves the folder")
     return "/".join(parts) or None
 
 
@@ -221,19 +221,19 @@ def unpack(stream, domain, dest):
                 files += 1
                 total += m.size
                 if files > MAX_FILES or total > MAX_BYTES:
-                    raise ValueError("SYSVOL on the primary is larger than %d files or %d MB" % (MAX_FILES, MAX_BYTES >> 20))
+                    raise ValueError(f"SYSVOL on the primary is larger than {MAX_FILES} files or {MAX_BYTES >> 20} MB")
                 os.makedirs(os.path.dirname(path), mode=0o770, exist_ok=True)
                 src = tf.extractfile(m)
                 with open(path, "wb") as f:
                     shutil.copyfileobj(src, f)
             else:
-                raise ValueError("%r is neither a file nor a folder" % m.name)
+                raise ValueError(f"{m.name!r} is neither a file nor a folder")
     return files
 
 
 def fetch_tree(domain, primary, dest):
     p = subprocess.Popen(
-        ["smbclient", "//%s/sysvol" % primary, "-P", "--use-kerberos=required", "-t", "120", "-D", domain, "-Tc", "-"],
+        ["smbclient", f"//{primary}/sysvol", "-P", "--use-kerberos=required", "-t", "120", "-D", domain, "-Tc", "-"],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     try:
@@ -246,9 +246,9 @@ def fetch_tree(domain, primary, dest):
     except (tarfile.TarError, EOFError, ValueError, OSError) as e:
         p.kill()
         p.wait()
-        raise Skip("the copy of the primary's SYSVOL failed (%s: %s); SYSVOL stays as it is" % (type(e).__name__, e)) from None
+        raise Skip(f"the copy of the primary's SYSVOL failed ({type(e).__name__}: {e}); SYSVOL stays as it is") from None
     if rc != 0:
-        raise Skip("the copy of the primary's SYSVOL failed (smbclient said %s); SYSVOL stays as it is" % (err.strip().splitlines() or ["?"])[-1][:160])
+        raise Skip("the copy of the primary's SYSVOL failed (smbclient said {}); SYSVOL stays as it is".format((err.strip().splitlines() or ["?"])[-1][:160]))
     return files
 
 
@@ -260,7 +260,7 @@ def local_gpo_guids():
     )
     if r.returncode != 0:
         raise Skip("cannot read this controller's directory (ldbsearch failed); SYSVOL stays as it is")
-    return {m.upper() for m in re.findall(r"^cn: (\{[0-9A-Fa-f-]{36}\})\s*$", r.stdout.decode("utf-8", "replace"), re.M)}
+    return {m.upper() for m in re.findall(r"^cn: (\{[0-9A-Fa-f-]{36}\})\s*$", r.stdout.decode("utf-8", "replace"), re.MULTILINE)}
 
 
 def apply_tree(stage, live):
@@ -319,18 +319,18 @@ def apply_tree(stage, live):
 def sysvol_reset():
     r = subprocess.run(["samba-tool", "ntacl", "sysvolreset"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
     if r.returncode != 0:
-        raise Skip("`samba-tool ntacl sysvolreset` failed (%s); the next round tries again" % r.stdout.decode("utf-8", "replace").strip()[-200:])
+        raise Skip("`samba-tool ntacl sysvolreset` failed ({}); the next round tries again".format(r.stdout.decode("utf-8", "replace").strip()[-200:]))
 
 
 def pull_once(domain, primary):
     """One round. Returns what to say (only said when it differs from the last round), or raises Skip."""
     live = os.path.join(SYSVOL, domain)
     if not os.path.isdir(live):
-        raise Skip("%s does not exist yet (the join has not created it)" % live)
+        raise Skip(f"{live} does not exist yet (the join has not created it)")
     applied = read_stamp(os.path.join(live, STAMP))
     want = fetch_stamp(domain, primary)
     if want == applied:
-        return "up to date with the primary (stamp %s)" % want[:12]
+        return f"up to date with the primary (stamp {want[:12]})"
 
     shutil.rmtree(STAGE_ROOT, ignore_errors=True)
     os.makedirs(STAGE_ROOT, mode=0o700)
@@ -349,13 +349,13 @@ def pull_once(domain, primary):
         # they are here (the directory replicates on its own schedule).
         missing = sorted(g for g in os.listdir(os.path.join(stage, "Policies")) if GUID_RE.match(g) and g.upper() not in local_gpo_guids())
         if missing:
-            raise Skip("waiting for the directory to replicate the group policy object(s) %s before SYSVOL is applied" % ", ".join(missing))
+            raise Skip("waiting for the directory to replicate the group policy object(s) {} before SYSVOL is applied".format(", ".join(missing)))
         changes = apply_tree(stage, live)
         sysvol_reset()
         write_atomic(os.path.join(live, STAMP), stamp_text(want).encode("ascii"), 0o644)
     finally:
         shutil.rmtree(STAGE_ROOT, ignore_errors=True)
-    return "SYSVOL updated from the primary (stamp %s: %d files, %d changes)" % (want[:12], nfiles, changes)
+    return f"SYSVOL updated from the primary (stamp {want[:12]}: {nfiles} files, {changes} changes)"
 
 
 def wait_for_samba():
@@ -378,7 +378,7 @@ def pull_loop(domain, primary):
         except Skip as e:
             msg = str(e)
         except Exception as e:  # never stop the loop; the replica keeps what it has
-            msg = "SYSVOL pull failed (%s: %s); SYSVOL stays as it is" % (type(e).__name__, e)
+            msg = f"SYSVOL pull failed ({type(e).__name__}: {e}); SYSVOL stays as it is"
         if msg != last:
             log(msg)
             last = msg
@@ -469,7 +469,7 @@ def selftest():
         for bad in ("./x.lan/../../etc/passwd", "./other.lan/a", "/etc/passwd", "./x.lan/a\\b"):
             try:
                 unpack(mk([(bad, "f", b"x")]), "x.lan", out)
-                check(False, "hostile name accepted: %r" % bad)
+                check(False, f"hostile name accepted: {bad!r}")
             except ValueError:
                 pass
         try:
@@ -488,13 +488,13 @@ def main(argv):
     if len(argv) >= 3 and argv[1] in ("stamp-now", "stamp-loop", "pull-loop"):
         domain = argv[2].lower()
         if not DOMAIN_RE.match(domain):
-            warn("'%s' is not a domain name" % domain)
+            warn(f"'{domain}' is not a domain name")
             return 64
         if argv[1] == "stamp-now" and len(argv) == 3:
             try:
                 write_stamp(domain)
             except Exception as e:
-                warn("stamp failed: %s: %s" % (type(e).__name__, e))
+                warn(f"stamp failed: {type(e).__name__}: {e}")
                 return 1
             return 0
         if argv[1] == "stamp-loop" and len(argv) == 3:
