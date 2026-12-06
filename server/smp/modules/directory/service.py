@@ -619,16 +619,16 @@ async def _clear_activated(org_id: uuid.UUID, pending: dict[uuid.UUID, datetime]
     try:
         async with db.sessionmaker()() as s:
             users = (await s.execute(select(User).where(User.org_id == org_id, User.id.in_(list(todo))).with_for_update())).scalars()
-            for u in users:
-                if (u.updated_at != pending[u.id] or u.auth_source != LDAP_SOURCE or u.local_only
-                        or not (u.must_change_password or u.otp_secret is not None)):
+            for user in users:
+                if (user.updated_at != pending[user.id] or user.auth_source != LDAP_SOURCE or user.local_only
+                        or not (user.must_change_password or user.otp_secret is not None)):
                     continue
-                u.must_change_password = False
-                clear_otp(u)
+                user.must_change_password = False
+                clear_otp(user)
                 s.add(AuditLog(
                     org_id=org_id, actor_type="system", actor_name="directory", action="directory.user.activated",
-                    target_type="user", target_id=str(u.id), building_ids=_uuids(todo[u.id][1]),
-                    details={"username": u.username, "reason": "the password was changed in the domain"}))
+                    target_type="user", target_id=str(user.id), building_ids=_uuids(todo[user.id][1]),
+                    details={"username": user.username, "reason": "the password was changed in the domain"}))
             await s.commit()
     except Exception:  # noqa: BLE001 - a missed clearing is tried again by the next run; it must not fail this one
         log.exception("directory: could not clear the one-time passwords of users who changed them in the domain")

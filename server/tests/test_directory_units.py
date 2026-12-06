@@ -19,7 +19,6 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from ldap3.core.exceptions import LDAPSocketOpenError
 from sqlalchemy import select, update
 
 from smp.core import db
@@ -33,11 +32,11 @@ from smp.modules.directory import ldapconn, lookup, passwords
 from smp.modules.directory import service as dirservice
 from smp.modules.directory.identity import LdapIdentityProvider
 from smp.modules.directory.ldapconn import DirectoryError
-from smp.modules.directory.service import service
+from smp.modules.directory.service import RunInfo, service
 from smp.modules.domainjoin import dcqueue
 from smp.modules.domainjoin import service as djservice
 from smp.modules.domainjoin.models import DomainJoin
-from tests.test_directory_support import SMP_OU, SYNC_DN, SYNC_PASSWORD, DirMock, FakeDC
+from tests.test_directory_support import SMP_OU, SYNC_DN, SYNC_PASSWORD, FakeDC, UnreachableMock
 from tests.test_domainjoin import FakeDC as JobsDC
 
 A_DOMAIN, B_DOMAIN = "a.test", "b.test"
@@ -60,13 +59,18 @@ class Spy:
     def __call__(self, info, user: str, password: str):
         self.calls.append((info.domain, info.ca_file, user))
         if info.domain in self.down:
-            c = DirMock(self.dcs[info.domain].server, user=SYNC_DN, password=SYNC_PASSWORD)
-            c.bind = lambda: (_ for _ in ()).throw(LDAPSocketOpenError("down"))  # type: ignore[method-assign]
-            return c
+            return UnreachableMock(self.dcs[info.domain].server, user=SYNC_DN, password=SYNC_PASSWORD)
         return self.dcs[info.domain].factory(info, user, password)
 
     def domains(self) -> set[str]:
         return {d for d, _, _ in self.calls}
+
+
+def last_run(org_id: uuid.UUID) -> RunInfo:
+    """The unit's last directory run: there must have been one."""
+    run = service.state(org_id).last_run
+    assert run is not None
+    return run
 
 
 def publish(share: Path, domain: str) -> None:
@@ -142,7 +146,7 @@ async def test_a_sync_of_one_unit_touches_only_its_own_dc(units):
     assert (await service.run(b, reason="manual")).ok
     assert spy.domains() == {B_DOMAIN} and all(ca.startswith(str(sib(share, "b-school"))) for _, ca, _ in spy.calls)
     assert attr(spy.dcs[B_DOMAIN], "bob", "userPrincipalName") == [f"bob@{B_DOMAIN}"]
-    assert service.state(a).last_run.ok and service.state(b).last_run.ok  # a status of its own each
+    assert last_run(a).ok and last_run(b).ok  # a status of its own each
 
 
 async def test_readiness_reads_only_the_units_own_folder(units):
@@ -151,7 +155,8 @@ async def test_readiness_reads_only_the_units_own_folder(units):
         orgs = {o.id: o for o in (await s.execute(select(Organization))).scalars()}
     ua, ub, uc = (unit_of(orgs[i]) for i in (a, b, c))
     assert (ua.share_dir, ub.share_dir) == (sib(share, "default"), sib(share, "b-school"))
-    assert ldapconn.readiness(ua).info.domain == A_DOMAIN and ldapconn.readiness(ub).info.domain == B_DOMAIN
+    info_a, info_b = ldapconn.readiness(ua).info, ldapconn.readiness(ub).info
+    assert info_a is not None and info_a.domain == A_DOMAIN and info_b is not None and info_b.domain == B_DOMAIN
     assert ldapconn.readiness(uc).state == "not_configured"
 
     publish(sib(share, "b-school"), A_DOMAIN)  # B's DC publishes A's domain: not B's, not ready (A's folder is never looked at)
@@ -191,6 +196,7 @@ async def test_a_password_is_set_in_the_users_own_domain_only(units):
     bob = await mk_user(b, "bob")
     async with db.sessionmaker()() as s:
         user = await s.get(User, bob.id)
+        assert user is not None
         await passwords.set_password(s, user, "Correct-Horse-1", must_change=True)
         await s.commit()
         assert user.auth_source == "ldap"
@@ -204,12 +210,16 @@ async def test_a_users_own_change_and_an_import_go_to_the_users_own_domain(units
     (a, b, _c), spy, _share, _ = units
     ann, bob = await mk_user(a, "ann"), await mk_user(b, "bob")
     async with db.sessionmaker()() as s:
-        await passwords.change_password(s, await s.get(User, bob.id), "old-pw", "New-Pass-1")  # checks "old-pw" by a bind first
+        bob_row = await s.get(User, bob.id)
+        assert bob_row is not None
+        await passwords.change_password(s, bob_row, "old-pw", "New-Pass-1")  # checks "old-pw" by a bind first
         await s.commit()
     assert spy.domains() == {B_DOMAIN} and f"bob@{B_DOMAIN}" in [user for _, _, user in spy.calls]
     spy.calls.clear()
     async with db.sessionmaker()() as s:
-        assert await passwords.adopt_users(s, [(await s.get(User, ann.id), "Pw-One-1")]) == []  # an import: one unit's users
+        ann_row = await s.get(User, ann.id)
+        assert ann_row is not None
+        assert await passwords.adopt_users(s, [(ann_row, "Pw-One-1")]) == []  # an import: one unit's users
         await s.commit()
     assert spy.domains() == {A_DOMAIN}
 
@@ -224,9 +234,9 @@ async def test_the_timer_covers_every_unit_and_a_dc_that_is_down_stops_no_other(
     spy.down.add(B_DOMAIN)
 
     await service.tick()  # does not raise
-    assert service.state(a).last_run and service.state(a).last_run.ok
-    assert service.state(b).last_run and not service.state(b).last_run.ok
-    assert service.state(b).last_run.error_code == "directory.unavailable"
+    assert last_run(a).ok
+    assert not last_run(b).ok
+    assert last_run(b).error_code == "directory.unavailable"
     assert service.state(c).last_run is None  # no domain: skipped
     assert attr(spy.dcs[A_DOMAIN], "ann", "userPrincipalName") == [f"ann@{A_DOMAIN}"]
     assert B_DOMAIN in spy.domains() and A_DOMAIN in spy.domains() and len(spy.domains()) == 2
@@ -235,7 +245,7 @@ async def test_the_timer_covers_every_unit_and_a_dc_that_is_down_stops_no_other(
     service.state(b).next_due_at = None
     spy.calls.clear()
     await service.tick()
-    assert service.state(b).last_run.ok and spy.domains() == {B_DOMAIN}  # A is not due yet
+    assert last_run(b).ok and spy.domains() == {B_DOMAIN}  # A is not due yet
     assert attr(spy.dcs[B_DOMAIN], "bob", "userPrincipalName") == [f"bob@{B_DOMAIN}"]
 
 
@@ -258,10 +268,10 @@ async def test_units_are_synced_side_by_side(units, monkeypatch):
         if b in service._state and service.state(b).last_run is not None:
             break
         await asyncio.sleep(0.05)
-    assert set(started) == {a, b} and service.state(b).last_run.ok and not task.done()  # B done while A still waits
+    assert set(started) == {a, b} and last_run(b).ok and not task.done()  # B done while A still waits
     gate.set()
     await task
-    assert service.state(a).last_run.ok
+    assert last_run(a).ok
 
 
 async def test_events_wake_only_the_unit_they_are_about(units, monkeypatch):
@@ -314,8 +324,10 @@ async def queues(units, monkeypatch):
     """The join queue's fake DC of each of A and B (a task each), and the directory module's OU lookup stubbed."""
     _ids, _spy, _share, jobs = units
     dcs = {"a": JobsDC(sib(jobs, "default")), "b": JobsDC(sib(jobs, "b-school"))}
+    tasks: list[asyncio.Task] = []
     for fake in dcs.values():
         fake.task = asyncio.create_task(fake.run())
+        tasks.append(fake.task)
     monkeypatch.setattr(dcqueue, "POLL_S", 0.02)
     monkeypatch.setattr(dcqueue, "TIMEOUT_S", 5.0)
 
@@ -329,9 +341,9 @@ async def queues(units, monkeypatch):
 
     monkeypatch.setattr(agentdns, "agentdns_enabled", agentdns_on)
     yield dcs
-    for fake in dcs.values():
-        fake.task.cancel()
-    await asyncio.gather(*(f.task for f in dcs.values()), return_exceptions=True)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def test_join_requests_land_in_the_queue_of_their_own_unit(units, queues):
@@ -347,7 +359,11 @@ async def test_join_requests_land_in_the_queue_of_their_own_unit(units, queues):
     async with db.sessionmaker()() as s:
         rows = {r.device_id: r for r in (await s.execute(select(DomainJoin))).scalars()}
     assert rows[pc_a].org_id == a and rows[pc_a].state == "ready" and rows[pc_b].org_id == b and rows[pc_b].state == "ready"
-    assert b"PC-A1" in base64.b64decode(decrypt_secret(rows[pc_a].blob_enc))  # the blob of A's PC, made by A's DC
+    blob_enc = rows[pc_a].blob_enc
+    assert blob_enc is not None
+    blob_b64 = decrypt_secret(blob_enc)
+    assert blob_b64 is not None
+    assert b"PC-A1" in base64.b64decode(blob_b64)  # the blob of A's PC, made by A's DC
 
 
 async def test_the_pc_is_told_its_own_units_domain(units, app):

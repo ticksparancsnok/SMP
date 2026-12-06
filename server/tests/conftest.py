@@ -17,6 +17,7 @@ import asyncio
 import os
 import threading
 import uuid
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
@@ -180,7 +181,7 @@ async def login_as(app, admin: httpx.AsyncClient, username: str, roles: list[dic
         yield c
 
 
-async def make_building(name: str, rooms: list[str] = ()) -> tuple[str, list[str]]:
+async def make_building(name: str, rooms: Sequence[str] = ()) -> tuple[str, list[str]]:
     """Create a building (and rooms in it) directly in the DB: (building id, room ids)."""
     from smp.core.models import Building, Room
 

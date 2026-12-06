@@ -134,6 +134,9 @@ class StaffTracker:
             return False
         device.staff_session = staff
         if staff and (classroom := registry.get("classroom")) is not None:
+            from smp.modules.classroom import ClassroomModule
+
+            assert isinstance(classroom, ClassroomModule)  # the module registered as "classroom"
             classroom.staff_session_started(device.id)
         return True
 

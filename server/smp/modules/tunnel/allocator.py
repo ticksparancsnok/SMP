@@ -29,7 +29,7 @@ def parse_subnet(value: str) -> ipaddress.IPv4Network:
     if not (MIN_PREFIX <= net.prefixlen <= MAX_PREFIX):
         raise ValueError(f"the prefix length must be between /{MIN_PREFIX} and /{MAX_PREFIX}")
     # Private space only (RFC 1918, or 100.64.0.0/10): this network must never collide with the Internet.
-    if not (net.is_private or net.subnet_of(ipaddress.ip_network("100.64.0.0/10"))):
+    if not (net.is_private or net.subnet_of(ipaddress.IPv4Network("100.64.0.0/10"))):
         raise ValueError("the tunnel network must be a private range (10.x, 172.16-31.x, 192.168.x or 100.64-127.x)")
     return net
 

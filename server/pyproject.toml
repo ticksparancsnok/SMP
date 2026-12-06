@@ -61,6 +61,13 @@ testpaths = ["tests"]
 
 [tool.mypy]
 plugins = ["pydantic.mypy"]
+check_untyped_defs = true
+
+# Samba's Python bindings ship with Samba itself (mostly C extensions, no stubs or py.typed),
+# and no stub package exists for them.
+[[tool.mypy.overrides]]
+module = ["ldb", "samba", "samba.*"]
+ignore_missing_imports = true
 
 [tool.ruff]
 line-length = 130

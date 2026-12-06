@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from openpyxl import Workbook, load_workbook
+from openpyxl.worksheet.worksheet import Worksheet
 
 from smp.core.xlsx_users import HEADERS, SAMPLE_ROWS, XLSX_MIME, read_users
 from tests.conftest import login_as, make_client
@@ -20,6 +21,7 @@ SAMPLE_FILES = {"en": SAMPLES / "users-sample.xlsx", "hu": SAMPLES / "felhasznal
 def xlsx(rows, header=HEADERS["hu"]) -> bytes:
     wb = Workbook()
     ws = wb.active
+    assert isinstance(ws, Worksheet)
     if header:
         ws.append(list(header))
     for r in rows:
@@ -31,6 +33,7 @@ def xlsx(rows, header=HEADERS["hu"]) -> bytes:
 
 def read(data: bytes) -> list[tuple]:
     ws = load_workbook(io.BytesIO(data)).active
+    assert isinstance(ws, Worksheet)
     return [tuple(c.value for c in row) for row in ws.iter_rows()]
 
 
@@ -89,6 +92,7 @@ async def test_export_uses_current_filters(admin):
 async def test_export_neutralises_formulas(admin):
     await admin.post("/api/v1/users", json={"username": "evil", "display_name": '=HYPERLINK("http://x","y")'})
     ws = load_workbook(io.BytesIO((await admin.get("/api/v1/users/export.xlsx", params={"q": "evil"})).content)).active
+    assert isinstance(ws, Worksheet)
     cell = ws["A2"]
     assert cell.value == '=HYPERLINK("http://x","y")' and cell.data_type == "s"
 

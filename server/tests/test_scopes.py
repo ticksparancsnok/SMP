@@ -53,8 +53,12 @@ class School:
 
     def __init__(self, org: Organization, registry):
         self.org, self.registry = org, registry
-        self.A = self.B = None
-        self.a1 = self.a2 = self.b1 = self.loose = None
+        self.A: Building | None = None
+        self.B: Building | None = None
+        self.a1: Room | None = None
+        self.a2: Room | None = None
+        self.b1: Room | None = None
+        self.loose: Room | None = None
 
     async def user(self, s, name: str, *assignments: tuple[str, Room | None, Building | None]) -> Principal:
         u = User(
@@ -139,6 +143,7 @@ async def test_manager_of_two_buildings_and_new_rooms(school):
         assert not p.can(DEVICES_WRITE, room_id=school.loose.id)
         # a room moved into a building is covered at once (the principal is built per request)
         room = await s.get(Room, school.loose.id)
+        assert room is not None
         room.building_id = B.id
         await s.commit()
         p = await school.principal(s, p.id)

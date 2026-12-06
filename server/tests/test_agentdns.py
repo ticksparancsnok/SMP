@@ -180,6 +180,13 @@ async def section(app, agent: FakeAgent) -> dict | None:
         return (await agent_config(app.state.registry, s, device))[0].get("agentdns")
 
 
+async def section_of(app, agent: FakeAgent) -> dict:
+    """section() for a PC that must have one."""
+    s = await section(app, agent)
+    assert s is not None
+    return s
+
+
 async def doh(agent: FakeAgent, wire: bytes, *, sign: bool = True, content_type: str = CT, ts: int | None = None,
               key=None, headers: dict | None = None) -> httpx.Response:
     h = {**agent.headers(DOH_PATH, wire, ts=ts, key=key)} if sign else {}
@@ -247,7 +254,7 @@ async def test_policy_off_without_an_assignment_and_resolution(app, admin):
     in_room_agent, in_room = await pc(app, admin, room["id"])
     outside_agent, outside = await pc(app, admin)
 
-    async def states() -> dict[str, dict]:
+    async def states() -> dict[str, tuple[object, object]]:
         return {d: (e["enabled"], e["failure_mode"]) for d, e in (await status_of(admin)).items()}
 
     assert await states() == {in_room: (False, None), outside: (False, None)}
@@ -259,7 +266,7 @@ async def test_policy_off_without_an_assignment_and_resolution(app, admin):
     assert await states() == {in_room: (True, "fail_closed"), outside: (True, "fail_open")}
     await switch(admin, "device", in_room, enabled=False)  # ... except this computer
     assert await states() == {in_room: (False, None), outside: (True, "fail_open")}
-    assert await section(app, in_room_agent) is None and (await section(app, outside_agent))["failure_mode"] == "fail_open"
+    assert await section(app, in_room_agent) is None and (await section_of(app, outside_agent))["failure_mode"] == "fail_open"
 
     assert (await admin.delete(f"/api/v1/policy-assignments/{org}")).status_code == 204
     assert await states() == {in_room: (False, None), outside: (False, None)}
@@ -287,7 +294,7 @@ async def test_agent_config_shapes(app, admin, monkeypatch):
 
     await switch(admin, "org")
     # on, but the sinkhole's address is known nowhere: no lan route, no block address
-    s0 = await section(app, agent)
+    s0 = await section_of(app, agent)
     assert await section(app, agent) == {
         "enabled": True, "failure_mode": "fail_open", "doh": {"path": "/api/v1/agentdns/agent/query"},
         "block_ip": "", "block_ttl": 10, "lists_version": s0["lists_version"],
@@ -295,32 +302,32 @@ async def test_agent_config_shapes(app, admin, monkeypatch):
 
     monkeypatch.setattr(settings, "sinkhole_ip", "192.168.1.10")  # the environment's address and port
     monkeypatch.setattr(settings, "dns_port", 1053)
-    s = await section(app, agent)
+    s = await section_of(app, agent)
     assert s["lan"] == {"host": "192.168.1.10", "port": 1053} and s["block_ip"] == "192.168.1.10" and "tunnel" not in s
 
     await configure(admin, lan_address="10.1.2.3", lan_port=5300, block_ip="10.1.2.99")  # the settings win
-    s = await section(app, agent)
+    s = await section_of(app, agent)
     assert s["lan"] == {"host": "10.1.2.3", "port": 5300} and s["block_ip"] == "10.1.2.99"
     await configure(admin, lan_address="10.1.2.3")  # port 0: the environment's
-    assert (await section(app, agent))["lan"] == {"host": "10.1.2.3", "port": 1053}
+    assert (await section_of(app, agent))["lan"] == {"host": "10.1.2.3", "port": 1053}
 
     monkeypatch.setattr(settings, "sinkhole_ip", "not an ip")  # a bad environment value is ignored
     await configure(admin)
-    assert "lan" not in await section(app, agent)
+    assert "lan" not in await section_of(app, agent)
 
     # the tunnel route appears only while the tunnel is on for this PC
     await configure(admin, lan_address="10.1.2.3")
     t = await switch(admin, "device", device_id, kind="tunnel")
-    s = await section(app, agent)
+    s = await section_of(app, agent)
     assert s["tunnel"] == {"host": "10.77.0.1", "port": 53}
     monkeypatch.setattr(settings, "enabled_modules", "agentdns,agent")  # an install without the tunnel module
-    assert "tunnel" not in await section(app, agent)
+    assert "tunnel" not in await section_of(app, agent)
     monkeypatch.setattr(settings, "enabled_modules", "")
     assert (await admin.delete(f"/api/v1/policy-assignments/{t}")).status_code == 204
-    assert "tunnel" not in await section(app, agent)
+    assert "tunnel" not in await section_of(app, agent)
 
     # deterministic: the same state, the same section and the same config version
-    first, second = await section(app, agent), await section(app, agent)
+    first, second = await section_of(app, agent), await section_of(app, agent)
     assert first == second
     a, b = (await agent.heartbeat()).json(), (await agent.heartbeat()).json()
     assert a["config_version"] == b["config_version"] and a["config"]["agentdns"] == first
@@ -336,13 +343,13 @@ async def test_the_ad_zone_goes_to_the_domain_controller(app, admin, monkeypatch
     agent, _ = await pc(app, admin)
     await switch(admin, "org")
     monkeypatch.setattr(settings, "ad_domain", "AD.Iskola.hu.")
-    assert "rules" not in await section(app, agent)  # no DC address: no rule
+    assert "rules" not in await section_of(app, agent)  # no DC address: no rule
     monkeypatch.setattr(settings, "dc_ip", "10.77.0.2")
-    assert (await section(app, agent))["rules"] == [{"zone": "ad.iskola.hu", "servers": ["10.77.0.2"]}]
+    assert (await section_of(app, agent))["rules"] == [{"zone": "ad.iskola.hu", "servers": ["10.77.0.2"]}]
     for domain, ip in (("local", "10.77.0.2"), ("a..b", "10.77.0.2"), ("ad.iskola.hu", "127.0.0.1"), ("ad.iskola.hu", "dc")):
         monkeypatch.setattr(settings, "ad_domain", domain)
         monkeypatch.setattr(settings, "dc_ip", ip)
-        assert "rules" not in await section(app, agent), (domain, ip)
+        assert "rules" not in await section_of(app, agent), (domain, ip)
 
 
 def test_changes_wake_the_agents():
@@ -375,7 +382,9 @@ async def allow(admin, domain: str, include_subdomains: bool = True) -> None:
 
 async def insert(device_id: str, *domains: str, imported: bool = False, include_subdomains: bool = True) -> uuid.UUID:
     async with db.sessionmaker()() as s:
-        org_id = (await s.get(Device, uuid.UUID(device_id))).org_id
+        device = await s.get(Device, uuid.UUID(device_id))
+        assert device is not None
+        org_id = device.org_id
         for d in domains:
             s.add(DnsBlocklistEntry(org_id=org_id, domain=d, include_subdomains=include_subdomains, reason="imported" if imported else "",
                                     added_by=IMPORTED_BY + "someone" if imported else "someone", added_at=datetime.now(UTC)))
@@ -386,7 +395,7 @@ async def insert(device_id: str, *domains: str, imported: bool = False, include_
 async def test_the_browser_list_is_the_effective_block_list(app, admin, no_sinkhole_sync):
     agent, device_id = await pc(app, admin)
     await switch(admin, "org")
-    assert "browser_blocklist" not in await section(app, agent), "nothing blocked: no field"
+    assert "browser_blocklist" not in await section_of(app, agent), "nothing blocked: no field"
 
     await block(admin, "friv.com")
     await block(admin, "poki.com")
@@ -398,7 +407,7 @@ async def test_the_browser_list_is_the_effective_block_list(app, admin, no_sinkh
     await allow(admin, "reallowed.net", include_subdomains=False)
     await insert(device_id, "ads.example.net", "x.imported.org", imported=True)
     await settle(app)
-    s = await section(app, agent)
+    s = await section_of(app, agent)
     assert s["browser_blocklist"] == [".only.example.org", "ads.example.net", "friv.com", "x.imported.org"]
     assert "browser_blocklist_truncated" not in s
 
@@ -419,7 +428,7 @@ async def test_a_list_change_changes_the_config_and_wakes_the_agents(app, admin,
     first = (await agent.heartbeat()).json()
     before = first["config_version"]
     v_before = first["config"]["agentdns"]["lists_version"]
-    assert (await section(app, agent))["lists_version"] == v_before, "stable without a list change"
+    assert (await section_of(app, agent))["lists_version"] == v_before, "stable without a list change"
     generation = hub.generation
 
     await block(admin, "friv.com")
@@ -469,7 +478,7 @@ async def test_the_browser_list_is_capped_and_the_hand_added_entries_come_first(
     # through the config: the flag travels, the cache is used and cleared
     monkeypatch.setattr("smp.modules.agentdns.BROWSER_LIST_MAX", 6)
     app.state.registry.get("agentdns").browser_lists.invalidate()
-    s = await section(app, agent)
+    s = await section_of(app, agent)
     assert s["browser_blocklist"] == manual and s["browser_blocklist_truncated"] is True
 
 
@@ -489,11 +498,11 @@ async def test_the_browser_list_is_remembered_until_the_lists_change(app, admin,
     cache = app.state.registry.get("agentdns").browser_lists
     cache.invalidate()
     for _ in range(3):
-        assert (await section(app, agent))["browser_blocklist"] == ["friv.com"]
+        assert (await section_of(app, agent))["browser_blocklist"] == ["friv.com"]
     assert len(calls) == 1, "computed once for three configs"
     await block(admin, "poki.com")
     await settle(app)
-    assert (await section(app, agent))["browser_blocklist"] == ["friv.com", "poki.com"]
+    assert (await section_of(app, agent))["browser_blocklist"] == ["friv.com", "poki.com"]
     assert len(calls) == 2
 
 

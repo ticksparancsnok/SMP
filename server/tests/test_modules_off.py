@@ -9,6 +9,7 @@ directory ignores domain events."""
 import asyncio
 import json
 import uuid
+from typing import TypedDict
 
 import pytest
 from sqlalchemy import select
@@ -27,10 +28,15 @@ from tests.test_remote import WsClient, cookie_of, setup
 BLOCK = "/api/v1/dns/blocklist"
 
 
+class SinkholeState(TypedDict):
+    up: bool | str
+    pushed: list[dict]
+
+
 @pytest.fixture
 async def sinkhole(app, monkeypatch):
     """A sinkhole that takes every push (the parsed bodies are kept) and answers its status; `up` switches that off."""
-    state = {"up": True, "pushed": []}
+    state: SinkholeState = {"up": True, "pushed": []}
 
     async def push(payload, target=None):
         state["pushed"].append(json.loads(payload.body))
@@ -74,8 +80,8 @@ async def test_dns_on_is_refused_while_the_sinkhole_is_silent(app, org, admin, s
         r = await toggle(admin, "dns", True)
         assert r.status_code == 409 and r.json()["code"] == "dns.sinkhole_unreachable", r.text
         async with db.sessionmaker()() as s:
-            assert "dns" in (await s.scalar(select(Organization.disabled_modules))) and "agentdns" in (
-                await s.scalar(select(Organization.disabled_modules)))  # still off
+            disabled = await s.scalar(select(Organization.disabled_modules))
+            assert disabled is not None and "dns" in disabled and "agentdns" in disabled  # still off
     assert (await toggle(admin, "dns", True, dry_run=True)).status_code == 409  # a dry run asks the same question
     sinkhole["up"] = True
     assert (await toggle(admin, "dns", True)).status_code == 200
@@ -176,7 +182,9 @@ async def test_directory_ignores_domain_events_of_a_unit_with_domain_off(app, or
     assert scheduled == [org.id, org.id]  # domain on: the account follows the device
 
     async with db.sessionmaker()() as s:
-        (await s.get(Organization, org.id)).disabled_modules = ["domainjoin"]
+        unit = await s.get(Organization, org.id)
+        assert unit is not None
+        unit.disabled_modules = ["domainjoin"]
         await s.commit()
     scheduled.clear()
     await publish_all()
@@ -185,5 +193,7 @@ async def test_directory_ignores_domain_events_of_a_unit_with_domain_off(app, or
     assert scheduled == [org.id]  # users still sync: the directory itself stays on
 
     async with db.sessionmaker()() as s:
-        (await s.get(Organization, org.id)).disabled_modules = []
+        unit = await s.get(Organization, org.id)
+        assert unit is not None
+        unit.disabled_modules = []
         await s.commit()

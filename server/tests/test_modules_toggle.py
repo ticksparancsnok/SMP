@@ -6,7 +6,7 @@
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import Table, select
 
 from smp.core import db
 from smp.core.models import ApiToken, AuditLog, Organization, Role, RoleAssignment, User
@@ -40,7 +40,9 @@ async def toggle(c: httpx.AsyncClient, feature: str, enabled: bool, **extra) -> 
 
 async def disabled(org_id) -> list[str]:
     async with db.sessionmaker()() as s:
-        return list((await s.get(Organization, org_id)).disabled_modules)
+        org = await s.get(Organization, org_id)
+        assert org is not None
+        return list(org.disabled_modules)
 
 
 async def test_off_dns_is_absent_everywhere_and_on_restores_it(app, org, admin):
@@ -145,7 +147,9 @@ async def test_unit_manager_toggles_only_their_unit_and_manager_cannot(app, org,
         for o in (org.id, b.id):
             s.add(User(org_id=o, username="umgr", password_hash=hash_password("pw-umgr-123456"),
                        roles=[RoleAssignment(org_id=o, role=Role.UNIT_MANAGER)]))
-        await s.execute(Organization.__table__.update().where(Organization.id == org.id).values(hostname="a.smp.tools"))
+        table = Organization.__table__
+        assert isinstance(table, Table)
+        await s.execute(table.update().where(Organization.id == org.id).values(hostname="a.smp.tools"))
         await s.commit()
         b_id = b.id
 
@@ -186,6 +190,7 @@ async def test_requires_dry_run_unknown_and_listing(app, org, admin):
     # a required module that is switched off or absent refuses the switch-on
     async with db.sessionmaker()() as s:
         o = await s.get(Organization, org.id)
+        assert o is not None
         o.disabled_modules = ["directory"]
         await s.commit()
     r = await toggle(admin, "domain", True)
@@ -221,4 +226,6 @@ async def test_hooks_refuse_and_report(app, org, admin, monkeypatch):
 @pytest.mark.parametrize("name,on", [("dns", True), ("nonexistent", False)])
 async def test_module_on_is_a_plain_function(app, org, name, on):
     async with db.sessionmaker()() as s:
-        assert module_on(app.state.registry, await s.get(Organization, org.id), name) is on
+        unit = await s.get(Organization, org.id)
+        assert unit is not None
+        assert module_on(app.state.registry, unit, name) is on

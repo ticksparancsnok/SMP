@@ -77,7 +77,9 @@ def ca_problem(d, min_days):
         ca = x509.load_pem_x509_certificate(read(d + "/ca.pem"))
     except Exception as e:  # missing, empty, Samba's own files, garbage
         return None, None, f"no usable CA ({type(e).__name__})"
-    if not ca.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value.startswith(CA_CN_PREFIX):
+    cn = ca.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+    assert isinstance(cn, str)  # bytes only for bit-string attributes, never a common name
+    if not cn.startswith(CA_CN_PREFIX):
         return None, None, "the CA is not ours"
     if pub(ca_key) != pub(ca):
         return None, None, "the CA key does not match the CA certificate"

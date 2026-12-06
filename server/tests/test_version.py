@@ -36,9 +36,13 @@ FOLLOW_THE_RELEASE = ("server", "WEBUI", "agent")
 
 def test_components_carry_the_release_number():
     versions = version.load(VERSION_TOML)
-    release = version.VERSION_RE.match(versions["release"]).groups()[:3]
+    release_match = version.VERSION_RE.match(versions["release"])
+    assert release_match is not None
+    release = release_match.groups()[:3]
     for section in FOLLOW_THE_RELEASE:
-        number = version.VERSION_RE.match(versions[section]).groups()[:3]
+        section_match = version.VERSION_RE.match(versions[section])
+        assert section_match is not None
+        number = section_match.groups()[:3]
         assert number == release, (
             f'[{section}] is {versions[section]!r} but [release] is {versions["release"]!r}: '
             "components built with the release carry its number (only the letter counts development)"

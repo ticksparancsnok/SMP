@@ -30,6 +30,7 @@ async def otp_user(org, username="anna", *, source="ldap", local_only=False, otp
     u = await mk_user(org, username, "student", local_only=local_only)
     async with db.sessionmaker()() as s:
         row = await s.get(User, u.id)
+        assert row is not None
         row.auth_source, row.password_hash = source, None if source == "ldap" else "x"
         if otp:
             set_otp(row, "OTP-secret-1", "digest", utcnow() + timedelta(days=7))
@@ -42,6 +43,7 @@ async def otp_user(org, username="anna", *, source="ldap", local_only=False, otp
 async def state(u: User) -> tuple[bool, str | None, object]:
     async with db.sessionmaker()() as s:
         row = await s.get(User, u.id)
+        assert row is not None
         return row.must_change_password, row.otp_secret, row.otp_expires_at
 
 
@@ -94,6 +96,7 @@ async def test_a_new_otp_committed_after_the_directory_was_read_is_kept(app, org
     async def reset_meanwhile(self, *a, **kw):
         async with db.sessionmaker()() as s:
             row = await s.get(User, u.id)
+            assert row is not None
             set_otp(row, "OTP-secret-2", "digest2", utcnow() + timedelta(days=7))
             await s.commit()
         return await real(self, *a, **kw)
@@ -111,7 +114,9 @@ async def test_a_new_otp_committed_before_the_run_with_pwd_last_set_zero_is_kept
     await service.run(org.id)
     set_pwd_last_set(dc, "anna", FILETIME)  # changed at the PC ...
     async with db.sessionmaker()() as s:  # ... then reset by an admin: the directory says "must change" again
-        set_otp(await s.get(User, u.id), "OTP-secret-2", "digest2", utcnow() + timedelta(days=7))
+        anna = await s.get(User, u.id)
+        assert anna is not None
+        set_otp(anna, "OTP-secret-2", "digest2", utcnow() + timedelta(days=7))
         await s.commit()
     set_pwd_last_set(dc, "anna", "0")
     await service.run(org.id, reason="timer")
