@@ -54,6 +54,8 @@ import struct
 import subprocess
 import sys
 import uuid
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Literal, Protocol, TypedDict
 
 SAM_LDB = os.environ.get("SMP_DC_SAM_LDB", "/var/lib/samba/private/sam.ldb")
 SMB_CONF = "/etc/samba/smb.conf"
@@ -82,11 +84,83 @@ GPT_PATH_TMPL = "Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf"
 HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 
 
-def log(msg):
+# ---- types -------------------------------------------------------------------------
+
+type RegEntry = tuple[str, str, int, str | int]   # (key, value, REG_SZ|REG_DWORD, data)
+type Extension = tuple[str, str]                  # (CSE GUID, tool GUID)
+type Files = dict[str, bytes]                     # path below the GPO folder (with /) -> content
+type Built = tuple[Files, list[Extension], list[Extension]]   # files, machine extensions, user extensions
+
+
+class Settings(TypedDict):
+    staff_lock_minutes: int
+    cached_logons: int
+    profile_max_age_days: int
+    public_host: str
+    notes: list[str]
+
+
+class BaseContext(TypedDict):
+    domain: str
+    students_ou: str
+    guests_ou: str
+    admin_sids: list[str]
+
+
+class Context(BaseContext):
+    guid: str
+
+
+type Builder = Callable[[Settings, Context], Built]
+
+
+# The parts of Samba's Python bindings (ldb, samba.samdb) used here; they ship no type information.
+class LdbDn(Protocol):
+    def get_rdn_value(self) -> object: ...
+
+
+class LdbElement(Protocol):
+    def __getitem__(self, index: int, /) -> bytes: ...
+
+
+class LdbMessage(Protocol):
+    dn: LdbDn
+
+    def __getitem__(self, attr: str, /) -> LdbElement: ...
+    def __setitem__(self, attr: str, value: object, /) -> None: ...
+    def __contains__(self, attr: object, /) -> bool: ...
+    def __len__(self) -> int: ...
+
+
+class SamDBLike(Protocol):
+    def get_default_basedn(self) -> LdbDn: ...
+    def search(self, base: str, scope: int, expression: str | None = None,
+               attrs: list[str] | None = None) -> Sequence[LdbMessage]: ...
+    def add(self, message: dict[str, str]) -> None: ...
+    def modify(self, message: LdbMessage) -> None: ...
+    def transaction_start(self) -> None: ...
+    def transaction_cancel(self) -> None: ...
+    def transaction_commit(self) -> None: ...
+
+
+class GpoInfo(TypedDict):
+    guid: str
+    name: str
+    version: int
+    machine_ext: str
+    user_ext: str
+    path: str
+    dn: LdbDn
+
+
+type LinkResult = Literal["linked", "present", "no OU"]
+
+
+def log(msg: str) -> None:
     print("smp-dc: gpo: " + msg, flush=True)
 
 
-def warn(msg):
+def warn(msg: str) -> None:
     print("smp-dc: gpo: " + msg, file=sys.stderr, flush=True)
 
 
@@ -97,18 +171,18 @@ class ConfigError(Exception):
     pass
 
 
-def _int_setting(env, name, default, lo, hi, what):
+def _int_setting(env: Mapping[str, str], name: str, default: int, lo: int, hi: int, what: str) -> int:
     raw = (env.get(name) or "").strip()
     if raw == "":
         return default
     if not re.fullmatch(r"[0-9]{1,6}", raw) or not lo <= int(raw) <= hi:
-        raise ConfigError("%s '%s' is not a whole number from %d to %d (%s)" % (name, raw, lo, hi, what))
+        raise ConfigError(f"{name} '{raw}' is not a whole number from {lo} to {hi} ({what})")
     return int(raw)
 
 
-def read_settings(env):
+def read_settings(env: Mapping[str, str]) -> Settings:
     """The knobs (docker-compose.yml passes them with defaults). Raises ConfigError for a bad one."""
-    cfg = {
+    cfg: Settings = {
         "staff_lock_minutes": _int_setting(env, "SMP_GPO_STAFF_LOCK_MINUTES", 10, 0, 1440, "minutes of idle time before a staff session locks; 0 = off"),
         "cached_logons": _int_setting(env, "SMP_GPO_CACHED_LOGONS", 50, 0, 50, "logons Windows remembers per PC; Windows allows at most 50"),
         "profile_max_age_days": _int_setting(env, "SMP_GPO_PROFILE_MAX_AGE_DAYS", 30, 0, 3650, "days a student profile may stay unused; 0 = off (guest profiles are cleaned regardless)"),
@@ -117,7 +191,7 @@ def read_settings(env):
     }
     host = (env.get("SMP_PUBLIC_HOSTNAME") or "").strip().lower().rstrip(".")
     if host and not HOSTNAME_RE.match(host):
-        cfg["notes"].append("SMP_PUBLIC_HOSTNAME '%s' is not a host name: the agent repair script is left out" % host)
+        cfg["notes"].append(f"SMP_PUBLIC_HOSTNAME '{host}' is not a host name: the agent repair script is left out")
         host = ""
     cfg["public_host"] = host
     return cfg
@@ -126,17 +200,19 @@ def read_settings(env):
 # ---- file formats ------------------------------------------------------------------
 
 
-def reg_pol(entries):
+def reg_pol(entries: Iterable[RegEntry]) -> bytes:
     """Registry.pol: 'PReg', version 1, then [key;value;type;size;data] for each entry.
     entries: (key, value, REG_SZ|REG_DWORD, str|int), written in the order given."""
     out = b"PReg" + struct.pack("<I", 1)
     for key, value, typ, data in entries:
         if typ == REG_SZ:
+            if not isinstance(data, str):
+                raise TypeError(f"REG_SZ data must be a str, not {type(data).__name__}")
             raw = data.encode("utf-16-le") + b"\0\0"
         elif typ == REG_DWORD:
             raw = struct.pack("<I", data)
         else:
-            raise ValueError("unsupported registry type %r" % typ)
+            raise ValueError(f"unsupported registry type {typ!r}")
         out += (
             "[".encode("utf-16-le") + key.encode("utf-16-le") + b"\0\0" + ";".encode("utf-16-le")
             + value.encode("utf-16-le") + b"\0\0" + ";".encode("utf-16-le") + struct.pack("<I", typ)
@@ -145,20 +221,20 @@ def reg_pol(entries):
     return out
 
 
-def parse_reg_pol(data):
+def parse_reg_pol(data: bytes) -> list[RegEntry]:
     """The inverse of reg_pol (selftest, and a check that what is on disk is what we wrote)."""
     if data[:4] != b"PReg" or struct.unpack("<I", data[4:8])[0] != 1:
         raise ValueError("not a Registry.pol")
-    out = []
+    out: list[RegEntry] = []
     i = 8
 
-    def expect(ch):
+    def expect(ch: str) -> None:
         nonlocal i
         if data[i:i + 2] != ch.encode("utf-16-le"):
-            raise ValueError("bad Registry.pol at byte %d" % i)
+            raise ValueError(f"bad Registry.pol at byte {i}")
         i += 2
 
-    def cstr():
+    def cstr() -> str:
         nonlocal i
         j = i
         while data[j:j + 2] != b"\0\0":
@@ -173,10 +249,10 @@ def parse_reg_pol(data):
         expect(";")
         value = cstr()
         expect(";")
-        typ = struct.unpack("<I", data[i:i + 4])[0]
+        typ: int = struct.unpack("<I", data[i:i + 4])[0]
         i += 4
         expect(";")
-        size = struct.unpack("<I", data[i:i + 4])[0]
+        size: int = struct.unpack("<I", data[i:i + 4])[0]
         i += 4
         expect(";")
         raw = data[i:i + size]
@@ -186,68 +262,66 @@ def parse_reg_pol(data):
     return out
 
 
-def utf16_crlf(text):
+def utf16_crlf(text: str) -> bytes:
     """INF/INI files as Windows writes them: UTF-16 little endian with a byte order mark, CRLF."""
     return b"\xff\xfe" + text.replace("\n", "\r\n").encode("utf-16-le")
 
 
-def gpt_tmpl(admin_sids):
+def gpt_tmpl(admin_sids: Iterable[str]) -> bytes:
     """Restricted Groups, "this group is a member of": each group becomes a member of the local
     Administrators and nothing else changes (existing local administrators stay). GPMC writes the
     empty `__Members` line next to each `__Memberof`; it restricts nothing for a domain group."""
     lines = ["[Unicode]", "Unicode=yes", "[Version]", 'signature="$CHICAGO$"', "Revision=1", "[Group Membership]"]
     for sid in admin_sids:
-        lines.append("*%s__Memberof = *%s" % (sid, ADMINISTRATORS_SID))
-        lines.append("*%s__Members =" % sid)
+        lines.extend((f"*{sid}__Memberof = *{ADMINISTRATORS_SID}", f"*{sid}__Members ="))
     return utf16_crlf("\n".join(lines) + "\n")
 
 
-def scripts_ini(commands):
+def scripts_ini(commands: Iterable[tuple[str, str]]) -> bytes:
     """Startup scripts. commands: (program, parameters), run in this order as SYSTEM at boot."""
     lines = ["[Startup]"]
     for n, (cmd, params) in enumerate(commands):
-        lines.append("%dCmdLine=%s" % (n, cmd))
-        lines.append("%dParameters=%s" % (n, params))
+        lines.extend((f"{n}CmdLine={cmd}", f"{n}Parameters={params}"))
     return utf16_crlf("\n".join(lines) + "\n")
 
 
-def ext_string(pairs):
+def ext_string(pairs: Iterable[Extension]) -> str:
     """gPC*ExtensionNames: [{CSE}{tool}] for each extension, sorted by CSE GUID (as GPMC writes it)."""
-    return "".join("[%s%s]" % p for p in sorted(set(pairs)))
+    return "".join("[{}{}]".format(*p) for p in sorted(set(pairs)))
 
 
-def gpt_ini(version):
-    return ("[General]\r\nVersion=%d\r\n" % version).encode("ascii")
+def gpt_ini(version: int) -> bytes:
+    return (f"[General]\r\nVersion={version}\r\n").encode("ascii")
 
 
 # ---- what the baseline is ----------------------------------------------------------
 
 
-def template(name):
+def template(name: str) -> bytes:
     with open(os.path.join(TEMPLATES, name), "rb") as f:
         return f.read()
 
 
-STUDENT_ENTRIES = [("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "NoControlPanel", REG_DWORD, 1)]
+STUDENT_ENTRIES: list[RegEntry] = [("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", "NoControlPanel", REG_DWORD, 1)]
 
 
-def wanted_students(cfg, ctx):
+def wanted_students(cfg: Settings, ctx: Context) -> Built:
     """Only: Control Panel and Settings are blocked."""
     return {"User/Registry.pol": reg_pol(STUDENT_ENTRIES)}, [], [CSE_REGISTRY_USER]
 
 
-def wanted_guests(cfg, ctx):
+def wanted_guests(cfg: Settings, ctx: Context) -> Built:
     """The students' settings, and 'Change a password' is hidden on Ctrl+Alt+Del (a guest account's
     password is shared and fixed)."""
-    entries = STUDENT_ENTRIES + [("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", "DisableChangePassword", REG_DWORD, 1)]
+    entries: list[RegEntry] = STUDENT_ENTRIES + [("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", "DisableChangePassword", REG_DWORD, 1)]
     return {"User/Registry.pol": reg_pol(entries)}, [], [CSE_REGISTRY_USER]
 
 
-def wanted_staff(cfg, ctx):
+def wanted_staff(cfg: Settings, ctx: Context) -> Built:
     """The Windows session locks after N idle minutes: a password protected screen saver (the
     ADMX 'Desktop' policies store all four as REG_SZ). 0 minutes = an empty policy (the PCs then
     clear what an earlier value set)."""
-    entries = []
+    entries: list[RegEntry] = []
     if cfg["staff_lock_minutes"] > 0:
         key = "Software\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop"
         entries = [
@@ -259,10 +333,10 @@ def wanted_staff(cfg, ctx):
     return {"User/Registry.pol": reg_pol(entries)}, [], [CSE_REGISTRY_USER]
 
 
-def wanted_computers(cfg, ctx):
-    files = {}
-    machine_ext = [CSE_REGISTRY_MACHINE]
-    entries = [
+def wanted_computers(cfg: Settings, ctx: Context) -> Built:
+    files: Files = {}
+    machine_ext: list[Extension] = [CSE_REGISTRY_MACHINE]
+    entries: list[RegEntry] = [
         ("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", "CachedLogonsCount", REG_SZ, str(cfg["cached_logons"])),
         ("Software\\Policies\\Microsoft\\Windows NT\\DNSClient", "RegistrationEnabled", REG_DWORD, 0),
         ("Software\\Policies\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", "SyncForegroundPolicy", REG_DWORD, 1),
@@ -275,18 +349,18 @@ def wanted_computers(cfg, ctx):
         files[GPT_PATH_TMPL] = gpt_tmpl(ctx["admin_sids"])
         machine_ext.append(CSE_SECURITY)
 
-    unc = "\\\\%s\\SysVol\\%s\\Policies\\%s\\Machine\\Scripts\\Startup\\" % (ctx["domain"], ctx["domain"], ctx["guid"])
+    unc = "\\\\{}\\SysVol\\{}\\Policies\\{}\\Machine\\Scripts\\Startup\\".format(ctx["domain"], ctx["domain"], ctx["guid"])
     ps = "powershell.exe"
     ps_args = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "
-    commands = []
+    commands: list[tuple[str, str]] = []
     # always: guest profiles are removed at every boot; -MaxAgeDays 0 only switches the student rule off
     name = "smp-profile-cleanup.ps1"
     files[GPT_PATH_SCRIPTS + name] = template(name)
-    commands.append((ps, '%s"%s%s" -MaxAgeDays %d -StudentsOu "%s" -GuestsOu "%s"' % (ps_args, unc, name, cfg["profile_max_age_days"], ctx["students_ou"], ctx["guests_ou"])))
+    commands.append((ps, '{}"{}{}" -MaxAgeDays {} -StudentsOu "{}" -GuestsOu "{}"'.format(ps_args, unc, name, cfg["profile_max_age_days"], ctx["students_ou"], ctx["guests_ou"])))
     if cfg["public_host"]:
         name = "smp-agent-repair.ps1"
         files[GPT_PATH_SCRIPTS + name] = template(name)
-        commands.append((ps, '%s"%s%s" -Server "https://%s"' % (ps_args, unc, name, cfg["public_host"])))
+        commands.append((ps, '{}"{}{}" -Server "https://{}"'.format(ps_args, unc, name, cfg["public_host"])))
     if commands:
         files[GPT_PATH_SCRIPTS_INI] = scripts_ini(commands)
         machine_ext.append(CSE_SCRIPTS)
@@ -294,7 +368,7 @@ def wanted_computers(cfg, ctx):
 
 
 # key, GPO name, builder, OU to link (below the SMP OU), which part of the GPO it fills
-SPECS = (
+SPECS: tuple[tuple[str, str, Builder, str], ...] = (
     ("students", "SMP Baseline - Students", wanted_students, "OU=Students,OU=Users"),
     ("guests", "SMP Baseline - Guests", wanted_guests, "OU=Guests,OU=Users"),
     ("staff", "SMP Baseline - Staff", wanted_staff, "OU=Staff,OU=Users"),
@@ -305,32 +379,34 @@ SPECS = (
 # ---- the directory -----------------------------------------------------------------
 
 
-def open_samdb():
+def open_samdb() -> SamDBLike:
     from samba.auth import system_session
     from samba.param import LoadParm
     from samba.samdb import SamDB
 
     lp = LoadParm()
     lp.load(SMB_CONF)
-    return SamDB(url=SAM_LDB, session_info=system_session(), lp=lp)
+    db: SamDBLike = SamDB(url=SAM_LDB, session_info=system_session(), lp=lp)
+    return db
 
 
-def _one(msg, attr, default=""):
+def _one(msg: LdbMessage, attr: str, default: str = "") -> str:
     return str(msg[attr][0]) if attr in msg else default
 
 
-def find_gpos(db):
+def find_gpos(db: SamDBLike) -> tuple[dict[str, GpoInfo], dict[str, str]]:
     """key -> (guid, version, machine_ext, user_ext, path) of our GPOs; also the names of GPOs that
     carry one of our names without our marker (left alone)."""
     import ldb
 
-    policies = "CN=Policies,CN=System,%s" % db.get_default_basedn()
-    ours, foreign = {}, {}
+    policies = f"CN=Policies,CN=System,{db.get_default_basedn()}"
+    ours: dict[str, GpoInfo] = {}
+    foreign: dict[str, str] = {}
     for m in db.search(base=policies, scope=ldb.SCOPE_ONELEVEL, expression="(objectClass=groupPolicyContainer)",
                        attrs=["displayName", "adminDisplayName", "versionNumber", "gPCMachineExtensionNames", "gPCUserExtensionNames", "gPCFileSysPath"]):
         guid = str(m.dn.get_rdn_value())
         marker = _one(m, "adminDisplayName")
-        info = {
+        info: GpoInfo = {
             "guid": guid, "name": _one(m, "displayName"), "version": int(_one(m, "versionNumber", "0") or 0),
             "machine_ext": _one(m, "gPCMachineExtensionNames"), "user_ext": _one(m, "gPCUserExtensionNames"),
             "path": _one(m, "gPCFileSysPath"), "dn": m.dn,
@@ -342,43 +418,43 @@ def find_gpos(db):
     return ours, foreign
 
 
-def create_gpo(db, key, name, domain):
+def create_gpo(db: SamDBLike, key: str, name: str, domain: str) -> GpoInfo:
     import ldb
 
-    guid = "{%s}" % str(uuid.uuid4()).upper()
-    dn = "CN=%s,CN=Policies,CN=System,%s" % (guid, db.get_default_basedn())
+    guid = f"{{{str(uuid.uuid4()).upper()}}}"
+    dn = f"CN={guid},CN=Policies,CN=System,{db.get_default_basedn()}"
     db.transaction_start()
     try:
         db.add({
             "dn": dn, "objectClass": "groupPolicyContainer", "displayName": name,
             "adminDisplayName": MARKER_PREFIX + key,
             "adminDescription": "Managed by SMP (samba-dc/gpo.py): edits here are overwritten when the domain controller starts. Put your own settings in your own GPO.",
-            "gPCFileSysPath": "\\\\%s\\sysvol\\%s\\Policies\\%s" % (domain, domain, guid),
+            "gPCFileSysPath": f"\\\\{domain}\\sysvol\\{domain}\\Policies\\{guid}",
             "versionNumber": "0", "flags": "0", "gpcFunctionalityVersion": "2",
         })
-        db.add({"dn": "CN=User,%s" % dn, "objectClass": "container"})
-        db.add({"dn": "CN=Machine,%s" % dn, "objectClass": "container"})
+        db.add({"dn": f"CN=User,{dn}", "objectClass": "container"})
+        db.add({"dn": f"CN=Machine,{dn}", "objectClass": "container"})
     except Exception:
         db.transaction_cancel()
         raise
     db.transaction_commit()
-    log("created the GPO '%s' as %s" % (name, guid))
+    log(f"created the GPO '{name}' as {guid}")
     return {"guid": guid, "name": name, "version": 0, "machine_ext": "", "user_ext": "",
-            "path": "\\\\%s\\sysvol\\%s\\Policies\\%s" % (domain, domain, guid), "dn": ldb.Dn(db, dn)}
+            "path": f"\\\\{domain}\\sysvol\\{domain}\\Policies\\{guid}", "dn": ldb.Dn(db, dn)}
 
 
-def role_group_sids(db, smp_ou):
+def role_group_sids(db: SamDBLike, smp_ou: str) -> dict[str, str]:
     """name -> SID string of the ADMIN_GROUP_NAMES groups that exist now. Looked up below
     OU=Roles,OU=SMP only (a same-named group elsewhere must not become a local administrator)."""
     import ldb
     from samba.dcerpc import security
     from samba.ndr import ndr_unpack
 
-    sids = {}
+    sids: dict[str, str] = {}
     try:
         for name in ADMIN_GROUP_NAMES:
-            res = db.search(base="OU=Roles,%s" % smp_ou, scope=ldb.SCOPE_SUBTREE,
-                            expression="(&(objectClass=group)(sAMAccountName=%s))" % name, attrs=["objectSid"])
+            res = db.search(base=f"OU=Roles,{smp_ou}", scope=ldb.SCOPE_SUBTREE,
+                            expression=f"(&(objectClass=group)(sAMAccountName={name}))", attrs=["objectSid"])
             if len(res) == 1 and "objectSid" in res[0]:
                 sids[name] = str(ndr_unpack(security.dom_sid, res[0]["objectSid"][0]))
     except ldb.LdbError:   # OU=Roles is not there yet
@@ -389,9 +465,9 @@ def role_group_sids(db, smp_ou):
 # ---- SYSVOL ------------------------------------------------------------------------
 
 
-def disk_tree(root):
+def disk_tree(root: str) -> Files:
     """relative path (with /) -> bytes, for everything below Machine/ and User/."""
-    out = {}
+    out: Files = {}
     for part in ("Machine", "User"):
         for dirpath, _dirs, names in os.walk(os.path.join(root, part)):
             for n in names:
@@ -401,7 +477,7 @@ def disk_tree(root):
     return out
 
 
-def write_file(path, data):
+def write_file(path: str, data: bytes) -> None:
     os.makedirs(os.path.dirname(path), mode=0o770, exist_ok=True)
     tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".smp-new")
     with open(tmp, "wb") as f:
@@ -410,7 +486,7 @@ def write_file(path, data):
     os.replace(tmp, path)
 
 
-def prune_empty_dirs(root):
+def prune_empty_dirs(root: str) -> None:
     for part in ("Machine", "User"):
         base = os.path.join(root, part)
         for dirpath, _dirs, _names in os.walk(base, topdown=False):
@@ -418,16 +494,16 @@ def prune_empty_dirs(root):
                 os.rmdir(dirpath)
 
 
-def read_gpt_version(root):
+def read_gpt_version(root: str) -> int | None:
     try:
         with open(os.path.join(root, "GPT.INI"), "rb") as f:
-            m = re.search(rb"^Version\s*=\s*([0-9]+)", f.read(), re.M)
+            m = re.search(rb"^Version\s*=\s*([0-9]+)", f.read(), re.MULTILINE)
         return int(m.group(1)) if m else 0
     except FileNotFoundError:
         return None
 
 
-def missing_acls(root):
+def missing_acls(root: str) -> bool:
     """True when some file or folder of the GPO has no Windows ACL yet (made by us, not by Samba)."""
     paths = [root]
     for dirpath, dirs, names in os.walk(root):
@@ -440,24 +516,25 @@ def missing_acls(root):
     return False
 
 
-def converge_one(db, key, name, build, domain, ctx_base, found, foreign, cfg):
+def converge_one(db: SamDBLike, key: str, name: str, build: Builder, domain: str, ctx_base: BaseContext,
+                 found: dict[str, GpoInfo], foreign: dict[str, str], cfg: Settings) -> tuple[str | None, bool, bool]:
     """Returns (guid or None, changed, acl_needed)."""
     import ldb
 
     info = found.get(key)
     if info is None:
         if name.lower() in foreign:
-            warn("a GPO named '%s' exists that SMP did not make: it is left alone and the SMP baseline of this kind is NOT applied (rename or delete it, then restart the domain controller)" % name)
+            warn(f"a GPO named '{name}' exists that SMP did not make: it is left alone and the SMP baseline of this kind is NOT applied (rename or delete it, then restart the domain controller)")
             return None, False, False
         info = create_gpo(db, key, name, domain)
     guid = info["guid"]
     root = os.path.join(SYSVOL, domain, "Policies", guid)
-    ctx = dict(ctx_base, guid=guid)
+    ctx: Context = {**ctx_base, "guid": guid}
     files, machine_ext, user_ext = build(cfg, ctx)
     machine_ext_s, user_ext_s = ext_string(machine_ext), ext_string(user_ext)
 
     have = disk_tree(root) if os.path.isdir(root) else {}
-    changed_parts = set()
+    changed_parts: set[str] = set()
     for rel in set(files) | set(have):
         if files.get(rel) != have.get(rel):
             changed_parts.add(rel.split("/", 1)[0])
@@ -491,10 +568,10 @@ def converge_one(db, key, name, build, domain, ctx_base, found, foreign, cfg):
         write_file(os.path.join(root, "GPT.INI"), gpt_ini(new_version))
         changed = True
 
-    msg = ldb.Message()
+    msg: LdbMessage = ldb.Message()
     msg.dn = info["dn"]
     flag = ldb.FLAG_MOD_REPLACE
-    unc = "\\\\%s\\sysvol\\%s\\Policies\\%s" % (domain, domain, guid)
+    unc = f"\\\\{domain}\\sysvol\\{domain}\\Policies\\{guid}"
     for attr, now, want in (
         ("versionNumber", str(info["version"]), str(new_version)),
         ("gPCMachineExtensionNames", info["machine_ext"], machine_ext_s),
@@ -507,17 +584,17 @@ def converge_one(db, key, name, build, domain, ctx_base, found, foreign, cfg):
         db.modify(msg)
         changed = True
     if changed:
-        log("'%s' brought to the baseline (version: computer part %d, user part %d)" % (name, new_version & 0xFFFF, new_version >> 16))
+        log(f"'{name}' brought to the baseline (version: computer part {new_version & 0xFFFF}, user part {new_version >> 16})")
     return guid, changed, changed or missing_acls(root)
 
 
-def reset_sysvol_acls():
-    r = subprocess.run(["samba-tool", "ntacl", "sysvolreset"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
+def reset_sysvol_acls() -> None:
+    r = subprocess.run(["samba-tool", "ntacl", "sysvolreset"], check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
     if r.returncode != 0:
         raise RuntimeError("samba-tool ntacl sysvolreset failed: " + r.stdout.strip()[-400:])
 
 
-def publish_stamp(domain):
+def publish_stamp(domain: str) -> None:
     """With a second domain controller (SMP_DC_PEERS set): tell it SYSVOL is complete again. Written
     LAST, after the files and their permissions, because the replica copies SYSVOL only when the
     stamp says so (sysvol_sync.py). Never fatal: the stamp loop writes it a minute later anyway."""
@@ -528,22 +605,22 @@ def publish_stamp(domain):
         r = subprocess.run([sys.executable, "-I", os.path.join(here, "sysvol_sync.py"), "stamp-now", domain],
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
         if r.returncode != 0:
-            warn("the SYSVOL stamp for the second domain controller could not be written (%s)" % r.stdout.strip()[-200:])
+            warn(f"the SYSVOL stamp for the second domain controller could not be written ({r.stdout.strip()[-200:]})")
         elif r.stdout.strip():
             print(r.stdout.strip(), flush=True)
     except (OSError, subprocess.TimeoutExpired) as e:
-        warn("the SYSVOL stamp for the second domain controller could not be written (%s)" % e)
+        warn(f"the SYSVOL stamp for the second domain controller could not be written ({e})")
 
 
 # ---- linking -----------------------------------------------------------------------
 
 
-def parse_gplink(text):
+def parse_gplink(text: str) -> list[tuple[str, str]]:
     """'[LDAP://cn={G},cn=policies,cn=system,DC=x;0][...]' -> list of (dn, options)."""
-    return re.findall(r"\[LDAP://([^;\]]*);([0-9]+)\]", text, re.I)
+    return re.findall(r"\[LDAP://([^;\]]*);([0-9]+)\]", text, re.IGNORECASE)
 
 
-def link_one(db, ou_dn, gpo_guid, base_dn):
+def link_one(db: SamDBLike, ou_dn: str, gpo_guid: str, base_dn: str) -> LinkResult:
     """Returns 'linked', 'present' or 'no OU'."""
     import ldb
 
@@ -554,12 +631,12 @@ def link_one(db, ou_dn, gpo_guid, base_dn):
             return "no OU"
         raise
     cur = _one(res[0], "gPLink")
-    needle = "cn=%s," % gpo_guid.lower()
+    needle = f"cn={gpo_guid.lower()},"
     if any(dn.lower().startswith(needle) for dn, _opts in parse_gplink(cur)):
         return "present"
-    msg = ldb.Message()
+    msg: LdbMessage = ldb.Message()
     msg.dn = res[0].dn
-    msg["gPLink"] = ldb.MessageElement(["[LDAP://cn=%s,cn=policies,cn=system,%s;0]%s" % (gpo_guid, base_dn, cur)], ldb.FLAG_MOD_REPLACE, "gPLink")
+    msg["gPLink"] = ldb.MessageElement([f"[LDAP://cn={gpo_guid},cn=policies,cn=system,{base_dn};0]{cur}"], ldb.FLAG_MOD_REPLACE, "gPLink")
     db.modify(msg)
     return "linked"
 
@@ -567,7 +644,7 @@ def link_one(db, ou_dn, gpo_guid, base_dn):
 # ---- settle ------------------------------------------------------------------------
 
 
-def settle(domain):
+def settle(domain: str) -> int:
     try:
         cfg = read_settings(os.environ)
     except ConfigError as e:
@@ -577,20 +654,21 @@ def settle(domain):
         warn(n)
     db = open_samdb()
     base_dn = str(db.get_default_basedn())
-    smp_ou = "OU=SMP,%s" % base_dn
+    smp_ou = f"OU=SMP,{base_dn}"
     sids = role_group_sids(db, smp_ou)
-    ctx_base = {
-        "domain": domain, "students_ou": "OU=Students,OU=Users,%s" % smp_ou,
-        "guests_ou": "OU=Guests,OU=Users,%s" % smp_ou,
+    ctx_base: BaseContext = {
+        "domain": domain, "students_ou": f"OU=Students,OU=Users,{smp_ou}",
+        "guests_ou": f"OU=Guests,OU=Users,{smp_ou}",
         "admin_sids": [sids[n] for n in ADMIN_GROUP_NAMES if n in sids],
     }
-    pending = []
+    pending: list[str] = []
     missing = [n for n in ADMIN_GROUP_NAMES if n not in sids]
     if missing:
-        pending.append("the group(s) %s in OU=Roles,%s (made by the directory sync; their local administrators entry follows)" % (", ".join(missing), smp_ou))
+        pending.append("the group(s) {} in OU=Roles,{} (made by the directory sync; their local administrators entry follows)".format(", ".join(missing), smp_ou))
 
     found, foreign = find_gpos(db)
-    guids, acl_needed, skipped = {}, False, False
+    guids: dict[str, str] = {}
+    acl_needed, skipped = False, False
     for key, name, build, _ou in SPECS:
         guid, _changed, acl = converge_one(db, key, name, build, domain, ctx_base, found, foreign, cfg)
         acl_needed = acl_needed or acl
@@ -606,12 +684,12 @@ def settle(domain):
     for key, name, _build, ou in SPECS:
         if key not in guids:
             continue
-        ou_dn = "%s,%s" % (ou, smp_ou)
+        ou_dn = f"{ou},{smp_ou}"
         result = link_one(db, ou_dn, guids[key], base_dn)
         if result == "linked":
-            log("'%s' linked to %s" % (name, ou_dn))
+            log(f"'{name}' linked to {ou_dn}")
         elif result == "no OU":
-            pending.append("%s (made by the directory sync)" % ou_dn)
+            pending.append(f"{ou_dn} (made by the directory sync)")
     if pending:
         log("waiting for: " + "; ".join(pending))
         return EXIT_PENDING
@@ -624,18 +702,18 @@ def settle(domain):
 # ---- selftest ----------------------------------------------------------------------
 
 
-def selftest():
+def selftest() -> None:
     import tempfile
 
     here = os.path.dirname(os.path.abspath(__file__))
     global TEMPLATES
     TEMPLATES = os.path.join(here, "gpo")
 
-    def check(cond, what):
+    def check(cond: bool, what: str) -> None:
         if not cond:
             raise SystemExit("selftest FAILED: " + what)
 
-    entries = [("Software\\A", "V", REG_SZ, "50"), ("Software\\B", "D", REG_DWORD, 1)]
+    entries: list[RegEntry] = [("Software\\A", "V", REG_SZ, "50"), ("Software\\B", "D", REG_DWORD, 1)]
     blob = reg_pol(entries)
     check(parse_reg_pol(blob) == [("Software\\A", "V", 1, "50"), ("Software\\B", "D", 4, 1)], "Registry.pol round trip")
     check(blob == reg_pol(entries), "Registry.pol deterministic")
@@ -658,25 +736,25 @@ def selftest():
     for bad in ({"SMP_GPO_CACHED_LOGONS": "51"}, {"SMP_GPO_STAFF_LOCK_MINUTES": "-1"}, {"SMP_GPO_PROFILE_MAX_AGE_DAYS": "x"}, {"SMP_GPO_STAFF_LOCK_MINUTES": "99999999"}):
         try:
             read_settings(bad)
-            check(False, "bad knob accepted: %r" % bad)
+            check(False, f"bad knob accepted: {bad!r}")
         except ConfigError:
             pass
     check(read_settings({"SMP_PUBLIC_HOSTNAME": "SMP.School.hu."})["public_host"] == "smp.school.hu", "host name normalised")
     check(read_settings({"SMP_PUBLIC_HOSTNAME": 'a" b'})["public_host"] == "", "bad host name dropped")
 
-    ctx = {"domain": "ad.x.lan", "guid": "{G}", "students_ou": "OU=Students,OU=Users,OU=SMP,DC=ad,DC=x,DC=lan", "guests_ou": "OU=Guests,OU=Users,OU=SMP,DC=ad,DC=x,DC=lan", "admin_sids": ["S-1-5-21-1-2-3-1111"]}
-    files, mext, uext = wanted_computers(dict(cfg, public_host="smp.x.hu"), ctx)
-    check(sorted(files) == sorted([GPT_PATH_TMPL, GPT_PATH_SCRIPTS + "smp-agent-repair.ps1", GPT_PATH_SCRIPTS + "smp-profile-cleanup.ps1", GPT_PATH_SCRIPTS_INI, "Machine/Registry.pol"]), "computer files: %r" % sorted(files))
+    ctx: Context = {"domain": "ad.x.lan", "guid": "{G}", "students_ou": "OU=Students,OU=Users,OU=SMP,DC=ad,DC=x,DC=lan", "guests_ou": "OU=Guests,OU=Users,OU=SMP,DC=ad,DC=x,DC=lan", "admin_sids": ["S-1-5-21-1-2-3-1111"]}
+    files, mext, uext = wanted_computers({**cfg, "public_host": "smp.x.hu"}, ctx)
+    check(sorted(files) == sorted([GPT_PATH_TMPL, GPT_PATH_SCRIPTS + "smp-agent-repair.ps1", GPT_PATH_SCRIPTS + "smp-profile-cleanup.ps1", GPT_PATH_SCRIPTS_INI, "Machine/Registry.pol"]), f"computer files: {sorted(files)!r}")
     ini = files[GPT_PATH_SCRIPTS_INI].decode("utf-16")
     check('-MaxAgeDays 30 -StudentsOu "OU=Students' in ini and '-GuestsOu "OU=Guests,OU=Users,OU=SMP' in ini and "-Server \"https://smp.x.hu\"" in ini and "\\\\ad.x.lan\\SysVol\\ad.x.lan\\Policies\\{G}\\Machine\\Scripts\\Startup\\" in ini, "scripts.ini")
-    files, mext, _ = wanted_computers(dict(cfg, profile_max_age_days=0), dict(ctx, admin_sids=[]))
+    files, mext, _ = wanted_computers({**cfg, "profile_max_age_days": 0}, {**ctx, "admin_sids": []})
     check(sorted(files) == sorted(["Machine/Registry.pol", GPT_PATH_SCRIPTS + "smp-profile-cleanup.ps1", GPT_PATH_SCRIPTS_INI]) and mext == [CSE_REGISTRY_MACHINE, CSE_SCRIPTS], "guest cleanup stays when the student one is off")
     check("-MaxAgeDays 0 -StudentsOu" in files[GPT_PATH_SCRIPTS_INI].decode("utf-16") and "-GuestsOu" in files[GPT_PATH_SCRIPTS_INI].decode("utf-16"), "students off = -MaxAgeDays 0, guests still passed")
     files, _, uext = wanted_guests(cfg, ctx)
     pol = parse_reg_pol(files["User/Registry.pol"])
     check(pol[:1] == parse_reg_pol(wanted_students(cfg, ctx)[0]["User/Registry.pol"]) and ("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", "DisableChangePassword", REG_DWORD, 1) in pol and uext == [CSE_REGISTRY_USER], "guests = students + DisableChangePassword")
     check([k for k, *_ in SPECS] == ["students", "guests", "staff", "computers"] and len({s[3] for s in SPECS}) == 4, "specs")
-    files, _, _ = wanted_staff(dict(cfg, staff_lock_minutes=0), ctx)
+    files, _, _ = wanted_staff({**cfg, "staff_lock_minutes": 0}, ctx)
     check(files["User/Registry.pol"] == reg_pol([]), "staff lock off = empty policy")
     files, _, _ = wanted_staff(cfg, ctx)
     check(("Software\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop", "ScreenSaveTimeOut", REG_SZ, "600") in parse_reg_pol(files["User/Registry.pol"]), "staff lock 10 min = 600 s")
@@ -690,7 +768,7 @@ def selftest():
     print("gpo.py selftest ok")
 
 
-def main(argv):
+def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[1] == "selftest":
         selftest()
         return 0
@@ -698,7 +776,7 @@ def main(argv):
         try:
             return settle(argv[2].lower())
         except Exception as e:   # the caller only warns: logons keep working
-            warn("failed: %s: %s" % (type(e).__name__, e))
+            warn(f"failed: {type(e).__name__}: {e}")
             return EXIT_FAILED
     print(__doc__, file=sys.stderr)
     return 64

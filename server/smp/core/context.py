@@ -23,7 +23,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, overload
 from urllib.parse import urlsplit
 
 from fastapi import Depends, HTTPException, Request, status
@@ -173,19 +173,30 @@ class Ctx:
     ):
         self.request = request
         self.db = db
-        self.principal = principal
+        self._principal = principal
         self.org_id = org_id
         self.registry: ModuleRegistry = request.app.state.registry
         self.bus: EventBus = request.app.state.bus
         self._pending: list[Event] = []
 
+    @property
+    def principal(self) -> Principal:
+        """The signed-in user or API token. Only public_ctx() has none, and its routes never ask."""
+        if self._principal is None:
+            raise RuntimeError("no principal in a public context")
+        return self._principal
+
     # ---- authorization
     def check(self, perm: str, room_id: uuid.UUID | None = None, building_id: uuid.UUID | None = None) -> None:
-        if self.principal is None or not self.principal.can(perm, room_id, building_id):
+        if self._principal is None or not self._principal.can(perm, room_id, building_id):
             raise AppError(status.HTTP_403_FORBIDDEN, "permission.missing", f"missing permission {perm}", permission=perm)
 
     # ---- org-scoped data access
-    def select(self, model: type[T], *extra: Any) -> Select[tuple[T]]:
+    @overload
+    def select(self, model: type[T]) -> Select[T]: ...
+    @overload
+    def select(self, model: type[T], *extra: Any) -> Select[T, *tuple[Any, ...]]: ...
+    def select(self, model: type[T], *extra: Any) -> Select[T, *tuple[Any, ...]]:
         """select(model) already filtered to this org."""
         return select(model, *extra).where(model.org_id == self.org_id)  # type: ignore[attr-defined]
 
@@ -236,7 +247,7 @@ class Ctx:
         if target is not None:
             target_type = target_type or type(target).__name__.lower()
             target_id = target_id if target_id is not None else getattr(target, "id", None)
-        p = self.principal
+        p = self._principal  # None in a public context
         self.db.add(
             AuditLog(
                 org_id=self.org_id,
@@ -482,7 +493,6 @@ def require(*perms: str, any_room: bool = False) -> Callable[..., Awaitable[Ctx]
     """
 
     async def dep(ctx: Ctx = Depends(get_ctx)) -> Ctx:
-        assert ctx.principal is not None
         for perm in perms:
             ok = ctx.principal.can_anywhere(perm) if any_room else ctx.principal.can(perm)
             if not ok:
