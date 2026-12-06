@@ -1255,8 +1255,6 @@ const en = {
   // ------------------------------------------------------------ UI review #28 (2026-12)
   'devices.filter_online': 'Online now',
   'devices.room_assignment': 'Room assignment',
-  'classroom.fit': 'Fit to window',
-  'classroom.actual_size': 'Actual size',
   'classroom.unplace': 'Remove from the seating plan',
   'widget.core.buildings': 'Buildings',
   'widget.core.modules': 'Modules',

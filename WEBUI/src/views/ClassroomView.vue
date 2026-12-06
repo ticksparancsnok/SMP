@@ -41,7 +41,6 @@ const live = ref<Record<string, WatchDevice>>({})
 const status = ref<WatchOut | null>(null)
 const error = ref('')
 const enlarged = ref<ScreenDevice | null>(null)
-const actualSize = ref(false) // enlarged view: the picture's own pixels (scrolls) instead of fitted to the window
 const session = crypto.randomUUID()
 let timer: number | undefined
 let watching = '' // room id we told the server we watch
@@ -207,7 +206,6 @@ function isStale(f: FrameInfo): boolean {
 function enlarge(d: ScreenDevice) {
   if (editing.value) return
   enlarged.value = d
-  actualSize.value = false
   tick() // ask for the full-size screen right away
 }
 
@@ -519,13 +517,10 @@ async function setMode(mode: 'auto' | 'grid') {
         <div class="spread viewer-head">
           <h2>{{ enlarged.hostname }}</h2>
           <div class="actions">
-            <button class="ghost small" @click="actualSize = !actualSize">
-              {{ actualSize ? t('classroom.fit') : t('classroom.actual_size') }}
-            </button>
             <button class="ghost small" :aria-label="t('common.close')" @click="closeEnlarged">✕</button>
           </div>
         </div>
-        <div class="viewer-body" :class="{ actual: actualSize }">
+        <div class="viewer-body">
           <span v-if="isStaff(enlarged)" class="placeholder staff">🧑‍🏫 {{ t('classroom.staff_session') }}</span>
           <img v-else-if="live[enlarged.id]?.detail" :src="frameUrl(enlarged.id, 'detail', live[enlarged.id]!.detail!)" alt="" />
           <img v-else-if="live[enlarged.id]?.thumb" :src="frameUrl(enlarged.id, 'thumb', live[enlarged.id]!.thumb!)" alt="" />
@@ -664,6 +659,7 @@ async function setMode(mode: 'auto' | 'grid') {
   z-index: 20; /* the lock dialog comes later in the page: it stays on top */
   background: #0000008c;
   display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr); /* height: 100% of the dialog = this box, not its content */
   place-items: center;
   padding: 8px;
 }
@@ -691,23 +687,15 @@ async function setMode(mode: 'auto' | 'grid') {
   background: #000;
   border-radius: var(--radius);
   display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr); /* the img box is exactly this box (an auto row lets it overflow) */
   place-items: center;
-  overflow: auto;
+  overflow: hidden;
   touch-action: pinch-zoom pan-x pan-y;
 }
 .viewer-body img {
   width: 100%;
   height: 100%;
   object-fit: contain; /* fitted: any aspect ratio, never cropped or stretched */
-}
-.viewer-body.actual {
-  place-items: start; /* a picture bigger than the box scrolls from its top left */
-}
-.viewer-body.actual img {
-  width: auto;
-  height: auto;
-  max-width: none;
-  object-fit: none;
 }
 .placeholder {
   color: var(--muted);

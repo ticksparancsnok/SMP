@@ -184,9 +184,13 @@ nftables, table `inet smp_wg`, rebuilt and loaded atomically on every `peers.jso
 | forward, from `wg0` | `wg0` to `wg0` is dropped (**no PC to PC**). Non-peer sources dropped. Then, when DNS is on, exactly one flow: UDP and TCP to the DNS upstream's address and port **that conntrack marked as DNATed** (`ct status dnat`). Then **only** the `allow` entries, matched on every packet, so removing an entry also ends connections that are already running. Everything else is dropped. |
 | forward, to `wg0` | Only replies of connections that a PC started (established/related). Nothing on the school network can open a connection to a PC through the tunnel. |
 
-### The one NAT exception: DNS
+### NAT: two exceptions
 
-Apart from DNS there is **no NAT** (no masquerade): the tunnel address stays the device's identity, which per-room rules depend on.
+Apart from the two exceptions below there is **no NAT** (no masquerade): the tunnel address stays the device's identity at the destination.
+
+**LAN destinations** (D-L6). A packet from a peer that leaves the Docker host, i.e. whose next hop is the gateway container's default gateway, is masqueraded (chain `lan_snat`): an external domain controller or any other LAN host in `allow` sees the Docker host's LAN address and answers it, without a route to the tunnel subnet on the school's router. The firewall decides first (the forward chain matches the real tunnel address); only the source the LAN host sees changes. Destinations inside the Docker networks (the sinkhole, other containers) and the own DC (reached through its `/32` route via the DC container) are not translated and still see the tunnel address. The entrypoint reads the default gateway at start (`ip -4 route show default`) and hands it to `nft-ruleset.sh` as `SMP_WG_LAN_VIA`; it logs `LAN destinations are masqueraded (next hop <ip>)`. Like the DNS rules, the chain is not part of the very first load. A container without a default route gets no such rule.
+
+**DNS:**
 
 DNS is the exception because the sinkhole (`dns-sinkhole`, CoreDNS on UDP and TCP 1053 inside the Docker network) has no route back to the tunnel subnet. Plain DNAT would deliver the query, but the answer would leave through the sinkhole's default gateway and never reach the PC. So, for this flow only:
 
@@ -194,13 +198,13 @@ DNS is the exception because the sinkhole (`dns-sinkhole`, CoreDNS on UDP and TC
 2. `forward`: the packet is accepted only if it goes to that address and port **and** was DNATed; the anti-spoofing drop and the `wg0` to `wg0` drop come first.
 3. `postrouting` (chain `dns_snat`): the same flow (peer source, destination sinkhole port 1053, DNATed, leaving through anything but `wg0`) is masqueraded, so the sinkhole sees the gateway container's Docker address and answers it. Replies are un-NATed by conntrack and go back through the tunnel.
 
-Consequences: the sinkhole's logs show the gateway's address, not the PC's tunnel address, for these queries. Per-device DNS policy therefore cannot use the source address of this path; it needs the device id carried in the query (Phase 5, agent side). Nothing else is translated: any other destination or port from a PC stays dropped, and so does a direct query to `sinkhole:1053` that was not DNATed. UDP and TCP both work (a truncated UDP answer is retried over TCP by the resolver).
+Consequences: the sinkhole's logs show the gateway's address, not the PC's tunnel address, for these queries. Per-device DNS policy therefore cannot use the source address of this path; it needs the device id carried in the query (Phase 5, agent side). Apart from LAN destinations (above) nothing else is translated: any other destination or port from a PC stays dropped, and so does a direct query to `sinkhole:1053` that was not DNATed. UDP and TCP both work (a truncated UDP answer is retried over TCP by the resolver).
 
 The feature does not depend on `peers.json`; with no peers nobody can use it, because the source must be a peer.
 
 **`SMP_WG_DNS_UPSTREAM`** (`.env`, default `dns-sinkhole:1053`): `host:port`, the host a DNS name or an IPv4 address, the port 1 to 65535. A **set but empty** value switches the feature off: no NAT rules at all, the ruleset is exactly as without Phase 5. An invalid value stops the gateway with `NOT STARTED: SMP_WG_DNS_UPSTREAM ...`. A name is resolved with Docker's embedded DNS at start and on **every 5-second poll**; when the address changes (the sinkhole container was recreated) the ruleset is reloaded atomically (`nft -c` first, previous ruleset kept if nft refuses). While the name does not resolve, the DNS rules stay out and the gateway keeps running (logged once per change); they return when it resolves again. An address inside the tunnel subnet, loopback or multicast is refused (it would loop).
 
-Consequence for the destinations (the DC container, or any host you put in `allow`): they must have a **route to the tunnel subnet via the gateway container**, otherwise their replies go to their default gateway and the connection never completes. The DC container (Phase 6) gets that route from its own entrypoint. For a test: `ip route add 10.77.0.0/16 via <gateway container address>` in the destination (it needs `NET_ADMIN` to do that).
+Consequence for destinations **inside the Docker networks** (the DC container, or a container you put in `allow`): they must have a **route to the tunnel subnet via the gateway container**, otherwise their replies go to their default gateway and the connection never completes. The DC container (Phase 6) gets that route from its own entrypoint. For a test: `ip route add 10.77.0.0/16 via <gateway container address>` in the destination (it needs `NET_ADMIN` to do that). Destinations outside the Docker host need nothing: they are masqueraded (LAN destinations, above).
 
 ## The domain controller route (Phase 6)
 

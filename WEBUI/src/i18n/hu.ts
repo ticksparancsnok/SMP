@@ -1244,8 +1244,6 @@ const hu: Dictionary = {
   // ------------------------------------------------------------ UI review #28 (2026-12)
   'devices.filter_online': 'Jelenleg online',
   'devices.room_assignment': 'Terem-hozzárendelés',
-  'classroom.fit': 'Ablakhoz igazítás',
-  'classroom.actual_size': 'Eredeti méret',
   'classroom.unplace': 'Eltávolítás az ülésrendből',
   'widget.core.buildings': 'Épületek',
   'widget.core.modules': 'Modulok',
