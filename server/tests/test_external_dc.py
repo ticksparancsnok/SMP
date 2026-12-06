@@ -57,6 +57,13 @@ def reload(monkeypatch, **env) -> None:
 # --------------------------------------------------------------------------- configuration
 
 
+def ready_info() -> ldapconn.DirInfo:
+    """The directory's connection details, which the test's settings must yield."""
+    info = ldapconn.readiness().info
+    assert info is not None
+    return info
+
+
 def test_samba_is_the_default_and_dc_mode_is_checked(monkeypatch):
     s = Settings(dc_mode="")
     assert not s.external_dc and s.ext_dc_problem() is None
@@ -70,7 +77,7 @@ def test_external_settings_are_validated(ext_env, tmp_path):
     ok = Settings()
     assert ok.external_dc and ok.ext_dc_problem() is None
     assert "SMP_AD_DOMAIN" in (Settings(ad_domain="").ext_dc_problem() or "")
-    for url in ("", "http://10.0.0.5", "10.0.0.5", "ldaps://", "ldaps://10.0.0.5:notaport"):
+    for url in ("", "http://10.0.0.5", "10.0.0.5", "ldaps://", "ldaps:// ", "ldaps://10.0.0.5:notaport"):
         assert "SMP_EXT_DC_URL" in (Settings(ext_dc_url=url).ext_dc_problem() or ""), url
     assert "BIND_USER" in (Settings(ext_dc_bind_user=" ").ext_dc_problem() or "")
     assert "PASSWORD_FILE" in (Settings(ext_dc_bind_password_file=str(tmp_path / "nope")).ext_dc_problem() or "")
@@ -126,6 +133,15 @@ def test_ldaps_server_checks_the_certificate(ext_env, tmp_path):
 
     srv = ldapconn._server(replace(info, ldap_url="ldaps://dc.school.lan:3269", ca_file=str(ca), tls_name=""))
     assert (srv.host, srv.port) == ("dc.school.lan", 3269) and srv.tls.ca_certs_file == str(ca) and srv.tls.valid_names is None
+
+
+def test_a_url_without_a_host_is_refused_not_crashed_on(ext_env):
+    from dataclasses import replace
+
+    # the settings check refuses such a URL first; this is the guard behind it
+    with pytest.raises(DirectoryError) as e:
+        ldapconn._server(replace(ready_info(), ldap_url="ldaps://"))
+    assert e.value.code == "directory.not_configured"
 
 
 def test_ldap_url_means_mandatory_starttls(ext_env):

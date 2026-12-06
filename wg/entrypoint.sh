@@ -21,7 +21,8 @@
 #    Afterwards the file's subnet and gateway_address win.
 #  - A missing, half-written or invalid peers.json is ignored: the last good state stays
 #    (logged once per change). A bad "allow" entry is skipped and logged.
-#  - No NAT, with one exception: DNS (Phase 5). A peer's UDP/TCP port 53 query to the
+#  - No NAT, with two exceptions: traffic that leaves the Docker host for the LAN (masqueraded,
+#    see SMP_WG_LAN_VIA in nft-ruleset.sh) and DNS (Phase 5). A peer's UDP/TCP port 53 query to the
 #    gateway's own tunnel address is DNATed to SMP_WG_DNS_UPSTREAM (default
 #    dns-sinkhole:1053) and masqueraded, for that flow only (the sinkhole has no route
 #    back to the tunnel subnet). The upstream NAME is resolved by docker's DNS at start and
@@ -264,6 +265,12 @@ reason=''
 dns_cur=''
 load_rules "$cur_gw" "$run/peers.addr" "$run/allow.lst" \
     || misconfigured "the firewall could not be loaded: ${reason:-nft-ruleset.sh failed}. The Docker host needs nf_tables ('sudo modprobe nf_tables')"
+# LAN destinations (an external DC, a school server): from now on every load masquerades peer
+# traffic whose next hop is the container's default gateway, i.e. that leaves the Docker host
+# (nft-ruleset.sh). Like DNS, not in the first load. No default route: no such rule.
+SMP_WG_LAN_VIA=$(ip -4 route show default | awk '$2 == "via" { print $3; exit }')
+export SMP_WG_LAN_VIA
+[ -z "$SMP_WG_LAN_VIA" ] || say "LAN destinations are masqueraded (next hop $SMP_WG_LAN_VIA)"
 
 cleanup() {
     say "stopping"

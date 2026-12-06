@@ -90,6 +90,8 @@ async function apply(p: Pending) {
 }
 
 const title = (f: Feature) => tOr(`modules.feature.${f.feature}`, f.feature)
+// Domain with an external DC: locked on purpose, not a problem to show in red (see domainjoin feature_available).
+const externalDc = (f: Feature) => f.feature === 'domain' && !f.available && !!f.reason?.includes('external')
 const counts = (n: number | undefined) => (n === undefined ? t('modules.domain.unknown') : String(n))
 </script>
 
@@ -118,7 +120,8 @@ const counts = (n: number | undefined) => (n === undefined ? t('modules.domain.u
           <span :class="['badge', f.enabled ? 'ok' : 'closed']">{{ f.enabled ? t('modules.on') : t('modules.off') }}</span>
         </label>
       </div>
-      <p v-if="!f.available" class="alert err">
+      <p v-if="externalDc(f)" class="muted small">{{ t('modules.domain.external') }}</p>
+      <p v-else-if="!f.available" class="alert err">
         {{ f.feature === 'domain' ? t('modules.domain.unavailable') : f.reason || t('modules.unavailable') }}
       </p>
       <p class="small"><strong>{{ t('modules.off_means') }}</strong> {{ tOr(`modules.off.${f.feature}`, '') }}</p>

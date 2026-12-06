@@ -40,7 +40,6 @@ const lastPictureAt = ref(0)
 const now = ref(Date.now())
 const img = ref<HTMLImageElement | null>(null)
 const surface = ref<HTMLDivElement | null>(null)
-const actualSize = ref(false) // the picture's own pixels (the surface scrolls) instead of fitted to the window
 
 let socket: WebSocket | null = null
 let queue: InputEvent[] = []
@@ -110,8 +109,7 @@ onBeforeUnmount(() => {
 // ---------------------------------------------------------------- mouse
 /** Where the pointer is on the PC's screen (0..1), or null outside the picture. The
  *  picture keeps its shape inside its box (object-fit: contain), so the empty bands
- *  around it are left out. getBoundingClientRect() is the box as drawn (fitted or at
- *  actual size, scrolled or not), so this holds for both views. */
+ *  around it are left out. getBoundingClientRect() is the box as drawn. */
 function position(e: MouseEvent): { x: number; y: number } | null {
   const el = img.value
   if (!el || !el.naturalWidth) return null
@@ -195,9 +193,6 @@ function sendKeys(...codes: string[]) {
           </button>
           <button class="ghost small" :disabled="state !== 'live'" @click="sendKeys('MetaLeft')">⊞ Win</button>
           <button class="ghost small" :disabled="state !== 'live'" @click="sendKeys('AltLeft', 'Tab')">Alt+Tab</button>
-          <button class="ghost small" @click="actualSize = !actualSize; surface?.focus()">
-            {{ actualSize ? t('classroom.fit') : t('classroom.actual_size') }}
-          </button>
           <button class="small" @click="emit('close')">{{ t('classroom.control_stop') }}</button>
         </div>
 
@@ -206,7 +201,7 @@ function sendKeys(...codes: string[]) {
           {{ t('classroom.control_stale', { seconds: staleSeconds }) }}
         </p>
 
-        <div ref="surface" class="surface" :class="{ actual: actualSize }" tabindex="0"
+        <div ref="surface" class="surface" tabindex="0"
              @mousemove="onMove" @mousedown="onButton($event, true)" @mouseup="onButton($event, false)"
              @wheel="onWheel" @contextmenu.prevent
              @keydown="onKey($event, true)" @keyup="onKey($event, false)" @blur="letGo">
@@ -226,6 +221,7 @@ function sendKeys(...codes: string[]) {
   z-index: 100;
   background: rgba(0, 0, 0, 0.6);
   display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr); /* height: 100% of the dialog = this box, not its content */
   place-items: center;
   padding: 12px;
 }
@@ -258,8 +254,9 @@ function sendKeys(...codes: string[]) {
   min-height: 0;
   background: #000;
   display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr); /* the img box is exactly this box (an auto row lets it overflow) */
   place-items: center;
-  overflow: auto; /* only does something at actual size */
+  overflow: hidden;
   touch-action: pinch-zoom pan-x pan-y;
   border-radius: var(--radius);
   cursor: crosshair; /* the PC's own pointer is in the picture */
@@ -273,15 +270,6 @@ function sendKeys(...codes: string[]) {
   height: 100%;
   object-fit: contain;
   user-select: none;
-}
-.surface.actual {
-  place-items: start; /* a picture bigger than the box scrolls from its top left */
-}
-.surface.actual img {
-  width: auto;
-  height: auto;
-  max-width: none;
-  object-fit: none;
 }
 .placeholder {
   color: var(--muted);

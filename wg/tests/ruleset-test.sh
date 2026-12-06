@@ -100,6 +100,14 @@ sh "$gen" --units "$tmp/one.spec" > "$tmp/one.nft" 2>&1 && lacks "one unit: no f
 : > "$tmp/none.spec"
 sh "$gen" --units "$tmp/none.spec" > "$tmp/none.nft" 2>&1 && has "no unit: still a valid table" "$tmp/none.nft" 'table inet smp_wg' || bad "no unit"
 
+# LAN destinations (SMP_WG_LAN_VIA): one masquerade on the next hop, in v1 and v2; off when unset
+SMP_WG_LAN_VIA=172.31.0.1 sh "$gen" 10.77.0.1 "$fx/v1-peers" "$fx/v1-allow" 172.31.0.9:1053 > "$tmp/lan1.nft" 2> /dev/null
+has "v1 LAN: masquerade on the default gateway" "$tmp/lan1.nft" 'iifname "wg0" oifname != "wg0" ip saddr @peers rt ip nexthop 172.31.0.1 masquerade'
+SMP_WG_LAN_VIA=172.31.0.1 sh "$gen" --units "$tmp/two.spec" > "$tmp/lan2.nft" 2> /dev/null
+has "v2 LAN: masquerade on the default gateway" "$tmp/lan2.nft" 'ip saddr @peers rt ip nexthop 172.31.0.1 masquerade'
+lacks "LAN NAT off when unset" "$tmp/two.nft" 'chain lan_snat'
+if SMP_WG_LAN_VIA=bogus sh "$gen" --units "$tmp/two.spec" > /dev/null 2>&1; then bad "bad SMP_WG_LAN_VIA accepted"; else ok "bad SMP_WG_LAN_VIA refused"; fi
+
 # ---- 3. refused input --------------------------------------------------------------
 
 refuse() { # NAME SPECFILE
@@ -128,7 +136,7 @@ nft_check() { # FILE
     if [ "$(id -u)" = 0 ]; then nft -c -f "$1"; else unshare -rn nft -c -f "$1"; fi
 }
 if command -v nft > /dev/null 2>&1 && nft_check "$golden/v1-nodns.nft" > /dev/null 2>&1; then
-    for f in "$tmp/two.nft" "$tmp/nodns.nft" "$tmp/one.nft" "$tmp/none.nft"; do
+    for f in "$tmp/two.nft" "$tmp/lan1.nft" "$tmp/lan2.nft" "$tmp/nodns.nft" "$tmp/one.nft" "$tmp/none.nft"; do
         if nft_check "$f" 2> "$tmp/nft.err"; then ok "nft -c accepts $(basename "$f")"; else bad "nft -c rejects $(basename "$f")"; cat "$tmp/nft.err"; fi
     done
 else

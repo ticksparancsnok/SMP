@@ -21,6 +21,12 @@
 # with the same meaning as the arguments above; DNS_TARGET, DC_IP and DC_ROUTE (the address
 # the unit's DC /32 route points to now) may be empty. See "Several units" below.
 #
+# SMP_WG_LAN_VIA (environment, optional): the container's default gateway (entrypoint.sh sets
+# it). When set, a peer's packet whose next hop is that address (it leaves the Docker host for
+# the LAN, e.g. an external DC) is masqueraded: nothing on the LAN routes the tunnel subnet back.
+# Destinations inside the Docker networks and the own DC's /32 route keep the tunnel address.
+# Unset or empty: no such rule (the output is as before).
+#
 # An invalid allow entry is skipped (fewer rights is the safe side) and reported on
 # stderr as "bad allow entry: ..."; the rest is still produced. Only text that passed the
 # strict checks below ever reaches the ruleset.
@@ -35,7 +41,7 @@
 #    may start a connection toward a PC;
 #  - a packet from wg0 whose source is not a current peer's address is dropped (wg's
 #    AllowedIPs already pins each key to its address; this is the second lock);
-#  - no NAT, with ONE exception: the DNS flow (Phase 5). A peer's udp/tcp 53 query to the
+#  - no NAT, with TWO exceptions: LAN destinations (SMP_WG_LAN_VIA above) and the DNS flow (Phase 5). A peer's udp/tcp 53 query to the
 #    gateway's own address is DNATed to DNS_TARGET and, for that flow only, masqueraded
 #    (the sinkhole has no route back to the tunnel subnet). It is forwarded like any
 #    other packet: the anti-spoofing rule and the wg0 -> wg0 drop come first, and the
@@ -82,6 +88,23 @@ else
     dns=${4:-}
 fi
 . "$(dirname "$0")/lib.sh"
+
+lan_via=${SMP_WG_LAN_VIA:-}
+[ -z "$lan_via" ] || v4 "$lan_via" || {
+    echo "bad SMP_WG_LAN_VIA '$lan_via'" >&2
+    exit 2
+}
+
+# lan_nat: the chain that masquerades peer traffic leaving the Docker host (empty: none)
+lan_nat=''
+[ -z "$lan_via" ] || lan_nat="
+    # LAN destinations (outside the Docker networks, next hop = the container's default
+    # gateway) have no route back to the tunnel subnet: the source becomes this container.
+    chain lan_snat {
+        type nat hook postrouting priority srcnat; policy accept;
+        iifname \"wg0\" oifname != \"wg0\" ip saddr @peers rt ip nexthop $lan_via masquerade
+    }
+"
 
 # check_dns TARGET: <ipv4>:<port>; sets dns_ip and dns_port (both empty for an empty TARGET);
 # only the validated pieces are used below. A bad TARGET is a usage error (exit 2).
@@ -235,7 +258,7 @@ NFT
 $dns_fwd$rules        iifname "wg0" drop
         oifname "wg0" ct state established,related accept
     }
-$dns_nat}
+$dns_nat$lan_nat}
 NFT
     exit 0
 fi
@@ -388,5 +411,5 @@ $in_rules        iifname "wg0" drop
 $fwd_rules        iifname "wg0" drop
         oifname "wg0" ct state established,related accept
     }
-$nat}
+$nat$lan_nat}
 NFT

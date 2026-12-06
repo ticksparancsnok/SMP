@@ -1249,6 +1249,11 @@ step "Starting the containers"
 if ! dc up -d; then
     die "starting the containers failed (see above). If a port is already in use on this machine: SMP_HTTP_PORT / SMP_HTTPS_PORT (80/443) and SMP_DNS_PORT (53) in .env, then run ./install.sh again"
 fi
+# The tunnel gateway runs its scripts from ./wg (a bind mount, not the image), so `up -d` leaves it
+# running on the old ones after an upgrade. A restart costs the PCs a few seconds of tunnel.
+if dc ps --status running --services 2>/dev/null | grep -x wg >/dev/null; then
+    dc restart wg >/dev/null || warn "the tunnel gateway did not restart: run docker compose restart wg"
+fi
 
 step "Waiting for the server"
 health='import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/healthz", timeout=2)'

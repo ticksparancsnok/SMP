@@ -41,7 +41,6 @@ const live = ref<Record<string, WatchDevice>>({})
 const status = ref<WatchOut | null>(null)
 const error = ref('')
 const enlarged = ref<ScreenDevice | null>(null)
-const actualSize = ref(false) // enlarged view: the picture's own pixels (scrolls) instead of fitted to the window
 const session = crypto.randomUUID()
 let timer: number | undefined
 let watching = '' // room id we told the server we watch
@@ -177,6 +176,18 @@ function cellDevice(r: number, c: number): ScreenDevice | undefined {
 }
 const unplaced = computed(() => devices.value.filter((d) => !(d.id in (layout.value?.positions ?? {}))))
 
+// "Online only" (#35): hides offline PCs from the tile list, remembered per browser. The seating plan keeps every
+// seat (it is the room's real layout; an offline seat is greyed), and editing always shows everything.
+const onlineOnly = ref(localStorageGet('smp.classroom.online_only') === '1')
+watch(onlineOnly, (on) => {
+  try {
+    localStorage.setItem('smp.classroom.online_only', on ? '1' : '0')
+  } catch {
+    /* private mode: just not remembered */
+  }
+})
+const visible = (list: ScreenDevice[]) => (onlineOnly.value && !editing.value ? list.filter(isOnline) : list)
+
 function frameUrl(id: string, kind: 'thumb' | 'detail', f: FrameInfo): string {
   // the timestamp changes the URL only when a new frame arrived: no needless downloads
   return `/api/v1/classroom/devices/${id}/frame?kind=${kind}&t=${f.at}`
@@ -207,7 +218,6 @@ function isStale(f: FrameInfo): boolean {
 function enlarge(d: ScreenDevice) {
   if (editing.value) return
   enlarged.value = d
-  actualSize.value = false
   tick() // ask for the full-size screen right away
 }
 
@@ -401,6 +411,11 @@ async function setMode(mode: 'auto' | 'grid') {
       </template>
       <template v-if="!editing">
         <div class="segmented">
+          <button class="ghost small" :class="{ active: onlineOnly }" :aria-pressed="onlineOnly" @click="onlineOnly = !onlineOnly">
+            {{ t('classroom.online_only') }}
+          </button>
+        </div>
+        <div class="segmented">
           <button class="ghost small" :class="{ active: view.layout.mode === 'auto' }" :disabled="!view.can_edit_layout"
                   @click="setMode('auto')">{{ t('classroom.mode_auto') }}</button>
           <button class="ghost small" :class="{ active: view.layout.mode === 'grid' }" :disabled="!view.can_edit_layout"
@@ -480,10 +495,13 @@ async function setMode(mode: 'auto' | 'grid') {
     </div>
 
     <!-- auto order (and PCs not placed on the seating plan) -->
+    <p v-if="onlineOnly && !editing && layout?.mode === 'auto' && devices.length && !devices.some(isOnline)" class="empty">
+      {{ t('classroom.none_online') }}
+    </p>
     <template v-if="layout && devices.length && (layout.mode === 'auto' || unplaced.length)">
       <h3 v-if="layout.mode === 'grid'" class="muted small">{{ t('classroom.unplaced') }}</h3>
       <div class="screen-grid" @dragover.prevent @drop="onDrop(null, null)">
-        <figure v-for="d in layout.mode === 'auto' ? devices : unplaced" :key="d.id" class="screen"
+        <figure v-for="d in visible(layout.mode === 'auto' ? devices : unplaced)" :key="d.id" class="screen"
                 :class="{ offline: !isOnline(d) }" :draggable="editing" @dragstart="dragging = d.id" @click="enlarge(d)">
           <div class="shot" :style="{ aspectRatio: aspect(live[d.id]?.thumb) }">
             <span v-if="isStaff(d)" class="placeholder staff" :title="t('classroom.staff_session_hint')">🧑‍🏫 {{ t('classroom.staff_session') }}</span>
@@ -519,13 +537,10 @@ async function setMode(mode: 'auto' | 'grid') {
         <div class="spread viewer-head">
           <h2>{{ enlarged.hostname }}</h2>
           <div class="actions">
-            <button class="ghost small" @click="actualSize = !actualSize">
-              {{ actualSize ? t('classroom.fit') : t('classroom.actual_size') }}
-            </button>
             <button class="ghost small" :aria-label="t('common.close')" @click="closeEnlarged">✕</button>
           </div>
         </div>
-        <div class="viewer-body" :class="{ actual: actualSize }">
+        <div class="viewer-body">
           <span v-if="isStaff(enlarged)" class="placeholder staff">🧑‍🏫 {{ t('classroom.staff_session') }}</span>
           <img v-else-if="live[enlarged.id]?.detail" :src="frameUrl(enlarged.id, 'detail', live[enlarged.id]!.detail!)" alt="" />
           <img v-else-if="live[enlarged.id]?.thumb" :src="frameUrl(enlarged.id, 'thumb', live[enlarged.id]!.thumb!)" alt="" />
@@ -664,6 +679,7 @@ async function setMode(mode: 'auto' | 'grid') {
   z-index: 20; /* the lock dialog comes later in the page: it stays on top */
   background: #0000008c;
   display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr); /* height: 100% of the dialog = this box, not its content */
   place-items: center;
   padding: 8px;
 }
@@ -691,23 +707,15 @@ async function setMode(mode: 'auto' | 'grid') {
   background: #000;
   border-radius: var(--radius);
   display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr); /* the img box is exactly this box (an auto row lets it overflow) */
   place-items: center;
-  overflow: auto;
+  overflow: hidden;
   touch-action: pinch-zoom pan-x pan-y;
 }
 .viewer-body img {
   width: 100%;
   height: 100%;
   object-fit: contain; /* fitted: any aspect ratio, never cropped or stretched */
-}
-.viewer-body.actual {
-  place-items: start; /* a picture bigger than the box scrolls from its top left */
-}
-.viewer-body.actual img {
-  width: auto;
-  height: auto;
-  max-width: none;
-  object-fit: none;
 }
 .placeholder {
   color: var(--muted);

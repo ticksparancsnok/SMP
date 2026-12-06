@@ -211,6 +211,8 @@ def _server(info: DirInfo) -> Server:
         # ldaps:// = TLS from the first byte; ldap:// = StartTLS (see _StartTlsConnection). Either way the certificate must
         # chain to the CA (the system's when none is configured) and carry the URL's host or SMP_EXT_DC_TLS_NAME (ldap3
         # accepts either name: the tls name is for a URL that holds an IP).
+        if not u.hostname:  # ext_dc_problem() refuses such a URL, so no DirInfo should carry one
+            raise DirectoryError("directory.not_configured", "SMP_EXT_DC_URL has no host", 409)
         ssl_on = u.scheme.lower() == "ldaps"
         tls = Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=info.ca_file or None, version=ssl.PROTOCOL_TLS_CLIENT,
                   valid_names=[info.tls_name] if info.tls_name else None)

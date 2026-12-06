@@ -203,6 +203,12 @@ services:
     depends_on:
       nginx:
         condition: service_started
+      # frpc resolves `wg` once for its UDP forward: a recreated gateway (new address) would cut every tunnel PC
+      # off until frpc restarts, so Compose restarts it with the gateway. Not required: no tunnel profile, no wg.
+      wg:
+        condition: service_started
+        required: false
+        restart: true
     healthcheck:
       test: ["CMD", "pidof", "frpc"]  # fails while the entrypoint reports a configuration error
       interval: 30s

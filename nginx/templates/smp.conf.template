@@ -32,12 +32,17 @@ limit_req_zone $binary_remote_addr zone=smp_dns_ip:10m rate=2000r/s;
 limit_req_status 429;
 limit_conn_status 429;
 
+# The containers' names are resolved again through Docker's DNS (`resolve`), not only at nginx's start: a server
+# or sinkhole recreated on its own (an .env change, `up -d`) gets a new address, and a fixed one gives 502s.
+resolver 127.0.0.11 valid=10s ipv6=off;
 upstream smp_server {
-    server server:8000;
+    zone smp_server 64k;
+    server server:8000 resolve;
     keepalive 16;
 }
 upstream smp_blockpage {
-    server dns-sinkhole:8080;
+    zone smp_blockpage 64k;
+    server dns-sinkhole:8080 resolve;
 }
 
 # ------------------------------------------------------------------ HTTP (port 80)
