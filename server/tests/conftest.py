@@ -27,6 +27,7 @@ import pytest
 import pytest_asyncio
 from pydantic import BaseModel
 from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 
 TEST_DB_URL = os.environ.get("SMP_TEST_DATABASE_URL", "postgresql+asyncpg://smp:smp@127.0.0.1:5432/smp_test")
 os.environ.update(
@@ -126,11 +127,28 @@ async def app(migrated_db, testpol):
         yield application
 
 
+async def _empty_tables() -> None:
+    """TRUNCATE locks its tables one by one, so a timer of the session-wide app (directory sync, domainjoin
+    tick, tunnel sync, ...) writing at that moment can deadlock with it. Postgres then aborts one side: when
+    that is the TRUNCATE, try it again."""
+    for attempt in range(5):
+        try:
+            async with db.sessionmaker()() as s:
+                await s.execute(text("TRUNCATE organizations CASCADE"))
+                await s.commit()
+            return
+        except DBAPIError as e:
+            if attempt == 4 or getattr(e.orig, "sqlstate", None) != "40P01":  # 40P01: deadlock_detected
+                raise
+            await asyncio.sleep(0.05)
+
+
 @pytest_asyncio.fixture(loop_scope="session")
 async def org(app, testpol):
     """Fresh data for every test: one org with an admin user."""
+    await app.state.bus.drain()  # handlers the previous test left running would write while the tables are emptied
+    await _empty_tables()
     async with db.sessionmaker()() as s:
-        await s.execute(text("TRUNCATE organizations CASCADE"))
         o = Organization(slug="default", name="Test School")
         s.add(o)
         await s.flush()
