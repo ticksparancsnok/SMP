@@ -319,6 +319,9 @@ class DirectoryService:
         """Wait for the scheduled runs (tests)."""
         while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
+            # a task that has finished stays in the set until its discard callback runs on the next loop pass;
+            # gather() over finished tasks returns without yielding, so yield here or this loop never ends
+            await asyncio.sleep(0)
 
     async def run_quiet(self, org_id: uuid.UUID, reason: str, bus: Any = None) -> None:
         """run() for the timer and events: never raises, the failure is in the status."""
