@@ -86,7 +86,7 @@ DOH_PATH = "/api/v1/agentdns/agent/query"
 # generator sets that container's SINKHOLE_IP to this. Hosted units have no school-network route and so no
 # block page; 0.0.0.0 fails at once in browsers, and is the address the agent rewrites to anyway.
 UNIT_BLOCK_IP = "0.0.0.0"
-BLOCK_TTL = 60  # seconds: the TTL the sinkhole gives blocked names (Site-blocker's Corefile); the agent caches them as long
+BLOCK_TTL = 10  # seconds: the TTL the sinkhole gives blocked names (schoolfilter.go, blockTTL); the agent caches them as long
 DEFAULT_DNS_PORT = 53
 BROWSER_LIST_TTL = 300  # seconds: safety net for a list change that sent no event; events clear it at once
 
@@ -383,9 +383,17 @@ class BrowserListCache:
         self._generation: dict[uuid.UUID, int] = {}
         self._cached: dict[uuid.UUID, tuple[int, float, BrowserList]] = {}
         self._locks: dict[uuid.UUID, asyncio.Lock] = {}
+        self._boot = uuid.uuid4().hex[:8]  # a restart starts new versions, so no old one can come back
+        self._epoch = 0
+
+    def version(self, org_id: uuid.UUID) -> str:
+        """Changes whenever the school's lists change (every invalidate); the agents drop their DNS cache on it.
+        shortcut: memory only, so a restart changes it once for everybody (each agent drops its cache once)."""
+        return f"{self._boot}.{self._epoch}.{self._generation.get(org_id, 0)}"
 
     def invalidate(self, org_id: uuid.UUID | None = None) -> None:
         if org_id is None:
+            self._epoch += 1
             self._generation.clear()
             self._cached.clear()
             return
@@ -501,6 +509,7 @@ class AgentDnsModule(Module):
         own_sinkhole = org is not None and unit_sinkhole(org.slug) is not None
         section["block_ip"] = settings.block_ip or (UNIT_BLOCK_IP if own_sinkhole else lan[0] if lan is not None else "")
         section["block_ttl"] = BLOCK_TTL
+        section["lists_version"] = self.browser_lists.version(device.org_id)  # additive: old agents ignore it
         if org is not None and (rule := ad_rule(org)) is not None:
             section["rules"] = [rule]
         browser = await self.browser_lists.get(device.org_id)

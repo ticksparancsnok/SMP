@@ -182,6 +182,13 @@ After any change to either list, the API pushes the complete canonical JSON stat
 service replaces its in-memory lists and persists `blocklist.json`. The DNS hot path performs only
 memory matching and never queries PostgreSQL or calls the API.
 
+Blocking and unblocking must show on the PCs within seconds, so DNS answers are cached briefly: the sinkhole gives
+blocked names a TTL of **10 s** (`BLOCK_TTL` in `agentdns/__init__.py`, `blockTTL` in the Go plugin; keep them equal),
+and on a PC an answer lives at most **30 s**, in the agent's cache and in Windows' own. The agentdns section of the
+agent config also carries `lists_version`, which changes with every edit of a block or allow list of the unit (it is
+in memory, so it changes once for everybody after a server restart). The agent drops its answer cache and flushes
+Windows' DNS cache whenever its DNS config changes, so a list edit takes effect at once, not after the TTL.
+
 ### Home page
 `GET /api/v1/dashboard` collects cards from every module's `dashboard(ctx)` hook, already filtered by the caller's permissions. A failing module only loses its own cards. Cards are built per caller and must not count or list other buildings' data: a manager's user count, temporary policies and recent activity cover only their buildings. The UI refreshes them every 10 s while the tab is visible (and immediately when it becomes visible again), and renders them generically: "stat" cards with a value, and "list" cards. Each card links to its page (e.g. the DNS blocklist's size, short links, the software module's installation states).
 

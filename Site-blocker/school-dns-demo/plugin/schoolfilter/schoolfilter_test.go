@@ -178,6 +178,27 @@ func TestBlockedHTTPSAndSVCBQueriesReturnEmptyAnswers(t *testing.T) {
 	}
 }
 
+func TestBlockedAnswersHaveAShortTTL(t *testing.T) {
+	s := &SchoolFilter{
+		blocklist: &Blocklist{entries: map[string]Entry{}, allow: map[string]Entry{}},
+		sinkhole:  net.ParseIP("10.0.0.9"),
+	}
+	if err := s.blocklist.Add(Entry{Domain: "blocked.example", IncludeSubdomains: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		request := new(dns.Msg)
+		request.SetQuestion("blocked.example.", qtype)
+		writer := &testDNSResponseWriter{}
+		if _, err := s.ServeDNS(context.Background(), writer, request); err != nil {
+			t.Fatal(err)
+		}
+		if writer.msg == nil || len(writer.msg.Answer) != 1 || writer.msg.Answer[0].Header().Ttl != 10 {
+			t.Errorf("ServeDNS(%d) reply = %#v, want one answer with TTL 10", qtype, writer.msg)
+		}
+	}
+}
+
 // blockPageFor renders the block page of www.blocked.example at path (e.g. "/?lang=en").
 func blockPageFor(t *testing.T, h http.Handler, path string) string {
 	t.Helper()

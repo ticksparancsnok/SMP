@@ -51,6 +51,10 @@ pub trait DnsBackend: Send {
     /// and isn't ours is left alone. Only while the resolver runs (the worker's business).
     fn browser_blocklist(&mut self, blocks: &[BrowserBlock]) -> Result<(), String>;
 
+    /// Empty Windows' own DNS Client cache, so an answer it kept under the old settings (a
+    /// blocked name, a teacher's unfiltered one) isn't served any more. Does nothing off Windows.
+    fn flush_dns_cache(&self);
+
     /// A resolver that crashed may have left the adapters pointing at nothing. Called when
     /// the agent starts with no resolver config to start from: puts the snapshot back if
     /// there is one, and does nothing otherwise.
@@ -116,6 +120,8 @@ pub mod fake {
         /// restore must come before the listeners stop).
         pub probe_port: Option<u16>,
         pub restore_saw_listener: Option<bool>,
+        /// How often `flush_dns_cache` was called.
+        pub flushes: usize,
     }
 
     impl Default for FakeState {
@@ -130,6 +136,7 @@ pub mod fake {
                 fail_browser_list: None,
                 probe_port: None,
                 restore_saw_listener: None,
+                flushes: 0,
             }
         }
     }
@@ -214,6 +221,10 @@ pub mod fake {
             if let Some(original) = s.snapshot.take() {
                 s.adapter.servers = original;
             }
+        }
+
+        fn flush_dns_cache(&self) {
+            self.state.lock().unwrap().flushes += 1; // a counter, not a Call: tests of the call order stay as they are
         }
 
         fn restore_leftovers(&mut self) {

@@ -407,6 +407,9 @@ impl Worker {
                 // a new resolver has an empty cache: an answer cached under the old settings (a
                 // student's blocked one, a teacher's unfiltered one) is never served under these
                 *l.shared.write().unwrap() = self.build_resolver(cfg);
+                // and Windows' own DNS cache may hold them too (until their TTL runs out)
+                log::info!("dns: flushing Windows' DNS cache");
+                self.parts.backend.flush_dns_cache();
                 if mode_changed && l.listeners.is_some() {
                     l.adapters = Adapters::Pending(Instant::now());
                 }
@@ -438,6 +441,8 @@ impl Worker {
             self.last_epoch = epoch;
             log::info!("dns: the network changed; forgetting the cached answers and looking at the routes again");
             resolver.network_changed();
+            log::info!("dns: flushing Windows' DNS cache");
+            self.parts.backend.flush_dns_cache();
             if let Adapters::Set(next) = &mut l.adapters {
                 *next = now;
             }

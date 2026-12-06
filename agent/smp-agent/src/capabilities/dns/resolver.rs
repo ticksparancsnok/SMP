@@ -471,11 +471,13 @@ fn check_answer(reply: &[u8], id: u16, q: &Query) -> Result<packet::Parsed, &'st
     }
 }
 
-/// The answer as the client gets it: its ID, RD as it asked, RA set; no OPT record unless
-/// it sent one; and for UDP no more than the client's buffer holds (else: truncated, so
+/// The answer as the client gets it: its ID, RD as it asked, RA set; every TTL at most
+/// `cache::MAX_TTL_S` (the first answer too, or Windows' own cache would keep it longer than
+/// ours); no OPT record unless it sent one; and for UDP no more than the client's buffer holds (else: truncated, so
 /// it asks again over TCP).
 fn finish(mut reply: Vec<u8>, q: &Query, transport: Transport) -> Vec<u8> {
     let Ok(parsed) = packet::parse_message(&reply) else { return packet::reply_for(q, RCODE_SERVFAIL, &[]) };
+    packet::rewrite_ttls(&mut reply, &parsed, |ttl| ttl.min(cache::MAX_TTL_S));
     packet::set_id(&mut reply, q.id);
     packet::set_flags(&mut reply, (parsed.header.flags & !FLAG_RD) | (q.flags & FLAG_RD) | FLAG_RA);
     if q.edns.is_none() {

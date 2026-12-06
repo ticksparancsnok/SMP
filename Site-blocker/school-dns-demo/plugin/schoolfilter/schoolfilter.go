@@ -83,7 +83,7 @@ func (s *SchoolFilter) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dn
 		}
 		return dns.RcodeSuccess, nil
 	}
-	header := dns.RR_Header{Name: state.Name(), Class: dns.ClassINET, Ttl: 60}
+	header := dns.RR_Header{Name: state.Name(), Class: dns.ClassINET, Ttl: blockTTL}
 	switch qtype {
 	case dns.TypeA:
 		header.Rrtype = dns.TypeA
@@ -99,6 +99,10 @@ func (s *SchoolFilter) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dn
 }
 
 // upstreamTimeout: per server, so a dead primary costs this much before the secondary is asked.
+// blockTTL (seconds) is the TTL of a blocked name's answer: short, so that unblocking takes effect on the
+// PCs within seconds. Keep it equal to BLOCK_TTL in server/smp/modules/agentdns/__init__.py.
+const blockTTL = 10
+
 const upstreamTimeout = 2 * time.Second
 
 // forwardTo asks the servers in order and answers with the first usable reply: no reply (timeout,
