@@ -41,6 +41,7 @@ const live = ref<Record<string, WatchDevice>>({})
 const status = ref<WatchOut | null>(null)
 const error = ref('')
 const enlarged = ref<ScreenDevice | null>(null)
+const actualSize = ref(false) // enlarged view: the picture's own pixels (scrolls) instead of fitted to the window
 const session = crypto.randomUUID()
 let timer: number | undefined
 let watching = '' // room id we told the server we watch
@@ -137,7 +138,13 @@ watch(roomId, async (id, old) => {
   tick()
 })
 
+// Escape closes the viewer, unless the lock dialog opened over it is the one meant (its own Escape runs after this).
+function onEscape(e: KeyboardEvent) {
+  if (e.key === 'Escape' && enlarged.value && !lockTarget.value) closeEnlarged()
+}
+
 onMounted(async () => {
+  window.addEventListener('keydown', onEscape)
   document.addEventListener('visibilitychange', onVisibility)
   window.addEventListener('pagehide', onPageHide)
   const stored = roomId.value
@@ -148,6 +155,7 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onEscape)
   document.removeEventListener('visibilitychange', onVisibility)
   window.removeEventListener('pagehide', onPageHide)
   stopWatching()
@@ -199,6 +207,7 @@ function isStale(f: FrameInfo): boolean {
 function enlarge(d: ScreenDevice) {
   if (editing.value) return
   enlarged.value = d
+  actualSize.value = false
   tick() // ask for the full-size screen right away
 }
 
@@ -366,8 +375,8 @@ async function setMode(mode: 'auto' | 'grid') {
       <p>{{ t('classroom.subtitle') }}</p>
     </div>
     <div v-if="rooms.length" class="field">
-      <label>{{ t('common.room') }}</label>
-      <select v-model="roomId">
+      <label for="classroom-room">{{ t('common.room') }}</label>
+      <select id="classroom-room" v-model="roomId">
         <option v-for="r in rooms" :key="r.id" :value="r.id">
           {{ t('classroom.room_option', { name: r.name, online: r.online, total: r.devices }) }}
         </option>
@@ -387,7 +396,7 @@ async function setMode(mode: 'auto' | 'grid') {
       <span v-if="lockedCount" class="badge warning">{{ t('classroom.locked_count', { count: lockedCount }) }}</span>
       <span class="grow"></span>
       <template v-if="!editing && view.can_lock && devices.length">
-        <button class="small" @click="openLock(null)">{{ t('classroom.lock_all') }}</button>
+        <button class="ghost small" @click="openLock(null)">{{ t('classroom.lock_all') }}</button>
         <button v-if="anyLocked" class="ghost small" @click="unlock(null)">{{ t('classroom.unlock_all') }}</button>
       </template>
       <template v-if="!editing">
@@ -446,14 +455,19 @@ async function setMode(mode: 'auto' | 'grid') {
                 </template>
               </div>
               <figcaption>
-                <strong class="mono">{{ cellDevice(r - 1, c - 1)!.hostname }}</strong>
-                <span class="muted">👤 {{ userOf(cellDevice(r - 1, c - 1)!) ?? '–' }}</span>
-                <button v-if="editing" class="ghost small" @click.stop="unplace(cellDevice(r - 1, c - 1)!.id)">✕</button>
-                <button v-else-if="view.can_lock" class="ghost small lock-toggle"
-                        :title="isLocked(cellDevice(r - 1, c - 1)!) ? t('classroom.unlock') : t('classroom.lock')"
-                        @click.stop="toggleLock(cellDevice(r - 1, c - 1)!)">{{ isLocked(cellDevice(r - 1, c - 1)!) ? '🔓' : '🔒' }}</button>
-                <button v-if="!editing && canControl(cellDevice(r - 1, c - 1)!)" class="ghost small lock-toggle"
-                        :title="t('classroom.control')" @click.stop="startControl(cellDevice(r - 1, c - 1)!)">🖱</button>
+                <strong class="mono" :title="cellDevice(r - 1, c - 1)!.hostname">{{ cellDevice(r - 1, c - 1)!.hostname }}</strong>
+                <span class="muted" :title="userOf(cellDevice(r - 1, c - 1)!) ?? ''">👤 {{ userOf(cellDevice(r - 1, c - 1)!) ?? '–' }}</span>
+                <div class="tile-actions">
+                  <button v-if="editing" class="ghost small" :aria-label="t('classroom.unplace')"
+                          @click.stop="unplace(cellDevice(r - 1, c - 1)!.id)">✕</button>
+                  <button v-else-if="view.can_lock" class="ghost small lock-toggle"
+                          :title="isLocked(cellDevice(r - 1, c - 1)!) ? t('classroom.unlock') : t('classroom.lock')"
+                          :aria-label="isLocked(cellDevice(r - 1, c - 1)!) ? t('classroom.unlock') : t('classroom.lock')"
+                          @click.stop="toggleLock(cellDevice(r - 1, c - 1)!)">{{ isLocked(cellDevice(r - 1, c - 1)!) ? '🔓' : '🔒' }}</button>
+                  <button v-if="!editing && canControl(cellDevice(r - 1, c - 1)!)" class="ghost small lock-toggle"
+                          :title="t('classroom.control')" :aria-label="t('classroom.control')"
+                          @click.stop="startControl(cellDevice(r - 1, c - 1)!)">🖱</button>
+                </div>
               </figcaption>
             </figure>
           </template>
@@ -482,43 +496,60 @@ async function setMode(mode: 'auto' | 'grid') {
             </template>
           </div>
           <figcaption>
-            <strong class="mono">{{ d.hostname }}</strong>
-            <span class="muted">👤 {{ userOf(d) ?? '–' }}</span>
-            <button v-if="view.can_lock && !editing" class="ghost small lock-toggle"
-                    :title="isLocked(d) ? t('classroom.unlock') : t('classroom.lock')"
-                    @click.stop="toggleLock(d)">{{ isLocked(d) ? '🔓' : '🔒' }}</button>
-            <button v-if="!editing && canControl(d)" class="ghost small lock-toggle" :title="t('classroom.control')"
-                    @click.stop="startControl(d)">🖱</button>
+            <strong class="mono" :title="d.hostname">{{ d.hostname }}</strong>
+            <span class="muted" :title="userOf(d) ?? ''">👤 {{ userOf(d) ?? '–' }}</span>
+            <div class="tile-actions">
+              <button v-if="view.can_lock && !editing" class="ghost small lock-toggle"
+                      :title="isLocked(d) ? t('classroom.unlock') : t('classroom.lock')"
+                      :aria-label="isLocked(d) ? t('classroom.unlock') : t('classroom.lock')"
+                      @click.stop="toggleLock(d)">{{ isLocked(d) ? '🔓' : '🔒' }}</button>
+              <button v-if="!editing && canControl(d)" class="ghost small lock-toggle" :title="t('classroom.control')"
+                      :aria-label="t('classroom.control')" @click.stop="startControl(d)">🖱</button>
+            </div>
           </figcaption>
         </figure>
       </div>
     </template>
   </template>
 
-  <Modal v-if="enlarged" :title="enlarged.hostname" wide @close="closeEnlarged">
-    <div class="shot big" :style="{ aspectRatio: aspect(live[enlarged.id]?.detail ?? live[enlarged.id]?.thumb) }">
-      <span v-if="isStaff(enlarged)" class="placeholder staff">🧑‍🏫 {{ t('classroom.staff_session') }}</span>
-      <img v-else-if="live[enlarged.id]?.detail" :src="frameUrl(enlarged.id, 'detail', live[enlarged.id]!.detail!)" alt="" />
-      <img v-else-if="live[enlarged.id]?.thumb" :src="frameUrl(enlarged.id, 'thumb', live[enlarged.id]!.thumb!)" alt="" />
-      <span v-else class="placeholder">…</span>
-    </div>
-    <div class="spread" style="margin: 8px 0 0">
-      <p class="muted small" style="margin: 0">
-        👤 {{ userOf(enlarged) ?? t('classroom.nobody') }}
-        <template v-if="live[enlarged.id]?.detail"> · {{ fmtRelative(new Date(Date.now() - live[enlarged.id]!.detail!.age_s * 1000).toISOString()) }}</template>
-        <template v-if="isStaff(enlarged)"> · 🧑‍🏫 {{ t('classroom.staff_session') }}</template>
-        <template v-else-if="isLocked(enlarged)"> · 🔒 {{ t('classroom.locked') }}</template>
-      </p>
-      <div class="actions">
-        <button v-if="canControl(enlarged)" class="ghost small" @click="startControl(enlarged)">
-          🖱 {{ t('classroom.control') }}
-        </button>
-        <button v-if="view?.can_lock" class="small" :class="{ ghost: isLocked(enlarged) }" @click="toggleLock(enlarged)">
-          {{ isLocked(enlarged) ? t('classroom.unlock') : t('classroom.lock') }}
-        </button>
+  <!-- enlarged screen: its own near-full-viewport overlay (Modal is capped at 820px wide) -->
+  <Teleport to="body">
+    <div v-if="enlarged" class="viewer-backdrop" @mousedown.self="closeEnlarged">
+      <div class="viewer card" role="dialog" aria-modal="true">
+        <div class="spread viewer-head">
+          <h2>{{ enlarged.hostname }}</h2>
+          <div class="actions">
+            <button class="ghost small" @click="actualSize = !actualSize">
+              {{ actualSize ? t('classroom.fit') : t('classroom.actual_size') }}
+            </button>
+            <button class="ghost small" :aria-label="t('common.close')" @click="closeEnlarged">✕</button>
+          </div>
+        </div>
+        <div class="viewer-body" :class="{ actual: actualSize }">
+          <span v-if="isStaff(enlarged)" class="placeholder staff">🧑‍🏫 {{ t('classroom.staff_session') }}</span>
+          <img v-else-if="live[enlarged.id]?.detail" :src="frameUrl(enlarged.id, 'detail', live[enlarged.id]!.detail!)" alt="" />
+          <img v-else-if="live[enlarged.id]?.thumb" :src="frameUrl(enlarged.id, 'thumb', live[enlarged.id]!.thumb!)" alt="" />
+          <span v-else class="placeholder">…</span>
+        </div>
+        <div class="spread" style="margin: 8px 0 0">
+          <p class="muted small" style="margin: 0">
+            👤 {{ userOf(enlarged) ?? t('classroom.nobody') }}
+            <template v-if="live[enlarged.id]?.detail"> · {{ fmtRelative(new Date(Date.now() - live[enlarged.id]!.detail!.age_s * 1000).toISOString()) }}</template>
+            <template v-if="isStaff(enlarged)"> · 🧑‍🏫 {{ t('classroom.staff_session') }}</template>
+            <template v-else-if="isLocked(enlarged)"> · 🔒 {{ t('classroom.locked') }}</template>
+          </p>
+          <div class="actions">
+            <button v-if="canControl(enlarged)" class="ghost small" @click="startControl(enlarged)">
+              🖱 {{ t('classroom.control') }}
+            </button>
+            <button v-if="view?.can_lock" class="small" :class="{ ghost: isLocked(enlarged) }" @click="toggleLock(enlarged)">
+              {{ isLocked(enlarged) ? t('classroom.unlock') : t('classroom.lock') }}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
-  </Modal>
+  </Teleport>
 
   <RemoteControl v-if="controlling" :device="controlling" @close="controlling = null" />
 
@@ -627,8 +658,56 @@ async function setMode(mode: 'auto' | 'grid') {
 .shot img.stale {
   filter: grayscale(1) brightness(0.6);
 }
-.shot.big {
-  max-height: 75vh;
+.viewer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 20; /* the lock dialog comes later in the page: it stays on top */
+  background: #0000008c;
+  display: grid;
+  place-items: center;
+  padding: 8px;
+}
+.viewer {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px;
+}
+.viewer-head {
+  margin-bottom: 8px;
+}
+.viewer-head h2 {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.viewer-body {
+  flex: 1;
+  min-height: 0;
+  background: #000;
+  border-radius: var(--radius);
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  touch-action: pinch-zoom pan-x pan-y;
+}
+.viewer-body img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain; /* fitted: any aspect ratio, never cropped or stretched */
+}
+.viewer-body.actual {
+  place-items: start; /* a picture bigger than the box scrolls from its top left */
+}
+.viewer-body.actual img {
+  width: auto;
+  height: auto;
+  max-width: none;
+  object-fit: none;
 }
 .placeholder {
   color: var(--muted);
@@ -645,9 +724,9 @@ async function setMode(mode: 'auto' | 'grid') {
 }
 figcaption {
   display: flex;
-  flex-wrap: wrap; /* narrow tiles: the user moves below the host name */
-  align-items: center;
-  column-gap: 8px;
+  flex-direction: column; /* host name, user, buttons: one per row */
+  align-items: stretch;
+  gap: 2px;
   padding: 6px 10px;
   font-size: 13px;
 }
@@ -659,8 +738,19 @@ figcaption .muted {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-figcaption .muted {
-  margin-left: auto;
+.tile-actions {
+  display: none; /* no buttons for this tile: no empty row */
+  gap: 6px;
+  margin-top: 2px;
+}
+.tile-actions:has(> button) {
+  display: flex;
+}
+@media (pointer: coarse) {
+  .lock-toggle {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 .segmented {
   display: inline-flex;

@@ -87,20 +87,20 @@ async function copy(code: string) {
   <form class="card row" @submit.prevent="create">
     <div v-if="formError" class="alert err" style="flex-basis: 100%">{{ formError }}</div>
     <div class="field" style="flex: 3 1 280px">
-      <label>{{ t('shortlinks.target_url') }}</label>
-      <input v-model="form.target_url" type="url" required placeholder="https://…" />
+      <label for="sl-f1">{{ t('shortlinks.target_url') }}</label>
+      <input id="sl-f1" v-model="form.target_url" type="url" required placeholder="https://…" />
     </div>
     <div class="field">
-      <label>{{ t('shortlinks.code') }}</label>
-      <input v-model="form.code" class="mono" pattern="[A-Za-z0-9_\-]{3,64}" :placeholder="t('shortlinks.code_placeholder')" />
+      <label for="sl-f2">{{ t('shortlinks.code') }}</label>
+      <input id="sl-f2" v-model="form.code" class="mono" pattern="[A-Za-z0-9_\-]{3,64}" :placeholder="t('shortlinks.code_placeholder')" />
     </div>
     <div class="field">
-      <label>{{ t('shortlinks.title_field') }}</label>
-      <input v-model="form.title" />
+      <label for="sl-f3">{{ t('shortlinks.title_field') }}</label>
+      <input id="sl-f3" v-model="form.title" />
     </div>
     <div class="field">
-      <label>{{ t('common.expires') }}</label>
-      <input v-model="form.expires_at" type="datetime-local" />
+      <label for="sl-f4">{{ t('common.expires') }}</label>
+      <input id="sl-f4" v-model="form.expires_at" type="datetime-local" />
     </div>
     <button>{{ t('shortlinks.create') }}</button>
   </form>
@@ -113,7 +113,7 @@ async function copy(code: string) {
   <div v-if="error" class="alert err">{{ error }}</div>
 
   <div class="card table-wrap">
-    <table>
+    <table class="stack">
       <thead>
         <tr>
           <th>{{ t('shortlinks.short_link') }}</th>
@@ -126,19 +126,19 @@ async function copy(code: string) {
       </thead>
       <tbody>
         <tr v-for="l in linkPage.rows" :key="l.id">
-          <td>
-            <a :href="shortUrl(l.code)" target="_blank" class="mono">/s/{{ l.code }}</a>
+          <td :data-label="t('shortlinks.short_link')">
+            <a :href="shortUrl(l.code)" target="_blank" class="mono nowrap">/s/{{ l.code }}</a>
             <br v-if="l.title" /><span class="muted small">{{ l.title }}</span>
           </td>
-          <td class="mono small" style="max-width: 360px">{{ l.target_url }}</td>
-          <td>{{ l.clicks }}</td>
-          <td class="small">{{ fmtDate(l.expires_at) }}</td>
-          <td>
+          <td class="mono small" style="max-width: 360px; overflow-wrap: anywhere" :data-label="t('shortlinks.target')">{{ l.target_url }}</td>
+          <td :data-label="t('shortlinks.clicks')">{{ l.clicks }}</td>
+          <td class="small nowrap" :data-label="t('common.expires')">{{ fmtDate(l.expires_at) }}</td>
+          <td :data-label="t('common.status')">
             <span v-if="l.disabled" class="badge closed">{{ t('shortlinks.disabled') }}</span>
             <span v-else-if="expired(l)" class="badge warning">{{ t('shortlinks.expired') }}</span>
             <span v-else class="badge ok">{{ t('common.active') }}</span>
           </td>
-          <td>
+          <td class="actions">
             <div class="actions">
               <button class="ghost small" @click="copy(l.code)">{{ copied === l.code ? t('common.copied') : t('common.copy') }}</button>
               <button class="ghost small" @click="toggle(l)">{{ l.disabled ? t('shortlinks.enable') : t('shortlinks.disable') }}</button>

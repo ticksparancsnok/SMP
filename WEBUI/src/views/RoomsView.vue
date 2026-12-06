@@ -98,7 +98,7 @@ async function remove(r: Room) {
   <div v-if="error" class="alert err">{{ error }}</div>
 
   <div class="card table-wrap">
-    <table>
+    <table class="stack">
       <thead>
         <tr>
           <th>{{ t('common.name') }}</th>
@@ -111,16 +111,16 @@ async function remove(r: Room) {
       </thead>
       <tbody>
         <tr v-for="r in roomPage.rows" :key="r.id">
-          <td><strong>{{ r.name }}</strong></td>
-          <td>{{ r.building || '–' }}</td>
-          <td><div class="chips">
+          <td :data-label="t('common.name')"><strong>{{ r.name }}</strong></td>
+          <td :data-label="t('rooms.building')">{{ r.building || '–' }}</td>
+          <td :data-label="t('rooms.subnets')"><div class="chips">
             <span v-for="s in r.subnets" :key="s" class="badge mono">{{ s }}</span>
           </div></td>
-          <td>
+          <td :data-label="t('rooms.devices')">
             <RouterLink :to="{ path: '/devices', query: { room_id: r.id } }">{{ t('rooms.device_count', { count: r.device_count }) }}</RouterLink>
           </td>
-          <td class="muted">{{ r.description }}</td>
-          <td>
+          <td class="muted" :data-label="t('common.description')">{{ r.description }}</td>
+          <td class="actions">
             <div v-if="canWriteRoom(r)" class="actions">
               <button class="ghost small" @click="openEdit(r)">{{ t('common.edit') }}</button>
               <button class="danger small" @click="remove(r)">{{ t('common.delete') }}</button>
@@ -140,12 +140,12 @@ async function remove(r: Room) {
       <div v-if="formError" class="alert err">{{ formError }}</div>
       <div class="row">
         <div class="field">
-          <label>{{ t('common.name') }}</label>
-          <input v-model="form.name" required :placeholder="t('rooms.name_placeholder')" />
+          <label for="room-f1">{{ t('common.name') }}</label>
+          <input id="room-f1" v-model="form.name" required :placeholder="t('rooms.name_placeholder')" />
         </div>
         <div class="field">
-          <label>{{ t('rooms.building') }}</label>
-          <select v-model="form.building_id" :required="!orgWide">
+          <label for="room-f2">{{ t('rooms.building') }}</label>
+          <select id="room-f2" v-model="form.building_id" :required="!orgWide">
             <option v-if="orgWide" value="">{{ t('rooms.no_building') }}</option>
             <option v-else value="" disabled>{{ t('policies.choose') }}</option>
             <option v-for="b in writableBuildings" :key="b.id" :value="b.id">{{ b.name }}</option>
@@ -153,8 +153,8 @@ async function remove(r: Room) {
         </div>
       </div>
       <div class="field">
-        <label>{{ t('rooms.subnets_label') }}</label>
-        <textarea
+        <label for="room-f3">{{ t('rooms.subnets_label') }}</label>
+        <textarea id="room-f3"
           v-model="form.subnets"
           class="mono"
           placeholder="10.0.12.0/24"
@@ -164,8 +164,8 @@ async function remove(r: Room) {
         <span v-if="!orgWide" class="muted small">{{ t('rooms.subnets_unit_only') }}</span>
       </div>
       <div class="field">
-        <label>{{ t('common.description') }}</label>
-        <input v-model="form.description" />
+        <label for="room-f4">{{ t('common.description') }}</label>
+        <input id="room-f4" v-model="form.description" />
       </div>
       <div class="modal-foot">
         <button type="button" class="ghost" @click="open = false">{{ t('common.cancel') }}</button>

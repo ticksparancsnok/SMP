@@ -77,7 +77,13 @@ async function signOut() {
       </div>
     </aside>
     <main class="main">
-      <RouterView :key="route.path" />
+      <!-- one wrapper element: Transition needs a single root, and many views have several.
+           Keyed by path, so a ?tab= change does not replay the animation. -->
+      <RouterView v-slot="{ Component }">
+        <Transition name="page" mode="out-in">
+          <div :key="route.path"><component :is="Component" /></div>
+        </Transition>
+      </RouterView>
     </main>
   </div>
 </template>

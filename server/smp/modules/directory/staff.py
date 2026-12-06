@@ -8,8 +8,8 @@ docs/plans/modules-toggle.md section 5, so DNS doesn't depend on Monitoring).
 While a staff member (a user with `directory.staff_session`) is logged in at a PC, `device.staff_session` is
 true. The heartbeat (modules/agent/api.py) asks StaffTracker.update() on every presence report; that asks
 decide() and stores the answer. Who reads the flag is up to them: classroom (screen lock, monitoring and remote
-control are off, its setting `staff_exemption`) and agentdns (the PC resolves unfiltered, its setting
-`unfiltered_upstream`), each with its own check on the reading side.
+control are off, its setting `staff_exemption`) and agentdns (the PC resolves unfiltered, the dns switch
+`staff_unfiltered` and the setting `unfiltered_upstream`), each with its own check on the reading side.
 
 The flag is only computed while a consumer wants it for the PC's unit (wanted() below); otherwise it is cleared.
 The agent decides nothing here: the server matches the domain SID the agent reports with a directory user.
@@ -38,11 +38,11 @@ log = logging.getLogger(__name__)
 # account is S-1-5-21-<the PC's numbers>-<RID> and looks the same; it is told apart only by
 # not matching any user's objectSid.
 DOMAIN_USER_SID_RE = re.compile(r"S-1-5-21-\d{1,10}-\d{1,10}-\d{1,10}-\d{1,10}")
-# The consumers of the flag: (the modules that must be on for the unit, the module whose setting says it wants
-# the flag, that setting's field). Classroom is Monitoring; agentdns is DNS (needs the dns module as well).
+# The consumers of the flag: (the modules that must be on for the unit, the (module, setting field) pairs that must
+# all be set for it to want the flag). Classroom is Monitoring; DNS needs its switch and the unfiltered server (D-L4).
 CONSUMERS = (
-    (("classroom",), "classroom", "staff_exemption"),
-    (("dns", "agentdns"), "agentdns", "unfiltered_upstream"),
+    (("classroom",), (("classroom", "staff_exemption"),)),
+    (("dns", "agentdns"), (("dns", "staff_unfiltered"), ("agentdns", "unfiltered_upstream"))),
 )
 
 
@@ -64,17 +64,20 @@ async def staff_group_sid(db: AsyncSession, org_id: uuid.UUID) -> str | None:
 
 async def wanted(db: AsyncSession, registry: ModuleRegistry, org_id: uuid.UUID) -> bool:
     """Does a consumer want `device.staff_session` for this unit: Monitoring on and its setting `staff_exemption`
-    on, or DNS on and its setting `unfiltered_upstream` set."""
+    on, or DNS on with its switch `staff_unfiltered` on and the Agent DNS setting `unfiltered_upstream` set."""
     org = await db.get(Organization, org_id)
     if org is None:
         return False
-    for names, owner, field in CONSUMERS:
-        if not all(module_on(registry, org, n) for n in names):
-            continue
-        row = await db.get(ModuleSetting, (org_id, owner))
-        if getattr(registry.get(owner).settings_model.model_validate(row.data if row else {}), field):  # type: ignore[union-attr]
+    for names, fields in CONSUMERS:
+        if all(module_on(registry, org, n) for n in names) and all([await _setting(db, registry, org_id, owner, field)
+                                                                     for owner, field in fields]):
             return True
     return False
+
+
+async def _setting(db: AsyncSession, registry: ModuleRegistry, org_id: uuid.UUID, owner: str, field: str) -> Any:
+    row = await db.get(ModuleSetting, (org_id, owner))
+    return getattr(registry.get(owner).settings_model.model_validate(row.data if row else {}), field)  # type: ignore[union-attr]
 
 
 async def decide(db: AsyncSession, registry: ModuleRegistry, device: Device, user_name: str | None, user_sid: str | None) -> bool:

@@ -10,8 +10,9 @@ from sqlalchemy import ColumnElement, exists, func, or_, select
 
 from smp.core.context import Ctx, Principal
 from smp.core.db import utcnow
-from smp.core.models import AuditLog, Device, Group, PolicyAssignment, RoleAssignment, Room, User
+from smp.core.models import AuditLog, Building, Device, Group, PolicyAssignment, RoleAssignment, Room, User
 from smp.core.module import Widget, WidgetItem
+from smp.core.orgs import feature_enabled
 from smp.core.policy import assignment_scope
 
 # A device is online while its agent reports; agents check in at least every ~25 s
@@ -46,6 +47,17 @@ async def core_widgets(ctx: Ctx) -> list[Widget]:
 
     async def count(stmt) -> int:
         return (await ctx.db.scalar(stmt)) or 0
+
+    if p.can_anywhere("core.buildings.read"):
+        stmt = select(func.count()).select_from(Building).where(Building.org_id == ctx.org_id)
+        allowed = p.buildings_with("core.buildings.read")  # as GET /buildings lists them
+        if allowed is not None:
+            stmt = stmt.where(Building.id.in_(allowed))
+        # Fail closed: a grant that reaches no building shows no card rather than "0".
+        if allowed is None or allowed:
+            out.append(
+                Widget(id="core.buildings", title="Buildings", value=await count(stmt), icon="🏫", link="/buildings", order=5)
+            )
 
     if p.can_anywhere("core.rooms.read"):
         stmt = select(func.count()).select_from(Room).where(Room.org_id == ctx.org_id)
@@ -118,6 +130,16 @@ async def core_widgets(ctx: Ctx) -> list[Widget]:
             Widget(id="core.temporary_policies", title="Temporary policies", value=n, hint="e.g. exam mode",
                    icon="📋", link="/policies?tab=assignments", order=50)
         )
+
+    if p.can("core.modules.manage"):
+        features = dict.fromkeys(m.feature for m in ctx.registry if m.feature)  # as GET /modules/features
+        if features:
+            org = await ctx.get_org()
+            on = sum(feature_enabled(ctx.registry, org, f) for f in features)
+            out.append(
+                Widget(id="core.modules", title="Modules", value=on, hint=f"of {len(features)} features on",
+                       data={"on": on, "total": len(features)}, icon="🧩", link="/modules", order=70)
+            )
 
     if p.can_anywhere("core.audit.read"):
         in_scope = audit_in_scope(p)

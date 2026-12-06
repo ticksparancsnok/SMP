@@ -33,7 +33,8 @@ This module is the control plane for that:
              alone; dns/browser.py says what is in the list and how big it may be)
   doh        POST /api/v1/agentdns/agent/query (api.py, proxy.py): a signed DNS query in,
              the sinkhole's answer out
-  staff      with the policy's `staff_unfiltered` and the setting `unfiltered_upstream`, a PC where a staff
+  staff      with the dns module's switch `staff_unfiltered` (Settings, DNS content filtering; D-L4) and the
+             setting `unfiltered_upstream`, a PC where a staff
              member with the permission agentdns.unfiltered is logged in (device.staff_session, directory
              module) resolves through DoH only and the server forwards its queries to `unfiltered_upstream`
              (unfiltered_target). Any condition missing = filtered as for everyone (fails closed).
@@ -264,10 +265,8 @@ class AgentDnsPolicy(BaseModel):
         description="When no route to the sinkhole works: fail_open keeps an unfiltered fallback DNS server on the "
         "computer so the internet still works; fail_closed removes it (no internet until a route works), for exams",
     )
-    staff_unfiltered: bool = Field(
-        False, description="Staff members (permission agentdns.unfiltered) logged in at this computer resolve through "
-        "the server's unfiltered_upstream setting instead of the sinkhole. Needs that setting and staff sessions",
-    )
+    # `staff_unfiltered` used to be here; it is the dns module's unit-wide setting now (D-L4, migration 0028).
+    # Old policy data that still has it is ignored.
 
 
 def unit_sinkhole(slug: str) -> str | None:
@@ -351,13 +350,15 @@ async def _tunnel_gateway(db: AsyncSession, device: Device) -> str | None:
     return str(allocator.gateway_address(net))
 
 
-async def unfiltered_target(db: AsyncSession, registry, device: Device, policy: AgentDnsPolicy,
-                            settings: AgentDnsSettings) -> tuple[str, int] | None:
-    """Where this PC's queries go unfiltered, or None (filtered). Every condition must hold: the policy, the
-    setting, a staff session (the directory module sets device.staff_session from the user's SID and keeps
+async def unfiltered_target(db: AsyncSession, registry, device: Device, settings: AgentDnsSettings) -> tuple[str, int] | None:
+    """Where this PC's queries go unfiltered, or None (filtered). Every condition must hold: the dns module's
+    switch `staff_unfiltered` (D-L4), the setting `unfiltered_upstream`, a staff session (the directory module sets device.staff_session from the user's SID and keeps
     device -> SID in memory) and the permission of that user. An unknown user, a restart before the next
     heartbeat, or a missing directory module all mean None. Independent of Monitoring (the classroom module)."""
-    if not (policy.staff_unfiltered and settings.unfiltered_upstream and device.staff_session) or registry is None:
+    if not (settings.unfiltered_upstream and device.staff_session) or registry is None:
+        return None
+    switch = await db.get(ModuleSetting, (device.org_id, "dns"))
+    if not (switch and (switch.data or {}).get("staff_unfiltered") is True):  # fails closed: off unless set
         return None
     if (directory := registry.get("directory")) is None or (session := directory.staff.domain_sessions.get(device.id)) is None:
         return None
@@ -495,7 +496,7 @@ class AgentDnsModule(Module):
             await self._note_unfiltered(db, device, False)
             return None
         settings = await load_settings(db, device.org_id)
-        unfiltered = await unfiltered_target(db, self.registry, device, policy, settings) is not None
+        unfiltered = await unfiltered_target(db, self.registry, device, settings) is not None
         await self._note_unfiltered(db, device, unfiltered)
         section: dict[str, Any] = {"enabled": True, "failure_mode": policy.failure_mode}
         lan = lan_route(settings)
@@ -512,10 +513,12 @@ class AgentDnsModule(Module):
         section["lists_version"] = self.browser_lists.version(device.org_id)  # additive: old agents ignore it
         if org is not None and (rule := ad_rule(org)) is not None:
             section["rules"] = [rule]
+        # The browsers' block list is the school list too: a staff PC goes without it (D-L3). The agent clears its
+        # browser policy when the field is missing, and it comes back with the next config after the logoff.
         browser = await self.browser_lists.get(device.org_id)
-        if browser.entries:
+        if browser.entries and not unfiltered:
             section["browser_blocklist"] = list(browser.entries)
-        if browser.truncated:
+        if browser.truncated and not unfiltered:
             section["browser_blocklist_truncated"] = True
         if unfiltered:  # keys only these PCs get: everybody else's config is as it was
             section["unfiltered"] = True

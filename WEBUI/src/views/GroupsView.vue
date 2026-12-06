@@ -186,7 +186,7 @@ async function saveMembers() {
   <div v-if="error" class="alert err">{{ error }}</div>
 
   <div class="card table-wrap">
-    <table>
+    <table class="stack">
       <thead>
         <tr>
           <th>{{ t('common.name') }}</th>
@@ -200,18 +200,18 @@ async function saveMembers() {
       </thead>
       <tbody>
         <tr v-for="g in groupPage.rows" :key="g.id">
-          <td><strong>{{ g.name }}</strong></td>
-          <td><span class="badge">{{ groupKindLabel(g.kind) }}</span></td>
-          <td class="muted">{{ g.description }}</td>
-          <td>
+          <td :data-label="t('common.name')"><strong>{{ g.name }}</strong></td>
+          <td :data-label="t('common.type')"><span class="badge">{{ groupKindLabel(g.kind) }}</span></td>
+          <td class="muted" :data-label="t('common.description')">{{ g.description }}</td>
+          <td :data-label="t('groups.buildings')">
             <span v-if="!g.building_ids.length" class="muted">{{ t('groups.school_wide') }}</span>
             <div v-else class="chips">
               <span v-for="id in g.building_ids" :key="id" class="badge">{{ buildingName(id) ?? '?' }}</span>
             </div>
           </td>
-          <td>{{ g.member_count }}</td>
-          <td class="small">{{ (g.teachers ?? []).map((t) => t.display_name || t.username).join(', ') || '–' }}</td>
-          <td>
+          <td :data-label="t('groups.members')">{{ g.member_count }}</td>
+          <td class="small" :data-label="t('groups.teachers')">{{ (g.teachers ?? []).map((t) => t.display_name || t.username).join(', ') || '–' }}</td>
+          <td class="actions">
             <div class="actions">
               <button class="ghost small" @click="openMembers(g)">{{ t('groups.members') }}</button>
               <button v-if="canWrite" class="ghost small" @click="openTeachers(g)">{{ t('groups.teachers') }}</button>
@@ -235,19 +235,19 @@ async function saveMembers() {
       <div v-if="formError" class="alert err">{{ formError }}</div>
       <div class="row">
         <div class="field">
-          <label>{{ t('common.name') }}</label>
-          <input v-model="form.name" required :placeholder="t('groups.name_placeholder')" />
+          <label for="grp-f1">{{ t('common.name') }}</label>
+          <input id="grp-f1" v-model="form.name" required :placeholder="t('groups.name_placeholder')" />
         </div>
         <div class="field">
-          <label>{{ t('common.type') }}</label>
-          <select v-model="form.kind">
+          <label for="grp-f2">{{ t('common.type') }}</label>
+          <select id="grp-f2" v-model="form.kind">
             <option v-for="k in GROUP_KINDS" :key="k" :value="k">{{ groupKindLabel(k) }}</option>
           </select>
         </div>
       </div>
       <div class="field">
-        <label>{{ t('common.description') }}</label>
-        <input v-model="form.description" />
+        <label for="grp-f3">{{ t('common.description') }}</label>
+        <input id="grp-f3" v-model="form.description" />
       </div>
       <div v-if="buildings.length" class="field">
         <label>{{ t('groups.buildings') }}</label>
@@ -277,8 +277,8 @@ async function saveMembers() {
       <div v-if="teacherError || teacherPage.error" class="alert err">{{ teacherError || teacherPage.error }}</div>
       <div class="row">
         <div class="field">
-          <label>{{ t('groups.filter') }}</label>
-          <input v-model="teacherFilter" type="search" :placeholder="t('groups.filter_placeholder')" />
+          <label for="grp-f4">{{ t('groups.filter') }}</label>
+          <input id="grp-f4" v-model="teacherFilter" type="search" :placeholder="t('groups.filter_placeholder')" />
         </div>
       </div>
       <div class="check-list">
@@ -302,8 +302,8 @@ async function saveMembers() {
     <div class="stack">
       <div v-if="memberError || memberPage.error" class="alert err">{{ memberError || memberPage.error }}</div>
       <div class="field">
-        <label>{{ t('groups.filter') }}</label>
-        <input v-model="memberFilter" type="search" :placeholder="t('groups.filter_placeholder')" />
+        <label for="grp-f5">{{ t('groups.filter') }}</label>
+        <input id="grp-f5" v-model="memberFilter" type="search" :placeholder="t('groups.filter_placeholder')" />
       </div>
       <div class="check-list">
         <label v-for="u in memberPage.rows" :key="u.id" class="check" style="padding: 3px 0">

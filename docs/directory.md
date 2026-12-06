@@ -146,6 +146,8 @@ Audit actions written by the module (all actor "system", name "directory"): `dir
 
 ## Several units
 
+> **Multi-unit (several schools on one instance) is still being tested and is not stable yet.** Use a single-unit install for production.
+
 An install that hosts several schools (units, `docs/plans/phase11-multiunit-dc2.md`) has one domain and one DC per unit, and the sync works per unit:
 
 - A unit with its own `ad_domain` column reads what its DC publishes in `<SMP_AD_SHARE_DIR>-<slug>` (so `/dc-share-<slug>`: `info.json`, `ca.pem`, `sync-password`); the DC's `info.json` must name that domain. A unit without the column uses `SMP_AD_DOMAIN` and `/dc-share` itself, exactly as a single-school install.

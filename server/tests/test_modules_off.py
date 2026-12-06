@@ -6,6 +6,7 @@
 back while the sinkhole is silent, the DoH relay turns the unit's PCs away, Monitoring closes its live sessions, and the
 directory ignores domain events."""
 
+import asyncio
 import json
 import uuid
 
@@ -135,6 +136,26 @@ async def test_monitoring_off_closes_the_live_sessions(app, org, admin):
     stops = [e for e in (await admin.get("/api/v1/audit", params={"action": "classroom."})).json()
              if e["action"] in ("classroom.watch.stop", "classroom.remote.stop")]
     assert {e["action"] for e in stops} == {"classroom.watch.stop", "classroom.remote.stop"}
+
+
+async def test_monitoring_off_drops_the_saved_locks(app, org, admin):
+    room, (pc,), (device_id,) = await setup(app, admin)
+    lock = await admin.post(f"/api/v1/classroom/rooms/{room['id']}/lock", json={"device_ids": [device_id]})
+    assert lock.json()["locked"] == [device_id]
+    assert "lock" in (await pc.heartbeat()).json()["config"]["classroom"]
+
+    assert (await toggle(admin, "monitoring", False)).status_code == 200
+    for _ in range(50):  # the locks are dropped by the core.modules.changed handler, just after the answer
+        unlocks = (await admin.get("/api/v1/audit", params={"action": "classroom.unlock"})).json()
+        if unlocks:
+            break
+        await asyncio.sleep(0.05)
+    assert [e["details"] for e in unlocks] == [{"count": 1, "reason": "monitoring switched off"}]
+
+    # on again: the lock went with the switch, so the PC is not locked again (D-L2)
+    assert (await toggle(admin, "monitoring", True)).status_code == 200
+    assert "lock" not in (await pc.heartbeat()).json()["config"]["classroom"]
+    assert (await admin.get(f"/api/v1/classroom/rooms/{room['id']}")).json()["devices"][0]["locked"] is False
 
 
 async def test_directory_ignores_domain_events_of_a_unit_with_domain_off(app, org, monkeypatch):

@@ -282,6 +282,25 @@ async def test_dashboard(app, admin):
     assert [d["hostname"] for d in loose["items"]] == ["pc-loose"]
 
 
+async def test_device_list_filters_by_status_and_online(admin):
+    ids = {h: (await admin.post("/api/v1/devices", json={"hostname": h})).json()["id"] for h in ("pc-on", "pc-off", "pc-new")}
+    async with db.sessionmaker()() as s:  # pc-on reported just now, pc-off an hour ago; pc-new stays pending
+        for h, ago in (("pc-on", timedelta(seconds=5)), ("pc-off", timedelta(hours=1))):
+            await s.execute(text("UPDATE devices SET status = 'active', last_seen_at = :t WHERE id = :i"),
+                            {"t": utcnow() - ago, "i": ids[h]})
+        await s.commit()
+
+    async def names(**params):
+        page = (await admin.get("/api/v1/devices", params=params)).json()
+        assert page["total"] == len(page["items"])
+        return [d["hostname"] for d in page["items"]]
+
+    assert await names(status="active") == ["pc-off", "pc-on"]
+    assert await names(status="pending") == ["pc-new"]
+    assert await names(online="true") == ["pc-on"]
+    assert (await admin.get("/api/v1/devices", params={"status": "bogus"})).status_code == 422
+
+
 async def test_serves_ui(tmp_path, migrated_db):
     import httpx
 

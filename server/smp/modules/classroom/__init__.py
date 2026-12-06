@@ -232,9 +232,13 @@ class ClassroomModule(Module):
 
     async def close_sessions(self, org_id: uuid.UUID) -> None:
         """Monitoring was switched off for a unit: end its live watches and remote control sessions at once (the
-        control WebSocket notices and audits its own end). The PCs drop their lock and capture with their config."""
+        control WebSocket notices and audits its own end). The PCs drop their lock and capture with their config, and
+        the saved locks are deleted, so switching Monitoring on again locks nobody (decision D-L2)."""
+        from sqlalchemy import delete
+
         from smp.core import db as database
         from smp.core.models import AuditLog, Organization
+        from smp.modules.classroom.models import ClassroomLock
 
         async with database.sessionmaker()() as s:
             org = await s.get(Organization, org_id)
@@ -247,6 +251,12 @@ class ClassroomModule(Module):
                 s.add(AuditLog(org_id=org_id, actor_type="user", actor_id=str(v.user_id), actor_name=v.user_name,
                                action="classroom.watch.stop", target_type="room", target_id=str(room_id),
                                details={"reason": "monitoring switched off"}))
+            unlocked = (await s.execute(delete(ClassroomLock).where(ClassroomLock.org_id == org_id)
+                                        .returning(ClassroomLock.device_id))).scalars().all()
+            if unlocked:
+                s.add(AuditLog(org_id=org_id, actor_type="system", actor_name="modules", action="classroom.unlock",
+                               target_type="organization", target_id=str(org_id),
+                               details={"count": len(unlocked), "reason": "monitoring switched off"}))
             await s.commit()
 
     async def agent_config(self, db: AsyncSession, device) -> dict[str, Any] | None:

@@ -8,7 +8,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { api, errorText } from '../api/client'
 import type { Widget } from '../api/types'
-import { fmtRelative, fmtTime } from '../format'
+import { auditActionLabel, fmtRelative, fmtTime } from '../format'
 import { t, tOr } from '../i18n'
 import { hasModule, isStaff, routeTitle, session } from '../session'
 
@@ -20,6 +20,8 @@ const PLANNED_CARDS: { module: string; icon: string; link: string }[] = []
 // The server sends English title/hint; translate by widget id, rebuilding the hint
 // from widget.data so numbers and plurals fit the language.
 const cardTitle = (w: Widget) => tOr(`widget.${w.id}`, w.title)
+// Recent activity lists audit actions: show them as readable text (raw code when untranslated).
+const itemLabel = (w: Widget, label: string) => (w.id === 'core.recent_activity' ? auditActionLabel(label) : label)
 const cardHint = (w: Widget) => (w.hint ? tOr(`widget.${w.id}.hint`, w.hint, w.data ?? {}) : '')
 
 // Every card refreshes on this interval while the tab is visible, and right away when
@@ -112,7 +114,7 @@ onBeforeUnmount(() => {
   </div>
   <p v-if="loaded && !widgets.length && !error" class="empty">{{ t('dashboard.no_stats') }}</p>
 
-  <div class="grid" style="align-items: start">
+  <div class="grid" style="align-items: start; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr))">
     <div v-for="w in lists" :key="w.id" class="card">
       <div class="spread">
         <h2>{{ w.icon }} {{ cardTitle(w) }}</h2>
@@ -120,8 +122,8 @@ onBeforeUnmount(() => {
       </div>
       <ul v-if="w.items?.length" class="item-list">
         <li v-for="(it, i) in w.items" :key="i">
-          <RouterLink v-if="it.link" :to="it.link" class="mono item-label">{{ it.label }}</RouterLink>
-          <span v-else class="mono item-label">{{ it.label }}</span>
+          <RouterLink v-if="it.link" :to="it.link" class="item-label" :title="it.label">{{ itemLabel(w, it.label) }}</RouterLink>
+          <span v-else class="item-label" :title="it.label">{{ itemLabel(w, it.label) }}</span>
           <span class="muted small item-value">
             {{ it.value }}<template v-if="it.at"> · {{ fmtRelative(it.at) }}</template>
           </span>

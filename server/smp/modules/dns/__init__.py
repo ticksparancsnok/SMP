@@ -21,6 +21,11 @@ class DnsSettings(BaseModel):
         "hu",
         description="Language of the page shown for a blocked site (visitors can still switch it there)",
     )
+    staff_unfiltered: bool = Field(
+        False,
+        description="Staff members (permission agentdns.unfiltered) logged in at a computer with agent DNS resolve "
+        "unfiltered, through the Agent DNS setting unfiltered_upstream (empty there = off). Unit-wide (D-L4)",
+    )
 
 
 class DnsPolicy(BaseModel):

@@ -372,7 +372,7 @@ async def authenticate_agent(request: Request) -> tuple[AgentDevice, bytes]:
     fp = request.headers.get("x-smp-key", "")
     async with db.sessionmaker()() as s:
         device = (await s.execute(select(Device).where(Device.agent_id == fp, Device.agent_public_key.is_not(None)))).scalar_one_or_none()
-        if device is None:
+        if device is None or device.status == DeviceStatus.RETIRED:
             raise _unauthorized("unknown device")
         await _check_unit(s, request, device)
         key = device.agent_public_key
@@ -481,7 +481,7 @@ async def heartbeat(request: Request):
 
     async with db.sessionmaker()() as s:
         device = (await s.execute(select(Device).where(Device.agent_id == fp, Device.agent_public_key.is_not(None)))).scalar_one_or_none()
-        if device is None:
+        if device is None or device.status == DeviceStatus.RETIRED:
             raise _unauthorized("unknown device")
         await _check_unit(s, request, device)
         await _verify(request, device.agent_public_key, raw)

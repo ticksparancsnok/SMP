@@ -206,7 +206,9 @@ class DomainJoinService:
             if org is None:
                 return False
             rows = (await s.execute(select(DomainJoin, Device).join(Device, Device.id == DomainJoin.device_id).where(
-                DomainJoin.org_id == org_id, Device.status == DeviceStatus.ACTIVE, Device.agent_public_key.is_not(None)))).all()
+                DomainJoin.org_id == org_id, Device.status == DeviceStatus.ACTIVE, Device.agent_public_key.is_not(None))
+                # locked: a PC's report that lands meanwhile waits, so it isn't overwritten with a stale state
+                .with_for_update(of=DomainJoin))).all()
             for row, device in rows:
                 before = row.state
                 if leave_wanted_for(org, device):

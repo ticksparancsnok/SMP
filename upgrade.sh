@@ -41,7 +41,7 @@
 #    The domain controller, if it has a backup, is always imported back (its state isn't
 #    kept: the domain goes back to the moment of the backup).
 #    If replacing the files fails, only the files are put back (nothing else had changed).
-#    With several schools on one stack (docker-compose.units.yml), tools/units.sh then runs once more
+#    With several schools on one stack (docker-compose.units.yml; multi-unit is still being tested, not stable yet), tools/units.sh then runs once more
 #    (the file is made by the new server, and is not part of the release); a failure there is a warning.
 # 7. summarizes: versions before -> after, files changed, where the backup is, and removes
 #    the older upgrade backups: only the newest one is kept
@@ -354,6 +354,7 @@ main() {
     # by the new one, now that it is up, so that a changed generator takes effect. The upgrade itself worked: only a warning.
     if [ -f docker-compose.units.yml ] && [ -f tools/units.sh ] && env_get COMPOSE_FILE | tr ':' '\n' | grep -qx docker-compose.units.yml; then
         step "Making the schools' compose file again (tools/units.sh)"
+        warn "Multi-unit (several schools on one instance) is still being tested and is not stable yet. Use a single-unit install for production."
         sh tools/units.sh || warn "tools/units.sh failed (see above): the units run as before; run it again once the cause is fixed."
     fi
 

@@ -5142,6 +5142,8 @@ export interface operations {
                 unassigned?: boolean;
                 ip?: string | null;
                 q?: string | null;
+                status?: components["schemas"]["DeviceStatus"] | null;
+                online?: boolean;
                 limit?: number;
                 offset?: number;
             };

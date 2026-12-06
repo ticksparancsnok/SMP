@@ -140,7 +140,7 @@ async def dns_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))) -
         policy = await effective_policy(ctx.db, d) if any_policy else None
         on = policy is not None and policy.enabled
         unfiltered = (policy is not None and on and settings is not None
-                      and await unfiltered_target(ctx.db, ctx.registry, d, policy, settings) is not None)
+                      and await unfiltered_target(ctx.db, ctx.registry, d, settings) is not None)
         out.append(DeviceDns(device_id=d.id, enabled=on, failure_mode=policy.failure_mode if on and policy else None,
                              unfiltered=unfiltered, reported=reports.get(d.id)))
     return out

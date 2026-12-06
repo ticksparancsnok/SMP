@@ -104,6 +104,8 @@ mode. The [software chart](guides/software-chart/README.md) shows each mode in p
 | [Architecture](docs/architecture.md) | Design decisions, data model, policies and permissions. |
 | [Writing a module](docs/writing-a-module.md) | Adding a feature: backend module and UI page. |
 
+> **Multi-unit (several schools on one instance) is still being tested and is not stable yet.** Use a single-unit install for production.
+
 ## 🛠️ Everyday commands
 
 Run these in the install folder (e.g. `/opt/smp`):

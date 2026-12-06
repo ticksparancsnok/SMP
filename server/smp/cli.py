@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from alembic.config import Config  # ruff: ignore[typing-only-third-party-import]
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 if TYPE_CHECKING:
     from smp.core.models import Organization
@@ -292,6 +292,10 @@ async def _modules(args) -> None:
                 s.add(AuditLog(org_id=org.id, actor_type="system", actor_name="cli", action="core.modules.toggle",
                                target_type="organization", target_id=str(org.id),
                                details={"feature": change, "enabled": bool(args.enable)}))
+                if change == "monitoring" and not args.enable:  # no event from here: drop the saved locks now (D-L2)
+                    from smp.modules.classroom.models import ClassroomLock  # ruff: ignore[import-outside-top-level]
+
+                    await s.execute(delete(ClassroomLock).where(ClassroomLock.org_id == org.id))
                 await s.commit()
                 if change == "dns":  # no event from here: push the lists now (empty while off), or the sinkhole keeps filtering
                     from smp.modules.dns.api import sync_org  # ruff: ignore[import-outside-top-level]

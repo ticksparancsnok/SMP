@@ -152,19 +152,19 @@ function saved() {
 
   <div class="toolbar">
     <div class="field">
-      <label>{{ t('common.search') }}</label>
-      <input v-model="q" :placeholder="t('users.search_placeholder')" />
+      <label for="usr-f1">{{ t('common.search') }}</label>
+      <input id="usr-f1" v-model="q" :placeholder="t('users.search_placeholder')" />
     </div>
     <div class="field">
-      <label>{{ t('users.role') }}</label>
-      <select v-model="role">
+      <label for="usr-f2">{{ t('users.role') }}</label>
+      <select id="usr-f2" v-model="role">
         <option value="">{{ t('common.all') }}</option>
         <option v-for="r in ROLES.filter((x) => x !== 'guest' || session.me?.guests_available)" :key="r" :value="r">{{ roleLabel(r) }}</option>
       </select>
     </div>
     <div v-if="groups.length" class="field">
-      <label>{{ t('common.class_or_group') }}</label>
-      <select v-model="groupFilter">
+      <label for="usr-f3">{{ t('common.class_or_group') }}</label>
+      <select id="usr-f3" v-model="groupFilter">
         <option value="">{{ t('common.all') }}</option>
         <option v-for="g in groups" :key="g.id" :value="g.id">{{ g.name }}</option>
       </select>
@@ -194,7 +194,7 @@ function saved() {
   <div v-if="error" class="alert err">{{ error }}</div>
 
   <div class="card table-wrap">
-    <table>
+    <table class="stack">
       <thead>
         <tr>
           <th>{{ t('common.username') }}</th>
@@ -208,19 +208,19 @@ function saved() {
       </thead>
       <tbody>
         <tr v-for="u in users" :key="u.id">
-          <td class="mono">{{ u.username }}</td>
-          <td>
+          <td class="mono nowrap" :data-label="t('common.username')">{{ u.username }}</td>
+          <td :data-label="t('common.name')">
             {{ u.display_name }}<br v-if="u.email" /><span class="muted small">{{ u.email }}</span>
           </td>
-          <td><div class="chips">
+          <td :data-label="t('common.roles')"><div class="chips">
             <span v-for="(r, i) in u.roles" :key="i" class="badge info">
               {{ roleLabel(r.role) }}{{ roleScopeName(r, buildings, rooms) ? ` – ${roleScopeName(r, buildings, rooms)}` : '' }}
             </span>
           </div></td>
-          <td><div class="chips">
+          <td :data-label="t('common.class_or_group')"><div class="chips">
             <span v-for="g in u.groups" :key="g.id" class="badge">{{ g.name }}</span>
           </div></td>
-          <td>
+          <td :data-label="t('common.status')">
             <div class="chips">
               <span v-if="u.disabled" class="badge danger">{{ t('users.disabled') }}</span>
               <span v-else class="badge ok">{{ t('common.active') }}</span>
@@ -253,8 +253,8 @@ function saved() {
               </span>
             </div>
           </td>
-          <td class="muted">{{ fmtRelative(u.last_login_at) }}</td>
-          <td>
+          <td class="muted nowrap" :data-label="t('users.last_login')">{{ fmtRelative(u.last_login_at) }}</td>
+          <td class="actions">
             <div v-if="!canWrite && u.can_reset_password" class="actions">
               <button class="ghost small" @click="teacherReset(u)">{{ t('users.new_otp') }}</button>
             </div>

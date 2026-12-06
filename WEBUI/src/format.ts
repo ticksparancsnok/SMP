@@ -75,6 +75,14 @@ export function fmtDate(iso: string | null | undefined): string {
   return new Date(iso).toLocaleString(intlLocale(), { dateStyle: 'short', timeStyle: 'short' })
 }
 
+/** Date and time the same everywhere in a table, in local time and whatever the UI language: 2026-12-06 14:31. */
+export const fmtStamp = (iso: string | null | undefined): string => (iso ? toLocalInput(iso).replace('T', ' ') : '–')
+
+/** A readable name of an audit action (core.auth.password_change -> "Password changed"); the raw code when untranslated. */
+export const auditActionLabel = (code: string) =>
+  // domainjoin.<state> comes straight from the PC's report: the Devices page's wording for that state
+  tOr(`audit.action.${code}`, code.startsWith('domainjoin.') ? tOr(`devices.join.${code.slice(11)}`, code) : code)
+
 export function fmtTime(d: Date): string {
   return d.toLocaleTimeString(intlLocale())
 }

@@ -19,14 +19,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 
 <template>
   <Teleport to="body">
-    <div class="modal-backdrop" @mousedown.self="emit('close')">
-      <div class="modal card" :class="{ wide }" role="dialog" aria-modal="true">
-        <div class="spread modal-head">
-          <h2>{{ title }}</h2>
-          <button class="ghost small" :aria-label="t('common.close')" @click="emit('close')">✕</button>
+    <Transition name="dlg" appear>
+      <div class="modal-backdrop" @mousedown.self="emit('close')">
+        <div class="modal card" :class="{ wide }" role="dialog" aria-modal="true">
+          <div class="spread modal-head">
+            <h2>{{ title }}</h2>
+            <button class="ghost small" :aria-label="t('common.close')" @click="emit('close')">✕</button>
+          </div>
+          <div class="modal-body"><slot /></div>
         </div>
-        <slot />
       </div>
-    </div>
+    </Transition>
   </Teleport>
 </template>

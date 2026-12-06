@@ -232,7 +232,7 @@ Retire used to be a status edit with no side effects. It is now three actions (`
 - Errors: 409 `core.device.not_active`, `not_retiring`, `not_retired`. Uninstalling the agent is unchanged.
 
 ### Staff detection (`server/smp/modules/directory/staff.py`)
-Whether a staff member is logged on at a PC (`devices.staff_session`) is decided in the **directory** module, which is always on, and not in classroom: the heartbeat's `user_sid` is matched with a directory user holding the permission `directory.staff_session`. Two consumers read the flag, each with its own switch: classroom (screen lock, monitoring and remote control off; setting `staff_exemption`, **off by default**) and agentdns (the PC resolves unfiltered; policy `staff_unfiltered` + setting `unfiltered_upstream`, empty = off). The flag is computed only while a consumer is on for the unit and wants it, so DNS does not depend on Monitoring.
+Whether a staff member is logged on at a PC (`devices.staff_session`) is decided in the **directory** module, which is always on, and not in classroom: the heartbeat's `user_sid` is matched with a directory user holding the permission `directory.staff_session`. Two consumers read the flag, each with its own switch: classroom (screen lock, monitoring and remote control off; setting `staff_exemption`, **off by default**) and agentdns (the PC resolves unfiltered and the browsers' block list is lifted; the dns switch `staff_unfiltered` ("Staff are exempt" on Settings → DNS content filtering, D-L4) + setting `unfiltered_upstream`, empty = off). The flag is computed only while a consumer is on for the unit and wants it, so DNS does not depend on Monitoring.
 
 ### Agents (`server/smp/modules/agent/`, `agent/`)
 - **Identity:** each PC makes an ECDSA P-256 key on install. Its fingerprint (SHA-256 of the public key) is the device's identity; the IP is not (it changes, laptops move between VLANs). There are no tokens or passwords: every request is signed (`X-SMP-Key`, `X-SMP-Time`, `X-SMP-Signature` over method, path, time and body hash; 5 minutes' clock skew; replayed signatures refused). The format is described in `agent/smp-agent/src/core/identity.rs` and `server/smp/modules/agent/crypto.py`, which must agree.
@@ -283,6 +283,8 @@ Approved PCs join the school's Windows domain by themselves: the policy kind `do
 - The server (8000) and the block page/sync API (8080) are not published; only nginx (80/443) and DNS (port 53 on the LAN address `SMP_SINKHOLE_IP`; CoreDNS listens on 1053 inside its container) are. The DNS container keeps the last synced lists on the `dnsdata` volume.
 
 ## Several units on one install
+
+> **Multi-unit (several schools on one instance) is still being tested and is not stable yet.** Use a single-unit install for production.
 
 Phase 11 (design and decisions: [plans/phase11-multiunit-dc2.md](plans/phase11-multiunit-dc2.md); how to run it: [hosting.md](hosting.md), section 8). One server, one database, one gateway serve several schools. This is for **hosted** installs: tunnel and DNS over HTTPS only, no school LAN. One school on one stack stays the default, and a single-unit install behaves as it did before.
 

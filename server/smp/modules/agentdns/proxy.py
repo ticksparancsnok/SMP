@@ -176,7 +176,7 @@ class DohProxy:
                 settings = await load_settings(s, device.org_id)
                 upstream = upstream_of(settings)
                 if policy is not None and self.module is not None:
-                    unfiltered = await unfiltered_target(s, self.module.registry, device, policy, settings)
+                    unfiltered = await unfiltered_target(s, self.module.registry, device, settings)
             except ValueError:  # a bad SMP_DNS_UPSTREAM: nothing can be forwarded
                 log.warning("agentdns: SMP_DNS_UPSTREAM is not host:port")
                 enabled = False

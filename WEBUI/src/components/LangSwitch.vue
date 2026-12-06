@@ -63,4 +63,10 @@ function choose(code: Locale) {
   background: var(--accent-soft);
   color: var(--text);
 }
+@media (width<=860px) {
+  .lang-switch button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
 </style>

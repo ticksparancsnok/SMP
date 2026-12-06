@@ -20,6 +20,8 @@ from sqlalchemy import func, or_
 
 from smp.core.api import ORMModel, Page
 from smp.core.context import Ctx, require
+from smp.core.dashboard import ONLINE_WINDOW
+from smp.core.db import utcnow
 from smp.core.errors import AppError
 from smp.core.models import Device, DeviceStatus, Room, TargetType
 from smp.core.orgs import module_on
@@ -104,6 +106,8 @@ async def list_devices(
     unassigned: bool = False,
     ip: IPvAnyAddress | None = None,
     q: str | None = None,
+    device_status: DeviceStatus | None = Query(None, alias="status"),
+    online: bool = False,
     limit: int = Query(200, le=2000),
     offset: int = 0,
 ):
@@ -120,6 +124,10 @@ async def list_devices(
     if q:
         like = f"%{q}%"
         stmt = stmt.where(or_(Device.hostname.ilike(like), Device.display_name.ilike(like), Device.mac.ilike(like)))
+    if device_status:
+        stmt = stmt.where(Device.status == device_status)
+    if online:  # active and heard from lately, as the home page counts them
+        stmt = stmt.where(Device.status == DeviceStatus.ACTIVE, Device.last_seen_at >= utcnow() - ONLINE_WINDOW)
     total = await ctx.db.scalar(stmt.with_only_columns(func.count()).order_by(None))
     rows = await ctx.db.execute(stmt.order_by(Device.hostname).limit(limit).offset(offset))
     return Page(items=list(rows.scalars()), total=total or 0)

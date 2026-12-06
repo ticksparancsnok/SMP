@@ -10,12 +10,14 @@
 // Labels: `<i18nPrefix>.<field>` and `<i18nPrefix>.<field>.help` when translated,
 // otherwise the schema's (English) title and description. Enum option labels:
 // `<i18nPrefix>.<field>.<value>`, otherwise the raw value.
+import { useId } from 'vue'
 import type { JsonSchema } from '../api/types'
 import { t, tOr } from '../i18n'
 
 // `required`: keys of fields the form must have filled in beyond what the schema says (e.g. a field that is
 // only mandatory in some installs); such a field gets the browser's required check and no "optional" tag.
 const props = defineProps<{ schema: JsonSchema; disabled?: boolean; i18nPrefix?: string; required?: string[] }>()
+const uid = useId()
 const model = defineModel<Record<string, unknown>>({ required: true })
 
 interface Field {
@@ -75,8 +77,9 @@ function setText(f: Field, raw: string) {
         {{ f.title }}
       </label>
       <template v-else>
-        <label>{{ f.title }}<span v-if="f.nullable" class="muted"> {{ t('common.optional') }}</span></label>
+        <label :for="`${uid}-${f.key}`">{{ f.title }} <span v-if="f.nullable" class="muted">{{ t('common.optional') }}</span></label>
         <input
+          :id="`${uid}-${f.key}`"
           v-if="f.type === 'integer' || f.type === 'number'"
           type="number"
           :step="f.type === 'integer' ? 1 : 'any'"
@@ -85,6 +88,7 @@ function setText(f: Field, raw: string) {
           @input="setNumber(f, ($event.target as HTMLInputElement).value)"
         />
         <textarea
+          :id="`${uid}-${f.key}`"
           v-else-if="f.type.startsWith('array')"
           class="mono"
           style="min-height: 70px"
@@ -93,6 +97,7 @@ function setText(f: Field, raw: string) {
           @input="setList(f, ($event.target as HTMLTextAreaElement).value)"
         ></textarea>
         <select
+          :id="`${uid}-${f.key}`"
           v-else-if="f.options"
           :value="(f.key in model ? model[f.key] : f.default) ?? ''"
           :disabled="props.disabled"
@@ -102,6 +107,7 @@ function setText(f: Field, raw: string) {
           <option v-for="o in f.options" :key="o.value" :value="o.value">{{ o.label }}</option>
         </select>
         <input
+          :id="`${uid}-${f.key}`"
           v-else
           :value="model[f.key] ?? ''"
           :disabled="props.disabled"

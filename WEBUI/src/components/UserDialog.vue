@@ -216,8 +216,8 @@ async function resetPassword(generate: boolean) {
       <div v-if="!mayEdit" class="alert err">{{ t('code.users.not_editable') }}</div>
       <div class="row">
         <div class="field">
-          <label>{{ t('common.username') }}</label>
-          <input
+          <label for="ud-f1">{{ t('common.username') }}</label>
+          <input id="ud-f1"
             v-model="form.username"
             :disabled="!isNew"
             required
@@ -227,13 +227,13 @@ async function resetPassword(generate: boolean) {
           />
         </div>
         <div class="field">
-          <label>{{ t('common.display_name') }}</label>
-          <input v-model="form.display_name" />
+          <label for="ud-f2">{{ t('common.display_name') }}</label>
+          <input id="ud-f2" v-model="form.display_name" />
         </div>
       </div>
       <div class="field">
-        <label>{{ t('common.email') }}</label>
-        <input v-model="form.email" type="email" />
+        <label for="ud-f3">{{ t('common.email') }}</label>
+        <input id="ud-f3" v-model="form.email" type="email" />
       </div>
       <div v-if="isNew" class="field">
         <label>{{ isGuest ? t('userdlg.guest_password_label') : t('userdlg.password_label') }}</label>
@@ -321,8 +321,8 @@ async function resetPassword(generate: boolean) {
       @submit.prevent="resetPassword(false)"
     >
       <div class="field">
-        <label>{{ wasGuest ? t('userdlg.reset_label_guest') : t('userdlg.reset_label') }}</label>
-        <input v-model="newPassword" type="password" minlength="8" autocomplete="new-password" :placeholder="t('userdlg.reset_placeholder')" />
+        <label for="ud-f4">{{ wasGuest ? t('userdlg.reset_label_guest') : t('userdlg.reset_label') }}</label>
+        <input id="ud-f4" v-model="newPassword" type="password" minlength="8" autocomplete="new-password" :placeholder="t('userdlg.reset_placeholder')" />
       </div>
       <button class="ghost">{{ t('userdlg.reset_set') }}</button>
       <button v-if="!wasGuest" type="button" class="ghost" @click="resetPassword(true)">{{ t('users.new_otp') }}</button>

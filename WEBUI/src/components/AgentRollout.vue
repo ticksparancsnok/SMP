@@ -73,8 +73,16 @@ function promote() {
 </script>
 
 <template>
-  <div class="card">
-    <h2>{{ t('rollout.title') }}</h2>
+  <!-- collapsed: it is rarely needed and would fill the first screen above the device list -->
+  <details class="card rollout">
+    <summary>
+      <strong>{{ t('rollout.title') }}</strong>
+      <span v-if="data" class="muted small">
+        · {{ t('rollout.builds') }}: {{ Object.values(data.builds).join(', ') || '–' }}
+        · {{ t('rollout.promoted') }}: {{ data.promoted_version || '–' }}
+      </span>
+      <span v-if="error" class="badge danger">{{ error }}</span>
+    </summary>
     <p class="muted small">{{ t('rollout.intro') }}</p>
     <div v-if="error" class="alert err">{{ error }}</div>
     <p v-if="!data && !error" class="muted">{{ t('common.loading') }}</p>
@@ -123,7 +131,7 @@ function promote() {
         <button v-if="canPromote" class="danger" :disabled="busy" @click="promote">{{ t('rollout.promote', { version: buildVersion }) }}</button>
       </div>
       <div v-if="data.pilot_devices.length" class="table-wrap">
-        <table>
+        <table class="stack">
           <thead>
             <tr>
               <th>{{ t('devices.device') }}</th>
@@ -135,11 +143,11 @@ function promote() {
           </thead>
           <tbody>
             <tr v-for="d in data.pilot_devices" :key="d.id">
-              <td><strong class="mono">{{ d.hostname }}</strong></td>
-              <td>{{ rooms.find((r) => r.id === d.room_id)?.name ?? '–' }}</td>
-              <td class="mono">{{ d.agent_version ?? '–' }}</td>
-              <td>{{ fmtRelative(d.last_seen_at) }}</td>
-              <td><span class="badge" :class="d.on_current_build ? 'ok' : 'warning'">{{ d.on_current_build ? '✓' : '✗' }}</span></td>
+              <td :data-label="t('devices.device')"><strong class="mono nowrap">{{ d.hostname }}</strong></td>
+              <td :data-label="t('common.room')">{{ rooms.find((r) => r.id === d.room_id)?.name ?? '–' }}</td>
+              <td class="mono nowrap" :data-label="t('rollout.agent_version')">{{ d.agent_version ?? '–' }}</td>
+              <td :data-label="t('devices.last_seen')">{{ fmtRelative(d.last_seen_at) }}</td>
+              <td :data-label="t('rollout.on_current')"><span class="badge" :class="d.on_current_build ? 'ok' : 'warning'">{{ d.on_current_build ? '✓' : '✗' }}</span></td>
             </tr>
           </tbody>
         </table>
@@ -150,5 +158,11 @@ function promote() {
         <span v-if="!data.fleet.length">–</span>
       </p>
     </div>
-  </div>
+  </details>
 </template>
+
+<style scoped>
+.rollout > summary {
+  cursor: pointer;
+}
+</style>

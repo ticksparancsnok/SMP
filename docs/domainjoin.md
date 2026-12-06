@@ -93,6 +93,8 @@ The domain join makes the account; the **directory module** keeps it in place af
 
 ## Several units
 
+> **Multi-unit (several schools on one instance) is still being tested and is not stable yet.** Use a single-unit install for production.
+
 An install that hosts several schools (units, `docs/plans/phase11-multiunit-dc2.md`) has one DC and one job queue per unit. A unit with its own `ad_domain` column uses `<SMP_AD_JOBS_DIR>-<slug>` (so `/dc-jobs-<slug>`, made by that unit's DC) and `<SMP_AD_SHARE_DIR>-<slug>`; a unit without the column uses `/dc-jobs` and `/dc-share` themselves, exactly as a single-school install. A join request goes only to the queue of the PC's own unit, with the computer OU of that unit's directory; the `domain` and `netbios` a PC is told are those of its unit's DC. A pass works through the units side by side, so a unit whose DC is down or silent (a request waits up to a minute) does not hold up the others: its PCs show the usual "waiting for the domain controller" and are retried.
 
 ## Limits
