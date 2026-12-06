@@ -64,6 +64,20 @@ RUN touch smp-agent/src/main.rs \
  && cp target/x86_64-pc-windows-gnu/release/smp-agent.exe /out/ \
  && sh /version.sh agent /Version.toml > /out/smp-agent.version
 
+# ---- the server's Python dependencies: the exact versions in server/uv.lock, with their hashes.
+# --locked: a uv.lock that no longer matches pyproject.toml fails the build ("run `uv lock`").
+# The sources are here only for that check (SMP's version is dynamic, so uv builds its metadata to
+# compare); while the lock is current, requirements.txt stays the same and the server stage below
+# keeps its dependency layer. uv itself comes from PyPI (the build needs PyPI anyway), pinned.
+FROM python:3.15-slim AS pydeps
+ENV PIP_NO_CACHE_DIR=1 PIP_ROOT_USER_ACTION=ignore PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_RETRIES=10 PIP_DEFAULT_TIMEOUT=60 UV_NO_CACHE=1
+RUN pip install --quiet uv==0.13.13
+WORKDIR /p
+COPY server/pyproject.toml server/uv.lock Version.toml ./
+COPY server/smp ./smp
+RUN SMP_VERSION_FILE=/p/Version.toml uv export --locked --no-emit-project --format requirements.txt -o requirements.txt
+
 # ---- server
 FROM python:3.15-slim
 # PIP_RETRIES / PIP_DEFAULT_TIMEOUT: a slow or briefly unreachable PyPI (school networks)
@@ -73,11 +87,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 \
     PIP_RETRIES=10 PIP_DEFAULT_TIMEOUT=60
 WORKDIR /app
 
+# 1) The dependencies, each at its locked version and checked against its hash: an image installs
+#    what was tested, not whatever PyPI has that day. Kept as a layer until uv.lock changes.
+COPY --from=pydeps /p/requirements.txt /tmp/requirements.txt
+RUN pip install --quiet --require-hashes -r /tmp/requirements.txt && rm /tmp/requirements.txt
+
+# 2) SMP itself, without fetching anything else (--no-deps); pip check fails the build if an
+#    installed package's requirements are not met.
 COPY server/pyproject.toml Version.toml ./
 COPY server/smp ./smp
 # smp/version.py reads [server] (and the others) from here, when installing and at runtime
 ENV SMP_VERSION_FILE=/app/Version.toml
-RUN pip install --quiet . && useradd --no-create-home --shell /usr/sbin/nologin --uid 10001 smp \
+RUN pip install --quiet --no-deps . && pip check && useradd --no-create-home --shell /usr/sbin/nologin --uid 10001 smp \
  && mkdir -p /app/data/software /wg-shared && chown smp:smp /app/data/software /wg-shared
 # ^ software installers (a volume in docker-compose.yml): a new volume takes this folder's owner.
 #   /wg-shared: the volume shared with the `wg` gateway (peers.json, status.json; profile `tunnel`)
