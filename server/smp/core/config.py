@@ -193,7 +193,8 @@ class Settings(BaseSettings):
         url = urlsplit(self.ext_dc_url)
         try:
             url.port  # noqa: B018 - a bad port raises here
-            bad_url = url.scheme.lower() not in ("ldaps", "ldap") or not url.hostname
+            # the directory connects to the stripped URL (ldapconn): it must have a host too ("ldaps:// " has none)
+            bad_url = url.scheme.lower() not in ("ldaps", "ldap") or not url.hostname or not urlsplit(self.ext_dc_url.strip()).hostname
         except ValueError:
             bad_url = True
         if bad_url:
