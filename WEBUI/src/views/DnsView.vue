@@ -407,6 +407,7 @@ onMounted(() => {
         v-model="searchQuery"
         type="search"
         :placeholder="t('dns.filter_placeholder')"
+        :aria-label="t('common.search')"
         style="max-width: 260px"
       />
       <span class="grow"></span>
@@ -415,7 +416,7 @@ onMounted(() => {
     </div>
 
     <div class="card table-wrap">
-      <table>
+      <table class="stack">
         <thead>
           <tr>
             <th>Domain</th>
@@ -427,7 +428,7 @@ onMounted(() => {
         </thead>
         <tbody>
           <tr v-for="entry in entries" :key="entry.id" :class="{ muted: entry.active === false }">
-            <td>
+            <td data-label="Domain">
               <strong>{{ entry.domain }}</strong>
               <span v-if="entry.includeSubdomains" class="badge" style="margin-left: 6px">{{ t('dns.with_subdomains') }}</span>
               <span
@@ -439,10 +440,10 @@ onMounted(() => {
                 {{ t('dns.inactive') }}: {{ tOr(`dns.inactive.${entry.inactiveReason}`, entry.inactiveReason ?? '') }}
               </span>
             </td>
-            <td>{{ entry.reason || '–' }}</td>
-            <td>{{ entry.addedBy }}</td>
-            <td>{{ entry.confidence === null ? '–' : `${Math.round(entry.confidence * 100)}%` }}</td>
-            <td>
+            <td :data-label="t('dns.reason')">{{ entry.reason || '–' }}</td>
+            <td :data-label="t('dns.added_by')">{{ entry.addedBy }}</td>
+            <td :data-label="t('dns.confidence')" class="nowrap">{{ entry.confidence === null ? '–' : `${Math.round(entry.confidence * 100)}%` }}</td>
+            <td class="actions">
               <button v-if="canWrite" class="danger small" @click="removeEntry(entry)">{{ t('common.delete') }}</button>
             </td>
           </tr>
@@ -472,7 +473,7 @@ onMounted(() => {
     </div>
 
     <div class="card table-wrap">
-      <table>
+      <table class="stack">
         <thead>
           <tr>
             <th>Domain</th>
@@ -483,13 +484,13 @@ onMounted(() => {
         </thead>
         <tbody>
           <tr v-for="entry in allowPage.rows" :key="entry.id">
-            <td>
+            <td data-label="Domain">
               <strong>{{ entry.domain }}</strong>
               <span v-if="entry.includeSubdomains" class="badge" style="margin-left: 6px">{{ t('dns.with_subdomains') }}</span>
             </td>
-            <td>{{ entry.reason || '–' }}</td>
-            <td>{{ entry.addedBy }}</td>
-            <td>
+            <td :data-label="t('dns.reason')">{{ entry.reason || '–' }}</td>
+            <td :data-label="t('dns.added_by')">{{ entry.addedBy }}</td>
+            <td class="actions">
               <button v-if="canWrite" class="danger small" @click="removeAllow(entry)">{{ t('common.delete') }}</button>
             </td>
           </tr>
@@ -511,19 +512,19 @@ onMounted(() => {
     <form class="stack" @submit.prevent="createEntry">
       <div v-if="createError" class="alert err">{{ createError }}</div>
       <div class="field">
-        <label>Domain</label>
-        <input v-model="form.domain" required placeholder="example-blocked.com" />
+        <label for="dns-block-domain">Domain</label>
+        <input id="dns-block-domain" v-model="form.domain" required placeholder="example-blocked.com" />
       </div>
       <label class="check">
         <input v-model="form.includeSubdomains" type="checkbox" /> {{ t('dns.include_subdomains') }}
       </label>
       <div class="field">
-        <label>{{ t('dns.reason') }}</label>
-        <input v-model="form.reason" :placeholder="t('dns.reason_placeholder')" />
+        <label for="dns-block-reason">{{ t('dns.reason') }}</label>
+        <input id="dns-block-reason" v-model="form.reason" :placeholder="t('dns.reason_placeholder')" />
       </div>
       <div class="field">
-        <label>{{ t('dns.confidence_label') }}</label>
-        <input v-model="form.confidence" type="number" min="0" max="1" step="0.01" placeholder="0.94" />
+        <label for="dns-block-confidence">{{ t('dns.confidence_label') }}</label>
+        <input id="dns-block-confidence" v-model="form.confidence" type="number" min="0" max="1" step="0.01" placeholder="0.94" />
       </div>
       <div class="modal-foot">
         <button type="button" class="ghost" @click="createOpen = false">{{ t('common.cancel') }}</button>
@@ -536,15 +537,15 @@ onMounted(() => {
     <form class="stack" @submit.prevent="createAllow">
       <div v-if="allowError" class="alert err">{{ allowError }}</div>
       <div class="field">
-        <label>Domain</label>
-        <input v-model="allowForm.domain" required placeholder="iskola.hu" />
+        <label for="dns-allow-domain">Domain</label>
+        <input id="dns-allow-domain" v-model="allowForm.domain" required placeholder="iskola.hu" />
       </div>
       <label class="check">
         <input v-model="allowForm.includeSubdomains" type="checkbox" /> {{ t('dns.allow_include_subdomains') }}
       </label>
       <div class="field">
-        <label>{{ t('dns.reason') }}</label>
-        <input v-model="allowForm.reason" :placeholder="t('dns.allow_reason_placeholder')" />
+        <label for="dns-allow-reason">{{ t('dns.reason') }}</label>
+        <input id="dns-allow-reason" v-model="allowForm.reason" :placeholder="t('dns.allow_reason_placeholder')" />
       </div>
       <div class="modal-foot">
         <button type="button" class="ghost" @click="allowOpen = false">{{ t('common.cancel') }}</button>
@@ -557,8 +558,9 @@ onMounted(() => {
     <div class="stack">
       <div v-if="importError" class="alert err">{{ importError }}</div>
       <div class="field">
-        <label>{{ t('dns.hosts_file') }}</label>
+        <label for="dns-hosts-file">{{ t('dns.hosts_file') }}</label>
         <input
+          id="dns-hosts-file"
           type="file"
           accept=".txt,text/plain"
           :disabled="uploading !== null || ['checking', 'saving', 'syncing'].includes(importJob?.state ?? '')"

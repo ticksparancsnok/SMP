@@ -18,6 +18,9 @@
 //!
 //! Every change of state is reported (`POST /api/v1/domainjoin/agent/report`).
 //!
+//! The reverse (`leave: true` in the section: a retired PC, or the Domain module switched
+//! off) is the same dance: unjoin locally (the computer account stays), restart, `left`.
+//!
 //! What it never does: join Windows Home (it can't), rename the PC (a name that is no
 //! valid NetBIOS name is reported as `invalid_name`), touch a PC that is in another
 //! domain, restart without a successful join, or write the join data anywhere.
@@ -25,7 +28,7 @@
 //!   config.rs   the section, parsed strictly
 //!   blob.rs     the join data (savefile -> binary), wiped after use
 //!   rules.rs    plain decisions: editions, names, when a restart is allowed, restart detection
-//!   store.rs    domainjoin.json: a join that waits for its restart (survives agent restarts)
+//!   store.rs    domainjoin.json: a join (or leave) that waits for its restart (survives agent restarts)
 //!   api.rs      the two signed requests, behind a trait
 //!   backend.rs  the operating system, behind a trait (Windows: platform/win/domain.rs)
 //!   engine.rs   the state machine; tested with fakes (tests.rs)
@@ -115,6 +118,11 @@ impl Capability for Domain {
         if let Some(tx) = &self.to_worker {
             let _ = tx.send(Message::Config(config::parse(section)));
         }
+    }
+
+    /// The server only asks a PC to leave the domain when it sees this marker.
+    fn features(&self) -> &'static [&'static str] {
+        &["domain_leave"]
     }
 
     /// Ends the thread. A join or restart that is already under way is not undone.

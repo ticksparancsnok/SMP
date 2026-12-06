@@ -107,6 +107,18 @@ a.card-link:hover {
   max-width: 520px;
   margin: 0;
   box-shadow: 0 20px 60px #00000080;
+  /* tall dialog: the body scrolls, title and .modal-foot stay in view */
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 6vh - 32px);
+  overflow: hidden;
+}
+.modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  margin: 0 -16px;
+  padding: 0 16px;
 }
 .modal.wide {
   max-width: 820px;
@@ -117,26 +129,41 @@ a.card-link:hover {
 .modal-head h2 {
   margin: 0;
 }
+.modal-head {
+  flex: none;
+}
 .modal-foot {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 16px;
+  position: sticky;
+  bottom: 0;
+  padding-top: 12px;
+  background: var(--bg-card);
 }
 
 /* ---------------------------------------------------------------- misc */
 
+/* Scrolls sideways on narrow screens. The rule under the tabs is an inset shadow, not a
+   border, so the active tab's underline needs no negative margin (which would add a scrollbar). */
 .tabs {
   display: flex;
   gap: 4px;
-  border-bottom: 1px solid var(--border);
+  box-shadow: inset 0 -1px 0 var(--border);
   margin-bottom: 16px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.tabs::-webkit-scrollbar {
+  display: none;
 }
 .tabs a {
+  flex: none;
+  white-space: nowrap;
   padding: 8px 14px;
   color: var(--muted);
   border-bottom: 2px solid transparent;
-  margin-bottom: -1px;
 }
 .tabs a:hover {
   color: var(--text);
@@ -306,4 +333,186 @@ details summary {
   width: 100%;
   height: 10px;
   accent-color: var(--accent, #2b6cb0);
+}
+
+@media (width<=860px) {
+  .modal-body {
+    margin: 0 -14px;
+    padding: 0 14px;
+  }
+}
+
+/* ---------------------------------------------------------------- responsive tables (<table class="stack">)
+   Above 600px a normal table. Below, every row is a card: <td data-label="Host"> shows its label
+   on the left, the value on the right; td.actions is a full-width row of buttons.
+   (.stack is also the flex-column utility, so the table sets display back.) */
+
+table.stack {
+  display: table;
+  gap: 0;
+}
+/* td.actions is still a table cell on desktop (.actions alone is the flex row utility) */
+td.actions {
+  display: table-cell;
+  text-align: right;
+  white-space: nowrap;
+}
+td.actions > button + button {
+  margin-left: 6px;
+}
+.nowrap {
+  white-space: nowrap;
+}
+
+@media (width<=600px) {
+  table.stack,
+  table.stack tbody,
+  table.stack tr,
+  table.stack td {
+    display: block;
+  }
+  table.stack thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  table.stack tr {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    margin-bottom: 10px;
+    overflow: hidden;
+  }
+  table.stack td {
+    position: relative;
+    min-height: 34px;
+    padding: 8px 10px 8px 42%;
+    border-bottom: 1px solid var(--border);
+    text-align: right;
+    overflow-wrap: anywhere;
+    max-width: none !important;
+  }
+  table.stack td:last-child {
+    border-bottom: 0;
+  }
+  table.stack td::before {
+    content: attr(data-label);
+    position: absolute;
+    left: 10px;
+    width: calc(42% - 20px);
+    color: var(--muted);
+    font-size: 12px;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  table.stack td:not([data-label]),
+  table.stack td[data-label=''] {
+    padding-left: 10px;
+  }
+  table.stack td:not([data-label])::before,
+  table.stack td[data-label='']::before {
+    content: none;
+  }
+  table.stack td.actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    padding-left: 10px;
+    text-align: left;
+    white-space: normal;
+  }
+  table.stack td.actions::before {
+    content: none;
+  }
+  /* the value column is narrow here: a long pill wraps rather than being cut off */
+  table.stack .badge {
+    white-space: normal;
+    max-width: 100%;
+    text-align: left;
+  }
+  /* no permission → no buttons: no empty strip at the bottom of the card */
+  table.stack td.actions:empty,
+  table.stack td.actions:has(> .actions:empty) {
+    display: none;
+  }
+}
+
+/* ---------------------------------------------------------------- motion
+   Minimal: opacity and transform only. Switched off by prefers-reduced-motion below. */
+
+a,
+button,
+input,
+select,
+textarea,
+.menu > summary,
+tbody tr,
+.nav a,
+.tabs a {
+  transition: color 0.12s ease-out, background-color 0.12s ease-out, border-color 0.12s ease-out,
+    filter 0.12s ease-out, opacity 0.12s ease-out;
+}
+
+/* page change (App.vue) */
+.page-enter-active {
+  transition: opacity 0.18s ease-out, transform 0.18s ease-out;
+}
+.page-leave-active {
+  transition: opacity 0.1s ease-out;
+}
+.page-enter-from {
+  opacity: 0;
+  transform: translateY(3px);
+}
+.page-leave-to {
+  opacity: 0;
+}
+
+/* dialog (Modal.vue) */
+.dlg-enter-active,
+.dlg-leave-active {
+  transition: opacity 0.15s ease-out;
+}
+.dlg-enter-active .modal,
+.dlg-leave-active .modal {
+  transition: opacity 0.15s ease-out, transform 0.15s ease-out;
+}
+.dlg-enter-from,
+.dlg-leave-to {
+  opacity: 0;
+}
+.dlg-enter-from .modal,
+.dlg-leave-to .modal {
+  opacity: 0;
+  transform: scale(0.98);
+}
+
+@keyframes fade-rise {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+}
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+.card {
+  animation: fade-in 0.2s ease-out;
+}
+.menu-items {
+  animation: fade-rise 0.12s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

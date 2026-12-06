@@ -6,8 +6,8 @@
 //!
 //! * Key: (lowercased name, type, class, DO bit).
 //! * Lifetime (`lifetime`): a positive answer lives as long as its shortest record TTL,
-//!   at least 5 s (`POSITIVE_FLOOR`) and at most an hour; a negative answer (NXDOMAIN,
-//!   NODATA) as long as `min(SOA TTL, SOA MINIMUM)` (RFC 2308), at most 5 minutes, or 5 s
+//!   at least 5 s (`POSITIVE_FLOOR`) and at most 30 s (`MAX_TTL_S`); a negative answer
+//!   (NXDOMAIN, NODATA) as long as `min(SOA TTL, SOA MINIMUM)` (RFC 2308), at most 30 s, or 5 s
 //!   when the answer has no SOA; SERVFAIL, REFUSED and the like 5 s; a truncated (TC)
 //!   answer never. Answers of a rule zone (`rule = true`) have no floor and no failure
 //!   caching: they are as fresh as their server says.
@@ -27,8 +27,10 @@ pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 pub const MAX_ENTRIES: usize = 4096;
 pub const POSITIVE_FLOOR: u32 = 5;
-pub const POSITIVE_CAP: u32 = 3600;
-pub const NEGATIVE_CAP: u32 = 300;
+/// The longest any TTL the agent keeps or hands out (to Windows' own DNS cache too) may be.
+/// Blocking changes must reach the PCs within seconds, and a school's PCs asking again every
+/// 30 s costs next to nothing.
+pub const MAX_TTL_S: u32 = 30;
 /// A negative answer without a SOA, and any failure answer.
 pub const SHORT_TTL: u32 = 5;
 
@@ -56,7 +58,7 @@ pub fn lifetime(parsed: &Parsed, msg: &[u8], rule: bool) -> u32 {
             let answers = || parsed.rrs.iter().filter(|rr| rr.section == Section::Answer && rr.rtype != TYPE_OPT);
             if parsed.header.rcode() == RCODE_NOERROR && answers().next().is_some() {
                 let shortest = answers().map(|rr| rr.ttl).min().unwrap_or(0);
-                return if rule { shortest.min(POSITIVE_CAP) } else { shortest.clamp(POSITIVE_FLOOR, POSITIVE_CAP) };
+                return if rule { shortest.min(MAX_TTL_S) } else { shortest.clamp(POSITIVE_FLOOR, MAX_TTL_S) };
             }
             let soa = parsed.rrs.iter().find(|rr| rr.section == Section::Authority && rr.rtype == TYPE_SOA);
             let ttl = match soa {
@@ -64,7 +66,7 @@ pub fn lifetime(parsed: &Parsed, msg: &[u8], rule: bool) -> u32 {
                 None if rule => 0,
                 None => SHORT_TTL,
             };
-            ttl.min(NEGATIVE_CAP)
+            ttl.min(MAX_TTL_S)
         }
         _ if rule => 0,
         _ => SHORT_TTL,
@@ -188,23 +190,24 @@ mod tests {
 
     #[test]
     fn positive_lifetimes_have_a_floor_and_a_cap() {
-        assert_eq!(life(&answer(0, &[300, 60], None), false), 60, "the shortest record");
+        assert_eq!(life(&answer(0, &[300, 20], None), false), 20, "the shortest record");
         assert_eq!(life(&answer(0, &[1], None), false), POSITIVE_FLOOR, "floor");
         assert_eq!(life(&answer(0, &[0], None), false), POSITIVE_FLOOR, "TTL 0 is floored too");
-        assert_eq!(life(&answer(0, &[86_400], None), false), POSITIVE_CAP, "cap");
+        assert_eq!(life(&answer(0, &[86_400], None), false), MAX_TTL_S, "cap");
         // a rule zone's answers: no floor
         assert_eq!(life(&answer(0, &[1], None), true), 1);
         assert_eq!(life(&answer(0, &[0], None), true), 0);
-        assert_eq!(life(&answer(0, &[86_400], None), true), POSITIVE_CAP);
+        assert_eq!(life(&answer(0, &[86_400], None), true), MAX_TTL_S);
     }
 
     #[test]
     fn negative_lifetimes_come_from_the_soa() {
-        // NXDOMAIN (rcode 3) and NODATA (rcode 0, no answers): min(SOA TTL, MINIMUM), at most 300
-        assert_eq!(life(&answer(3, &[], Some((900, 60))), false), 60);
+        // NXDOMAIN (rcode 3) and NODATA (rcode 0, no answers): min(SOA TTL, MINIMUM), at most 30
+        assert_eq!(life(&answer(3, &[], Some((900, 20))), false), 20);
         assert_eq!(life(&answer(3, &[], Some((30, 600))), false), 30);
-        assert_eq!(life(&answer(3, &[], Some((9000, 9000))), false), NEGATIVE_CAP);
-        assert_eq!(life(&answer(0, &[], Some((120, 100))), false), 100, "NODATA");
+        assert_eq!(life(&answer(3, &[], Some((300, 300))), false), MAX_TTL_S, "capped at 30 s");
+        assert_eq!(life(&answer(3, &[], Some((9000, 9000))), false), MAX_TTL_S);
+        assert_eq!(life(&answer(0, &[], Some((120, 25))), false), 25, "NODATA");
         assert_eq!(life(&answer(3, &[], None), false), SHORT_TTL, "no SOA");
         assert_eq!(life(&answer(3, &[], Some((0, 100))), false), 0);
         assert_eq!(life(&answer(3, &[], None), true), 0, "a rule zone's: no SOA, no cache");

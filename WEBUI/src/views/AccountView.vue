@@ -67,17 +67,17 @@ async function changePassword() {
       <h2>{{ t('account.change_password') }}</h2>
       <div v-if="msg" class="alert" :class="msg.ok ? 'ok' : 'err'">{{ msg.text }}</div>
       <div class="field">
-        <label>{{ t('account.current_password') }}</label>
-        <input v-model="pw.current" type="password" autocomplete="current-password" required />
+        <label for="acc-f1">{{ t('account.current_password') }}</label>
+        <input id="acc-f1" v-model="pw.current" type="password" autocomplete="current-password" required />
       </div>
       <div class="field">
-        <label>{{ t('pwchange.new') }}</label>
-        <input v-model="pw.next" type="password" autocomplete="new-password" minlength="8" required />
+        <label for="acc-f2">{{ t('pwchange.new') }}</label>
+        <input id="acc-f2" v-model="pw.next" type="password" autocomplete="new-password" minlength="8" required />
         <span class="muted small">{{ passwordRules() }}</span>
       </div>
       <div class="field">
-        <label>{{ t('pwchange.again') }}</label>
-        <input v-model="pw.again" type="password" autocomplete="new-password" minlength="8" required />
+        <label for="acc-f3">{{ t('pwchange.again') }}</label>
+        <input id="acc-f3" v-model="pw.again" type="password" autocomplete="new-password" minlength="8" required />
       </div>
       <button :disabled="busy">{{ t('common.save') }}</button>
     </form>

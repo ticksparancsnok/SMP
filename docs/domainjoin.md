@@ -30,6 +30,10 @@ With the module on, the Status column of Devices shows a second badge for every 
 | Waiting for the PC to pick up the join | The file is ready; the PC has not fetched or used it yet (it is off, or the agent is not connected) | Switch the PC on. After 24 hours unused the file is thrown away and made again |
 | Joined, waiting for a restart | It joined; Windows must restart once, and someone is working on it | Nothing: it restarts by the rules below. Restart it by hand to hurry up |
 | In the domain | Done | |
+| Leaving the domain | The PC was told to leave (Domain switched off, or the device is being retired) and has not confirmed yet | Nothing |
+| Left, waiting for a restart | It unjoined; Windows must restart once (rules below) | Nothing, or restart it by hand |
+| Left the domain | The PC is in the workgroup `WORKGROUP`; its computer account is kept | |
+| Leaving failed | The unjoin failed on the PC; the reason is shown and the agent retries with growing pauses | Read the reason; nothing else to do unless it stays |
 | Windows Home can't join a domain | Windows Home has no domain support | Install Pro or Education on the PC, then **Retry join** |
 | Rename the PC (max. 15 characters: letters, digits, hyphens) | The name does not pass the check | Rename the PC in Windows (the new name also needs a restart), then **Retry join** (or wait: a changed name is noticed) |
 | In another domain | The PC is already in a domain other than the school's; the agent leaves it alone | Take it out of that domain on the PC (or reinstall), then **Retry join** |
@@ -51,6 +55,31 @@ A restart is the only way Windows finishes a join. The agent never interrupts so
 - Until it restarts, the state is "Joined, waiting for a restart"; the wait survives an agent restart (`domainjoin.json` in the agent's state folder).
 - A restart is asked for **once per join**, and only after the join succeeded; no new join within 30 minutes of the last one; a PC whose sessions cannot be read is not restarted. A restart that was asked for but did not happen (cancelled, or blocked by an application with unsaved work) is **not asked for again**: restart the PC by hand.
 
+## Leaving the domain
+
+The reverse of a join. There is one mechanism and two triggers (design: `docs/plans/modules-toggle.md`, section 4):
+
+- **The unit switches Domain off** (Modules page, `docs/architecture.md`, "Per-unit feature switches"): every PC of the unit that SMP joined leaves, and SMP joins no PC while it is off.
+- **A device is retired** (`POST /devices/{id}/retire`, Devices page): the device **stays active** until its PC has left, and is retired when the PC reports `left`. A PC that was never joined is retired at once. **Force retire** (`?force=true`) retires without waiting.
+
+**On the server** the row goes `leaving` and the PC's config carries the `domainjoin` section `{"enabled": true, "domain", "netbios", "state", "blob": false, "leave": true, "reboot": {"nightly"}}`: no blob, and it does not wait for the DC or the policy (the unjoin is local-only). The PC reports `left_pending_reboot`, then `left` after the restart, or `leave_failed` with the error. A row that never joined (requested, provisioning, ready, failed, wrong name, Windows Home, other domain) goes straight to `left` and a waiting blob is dropped. The report endpoint (`POST /api/v1/domainjoin/agent/report`) and the read-only status list (`GET /api/v1/domainjoin/status`, which the Devices page shows) are **reachable while Domain is off** (`always_open`; every other `domainjoin` route answers 404 `module.disabled`), and a PC that has to leave is heard whatever it reports: a stale `joined` is turned back into `leaving`.
+
+**On the PC** (`leave: true`; capability marker `domain_leave` in the heartbeat's `capabilities`): the agent calls `NetUnjoinDomain` **without credentials and without deleting the account**, so it works without reaching the DC, and the PC goes to the workgroup `WORKGROUP`. A PC in a workgroup answers `left` at once; one in **another** domain is left alone (`joined_other_domain`). A join that still waits for its own restart finishes first (two restarts, never a surprise membership). Failures back off like joins (1, 2, 4, ... 30 minutes).
+
+**Old agents.** An agent without `domain_leave` ignores `leave` and **stays joined**. The Devices status (`GET /api/v1/domainjoin/status`) marks it `leave_unsupported` ("agent too old to leave"), and the Domain switch's dry run counts such PCs in `details.domain.too_old`. Update the agent, or force-retire the PC.
+
+**Restart.** Exactly as after a join ("When the PC restarts"): nobody logged on restarts it at once, otherwise the nightly slot and only a locked or disconnected session; the message says it finishes leaving the domain. **There is no timeout**: a PC in use leaves that night.
+
+**Rejoin.** If the leave is no longer wanted (Domain switched on again, `POST /devices/{id}/cancel-retire` or `/reactivate`), a row that is `left` or `left_pending_reboot` becomes `requested` again with **account reuse**: the normal provision, blob, join and restart follow (the Domain join policy still decides which PCs). A row still `leaving` or `leave_failed` never unjoined, so it goes back to `joined` and is **not** provisioned again (that would reset the machine password of an account in use).
+
+**Availability.** The Domain switch is unavailable without a domain controller, and with an external one (`SMP_DC_MODE=external`: joining there isn't built yet); the Modules page shows it greyed with the reason, and the API answers 409 `module.unavailable` (for a dry run too, in either direction).
+
+**Consequences** (the Modules page warns before the switch, with the number of PCs):
+- After a leave **only local Windows accounts can log on**. SMP creates no local accounts; make sure the PCs have one before switching Domain off.
+- The domain accounts, groups and the directory sync stay; so does the computer account, which the directory still moves with the PC (room moves) and disables when the device is deleted.
+- Every affected PC restarts once (by the rules above).
+- Changing the switch back later makes all targeted PCs rejoin and restart again.
+
 ## Windows Home, names, other domains
 
 - **Windows Home** cannot join a domain; the agent reports it and does nothing else.
@@ -60,9 +89,11 @@ A restart is the only way Windows finishes a join. The agent never interrupts so
 
 ## What moves the computer account
 
-The domain join makes the account; the **directory module** keeps it in place afterwards. A device moved to another room (or a room to another building, or either renamed) moves the account to the matching OU, as the same object, so the PC does not lose its trust. A device **deleted** in SMP has its account disabled at once and removed after the retention period. Switching the policy off, resetting a join or retiring a device removes nothing. See `docs/directory.md`, "Computer accounts". The directory status in Settings shows how many computer accounts SMP manages and how many wait for removal.
+The domain join makes the account; the **directory module** keeps it in place afterwards. A device moved to another room (or a room to another building, or either renamed) moves the account to the matching OU, as the same object, so the PC does not lose its trust. A device **deleted** in SMP has its account disabled at once and removed after the retention period. Switching the policy off or resetting a join removes nothing; leaving the domain (Domain off, retire) keeps the account too, so a rejoin reuses it. See `docs/directory.md`, "Computer accounts". The directory status in Settings shows how many computer accounts SMP manages and how many wait for removal.
 
 ## Several units
+
+> **Multi-unit (several schools on one instance) is still being tested and is not stable yet.** Use a single-unit install for production.
 
 An install that hosts several schools (units, `docs/plans/phase11-multiunit-dc2.md`) has one DC and one job queue per unit. A unit with its own `ad_domain` column uses `<SMP_AD_JOBS_DIR>-<slug>` (so `/dc-jobs-<slug>`, made by that unit's DC) and `<SMP_AD_SHARE_DIR>-<slug>`; a unit without the column uses `/dc-jobs` and `/dc-share` themselves, exactly as a single-school install. A join request goes only to the queue of the PC's own unit, with the computer OU of that unit's directory; the `domain` and `netbios` a PC is told are those of its unit's DC. A pass works through the units side by side, so a unit whose DC is down or silent (a request waits up to a minute) does not hold up the others: its PCs show the usual "waiting for the domain controller" and are retried.
 
@@ -71,14 +102,14 @@ An install that hosts several schools (units, `docs/plans/phase11-multiunit-dc2.
 - **Trust repair** (rejoining a PC whose machine password no longer matches) comes later (P9-4): a broken trust is only shown.
 - **Agents that haven't reported yet.** A PC is skipped until its agent's first heartbeat reports the `domain` capability (every 1.1.x agent has it).
 - One domain and one DC per unit; joining is for approved PCs that have an agent.
-- SMP never removes a PC from a domain, never renames a PC and never touches a PC that is already in another domain.
+- SMP removes a PC from the domain only on a Domain-off or a retire (local unjoin, the account stays), never renames a PC and never touches a PC that is already in another domain.
 - The reason text of a failure is English (it comes from the DC or the agent).
 
 ## Troubleshooting
 
 | What you see | Cause and fix |
 |---|---|
-| Nothing shows on Devices | No Domain join policy applies to the PC, or the module is not in `ENABLED_MODULES`, or the PC is not approved yet. Check Devices, "Policies" of the PC (effective policies). |
+| Nothing shows on Devices | No Domain join policy applies to the PC, or the module is not in `ENABLED_MODULES` or the unit switched Domain off, or the PC is not approved yet. Check Devices, "Policies" of the PC (effective policies). |
 | Stays at "Waiting for the domain controller", the reason mentions the DC | The server cannot use the queue: `docker compose --profile domain ps`; the `samba-dc` container must run and both containers must mount `dcjobs`; `docker compose logs samba-dc | grep jobs` shows one line per request (`smp-dc: jobs: <id> <name> ok` or `... error: <reason>`). The server waits 60 seconds for an answer, then retries with growing delays; **Retry join** retries at once. |
 | "Join failed" with a DC reason | The reason is the DC's (an account of that name already exists outside `OU=Computers,OU=SMP`; the OU is missing; provisioning timed out). See `docs/domain-controller.md`, "The provisioning queue". An account outside `OU=SMP` is usually left from a join made by hand (`djoin`, or "Join a domain" in Windows): leaving the domain on the PC does not delete it. SMP never takes such an account over; delete it on the DC (`docker compose exec samba-dc samba-tool computer delete <NAME>`), then **Retry join**. |
 | "Join failed" from the PC | The agent's reason is on the line below. On the PC: `C:\ProgramData\SMP\logs\agent.log`, lines starting `domain:` (`RUST_LOG=debug` shows each wait for the restart). The fetch is retried after 1, 2, 4, ... 30 minutes. |

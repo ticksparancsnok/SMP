@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::backend::fake::{Call, FakeBackend, ORIGINAL_SERVERS};
-use super::cache::Clock;
+use super::cache::{self, Clock};
 use super::config::{self, DnsConfig, FailureMode, Rule};
 use super::packet::{self, Name, Parsed, FLAG_AA, FLAG_QR, FLAG_RA, FLAG_RD, FLAG_TC};
 use super::resolver::{self, PublicHost, Resolver, Transport};
@@ -220,6 +220,7 @@ fn base_config() -> DnsConfig {
         browser_blocklist_truncated: false,
         browser_list_problem: None,
         unfiltered: false,
+        lists_version: String::new(),
         session_user: None,
         version: "v".into(),
     }
@@ -562,13 +563,13 @@ fn tcp_clients_are_forwarded_over_tcp() {
 #[test]
 fn cached_answers_count_their_ttls_down_and_expire() {
     let env = Env::new(Fake::serving([1, 2, 3, 4]), Fake::dead(), Fake::dead());
-    assert_eq!(env.ask("x.example.org", A).ttls(), vec![300]);
-    env.advance(100);
+    assert_eq!(env.ask("x.example.org", A).ttls(), vec![30], "the upstream's 300 s, cut to the ceiling");
+    env.advance(10);
     let r = env.ask("x.example.org", A);
-    assert_eq!(r.ttls(), vec![200], "counted down");
+    assert_eq!(r.ttls(), vec![20], "counted down");
     assert_eq!(r.parsed.header.id, 0x4242);
     assert_eq!(env.lan.calls(), 1);
-    env.advance(199);
+    env.advance(19);
     assert_eq!(env.ask("x.example.org", A).ttls(), vec![1]);
     assert_eq!(env.lan.calls(), 1);
     env.advance(2);
@@ -593,8 +594,8 @@ fn short_ttls_are_floored_and_long_ones_capped() {
     assert_eq!(env.lan.calls(), 2);
 
     env.ask("long.example.org", A);
-    env.advance(3599);
-    assert_eq!(env.ask("long.example.org", A).ttls(), vec![1], "capped at an hour");
+    env.advance(29);
+    assert_eq!(env.ask("long.example.org", A).ttls(), vec![1], "capped at 30 s");
     env.advance(2);
     env.ask("long.example.org", A);
     assert_eq!(env.lan.calls(), 4);
@@ -605,13 +606,13 @@ fn negative_answers_are_cached_by_the_soa() {
     let lan = Fake::new(|q, _| Ok(answer_msg(q, packet::RCODE_NXDOMAIN, FLAG_AA, &[], &[soa(900, 60)], false)));
     let env = Env::new(lan, Fake::dead(), Fake::dead());
     assert_eq!(env.ask("nope.example.org", A).rcode(), packet::RCODE_NXDOMAIN);
-    env.advance(59);
+    env.advance(29);
     let r = env.ask("nope.example.org", A);
     assert_eq!((r.rcode(), env.lan.calls()), (packet::RCODE_NXDOMAIN, 1));
     assert_eq!(r.ttls(), vec![1], "the SOA's TTL counts down too");
     env.advance(2);
     env.ask("nope.example.org", A);
-    assert_eq!(env.lan.calls(), 2, "min(SOA ttl, SOA minimum) = 60 s");
+    assert_eq!(env.lan.calls(), 2, "min(SOA ttl, SOA minimum) = 60 s, capped at 30 s");
 }
 
 #[test]
@@ -658,7 +659,7 @@ fn off_the_lan_blocked_answers_become_unusable() {
         let r = env.ask("bad.example.org", A);
         assert_eq!(r.rdata(A), vec![vec![0, 0, 0, 0], vec![93, 184, 216, 34]], "block_ip -> 0.0.0.0, another address untouched");
         assert_eq!(r.rdata(A).len(), 2);
-        assert_eq!(r.ttls(), vec![60, 60]);
+        assert_eq!(r.ttls(), vec![30, 30], "the first answer is capped too");
         assert_eq!(env.ask("bad.example.org", AAAA).rdata(AAAA), vec![vec![0u8; 16]], "::1 -> ::");
         let https = env.ask("bad.example.org", 65);
         assert_eq!((https.rcode(), https.parsed.header.an), (packet::RCODE_NOERROR, 0), "HTTPS: the empty NOERROR as it is");
@@ -674,7 +675,7 @@ fn the_block_ttl_caps_rewritten_answers_and_no_block_ip_means_no_rewrite() {
     let mut config = base_config();
     config.block_ttl = 20;
     let env = Env::with(Fake::dead(), sinkhole(), Fake::dead(), config, no_public());
-    assert_eq!(env.ask("bad.example.org", A).ttls(), vec![20, 60], "only the rewritten record is capped");
+    assert_eq!(env.ask("bad.example.org", A).ttls(), vec![20, 30], "the rewritten record is capped by block_ttl, the others by the ceiling");
 
     let mut config = base_config();
     config.block_ip = None;
@@ -752,6 +753,24 @@ fn a_rule_zone_fails_fast_while_its_server_is_unreachable_and_never_caches_a_fai
 }
 
 #[test]
+fn no_answer_leaves_with_a_ttl_above_the_ceiling_not_even_the_first_one() {
+    // the first (uncached) answers, as Windows gets them: positive, negative and a rule zone's
+    let lan = Fake::new(|q, _| match qtype_of(q) {
+        packet::TYPE_A => Ok(answer_msg(q, 0, 0, &[a([1, 2, 3, 4], 3600)], &[], false)),
+        _ => Ok(answer_msg(q, 3, 0, &[], &[soa(900, 900)], false)),
+    });
+    let env = Env::with(lan, Fake::dead(), Fake::dead(), zone_config(), no_public());
+    env.zone.set(|q, _| Ok(answer_msg(q, 0, 0, &[a([10, 77, 0, 5], 600)], &[], false)));
+    let max = cache::MAX_TTL_S;
+    assert_eq!(env.ask("www.example.org", A).ttls(), vec![max], "positive, uncached");
+    assert_eq!(env.ask("www.example.org", A).ttls(), vec![max], "positive, cached (just stored)");
+    assert_eq!(env.ask("nx.example.org", AAAA).ttls(), vec![max], "negative: the SOA's TTL");
+    assert_eq!(env.ask("dc1.ad.example.org", A).ttls(), vec![max], "rule zone");
+    env.advance(10);
+    assert_eq!(env.ask("www.example.org", A).ttls(), vec![max - 10], "a hit counts down from the ceiling");
+}
+
+#[test]
 fn rule_zone_answers_have_no_ttl_floor() {
     let env = Env::with(Fake::dead(), Fake::dead(), Fake::dead(), zone_config(), no_public());
     env.zone.set(|q, _| Ok(answer_msg(q, 0, 0, &[a([10, 77, 0, 5], 0)], &[], false)));
@@ -779,7 +798,7 @@ fn the_servers_name_is_answered_from_its_last_addresses_when_no_route_works() {
     let env = Env::with(Fake::dead(), Fake::timing_out(), Fake::serving([6, 6, 6, 6]), base_config(), public.clone());
     let r = env.ask("SMP.example.org", A);
     assert_eq!((r.rcode(), r.rdata(A)), (packet::RCODE_NOERROR, vec![vec![203, 0, 113, 7]]));
-    assert_eq!(r.ttls(), vec![60]);
+    assert_eq!(r.ttls(), vec![30], "60 s made, cut to the ceiling");
     assert_eq!(env.ask("smp.example.org", AAAA).rdata(AAAA).len(), 1);
     let txt = env.ask("smp.example.org", 16);
     assert_eq!((txt.rcode(), txt.parsed.header.an), (packet::RCODE_NOERROR, 0), "other types: empty, not a failure");
@@ -1814,6 +1833,35 @@ fn the_whole_cache_is_cleared_whenever_the_config_changes() {
     eventually("the teacher's section reported", Duration::from_secs(5), || rig.reports().iter().any(|r| r["unfiltered"] == true).then_some(()));
     assert!(rig.ask("www.example.org").is_some());
     assert_eq!(asked(&rig), 2, "asked again, not served from the old cache");
+    rig.dns.stop();
+}
+
+#[test]
+fn windows_dns_cache_is_flushed_when_the_config_changes_and_on_a_network_change_only() {
+    let mut rig = Rig::new();
+    let flushes = |rig: &Rig| rig.fake.with(|s| s.flushes);
+    let plain = section(rig.port, "fail_open");
+    rig.dns.apply_config(Some(&plain));
+    rig.wait_state(State::Active);
+    assert_eq!(flushes(&rig), 0, "starting is not a change");
+    // the same section again and again (every heartbeat sends it): nothing to flush
+    for _ in 0..3 {
+        rig.dns.apply_config(Some(&plain));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(flushes(&rig), 0, "an unchanged config doesn't flush");
+    // a staff switch, then a list edit (only lists_version differs)
+    let mut teacher = plain.clone();
+    teacher["unfiltered"] = json!(true);
+    rig.dns.apply_config(Some(&teacher));
+    eventually("a flush for the teacher's config", Duration::from_secs(5), || (flushes(&rig) == 1).then_some(()));
+    let mut edited = teacher.clone();
+    edited["lists_version"] = json!("v2");
+    rig.dns.apply_config(Some(&edited));
+    eventually("a flush for the list edit", Duration::from_secs(5), || (flushes(&rig) == 2).then_some(()));
+    // a network change
+    rig.epoch.fetch_add(1, Ordering::SeqCst);
+    eventually("a flush for the network change", Duration::from_secs(5), || (flushes(&rig) == 3).then_some(()));
     rig.dns.stop();
 }
 

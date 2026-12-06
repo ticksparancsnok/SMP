@@ -5,7 +5,7 @@
 """Staff sessions on shared PCs (Phase S step 1): the opt-in setting, the device flag, and
 what it switches off (screen lock, monitoring, remote control).
 
-Step 1 never decides that anybody is staff (staff_session.decide() is constant False), so
+Step 1 never decides that anybody is staff (directory/staff.py decide() is constant False), so
 most tests set `devices.staff_session` directly and read the config the way the heartbeat
 builds it (without a heartbeat, which would re-decide and clear the flag). The tests that
 need the heartbeat itself to flip the flag replace decide() by a stub, as step 2 will."""
@@ -17,8 +17,8 @@ from sqlalchemy import select, update
 from smp.core import db
 from smp.core.models import Device
 from smp.modules.agent.api import agent_config
-from smp.modules.classroom import staff_session
 from smp.modules.classroom.watch import Frame
+from smp.modules.directory import lookup, staff
 from tests.conftest import login_as
 from tests.test_agent import FakeAgent
 from tests.test_classroom import JPEG, put_frame, setup_room
@@ -67,7 +67,7 @@ def teacher(app, admin, room: dict, name: str = "teacher.s"):
 
 async def test_setting_off_changes_nothing(app, admin):
     room, (pc,) = await setup_room(app, admin, n=1)
-    assert (await admin.get(SETTINGS)).json()["staff_exemption"] is True  # on by default
+    assert (await admin.get(SETTINGS)).json()["staff_exemption"] is False  # off by default (D9)
     await set_exemption(admin, False)
     # An agent that reports its SID: still not staff, and no session_user in the config.
     r = await pc.heartbeat(user="tanar1", user_sid=SID)
@@ -154,7 +154,7 @@ async def test_heartbeat_sets_and_clears_the_flag(app, admin, monkeypatch):
         seen.append((user_name, user_sid))
         return user_name.startswith("tanar")
 
-    monkeypatch.setattr(staff_session, "decide", decide)
+    monkeypatch.setattr(staff, "decide", decide)
     async with teacher(app, admin, room) as t:
         await watch(t, room)
         await t.post(f"/api/v1/classroom/rooms/{room['id']}/lock", json={"message": "Quiet"})
@@ -189,7 +189,7 @@ async def test_waiting_agents_are_woken_only_when_the_flag_changes(app, admin, m
     async def decide(*_a) -> bool:
         return True
 
-    monkeypatch.setattr(staff_session, "decide", decide)
+    monkeypatch.setattr(staff, "decide", decide)
     await pc.heartbeat(user="tanar1")
     await app.state.bus.drain()
     assert hub.generation > gen  # agent.config.changed went out
@@ -300,7 +300,7 @@ async def test_running_remote_session_ends_when_the_pc_turns_staff(app, admin, m
         mod.frames.put(device_id, "thumb", Frame(jpeg=JPEG, width=1, height=1, screen_width=1, screen_height=1,
                                                  room_id=uuid.UUID(room["id"])))
 
-        monkeypatch.setattr(staff_session, "decide", decide)
+        monkeypatch.setattr(staff, "decide", decide)
         r = await pc.heartbeat(user="tanar1", capabilities=CAPS)  # a staff member logs on
         assert "remote" not in r.json()["config"]["classroom"]
         assert await ws.close_code() == (4000, "classroom.remote_staff_session")
@@ -319,7 +319,7 @@ class FakeDirectory:
     def __init__(self, monkeypatch, sids: dict[str, str]) -> None:
         self.sids = sids
         self.calls: list[str] = []
-        monkeypatch.setattr(staff_session, "_user_by_sid", self.lookup)
+        monkeypatch.setattr(lookup, "user_by_sid", self.lookup)
 
     async def lookup(self, db_, org_id, sid):
         from smp.core.models import User
@@ -392,33 +392,26 @@ async def test_a_disabled_domain_user_is_not_staff(app, admin, monkeypatch):
 
 
 async def test_no_directory_module_means_no_domain(app, admin, monkeypatch):
-    import sys
-    from types import SimpleNamespace
-
     room, (pc,) = await setup_room(app, admin, n=1)
     await set_exemption(admin, True)
     await make_user(admin, "dom.teacher4", "teacher")
     sid = f"{DOM}-1108"
-    # the module is not importable (not built / not installed) ...
-    monkeypatch.setitem(sys.modules, "smp.modules.directory.lookup", None)
-    await pc.heartbeat(user="dom.teacher4", user_sid=sid)
-    assert await staff_flag(pc) is False
-    monkeypatch.undo()
-
-    # ... or not enabled in this install: the lookup is not even imported
     calls = []
+    real = lookup.user_by_sid
 
-    async def lookup(*a):
-        calls.append(a)
+    async def spy(db_, org_id, sid_):
+        calls.append(sid_)
+        return await real(db_, org_id, sid_)
 
-    fake = SimpleNamespace(user_by_sid=lookup)
-    monkeypatch.setitem(sys.modules, "smp.modules.directory.lookup", fake)
-    monkeypatch.setattr(staff_session, "get_settings", lambda: SimpleNamespace(enabled_module_names=lambda: {"classroom"}))
+    monkeypatch.setattr(lookup, "user_by_sid", spy)
+    # the module is not enabled in this install: nothing is looked up, nobody is staff
+    monkeypatch.delitem(app.state.registry._modules, "directory")
     await pc.heartbeat(user="dom.teacher4", user_sid=sid)
     assert await staff_flag(pc) is False and calls == []
-    monkeypatch.setattr(staff_session, "get_settings", lambda: SimpleNamespace(enabled_module_names=lambda: None))
+    monkeypatch.undo()
+    monkeypatch.setattr(lookup, "user_by_sid", spy)
     await pc.heartbeat(user="dom.teacher4", user_sid=sid)
-    assert len(calls) == 1 and calls[0][2] == sid  # (db, org_id, sid)
+    assert calls == [sid]  # enabled: asked (nobody has this SID, so still not staff)
 
 
 async def test_setting_off_ignores_domain_sids(app, admin, monkeypatch):

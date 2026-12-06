@@ -70,7 +70,7 @@ function pick(e: Event) {
 <template>
   <div class="remote-picker">
     <input v-model="q" type="search" :placeholder="t('picker.search')" :aria-label="t('picker.search')" />
-    <select :value="props.modelValue" :required="props.required" @change="pick">
+    <select :value="props.modelValue" :aria-label="t('picker.choose')" :required="props.required" @change="pick">
       <option value="" disabled>{{ t('policies.choose') }}</option>
       <option v-for="o in options" :key="o.id" :value="o.id">{{ props.label(o) }}</option>
     </select>

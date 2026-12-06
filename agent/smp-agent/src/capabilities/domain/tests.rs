@@ -40,6 +40,14 @@ fn section(blob_ready: bool) -> serde_json::Value {
            "reboot": {"nightly": "02:00"}})
 }
 
+/// The same, as the server sends it for a PC that must leave (blob still true: a leave
+/// must never join, whatever the section says).
+fn leave_section(blob_ready: bool) -> serde_json::Value {
+    let mut s = section(blob_ready);
+    s["leave"] = json!(true);
+    s
+}
+
 struct Rig {
     os: FakeOs,
     api: FakeApi,
@@ -47,6 +55,8 @@ struct Rig {
     engine: Engine,
     t0: Instant,
     elapsed: u64,
+    /// The server asks the PC to leave (kept across restart_agent).
+    leaving: bool,
 }
 
 impl Rig {
@@ -54,14 +64,24 @@ impl Rig {
         let dir = tempfile::tempdir().unwrap();
         let (os, api) = (FakeOs::new(), FakeApi::new());
         let engine = Engine::new(Arc::new(api.clone()), os.backend(), Store::new(dir.path()));
-        let mut rig = Self { os, api, dir, engine, t0: Instant::now(), elapsed: 0 };
+        let mut rig = Self { os, api, dir, engine, t0: Instant::now(), elapsed: 0, leaving: false };
         rig.configure(true);
         rig.api.with(|a| a.blobs = vec![Ok((NAME.into(), wire(&blob())))]);
         rig
     }
 
     fn configure(&mut self, blob_ready: bool) {
-        self.engine.apply(config::parse(Some(&section(blob_ready))));
+        let section = if self.leaving { leave_section(blob_ready) } else { section(blob_ready) };
+        self.engine.apply(config::parse(Some(&section)));
+    }
+
+    /// A PC that is a member of our domain, now told to leave it.
+    fn joined_and_told_to_leave() -> Self {
+        let mut rig = Self::new();
+        rig.os.with(|o| o.membership = Membership::Domain("EXAMPLE".into()));
+        rig.leaving = true;
+        rig.configure(true);
+        rig
     }
 
     /// Time passes, then the engine looks at the PC once.
@@ -422,4 +442,182 @@ fn without_domain_support_nothing_runs() {
     domain.apply_config(Some(&section(true)));
     domain.stop();
     assert!(domain.worker.is_none());
+}
+
+#[test]
+fn the_whole_leave_story_unjoin_wait_restart_left() {
+    let mut rig = Rig::joined_and_told_to_leave();
+    rig.os.with(|o| o.sessions = Ok(vec![Rig::working()]));
+    rig.step(1);
+    assert_eq!(rig.os.with(|o| o.leaves), 1);
+    assert_eq!(rig.api.states(), ["left_pending_reboot"]);
+    assert_eq!(rig.api.with(|a| a.reports[0].domain.clone()), Some("example.test".into()));
+    rig.step(30);
+    assert_eq!(rig.restarts(), 0, "never while someone works (afternoon)");
+
+    // the nightly window, everybody locked: restarts, saying it is about leaving
+    rig.os.with(|o| {
+        o.local_minute = 2 * 60 + 10;
+        o.sessions = Ok(vec![Rig::locked(120)]);
+    });
+    rig.step(30);
+    assert_eq!(rig.restarts(), 1);
+    assert!(rig.os.with(|o| o.restarts[0].1.contains("leaving")));
+    rig.step(60);
+    assert_eq!(rig.restarts(), 1, "asked for once");
+    assert_eq!(rig.api.states(), ["left_pending_reboot"], "still in the domain until the restart");
+
+    rig.os.reboot();
+    rig.step(60);
+    assert_eq!(rig.api.states(), ["left_pending_reboot", "left"]);
+    for _ in 0..10 {
+        rig.step(600);
+    }
+    // nothing more: no second unjoin, no join, no restart, no new report
+    assert_eq!((rig.os.with(|o| o.leaves), rig.api.with(|a| a.fetches), rig.restarts(), rig.api.states().len()), (1, 0, 1, 2));
+    assert!(rig.os.with(|o| o.joined_with.is_empty() && !o.wait_for_network_set));
+    assert_eq!(super::store::Store::new(rig.dir.path()).load().leave_pending, None);
+}
+
+#[test]
+fn an_agent_restart_mid_leave_resumes_without_a_second_unjoin() {
+    let mut rig = Rig::joined_and_told_to_leave();
+    rig.os.with(|o| o.sessions = Ok(vec![Rig::working()]));
+    rig.step(1);
+    rig.restart_agent();
+    rig.step(30);
+    assert_eq!(rig.os.with(|o| o.leaves), 1, "Windows still says domain, but the leave is pending");
+    assert_eq!(rig.api.states(), ["left_pending_reboot", "left_pending_reboot"], "reported again after the start");
+    rig.os.with(|o| o.sessions = Ok(vec![]));
+    rig.step(30);
+    assert_eq!(rig.restarts(), 1);
+    // the agent restarts again after the PC restarted
+    rig.os.reboot();
+    rig.restart_agent();
+    rig.step(30);
+    assert_eq!(rig.api.states().last().map(String::as_str), Some("left"));
+    assert_eq!(rig.os.with(|o| o.leaves), 1);
+}
+
+#[test]
+fn leaving_while_already_in_a_workgroup_is_left_at_once() {
+    let mut rig = Rig::new();
+    rig.leaving = true;
+    rig.configure(true);
+    rig.step(1);
+    assert_eq!(rig.api.states(), ["left"]);
+    assert_eq!((rig.os.with(|o| o.leaves), rig.restarts(), rig.api.with(|a| a.fetches)), (0, 0, 0));
+    assert!(rig.os.with(|o| o.joined_with.is_empty()), "blob is true, but a leave never joins");
+    assert!(!rig.dir.path().join("domainjoin.json").exists(), "nothing to remember");
+}
+
+#[test]
+fn leaving_clears_the_note_of_a_join_that_never_finished() {
+    let mut rig = Rig::new();
+    rig.os.with(|o| o.sessions = Ok(vec![Rig::working()]));
+    rig.step(1); // joined, waiting for the restart
+    rig.os.with(|o| o.join_applied_for = None); // ... the join is gone again
+    rig.os.reboot();
+    rig.leaving = true;
+    rig.configure(true);
+    rig.step(30);
+    assert_eq!(rig.api.states(), ["joined_pending_reboot", "left"], "not 'failed': a leave has no join to wait for");
+    let saved = super::store::Store::new(rig.dir.path()).load();
+    assert_eq!((saved.pending, saved.leave_pending), (None, None));
+}
+
+#[test]
+fn windows_home_has_nothing_to_leave() {
+    let mut rig = Rig::new();
+    rig.os.with(|o| o.edition = Some("Core".into()));
+    rig.leaving = true;
+    rig.configure(true);
+    rig.step(1);
+    assert_eq!(rig.api.states(), ["left"], "not unsupported_edition: the retire can complete");
+}
+
+#[test]
+fn a_failing_unjoin_is_reported_and_retried_with_backoff_never_restarting() {
+    let mut rig = Rig::joined_and_told_to_leave();
+    rig.os.with(|o| o.leave_result = Err("error 5: access denied".into()));
+    rig.step(1);
+    assert_eq!(rig.api.states(), ["leave_failed"]);
+    assert!(rig.api.with(|a| a.reports[0].error.clone().unwrap().contains("access denied")));
+    rig.step(10);
+    assert_eq!(rig.os.with(|o| o.leaves), 1, "waits");
+    rig.step(FAIL_MIN.as_secs());
+    assert_eq!(rig.os.with(|o| o.leaves), 2);
+    rig.step(100);
+    assert_eq!(rig.os.with(|o| o.leaves), 2, "the pause doubled");
+    rig.step(40);
+    assert_eq!(rig.os.with(|o| o.leaves), 3);
+    assert_eq!(rig.restarts(), 0);
+    assert!(!rig.dir.path().join("domainjoin.json").exists(), "nothing pending");
+    // it works at last
+    rig.os.with(|o| o.leave_result = Ok(()));
+    rig.step(30 * 60);
+    assert_eq!(rig.api.states(), ["leave_failed", "left_pending_reboot"]);
+    rig.step(30);
+    assert_eq!(rig.restarts(), 1);
+}
+
+#[test]
+fn an_unjoin_that_did_not_stick_is_failed_and_tried_again_later() {
+    let mut rig = Rig::joined_and_told_to_leave();
+    rig.step(1);
+    rig.step(30); // restart asked
+    assert_eq!(rig.restarts(), 1);
+    // Windows restarts but is still a domain member
+    rig.os.with(|o| o.leave_applied = false);
+    rig.os.reboot();
+    rig.step(60);
+    assert_eq!(rig.api.states(), ["left_pending_reboot", "leave_failed"]);
+    assert!(rig.api.with(|a| a.reports[1].error.clone().unwrap().contains("still in the domain")));
+    rig.step(10);
+    assert_eq!(rig.os.with(|o| o.leaves), 1, "not at once");
+    rig.step(FAIL_MIN.as_secs());
+    assert_eq!(rig.os.with(|o| o.leaves), 2, "after the pause");
+    assert_eq!(rig.api.states().last().map(String::as_str), Some("left_pending_reboot"));
+}
+
+#[test]
+fn a_pc_in_another_domain_is_left_alone_when_told_to_leave() {
+    let mut rig = Rig::new();
+    rig.os.with(|o| o.membership = Membership::Domain("SCHOOL".into()));
+    rig.leaving = true;
+    rig.configure(true);
+    rig.step(1);
+    assert_eq!(rig.api.states(), ["joined_other_domain"]);
+    assert_eq!(rig.api.with(|a| a.reports[0].domain.clone()), Some("SCHOOL".into()));
+    assert_eq!((rig.os.with(|o| o.leaves), rig.restarts(), rig.api.with(|a| a.fetches)), (0, 0, 0));
+}
+
+#[test]
+fn the_capability_tells_the_server_it_can_leave() {
+    let dir = tempfile::tempdir().unwrap();
+    let domain = Domain::with_parts(Arc::new(FakeApi::new()), FakeOs::new().backend(), dir.path());
+    assert_eq!(domain.features(), ["domain_leave"]);
+}
+
+#[test]
+fn a_join_waiting_for_its_restart_finishes_before_the_leave() {
+    let mut rig = Rig::new();
+    rig.os.with(|o| o.sessions = Ok(vec![Rig::working()]));
+    rig.step(1); // joined offline; Windows still says workgroup until the restart
+    rig.leaving = true;
+    rig.configure(true);
+    rig.step(30);
+    assert_eq!(rig.api.states(), ["joined_pending_reboot"], "not 'left': the restart would make it a member");
+    assert_eq!(rig.os.with(|o| o.leaves), 0);
+    rig.os.with(|o| o.sessions = Ok(vec![]));
+    rig.step(30);
+    assert_eq!(rig.restarts(), 1, "the join's restart");
+    rig.os.reboot(); // now a member: the leave can start
+    rig.step(30);
+    assert_eq!(rig.os.with(|o| o.leaves), 1);
+    rig.step(30);
+    assert_eq!(rig.restarts(), 2, "the leave's restart");
+    rig.os.reboot();
+    rig.step(30);
+    assert_eq!(rig.api.states().last().map(String::as_str), Some("left"));
 }

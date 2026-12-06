@@ -225,6 +225,8 @@ Also: SSH with keys only (`PasswordAuthentication no`), automatic security updat
 
 ## Several units on one stack (a wildcard name)
 
+> **Multi-unit (several schools on one instance) is still being tested and is not stable yet.** Use a single-unit install for production.
+
 One SMP stack can serve several units (schools), each under its own name (`a.smp.tools`, `b.smp.tools`); the server picks the unit from the name in the request. On the VPS this changes only DNS; **`frps` needs nothing per unit**:
 
 - DNS: `*.smp.tools  A  <VPS public IPv4>`, **DNS only** (not proxied), plus `smp.tools` itself if it is used (a wildcard record does not cover the bare name). A wildcard record also answers deeper names such as `ad.a.smp.tools`; nobody serves a certificate for those, so they simply fail.

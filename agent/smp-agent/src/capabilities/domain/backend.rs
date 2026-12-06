@@ -53,6 +53,12 @@ pub trait DomainBackend: Send {
     /// the Devices page: one English line, nothing secret.
     fn join_offline(&self, blob: &Secret) -> Result<()>;
 
+    /// Leave the domain for the workgroup, locally only: no credentials, and the computer
+    /// account in the domain is kept (a later join reuses it). Like a join it takes effect
+    /// at the next restart, which is not part of this. The error text is shown on the
+    /// Devices page: one English line.
+    fn leave(&self) -> Result<()>;
+
     /// "Always wait for the network at computer startup and logon", so that group
     /// changes apply at the next logon (SyncForegroundPolicy = 1).
     fn wait_for_network_at_logon(&self) -> Result<()>;
@@ -115,6 +121,9 @@ impl DomainBackend for Unsupported {
         anyhow::bail!("not supported here")
     }
     fn join_offline(&self, _blob: &Secret) -> Result<()> {
+        anyhow::bail!("not supported here")
+    }
+    fn leave(&self) -> Result<()> {
         anyhow::bail!("not supported here")
     }
     fn wait_for_network_at_logon(&self) -> Result<()> {

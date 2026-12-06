@@ -23,7 +23,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, overload
 from urllib.parse import urlsplit
 
 from fastapi import Depends, HTTPException, Request, status
@@ -31,6 +31,7 @@ from pydantic import BaseModel
 from sqlalchemy import Select, case, select
 from sqlalchemy.dialects.postgresql import array as pg_array
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.requests import HTTPConnection
 
 from smp.core.config import get_settings
 from smp.core.db import get_session, utcnow
@@ -46,7 +47,7 @@ from smp.core.models import (
     Room,
     User,
 )
-from smp.core.orgs import require_org, resolve_org, unknown_unit
+from smp.core.orgs import module_on, require_org, resolve_org, unknown_unit
 from smp.core.security import hash_token
 
 if TYPE_CHECKING:
@@ -99,10 +100,24 @@ class Principal:
     room_buildings: dict[uuid.UUID, uuid.UUID] = field(default_factory=dict)
     roles: list[ScopedRole] = field(default_factory=list)
     must_change_password: bool = False
+    # Modules the principal's unit switched off: their permissions are gone, "*" included.
+    off_modules: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        if self.off_modules:
+            self.global_perms = frozenset(p for p in self.global_perms if self._on(p))
+            self.room_perms = {k: frozenset(p for p in v if self._on(p)) for k, v in self.room_perms.items()}
+            self.building_perms = {k: frozenset(p for p in v if self._on(p)) for k, v in self.building_perms.items()}
+
+    def _on(self, perm: str) -> bool:
+        # Permission codes always start with "<module>." (ModuleRegistry._add).
+        return perm == "*" or perm.split(".", 1)[0] not in self.off_modules
 
     def can(self, perm: str, room_id: uuid.UUID | None = None, building_id: uuid.UUID | None = None) -> bool:
         """Org-wide check, or (when room_id / building_id is given) org-wide OR granted
         for that room (directly or through its building) OR for that building."""
+        if not self._on(perm):
+            return False
         if "*" in self.global_perms or perm in self.global_perms:
             return True
         if room_id is not None:
@@ -144,7 +159,7 @@ class Principal:
 
     def all_permissions(self, registry: ModuleRegistry) -> list[str]:
         if "*" in self.global_perms:
-            return sorted(registry.permissions)
+            return sorted(p for p in registry.permissions if self._on(p))
         return sorted(self.global_perms)
 
 
@@ -158,19 +173,30 @@ class Ctx:
     ):
         self.request = request
         self.db = db
-        self.principal = principal
+        self._principal = principal
         self.org_id = org_id
         self.registry: ModuleRegistry = request.app.state.registry
         self.bus: EventBus = request.app.state.bus
         self._pending: list[Event] = []
 
+    @property
+    def principal(self) -> Principal:
+        """The signed-in user or API token. Only public_ctx() has none, and its routes never ask."""
+        if self._principal is None:
+            raise RuntimeError("no principal in a public context")
+        return self._principal
+
     # ---- authorization
     def check(self, perm: str, room_id: uuid.UUID | None = None, building_id: uuid.UUID | None = None) -> None:
-        if self.principal is None or not self.principal.can(perm, room_id, building_id):
+        if self._principal is None or not self._principal.can(perm, room_id, building_id):
             raise AppError(status.HTTP_403_FORBIDDEN, "permission.missing", f"missing permission {perm}", permission=perm)
 
     # ---- org-scoped data access
-    def select(self, model: type[T], *extra: Any) -> Select[tuple[T]]:
+    @overload
+    def select(self, model: type[T]) -> Select[T]: ...
+    @overload
+    def select(self, model: type[T], *extra: Any) -> Select[T, *tuple[Any, ...]]: ...
+    def select(self, model: type[T], *extra: Any) -> Select[T, *tuple[Any, ...]]:
         """select(model) already filtered to this org."""
         return select(model, *extra).where(model.org_id == self.org_id)  # type: ignore[attr-defined]
 
@@ -185,6 +211,10 @@ class Ctx:
         org = await self.db.get(Organization, self.org_id)
         assert org is not None
         return org
+
+    async def module_on(self, name: str) -> bool:
+        """Is the module present and switched on for this unit (smp.core.orgs.module_on)?"""
+        return module_on(self.registry, await self.get_org(), name)
 
     # ---- settings
     async def settings(self, module: str) -> BaseModel:
@@ -217,7 +247,7 @@ class Ctx:
         if target is not None:
             target_type = target_type or type(target).__name__.lower()
             target_id = target_id if target_id is not None else getattr(target, "id", None)
-        p = self.principal
+        p = self._principal  # None in a public context
         self.db.add(
             AuditLog(
                 org_id=self.org_id,
@@ -274,6 +304,11 @@ def client_ip(request: Request) -> str | None:
 # --------------------------------------------------------------------------- authentication
 
 
+async def _off_modules(db: AsyncSession, org_id: uuid.UUID) -> frozenset[str]:
+    org = await db.get(Organization, org_id)  # a primary-key get: no query when the unit is already loaded
+    return frozenset(org.disabled_modules or ()) if org else frozenset()
+
+
 async def principal_for_user(db: AsyncSession, user: User, registry: ModuleRegistry) -> Principal:
     global_perms: set[str] = set()
     room_perms: dict[uuid.UUID, set[str]] = {}
@@ -326,6 +361,7 @@ async def principal_for_user(db: AsyncSession, user: User, registry: ModuleRegis
         room_buildings=room_buildings,
         roles=[ScopedRole(ra.role, ra.room_id, ra.building_id) for ra in user.roles],
         must_change_password=user.must_change_password,
+        off_modules=await _off_modules(db, user.org_id),
     )
 
 
@@ -351,7 +387,10 @@ async def _principal_from_bearer(db: AsyncSession, token: str, registry: ModuleR
         row.last_used_at = now
         await db.commit()
     perms = frozenset(p for p in row.permissions if p in registry.permissions)
-    return Principal(kind="token", id=row.id, org_id=row.org_id, name=f"token:{row.name}", global_perms=perms)
+    off = await _off_modules(db, row.org_id)
+    return Principal(
+        kind="token", id=row.id, org_id=row.org_id, name=f"token:{row.name}", global_perms=perms, off_modules=off
+    )
 
 
 async def _principal_from_cookie(db: AsyncSession, token: str, registry: ModuleRegistry) -> Principal | None:
@@ -370,12 +409,19 @@ async def _principal_from_cookie(db: AsyncSession, token: str, registry: ModuleR
     return await principal_for_user(db, user, registry)
 
 
-async def _belongs_to_host(db: AsyncSession, principal: Principal, host: str | None) -> bool:
+async def host_org(request: HTTPConnection, db: AsyncSession) -> Organization | None:
+    """The unit this request's Host header serves (orgs.resolve_org), looked up once per request."""
+    if not hasattr(request.state, "host_org"):
+        request.state.host_org = await resolve_org(db, request.headers.get("host"))
+    return request.state.host_org
+
+
+async def _belongs_to_host(request: Request, db: AsyncSession, principal: Principal) -> bool:
     """Is the principal (a user's session or an API token) of the school this host name serves?
     Several schools can share a server: a login of school A is no login on school B's host name,
     whichever way it got there (cookies are per host anyway; a Bearer token is not). A host no
     school answers on (several schools exist) is a 404, like everywhere (D-M11)."""
-    org = await resolve_org(db, host)
+    org = await host_org(request, db)
     if org is None:
         raise unknown_unit()
     return org.id == principal.org_id
@@ -392,7 +438,7 @@ async def get_principal(request: Request, db: AsyncSession = Depends(get_session
         principal = await _principal_from_cookie(db, cookie, registry)
     if principal is None:
         raise AppError(status.HTTP_401_UNAUTHORIZED, "auth.not_authenticated", "not authenticated")
-    if not await _belongs_to_host(db, principal, request.headers.get("host")):
+    if not await _belongs_to_host(request, db, principal):
         raise AppError(status.HTTP_401_UNAUTHORIZED, "auth.not_authenticated", "not authenticated")
     if principal.must_change_password and request.url.path not in _ALLOWED_DURING_PASSWORD_CHANGE:
         raise AppError(status.HTTP_403_FORBIDDEN, "auth.password_change_required", "password change required")
@@ -447,7 +493,6 @@ def require(*perms: str, any_room: bool = False) -> Callable[..., Awaitable[Ctx]
     """
 
     async def dep(ctx: Ctx = Depends(get_ctx)) -> Ctx:
-        assert ctx.principal is not None
         for perm in perms:
             ok = ctx.principal.can_anywhere(perm) if any_room else ctx.principal.can(perm)
             if not ok:
@@ -455,6 +500,27 @@ def require(*perms: str, any_room: bool = False) -> Callable[..., Awaitable[Ctx]
         return ctx
 
     return dep
+
+
+def module_gate(name: str, always_open: tuple[str, ...] = ()) -> Callable[..., Awaitable[None]]:
+    """Router-level dependency of a toggleable module: 404 `module.disabled` while the unit this request's Host
+    serves has it switched off, so the module looks absent. It runs before any authentication on purpose
+    (agent routes authenticate inside the handler). A host no unit answers on passes: the handler's own
+    unit lookup refuses it (404 core.unknown_unit, 401, ...)."""
+
+    # HTTPConnection: the routers of some modules have WebSocket routes too.
+    async def dep(request: HTTPConnection, db: AsyncSession = Depends(get_session)) -> None:
+        if always_open and request.url.path.endswith(always_open):
+            return
+        org = await host_org(request, db)
+        if org is not None and not module_on(request.app.state.registry, org, name):
+            raise module_disabled(name)
+
+    return dep
+
+
+def module_disabled(name: str) -> AppError:
+    return AppError(status.HTTP_404_NOT_FOUND, "module.disabled", f"module {name!r} is switched off for this unit", module=name)
 
 
 async def public_ctx(request: Request, db: AsyncSession = Depends(get_session)) -> Ctx:

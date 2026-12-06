@@ -85,6 +85,10 @@ impl DnsBackend for WindowsDnsBackend {
         restore_adapters_from_file(&self.state_dir);
     }
 
+    fn flush_dns_cache(&self) {
+        WinOps.flush_dns_cache();
+    }
+
     fn browser_policies(&mut self, on: bool) -> Result<(), String> {
         let report = policies::apply(&WinRegistry, on)?;
         if on && !report.left_alone.is_empty() {

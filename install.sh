@@ -329,6 +329,7 @@ units_ask() {
     [ "${ACC_MODE:-local}" = online ] || return 0
     say ""
     say "This install can be the base of several schools (units on one stack), each at <name>.<base domain>."
+    warn "Multi-unit (several schools on one instance) is still being tested and is not stable yet. Use a single-unit install for production."
     yesno "Is this install the base of several schools?" n SMP_UNITS || return 0
     # a wildcard certificate can only be made with the DNS challenge
     [ "$ACC_CERT_MODE" = letsencrypt-cloudflare ] \
@@ -904,7 +905,7 @@ without the check: ./install.sh --local.
   SMP_AD_DOMAIN*  SMP_AD_NETBIOS  SMP_DC_LAN_ACCESS  SMP_DC_LAN_ALLOW*  SMP_DC_IP*   (SMP's own domain controller; * where that applies)
   with SMP_DC_MODE=external (local or hybrid only): SMP_AD_DOMAIN*  SMP_DC_IP*  SMP_EXT_DC_ENCRYPTION (ldaps, or starttls)
   SMP_EXT_DC_TLS_NAME*  SMP_EXT_DC_CA_FILE (empty: the system CAs)  SMP_EXT_DC_BIND_USER*  SMP_EXT_DC_BIND_PASSWORD*
-  SMP_UNITS (no: the base of several schools, online with letsencrypt only)  SMP_UNITS_BASE*  (e.g. smp.tools)
+  SMP_UNITS (no: the base of several schools, online with letsencrypt only; still being tested, not stable yet)  SMP_UNITS_BASE*  (e.g. smp.tools)
   with --replica-dc: SMP_AD_DOMAIN*  SMP_AD_NETBIOS  SMP_DC_HOST_ADDR (this host's main address)  SMP_DC_IP*  SMP_DC_NAME (dc2)
   SMP_DC_PRIMARY_IP*  SMP_DC_PRIMARY_HOST*  SMP_AD_ADMIN_PASSWORD*  SMP_DC_LAN_ACCESS (on)  SMP_DC_LAN_ALLOW  SMP_DOCKER_SUBNET
   SMP_BACKUP_INTERVAL (daily)  SMP_BACKUP_KEEP_DAYS (14)  SMP_EXTRA_SERVER_NAMES  SMP_SINKHOLE_IP
@@ -1409,6 +1410,7 @@ fi
 if [[ $(env_get SMP_CERT_NAMES) == '*.'* ]]; then
     say ""
     say "Schools:     this install is the base of $(env_get SMP_CERT_NAMES) (several schools on one stack)"
+    say "             Multi-unit is still being tested and is not stable yet: use a single-unit install for production."
     say "             add one with: docker compose exec server smp unit add ...   (--help lists its options)"
     say "             then run tools/units.sh: it sets the unit up and adds docker-compose.units.yml to COMPOSE_FILE"
     say "             with the first extra unit (this installer does not)"

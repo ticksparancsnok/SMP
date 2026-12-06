@@ -60,7 +60,7 @@ from smp.core.dashboard import ONLINE_WINDOW
 from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import AuditLog, Building, Device, DeviceStatus, ModuleSetting, Organization, Room
-from smp.core.orgs import require_org, unknown_unit
+from smp.core.orgs import module_on, require_org, unknown_unit
 from smp.core.policy import emit_policy_changed, room_for_ip
 from smp.modules.agent import AgentSettings, RolloutSettings, crypto, download
 from smp.modules.agent.models import AgentJoinRequest
@@ -398,8 +398,8 @@ class HeartbeatIn(BaseModel):
     # What this agent can do (its capabilities' names); every 1.1.x agent sends it.
     capabilities: list[Annotated[str, Field(max_length=32)]] | None = Field(default=None, max_length=32)
     # The console user's Windows SID (Phase S step 2: matched against the directory user's
-    # objectSid, classroom/staff_session.py); None from agents that don't report it. Not stored on
-    # the device: it is decided on again at every heartbeat, and the classroom module keeps the
+    # objectSid, directory/staff.py); None from agents that don't report it. Not stored on
+    # the device: it is decided on again at every heartbeat, and the directory module keeps the
     # last one in memory for the re-check after a role change.
     user_sid: str | None = Field(default=None, max_length=256)
     # Hybrid HTTPS: which route the agent used for this request, "lan" or "public"; absent
@@ -453,8 +453,12 @@ async def agent_config(registry, s: AsyncSession, device: Device, platform: str 
         config["agent"]["update"] = offer
     if settings.lan_address:  # hybrid HTTPS: the agent tries this first (Phase 3); no key = public route only
         config["agent"]["routes"] = {"lan": {"host": settings.lan_address, "port": settings.lan_port}}
+    org = await s.get(Organization, device.org_id)
     for m in registry:
-        if (section := await m.agent_config(s, device)) is not None:
+        # A module the unit switched off looks absent, but may still tell the PC how to tidy up.
+        on = org is None or module_on(registry, org, m.name)
+        section = await (m.agent_config if on else m.agent_config_off)(s, device)
+        if section is not None:
             config[m.name] = section
     version = hashlib.sha256(json.dumps(config, sort_keys=True, default=str).encode()).hexdigest()[:16]
     return config, version
@@ -485,9 +489,10 @@ async def heartbeat(request: Request):
         device.last_ip = reported or observed  # None when the agent can't tell its own
         device.observed_ip = observed
         device.logged_in_user = body.user or None
-        # Phase S: is the user a staff member (classroom module; skipped when it isn't installed)?
-        if (classroom := registry.get("classroom")) is not None:
-            staff_changed = await classroom.update_staff_session(s, registry, device, device.logged_in_user, body.user_sid)
+        # Phase S: is the user a staff member (directory module; skipped when it isn't installed)? Computed only
+        # while Monitoring or DNS wants it for the unit.
+        if (directory := registry.get("directory")) is not None:
+            staff_changed = await directory.staff.update(s, registry, device, device.logged_in_user, body.user_sid)
         if body.capabilities is not None:
             device.agent_capabilities = sorted(set(body.capabilities))
         route = body.route if body.route in ROUTES else None
@@ -525,8 +530,8 @@ async def heartbeat(request: Request):
         gen = mod.hub.generation
         async with db.sessionmaker()() as s:
             device = await s.get(Device, device_id)
-            if device is None or device.agent_id != fp:
-                raise _unauthorized("unknown device")  # deleted or reset while waiting
+            if device is None or device.agent_id != fp or device.status == DeviceStatus.RETIRED:
+                raise _unauthorized("unknown device")  # deleted, reset or retired while waiting
             config, version = await agent_config(registry, s, device, body.platform)
 
     return HeartbeatOut(device_id=str(device_id), config=config, config_version=version, server_time=_server_time())

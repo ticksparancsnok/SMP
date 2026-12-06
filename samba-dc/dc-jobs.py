@@ -191,7 +191,7 @@ def computers_ou(ou_dn, base_dn):
     if len(got) < len(fixed) or len(got) > len(fixed) + MAX_DEPTH:
         raise ValueError("not below OU=Computers,OU=SMP")
     tail = got[len(got) - len(fixed) :]
-    for (ga, gv), (wa, wv) in zip(tail, fixed):
+    for (ga, gv), (wa, wv) in zip(tail, fixed, strict=False):
         if ga != wa or gv.casefold() != wv.casefold():
             raise ValueError("not below OU=Computers,OU=SMP")
     for attr, _value in got[: len(got) - len(fixed)]:
@@ -245,7 +245,7 @@ def find_account(samdb, name):
     """-> [(dn text, [objectClass names lower-case])] of everything whose sAMAccountName is NAME$."""
     import ldb
 
-    flt = "(sAMAccountName=%s)" % ldb.binary_encode(name + "$")
+    flt = "(sAMAccountName={})".format(ldb.binary_encode(name + "$"))
     res = samdb.search(base=samdb.get_default_basedn(), scope=ldb.SCOPE_SUBTREE, expression=flt, attrs=["objectClass"])
     return [(str(m.dn), [str(c).lower() for c in m["objectClass"]]) for m in res]
 
@@ -266,7 +266,7 @@ def account_info(samdb, name):
     from samba.dcerpc import security
     from samba.ndr import ndr_unpack
 
-    flt = "(&(objectClass=computer)(sAMAccountName=%s))" % ldb.binary_encode(name + "$")
+    flt = "(&(objectClass=computer)(sAMAccountName={}))".format(ldb.binary_encode(name + "$"))
     res = samdb.search(base=samdb.get_default_basedn(), scope=ldb.SCOPE_SUBTREE, expression=flt, attrs=["objectSid"])
     if len(res) != 1:
         raise RuntimeError("the computer account was not found after provisioning")
@@ -284,7 +284,7 @@ def under_computers(dn_text, base_dn):
     if len(got) <= len(fixed):
         return False
     tail = got[len(got) - len(fixed) :]
-    return all(a == wa and v.casefold() == wv.casefold() for (a, v), (wa, wv) in zip(tail, fixed))
+    return all(a == wa and v.casefold() == wv.casefold() for (a, v), (wa, wv) in zip(tail, fixed, strict=False))
 
 
 def one_line(text, limit=200):
@@ -308,7 +308,7 @@ def run_net(domain, netbios, name, ou_canon, reuse, password, savefile):
     ]
     if reuse:
         cmd.append("reuse")
-    cmd += ["-U", "%s@%s" % (SYNC_USER, domain)]
+    cmd += ["-U", f"{SYNC_USER}@{domain}"]
     env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "PASSWD": password}
     try:
         p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -331,12 +331,12 @@ def provision(domain, netbios, name, ou_canon, reuse, work_root):
         if existing:
             dn, classes = existing[0]
             if len(existing) != 1 or "computer" not in classes or not under_computers(dn, base_dn):
-                return {"ok": False, "error": "an account named %s$ already exists outside OU=Computers,OU=SMP" % name}
+                return {"ok": False, "error": f"an account named {name}$ already exists outside OU=Computers,OU=SMP"}
             if not reuse:
-                return {"ok": False, "error": "the computer account already exists (%s); ask for reuse to join it again" % name}
+                return {"ok": False, "error": f"the computer account already exists ({name}); ask for reuse to join it again"}
         elif reuse:
             reuse = False   # nothing to reuse: provision normally
-        with open(os.path.join(SHARE_DIR, "sync-password"), "r", encoding="utf-8") as f:
+        with open(os.path.join(SHARE_DIR, "sync-password"), encoding="utf-8") as f:
             password = f.read()
         if not password:
             return {"ok": False, "error": "the sync account's password file is empty"}
@@ -357,7 +357,7 @@ def provision(domain, netbios, name, ou_canon, reuse, work_root):
         if parse_dn(dn)[1:] != parse_dn(ou_canon):
             from ldb import Dn
 
-            new_dn = "CN=%s,%s" % (escape_value(parse_dn(dn)[0][1]), ou_canon)
+            new_dn = f"CN={escape_value(parse_dn(dn)[0][1])},{ou_canon}"
             samdb.rename(Dn(samdb, dn), Dn(samdb, new_dn))
             dn, sid = account_info(samdb, name)
         return {"ok": True, "machine_name": name, "dn": dn, "sid": sid,
@@ -409,7 +409,7 @@ def read_request(dfd, fname):
 
 
 def write_result(rfd, rid, result):
-    tmp = ".%s.%s.tmp" % (rid, os.urandom(4).hex())
+    tmp = f".{rid}.{os.urandom(4).hex()}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=rfd)
     try:
         os.fchown(fd, SERVER_UID, SERVER_UID)
@@ -491,15 +491,15 @@ def process_pending(domain, netbios, wroot):
                 try:
                     write_result(rfd, rid, result)
                 except OSError as e:
-                    log("%s: cannot write the result: %s" % (rid, e.strerror or type(e).__name__))
+                    log(f"{rid}: cannot write the result: {e.strerror or type(e).__name__}")
             try:
                 os.unlink(fname, dir_fd=qfd)
             except OSError:
                 pass
             if result["ok"]:
-                log("%s %s ok" % (rid, machine))
+                log(f"{rid} {machine} ok")
             else:
-                log("%s %s error: %s" % (rid if rid is not None else "-", machine, result["error"]))
+                log("{} {} error: {}".format(rid if rid is not None else "-", machine, result["error"]))
         clean_old(rfd, RESULT_MAX_AGE)
         clean_old(qfd, RESULT_MAX_AGE)
     finally:
@@ -512,12 +512,12 @@ def serve(domain, netbios):
         setup_dirs()
         wroot = work_root()
     except OSError as e:
-        log("cannot set up %s (%s): offline joins are not served" % (JOBS_DIR, e.strerror or e))
+        log(f"cannot set up {JOBS_DIR} ({e.strerror or e}): offline joins are not served")
         return 1
     # leftovers of a crashed run (they hold machine passwords)
     for d in os.listdir(wroot):
         shutil.rmtree(os.path.join(wroot, d), ignore_errors=True)
-    log("serving %s/requests every %d s" % (JOBS_DIR, POLL_SECONDS))
+    log(f"serving {JOBS_DIR}/requests every {POLL_SECONDS} s")
     while True:
         try:
             process_pending(domain, netbios, wroot)
@@ -559,7 +559,7 @@ def selftest():
         "OU=#41,OU=Computers,OU=SMP," + base,
         "OU=X\\ff,OU=Computers,OU=SMP," + base,                   # not UTF-8
         "OU=X,OU=Computers,OU=SMP," + base + "\\",
-        "OU=%s,OU=Computers,OU=SMP,%s" % ("a" * 65, base),
+        "OU={},OU=Computers,OU=SMP,{}".format("a" * 65, base),
         "OU=X,OU=Computers,OU=SMP,CN=Users," + base,
         "O=X,OU=Computers,OU=SMP," + base,
     ]
@@ -606,7 +606,7 @@ def selftest():
     if parse_request(good, base) != ("WIN-10-TESTPC", "OU=Room 101,OU=Main,OU=Computers,OU=SMP," + base, False):
         print("FAIL good request")
         fails += 1
-    print("selftest:", "ok" if not fails else "%d FAILED" % fails)
+    print("selftest:", "ok" if not fails else f"{fails} FAILED")
     return 1 if fails else 0
 
 

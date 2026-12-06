@@ -91,7 +91,7 @@ class AgentModule(Module):
 
     # Subjects after which agents should fetch their config again.
     WAKE_ON = ("core.policy.changed", "core.settings.changed", "core.device.*", "core.room.*",
-               "core.building.*", "agent.config.changed")
+               "core.building.*", "agent.config.changed", "core.modules.changed")
 
     def __init__(self) -> None:
         self.hub = AgentHub()

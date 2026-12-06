@@ -202,8 +202,13 @@ _SYNC_SQL = text("""
 async def sync_payload(s: AsyncSession, org_id: uuid.UUID) -> SyncPayload:
     """The full state the sinkhole should have: both lists of the school.
     Public-suffix blocklist entries (legacy rows) are never sent."""
-    row = (await s.execute(_SYNC_SQL, {"org": org_id, "suffixes": list(plain_public_suffixes())})).one()
-    n_block, block_json, n_allow, allow_json = row
+    org = await s.get(Organization, org_id)
+    if org is not None and "dns" in (org.disabled_modules or ()):
+        # DNS filtering is switched off for the unit: empty lists make its sinkhole a plain forwarder (DHCP may still point at it).
+        n_block, block_json, n_allow, allow_json = 0, "[]", 0, "[]"
+    else:
+        row = (await s.execute(_SYNC_SQL, {"org": org_id, "suffixes": list(plain_public_suffixes())})).one()
+        n_block, block_json, n_allow, allow_json = row
     language = (await _dns_settings(s, org_id)).block_page_language  # "hu" | "en": safe to inline
     # The internet DNS servers it forwards to (agentdns settings). Left out when unset, so the payload is
     # then byte-for-byte what it was and a sinkhole without the feature (or an old one) is unaffected.
@@ -302,6 +307,14 @@ async def push_to_sinkhole(payload: SyncPayload, target: SinkholeTarget | None =
             headers=headers,
         )
         response.raise_for_status()
+
+
+async def sinkhole_answers(target: SinkholeTarget) -> bool:
+    """200 only when the sinkhole is reachable *and* accepts our sync token. Raises httpx.HTTPError when it can't be reached."""
+    headers = {"Authorization": f"Bearer {target.token}"} if target.token else {}
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        response = await client.get(target.url.rstrip("/") + "/api/blocklist/status", headers=headers)
+    return response.status_code == 200
 
 
 _sync_locks: dict[uuid.UUID, asyncio.Lock] = {}
@@ -597,14 +610,8 @@ async def sync_status(ctx: Ctx = Depends(require(READ))):
     try:
         target = await sinkhole_target(ctx.db, ctx.org_id)
         sinkhole_url = target.url
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            headers = {}
-            if target.token:
-                headers["Authorization"] = f"Bearer {target.token}"
-            response = await client.get(target.url.rstrip("/") + "/api/blocklist/status", headers=headers)
-            # 200 only when the sinkhole is reachable *and* accepts our sync token.
-            sync_configured = response.status_code == 200
-    except httpx.HTTPError:
+        sync_configured = await sinkhole_answers(target)
+    except httpx.HTTPError:  # SinkholeNotConfigured
         sync_configured = False
     return SyncStatusOut(
         entries=count or 0,

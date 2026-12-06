@@ -305,7 +305,7 @@ async function deletePackage(p: SoftwarePackage) {
   <div v-if="error" class="alert err">{{ error }}</div>
 
   <div class="card table-wrap">
-    <table>
+    <table class="stack">
       <thead>
         <tr>
           <th>{{ t('common.name') }}</th>
@@ -318,17 +318,17 @@ async function deletePackage(p: SoftwarePackage) {
       <tbody>
         <tr v-for="p in packages" :key="p.id" class="clickable" :class="{ selected: p.id === selectedId }"
             @click="selectedId = p.id === selectedId ? null : p.id">
-          <td>
-            <strong>{{ p.name }}</strong> <span class="muted">{{ p.version }}</span>
+          <td :data-label="t('common.name')">
+            <strong>{{ p.name }}</strong> <span class="muted nowrap">{{ p.version }}</span>
             <div v-if="p.publisher" class="muted small-text">{{ p.publisher }}</div>
           </td>
-          <td>
+          <td :data-label="t('software.file')">
             <span class="badge normal mono">.{{ p.kind }}</span>
             <span class="muted size">{{ fmtSize(p.size) }}</span>
             <div class="muted small-text mono" :title="p.sha256">{{ p.file_name }}</div>
           </td>
-          <td>{{ tOr(`software.reboot.${p.reboot}`, p.reboot) }}</td>
-          <td>
+          <td :data-label="t('software.restart')">{{ tOr(`software.reboot.${p.reboot}`, p.reboot) }}</td>
+          <td :data-label="t('software.computers')">
             <div class="chips">
               <span v-for="[state, count] in sortedCounts(p.counts)" :key="state" class="badge" :class="STATE_CLASS[state]">
                 {{ stateLabel(state) }}: {{ count }}
@@ -336,11 +336,11 @@ async function deletePackage(p: SoftwarePackage) {
               <span v-if="!p.assignments" class="muted">{{ t('software.not_assigned') }}</span>
             </div>
           </td>
-          <td>
-            <div v-if="canEdit" class="actions" @click.stop>
+          <td class="actions" @click.stop>
+            <template v-if="canEdit">
               <button class="ghost small" @click="openDialog(p)">{{ t('common.edit') }}</button>
               <button class="danger small" @click="deletePackage(p)">{{ t('common.delete') }}</button>
-            </div>
+            </template>
           </td>
         </tr>
         <tr v-if="!packages.length">
@@ -356,14 +356,14 @@ async function deletePackage(p: SoftwarePackage) {
     <div class="card stack">
       <h2>{{ t('software.where', { name: selected.name }) }}</h2>
       <p class="muted">{{ t('software.where_hint') }}</p>
-      <table>
+      <table class="stack">
         <tbody>
           <tr v-for="a in assignments" :key="a.id">
-            <td>{{ tOr(`software.target.${a.target_type}`, a.target_type) }}</td>
-            <td><strong>{{ targetLabel(a) }}</strong></td>
-            <td><span class="badge" :class="a.action === 'install' ? 'ok' : 'danger'">{{ tOr(`software.action.${a.action}`, a.action) }}</span></td>
-            <td>
-              <div v-if="canAssign" class="actions">
+            <td :data-label="t('software.target_label')">{{ tOr(`software.target.${a.target_type}`, a.target_type) }}</td>
+            <td :data-label="t('common.name')"><strong>{{ targetLabel(a) }}</strong></td>
+            <td :data-label="t('software.action_label')"><span class="badge" :class="a.action === 'install' ? 'ok' : 'danger'">{{ tOr(`software.action.${a.action}`, a.action) }}</span></td>
+            <td class="actions">
+              <template v-if="canAssign">
                 <button v-if="a.action === 'install' && selected.removable" class="ghost small" @click="setAction(a, 'remove')">
                   {{ t('software.switch_remove') }}
                 </button>
@@ -371,7 +371,7 @@ async function deletePackage(p: SoftwarePackage) {
                   {{ t('software.switch_install') }}
                 </button>
                 <button class="danger small" @click="deleteAssignment(a)">{{ t('software.unassign') }}</button>
-              </div>
+              </template>
             </td>
           </tr>
           <tr v-if="!assignments.length">
@@ -382,8 +382,8 @@ async function deletePackage(p: SoftwarePackage) {
 
       <form v-if="canAssign" class="row" @submit.prevent="addAssignment">
         <div class="field">
-          <label>{{ t('software.target_label') }}</label>
-          <select v-model="assignForm.target_type" @change="assignForm.target_id = ''">
+          <label for="sw-assign-type">{{ t('software.target_label') }}</label>
+          <select id="sw-assign-type" v-model="assignForm.target_type" @change="assignForm.target_id = ''">
             <option v-if="assignOrgWide" value="org">{{ t('software.target_org') }}</option>
             <option v-if="buildings.length" value="building">{{ t('software.target.building') }}</option>
             <option value="room">{{ t('software.target.room') }}</option>
@@ -391,26 +391,26 @@ async function deletePackage(p: SoftwarePackage) {
           </select>
         </div>
         <div v-if="assignForm.target_type === 'building'" class="field">
-          <label>{{ t('software.target.building') }}</label>
-          <select v-model="assignForm.target_id" required>
+          <label for="sw-assign-target">{{ t('software.target.building') }}</label>
+          <select id="sw-assign-target" v-model="assignForm.target_id" required>
             <option v-for="b in buildings" :key="b.id" :value="b.id">{{ b.name }}</option>
           </select>
         </div>
         <div v-if="assignForm.target_type === 'room'" class="field">
-          <label>{{ t('software.target.room') }}</label>
-          <select v-model="assignForm.target_id" required>
+          <label for="sw-assign-target">{{ t('software.target.room') }}</label>
+          <select id="sw-assign-target" v-model="assignForm.target_id" required>
             <option v-for="r in rooms" :key="r.id" :value="r.id">{{ r.name }}</option>
           </select>
         </div>
         <div v-if="assignForm.target_type === 'device'" class="field">
-          <label>{{ t('software.target.device') }}</label>
-          <select v-model="assignForm.target_id" required>
+          <label for="sw-assign-target">{{ t('software.target.device') }}</label>
+          <select id="sw-assign-target" v-model="assignForm.target_id" required>
             <option v-for="d in allDevices" :key="d.id" :value="d.id">{{ d.hostname }}</option>
           </select>
         </div>
         <div class="field">
-          <label>{{ t('software.action_label') }}</label>
-          <select v-model="assignForm.action">
+          <label for="sw-assign-action">{{ t('software.action_label') }}</label>
+          <select id="sw-assign-action" v-model="assignForm.action">
             <option value="install">{{ t('software.action.install') }}</option>
             <option value="remove" :disabled="!selected.removable">{{ t('software.action.remove') }}</option>
           </select>
@@ -424,7 +424,7 @@ async function deletePackage(p: SoftwarePackage) {
 
     <div class="card table-wrap">
       <h2>{{ t('software.status_title') }}</h2>
-      <table>
+      <table class="stack">
         <thead>
           <tr>
             <th>{{ t('software.computer') }}</th>
@@ -437,12 +437,12 @@ async function deletePackage(p: SoftwarePackage) {
         </thead>
         <tbody>
           <tr v-for="d in devices" :key="d.device_id">
-            <td><span class="dot" :class="{ on: d.online }"></span> <strong>{{ d.hostname }}</strong></td>
-            <td>{{ d.room_name ?? '–' }}</td>
-            <td>{{ d.action ? tOr(`software.action.${d.action}`, d.action) : t('software.no_longer_assigned') }}</td>
-            <td><span class="badge" :class="STATE_CLASS[d.state ?? '']">{{ stateLabel(d.state) }}</span></td>
-            <td class="muted small-text">{{ detailText(d) }}</td>
-            <td class="muted">{{ fmtRelative(d.updated_at) }}</td>
+            <td :data-label="t('software.computer')"><span class="dot" :class="{ on: d.online }"></span> <strong>{{ d.hostname }}</strong></td>
+            <td :data-label="t('common.room')">{{ d.room_name ?? '–' }}</td>
+            <td :data-label="t('software.action_label')">{{ d.action ? tOr(`software.action.${d.action}`, d.action) : t('software.no_longer_assigned') }}</td>
+            <td :data-label="t('common.status')"><span class="badge" :class="STATE_CLASS[d.state ?? '']">{{ stateLabel(d.state) }}</span></td>
+            <td :data-label="t('software.details')" class="muted small-text">{{ detailText(d) }}</td>
+            <td :data-label="t('software.reported')" class="muted nowrap">{{ fmtRelative(d.updated_at) }}</td>
           </tr>
           <tr v-if="!devices.length">
             <td colspan="6" class="empty">{{ t('software.no_devices') }}</td>

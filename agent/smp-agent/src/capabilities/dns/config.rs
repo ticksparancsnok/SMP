@@ -12,11 +12,12 @@
 //!  "lan":    {"host": "192.168.1.10", "port": 53},      optional
 //!  "tunnel": {"host": "10.77.0.1",    "port": 53},      optional: only when the tunnel is on
 //!  "doh":    {"path": "/api/v1/agentdns/agent/query"},  optional
-//!  "block_ip": "192.168.1.10", "block_ttl": 60,         block_ip may be "" (none)
+//!  "block_ip": "192.168.1.10", "block_ttl": 10,         block_ip may be "" (none)
 //!  "listen": {"port": 53},                              optional (tests use another port)
 //!  "rules": [{"zone": "ad.example.org", "servers": ["10.77.0.2"]}],  optional
 //!  "browser_blocklist": ["friv.com", ".exact.example.org"],            optional
 //!  "browser_blocklist_truncated": false,                              optional
+//!  "lists_version": "a1b2c3",                                         optional: changes on every list edit
 //!  "unfiltered": true, "session_user": "anna"}                        optional: a teacher's config
 //! ```
 //!
@@ -47,7 +48,8 @@ use crate::core::identity::hex;
 use crate::core::session_guard;
 
 pub const DEFAULT_PORT: u16 = 53;
-pub const DEFAULT_BLOCK_TTL: u32 = 60;
+// Short on purpose: an unblocked site must be reachable again within seconds (see cache::MAX_TTL_S).
+pub const DEFAULT_BLOCK_TTL: u32 = 10;
 const MAX_RULES: usize = 32;
 const MAX_RULE_SERVERS: usize = 4;
 const MAX_PATH_LEN: usize = 200;
@@ -105,6 +107,10 @@ pub struct DnsConfig {
     pub browser_list_problem: Option<String>,
     /// The server lets this PC's lookups through unfiltered (a teacher is logged on).
     pub unfiltered: bool,
+    /// Changes whenever the school's block/allow lists are edited ("" = the server doesn't
+    /// send it). It only has to make the config differ, so the resolver is rebuilt and the
+    /// Windows DNS cache flushed.
+    pub lists_version: String,
     /// The user the section was made for (the session guard).
     pub session_user: Option<String>,
     /// A fingerprint of the section, reported to the server as `config_version` (the
@@ -112,6 +118,8 @@ pub struct DnsConfig {
     pub version: String,
 }
 
+// one value of this type lives at a time (the worker's desired config): boxing `On` would only add `*`s
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Parsed {
     /// No section, or not enabled: stop everything and stay idle.
@@ -191,11 +199,13 @@ fn parse_enabled(section: &Value) -> Result<DnsConfig, String> {
     };
     let browser_blocklist_truncated = section.get("browser_blocklist_truncated").and_then(Value::as_bool) == Some(true);
     let unfiltered = section.get("unfiltered").and_then(Value::as_bool) == Some(true);
+    // anything but text counts as "not sent": a new key must never make the section invalid
+    let lists_version = section.get("lists_version").and_then(Value::as_str).unwrap_or("").to_string();
     let session_user = session_guard::session_user_of(Some(section));
     let mut config = DnsConfig {
         failure_mode, lan, tunnel, doh_path, block_ip, block_ttl, listen_port, rules,
         browser_blocklist, browser_blocklist_truncated, browser_list_problem,
-        unfiltered, session_user, version: String::new(),
+        unfiltered, lists_version, session_user, version: String::new(),
     };
     // of what was understood, so that keys we ignore don't make a new version
     config.version = hex(&Sha256::digest(format!("{config:?}").as_bytes())[..8]);
@@ -395,7 +405,9 @@ mod tests {
         let c = on(&json!({"enabled": true, "failure_mode": "fail_closed", "doh": {"path": "/q"}, "block_ip": ""}));
         assert_eq!(c.failure_mode, FailureMode::FailClosed);
         assert_eq!((c.lan, c.tunnel, c.block_ip), (None, None, None));
-        assert_eq!((c.block_ttl, c.listen_port, c.rules.len()), (60, 53, 0));
+        assert_eq!((c.block_ttl, c.listen_port, c.rules.len()), (DEFAULT_BLOCK_TTL, 53, 0));
+        assert_eq!(DEFAULT_BLOCK_TTL, 10);
+        assert_eq!(c.lists_version, "", "not sent: empty");
         // only a LAN or only a tunnel is enough; the port defaults to 53; null counts as absent
         let c = on(&json!({"enabled": true, "failure_mode": "fail_open", "lan": {"host": "10.0.0.2"}, "tunnel": null, "doh": null, "rules": null, "listen": null}));
         assert_eq!(c.lan, Some("10.0.0.2:53".parse().unwrap()));
@@ -403,6 +415,25 @@ mod tests {
         assert_eq!(c.tunnel, Some("10.77.0.1:53".parse().unwrap()));
         // no block_ip at all: none
         assert_eq!(on(&json!({"enabled": true, "failure_mode": "fail_open", "doh": {"path": "/q"}})).block_ip, None);
+    }
+
+    #[test]
+    fn lists_version_is_optional_text_and_a_change_makes_a_new_config() {
+        let mut s = full();
+        let before = on(&s);
+        assert_eq!(before.lists_version, "");
+        s["lists_version"] = json!("abc");
+        let after = on(&s);
+        assert_eq!(after.lists_version, "abc");
+        assert_ne!(before, after);
+        assert_ne!(before.version, after.version, "the reported config version moves too");
+        s["lists_version"] = json!("abd");
+        assert_ne!(after, on(&s));
+        // a value that isn't text is treated as not sent, never as an error
+        for odd in [json!(7), json!(null), json!({"x": 1})] {
+            s["lists_version"] = odd;
+            assert_eq!(on(&s), before);
+        }
     }
 
     #[test]

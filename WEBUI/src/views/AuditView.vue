@@ -4,17 +4,18 @@
   Attribution required in modified versions: see NOTICE
 -->
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, reactive, ref, shallowRef, useId, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api, errorText } from '../api/client'
 import type { AuditEntry, Building } from '../api/types'
 import Pager from '../components/Pager.vue'
-import { fmtDate, fromLocalInput } from '../format'
+import { fmtStamp, fromLocalInput } from '../format'
 import { t } from '../i18n'
 import { usePageSize } from '../paging'
 import { canAnywhere } from '../session'
 
 const route = useRoute()
+const uid = useId()
 const filters = reactive({
   action: typeof route.query.action === 'string' ? route.query.action : '',
   target_type: '',
@@ -56,6 +57,15 @@ async function load() {
   }
 }
 
+/** Entries only carry the target's id; the name is shown when the details happen to hold one (name, hostname...). */
+function targetName(e: AuditEntry): string {
+  for (const k of ['name', 'hostname', 'username', 'domain', 'room']) {
+    const v = e.details?.[k]
+    if (typeof v === 'string' && v) return v
+  }
+  return ''
+}
+
 /** New filters or page size: the cursors no longer apply, start over from the newest. */
 function firstPage() {
   cursors = [undefined]
@@ -81,27 +91,27 @@ onMounted(async () => {
 
   <form class="toolbar" @submit.prevent="firstPage">
     <div class="field">
-      <label>{{ t('audit.action_filter') }}</label>
-      <input v-model="filters.action" class="mono" placeholder="core.user." />
+      <label :for="`${uid}-action`">{{ t('audit.action_filter') }}</label>
+      <input :id="`${uid}-action`" v-model="filters.action" class="mono" placeholder="core.user." />
     </div>
     <div class="field">
-      <label>{{ t('audit.target_type') }}</label>
-      <input v-model="filters.target_type" class="mono" placeholder="device" />
+      <label :for="`${uid}-target`">{{ t('audit.target_type') }}</label>
+      <input :id="`${uid}-target`" v-model="filters.target_type" class="mono" placeholder="device" />
     </div>
     <div v-if="buildings.length > 1" class="field">
-      <label>{{ t('audit.building') }}</label>
-      <select v-model="filters.building_id">
+      <label :for="`${uid}-building`">{{ t('audit.building') }}</label>
+      <select :id="`${uid}-building`" v-model="filters.building_id">
         <option value="">{{ t('audit.all_buildings') }}</option>
         <option v-for="b in buildings" :key="b.id" :value="b.id">{{ b.name }}</option>
       </select>
     </div>
     <div class="field">
-      <label>{{ t('audit.since') }}</label>
-      <input v-model="filters.since" type="datetime-local" />
+      <label :for="`${uid}-since`">{{ t('audit.since') }}</label>
+      <input :id="`${uid}-since`" v-model="filters.since" type="datetime-local" />
     </div>
     <div class="field">
-      <label>{{ t('audit.until') }}</label>
-      <input v-model="filters.until" type="datetime-local" />
+      <label :for="`${uid}-until`">{{ t('audit.until') }}</label>
+      <input :id="`${uid}-until`" v-model="filters.until" type="datetime-local" />
     </div>
     <button>{{ t('audit.filter') }}</button>
   </form>
@@ -109,7 +119,7 @@ onMounted(async () => {
   <div v-if="error" class="alert err">{{ error }}</div>
 
   <div class="card table-wrap">
-    <table>
+    <table class="stack">
       <thead>
         <tr>
           <th>{{ t('audit.time') }}</th>
@@ -123,20 +133,22 @@ onMounted(async () => {
       </thead>
       <tbody>
         <tr v-for="e in entries" :key="e.id">
-          <td class="small" style="white-space: nowrap">{{ fmtDate(e.at) }}</td>
-          <td>{{ e.actor_name || e.actor_type }}</td>
-          <td>
+          <td class="small nowrap" :data-label="t('audit.time')">{{ fmtStamp(e.at) }}</td>
+          <td :data-label="t('audit.who')">{{ e.actor_name || e.actor_type }}</td>
+          <td class="nowrap" :data-label="t('audit.action')">
             <a href="#" class="mono" @click.prevent="(filters.action = e.action), firstPage()">{{ e.action }}</a>
           </td>
-          <td class="mono small">{{ e.target_type }}<br />{{ e.target_id }}</td>
-          <td class="small">{{ (e.building_ids ?? []).map((id) => buildingName.get(id) ?? id).join(', ') }}</td>
-          <td style="max-width: 360px">
+          <td class="mono small" :data-label="t('audit.target')" :title="e.target_id ?? undefined">
+            {{ e.target_type }}<br />{{ targetName(e) || e.target_id }}
+          </td>
+          <td class="small" :data-label="t('audit.building')">{{ (e.building_ids ?? []).map((id) => buildingName.get(id) ?? id).join(', ') }}</td>
+          <td :data-label="t('audit.details')" style="max-width: 360px">
             <details v-if="Object.keys(e.details).length">
               <summary>{{ t('audit.open') }}</summary>
               <pre class="json">{{ JSON.stringify(e.details, null, 2) }}</pre>
             </details>
           </td>
-          <td class="mono small">{{ e.ip }}</td>
+          <td class="mono small nowrap" data-label="IP">{{ e.ip }}</td>
         </tr>
         <tr v-if="!entries.length">
           <td colspan="7" class="empty">{{ t('audit.empty') }}</td>
@@ -152,3 +164,12 @@ onMounted(async () => {
     />
   </div>
 </template>
+
+<style scoped>
+/* In the phone card layout the value column is narrow: let long codes and addresses wrap there. */
+@media (width<=600px) {
+  td.nowrap {
+    white-space: normal;
+  }
+}
+</style>

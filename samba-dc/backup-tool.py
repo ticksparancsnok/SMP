@@ -21,6 +21,7 @@ Used by dc-backup (check, before the stream leaves the container) and by dc-rest
 (size, then unpack; prep for --rebuild). The archive is untrusted input: only plain files and directories under known
 top-level names are ever written, and nothing outside STAGE. Messages go to stderr.
 """
+import functools
 import hashlib
 import io
 import os
@@ -29,17 +30,18 @@ import shutil
 import sys
 import tarfile
 import tempfile
+from typing import IO, NoReturn
 
 REQUIRED = ["backup.txt", "SHA256SUM", "sysvol.tar.gz", "private/sam.ldb",
             "private/secrets.ldb", "state/etc/smb.conf"]
 
 
-def fail(msg):
+def fail(msg: str) -> NoReturn:
     print("smp-dc: backup: " + msg, file=sys.stderr)
     sys.exit(1)
 
 
-def clean(name):
+def clean(name: str) -> str | None:
     """The normalised member name, or None when it could escape the target."""
     name = posixpath.normpath(name)
     if name.startswith("/") or name == ".." or name.startswith("../") or "\0" in name:
@@ -47,82 +49,91 @@ def clean(name):
     return name
 
 
-def members(tar):
+def members(tar: tarfile.TarFile) -> dict[str, tarfile.TarInfo]:
     """name -> member, for regular files and directories; other types (links, devices)
     are refused, except the symlink etc/smb.conf that Samba's own backup contains (it is
     never extracted)."""
-    out = {}
+    out: dict[str, tarfile.TarInfo] = {}
     for m in tar.getmembers():
         n = clean(m.name)
         if n is None:
-            fail("unsafe path in the archive: %r" % m.name)
+            fail(f"unsafe path in the archive: {m.name!r}")
         if "before-restore" in n or ".restore-" in n:
-            fail("the archive contains dc-restore's safety copy (%r): Samba's backup no longer skips it, see the comment in dc-restore" % m.name)
+            fail(f"the archive contains dc-restore's safety copy ({m.name!r}): Samba's backup no longer skips it, see the comment in dc-restore")
         if m.isreg() or m.isdir():
             out[n] = m
         elif m.issym() and n == "etc/smb.conf":
             continue
         else:
-            fail("unexpected entry in the archive (not a plain file or directory): %r" % m.name)
+            fail(f"unexpected entry in the archive (not a plain file or directory): {m.name!r}")
     return out
 
 
-def open_tar(path):
+def open_tar(path: str) -> tarfile.TarFile:
     try:
         return tarfile.open(path, "r:*")
     except (tarfile.TarError, OSError, EOFError) as e:
-        fail("not a tar archive: %s" % e)
+        fail(f"not a tar archive: {e}")
 
 
-def verify(tar, mem):
+def extract(tar: tarfile.TarFile, m: tarfile.TarInfo) -> IO[bytes]:
+    """The content of the regular file M (tarfile only returns None for other member types,
+    which members() and the callers already keep out)."""
+    f = tar.extractfile(m)
+    if f is None:
+        fail(f"not a regular file in the archive: {m.name!r}")
+    return f
+
+
+def verify(tar: tarfile.TarFile, mem: dict[str, tarfile.TarInfo]) -> int:
     for need in REQUIRED:
         if need not in mem or not mem[need].isreg():
-            fail("not a domain backup: %s is missing" % need)
-    sums = tar.extractfile(mem["SHA256SUM"]).read().decode("utf-8", "replace")
+            fail(f"not a domain backup: {need} is missing")
+    sums = extract(tar, mem["SHA256SUM"]).read().decode("utf-8", "replace")
     count = 0
     for line in sums.splitlines():
         if not line.strip():
             continue
-        digest, _, name = line.partition("  ")
-        name = clean(name.strip())
+        digest, _, listed = line.partition("  ")
+        name = clean(listed.strip())
         if name == "etc/smb.conf":
             continue   # a symlink in the archive (to state/etc/smb.conf, which is checked)
         if len(digest) != 64 or name is None or name not in mem or not mem[name].isreg():
-            fail("SHA256SUM lists a file that is not in the archive: %r" % line[:100])
+            fail(f"SHA256SUM lists a file that is not in the archive: {line[:100]!r}")
         h = hashlib.sha256()
-        f = tar.extractfile(mem[name])
-        for chunk in iter(lambda: f.read(1 << 20), b""):
+        f = extract(tar, mem[name])
+        for chunk in iter(functools.partial(f.read, 1 << 20), b""):
             h.update(chunk)
         if h.hexdigest() != digest:
-            fail("checksum mismatch: %s" % name)
+            fail(f"checksum mismatch: {name}")
         count += 1
     if count == 0 or "private/sam.ldb" not in sums or "private/secrets.ldb" not in sums:
         fail("SHA256SUM does not cover the databases")
     return count
 
 
-def unpacked_size(tar, mem):
+def unpacked_size(tar: tarfile.TarFile, mem: dict[str, tarfile.TarInfo]) -> int:
     """The bytes unpack() would write: the files it lays out, plus SYSVOL's tree."""
     total = 0
     for n, m in mem.items():
         if m.isreg() and (n.startswith("private/") or n == "state/etc/smb.conf"
                           or (posixpath.dirname(n) == "state" and n.endswith(".tdb"))):
             total += m.size
-    inner = tarfile.open(fileobj=io.BytesIO(tar.extractfile(mem["sysvol.tar.gz"]).read()), mode="r:*")
+    inner = tarfile.open(fileobj=io.BytesIO(extract(tar, mem["sysvol.tar.gz"]).read()), mode="r:*")
     for m in inner.getmembers():
         if m.isreg() and not m.name.endswith(".NTACL"):
             total += m.size
     return total
 
 
-def write_file(src, dest, mode):
+def write_file(src: IO[bytes], dest: str, mode: int) -> None:
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     with open(dest, "wb") as out:
         shutil.copyfileobj(src, out)
     os.chmod(dest, mode & 0o777)
 
 
-def unpack(tar, mem, stage):
+def unpack(tar: tarfile.TarFile, mem: dict[str, tarfile.TarInfo], stage: str) -> None:
     os.makedirs(stage, mode=0o755)
     for n, m in mem.items():
         if n.startswith("private/"):
@@ -136,36 +147,37 @@ def unpack(tar, mem, stage):
         if m.isdir():
             os.makedirs(dest, mode=0o755, exist_ok=True)
         else:
-            write_file(tar.extractfile(m), dest, m.mode)
+            write_file(extract(tar, m), dest, m.mode)
     # SYSVOL: the nested tar holds the files plus *.NTACL dumps of the Windows ACLs; the ACLs
     # are rebuilt from the database afterwards (samba-tool ntacl sysvolreset), so the dumps
     # are skipped.
     sysvol = os.path.join(stage, "sysvol")
     os.makedirs(sysvol, mode=0o755)
-    inner = tarfile.open(fileobj=io.BytesIO(tar.extractfile(mem["sysvol.tar.gz"]).read()), mode="r:*")
+    inner = tarfile.open(fileobj=io.BytesIO(extract(tar, mem["sysvol.tar.gz"]).read()), mode="r:*")
     for m in inner.getmembers():
-        n = clean(m.name)
-        if n is None:
-            fail("unsafe path in sysvol.tar.gz: %r" % m.name)
-        if n.endswith(".NTACL"):
+        rel = clean(m.name)
+        if rel is None:
+            fail(f"unsafe path in sysvol.tar.gz: {m.name!r}")
+        if rel.endswith(".NTACL"):
             continue
-        dest = posixpath.join(sysvol, n)
+        dest = posixpath.join(sysvol, rel)
         if m.isdir():
             os.makedirs(dest, mode=0o755, exist_ok=True)
         elif m.isreg():
-            write_file(inner.extractfile(m), dest, m.mode)
+            write_file(extract(inner, m), dest, m.mode)
         else:
-            fail("unexpected entry in sysvol.tar.gz: %r" % m.name)
+            fail(f"unexpected entry in sysvol.tar.gz: {m.name!r}")
     os.makedirs(os.path.join(stage, "bind-dns"), mode=0o750, exist_ok=True)
 
 
-def drop_dc(work, conf, name):
+def drop_dc(work: str, conf: str, name: str) -> bool:
     """Remove the domain controller NAME from the database copy in WORK/private (the restore
     would stop at the account of that name it finds). True when it was there. The database is
     opened like Samba's own restore does, with the Samba modules loaded. Its DNS records stay:
     the new controller has the same name, and without the zone's NS record for it Samba's own
     DNS update (nsupdate) cannot find a server to update and never registers the new one."""
     import logging
+
     import ldb
     from samba.auth import system_session
     from samba.param import LoadParm
@@ -176,13 +188,13 @@ def drop_dc(work, conf, name):
     db = SamDB(url=os.path.join(work, "private", "sam.ldb"), session_info=system_session(), lp=lp,
                flags=ldb.FLG_DONT_CREATE_DB)
     ntds = [r.dn for r in db.search(base=db.get_config_basedn(), expression="(objectClass=nTDSDSA)", attrs=[])]
-    mine = [d for d in ntds if str(d).upper().startswith("CN=NTDS SETTINGS,CN=%s," % name.upper())]
+    mine = [d for d in ntds if str(d).upper().startswith(f"CN=NTDS SETTINGS,CN={name.upper()},")]
     others = [d for d in ntds if d not in mine]
     if not mine:
         db.disconnect()
         return False
     if not others:
-        fail("the backup has no other domain controller than %s" % name)
+        fail(f"the backup has no other domain controller than {name}")
     # the removal refuses to remove the database's own DC (dsServiceName): point that at another one
     m = ldb.Message()
     m.dn = ldb.Dn(db, "@ROOTDSE")
@@ -198,37 +210,39 @@ def drop_dc(work, conf, name):
                                remove_dns_names=False, remove_dns_account=True)
     except (DemoteException, ldb.LdbError) as e:
         db.transaction_cancel()
-        fail("could not remove the old domain controller %s: %s" % (name, e))
+        fail(f"could not remove the old domain controller {name}: {e}")
     db.transaction_commit()
     db.disconnect()
     return True
 
 
-def prep(tar, mem, out_path, name):
+def prep(tar: tarfile.TarFile, mem: dict[str, tarfile.TarInfo], out_path: str, name: str) -> None:
     """Write a copy of the archive to OUT_PATH that `samba-tool domain backup restore
     --newservername=NAME` accepts: etc/smb.conf (a symlink out of the archive, which the tool
     stops on) is a regular file holding state/etc/smb.conf, and the old domain controller
     called NAME is gone from the database (the tool would stop at its account). Everything else
     is copied as it is."""
-    conf = tar.extractfile(mem["state/etc/smb.conf"]).read()
+    conf = extract(tar, mem["state/etc/smb.conf"]).read()
     # shortcut: the database copy is unpacked next to OUT_PATH (the container's /tmp), whose free
     # space is not checked; upgrade when a domain database outgrows it (it is a few MB per 1000 accounts).
     work = tempfile.mkdtemp(dir=os.path.dirname(os.path.abspath(out_path)))
     try:
         for n, m in mem.items():
             if m.isreg() and n.startswith("private/sam.ldb"):
-                write_file(tar.extractfile(m), os.path.join(work, n), m.mode)
+                write_file(extract(tar, m), os.path.join(work, n), m.mode)
         conf_path = os.path.join(work, "smb.conf")
         with open(conf_path, "wb") as f:
             f.write(conf)
         dropped = drop_dc(work, conf_path, name)
         with tarfile.open(out_path, "w") as out:
             for m in tar.getmembers():
-                n = clean(m.name)
-                if n == "etc/smb.conf":
+                arc = clean(m.name)
+                if arc is None:   # members() already refused such names
+                    fail(f"unsafe path in the archive: {m.name!r}")
+                if arc == "etc/smb.conf":
                     continue
-                if m.isreg() and n.startswith("private/sam.ldb"):
-                    out.add(os.path.join(work, n), arcname=n)
+                if m.isreg() and arc.startswith("private/sam.ldb"):
+                    out.add(os.path.join(work, arc), arcname=arc)
                 else:
                     out.addfile(m, tar.extractfile(m) if m.isreg() else None)
             info = tarfile.TarInfo("etc/smb.conf")
@@ -236,10 +250,10 @@ def prep(tar, mem, out_path, name):
             out.addfile(info, io.BytesIO(conf))
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    print("smp-dc: backup: prepared for the restore%s" % (" (old %s removed)" % name if dropped else ""), file=sys.stderr)
+    print("smp-dc: backup: prepared for the restore%s" % (f" (old {name} removed)" if dropped else ""), file=sys.stderr)
 
 
-def clear_backup_markers(path):
+def clear_backup_markers(path: str) -> None:
     """Samba's offline backup marks the database as "a backup" (attributes on @SAMBA_DSDB),
     and Samba refuses to start from it. Its own restore command removes the markers; since
     this restore keeps the same domain controller, removing them is all that is left to do.
@@ -264,7 +278,7 @@ def clear_backup_markers(path):
     db.disconnect()
 
 
-def main():
+def main() -> None:
     argc = {"check": 3, "size": 3, "unpack": 4, "prep": 5}
     if len(sys.argv) < 2 or argc.get(sys.argv[1]) != len(sys.argv):
         fail("usage: backup-tool.py check FILE | unpack FILE STAGE | size FILE | prep FILE OUT NAME")
@@ -277,18 +291,20 @@ def main():
             print(unpacked_size(tar, mem))
             return
         count = verify(tar, mem)
-        print("smp-dc: backup: %d files verified" % count, file=sys.stderr)
+        print(f"smp-dc: backup: {count} files verified", file=sys.stderr)
         if sys.argv[1] == "unpack":
             unpack(tar, mem, sys.argv[3])
             clear_backup_markers(os.path.join(sys.argv[3], "private", "sam.ldb"))
         elif sys.argv[1] == "prep":
             prep(tar, mem, sys.argv[3], sys.argv[4])
     except (tarfile.TarError, OSError, EOFError, zlib_error) as e:
-        fail("damaged archive: %s" % e)
+        fail(f"damaged archive: {e}")
 
 
+zlib_error: type[Exception]
 try:
-    from zlib import error as zlib_error
+    import zlib
+    zlib_error = zlib.error
 except ImportError:  # pragma: no cover
     zlib_error = OSError
 

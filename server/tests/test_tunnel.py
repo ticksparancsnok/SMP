@@ -445,7 +445,7 @@ async def test_revocation_by_regeneration(app, admin, gateway_dir):
     await settle(app)
     assert listed() == {keys[idc], keys[idd]}
     # 3. un-approved (not active any more)
-    assert (await admin.patch(f"/api/v1/devices/{idc}", json={"status": "retired"})).status_code == 200
+    assert (await admin.post(f"/api/v1/devices/{idc}/retire")).status_code == 200
     await settle(app)
     assert listed() == {keys[idd]}
     # 4. the policy is switched off for it

@@ -8,7 +8,7 @@
 //! never reads the real clock (`now` is passed in), so tests run it against fakes.
 //!
 //! Safety rules built in:
-//!  * a restart is only ever asked for after a successful join, once per join;
+//!  * a restart is only ever asked for after a successful join (or unjoin), once per join;
 //!  * after a join no other is tried for JOIN_GUARD, so a server that keeps offering data
 //!    can't make a join + restart loop;
 //!  * failures wait 1 min, 2 min, ... 30 min before the next fetch;
@@ -45,6 +45,16 @@ pub const RESTART_RETRY: Duration = Duration::from_secs(5 * 60);
 /// Warning before the restart for whoever is at the PC.
 pub const RESTART_GRACE: Duration = Duration::from_secs(30);
 pub const RESTART_MESSAGE: &str = "SMP: this computer restarts now to finish joining the school domain.";
+pub const LEAVE_RESTART_MESSAGE: &str = "SMP: this computer restarts now to finish leaving the school domain.";
+
+/// The note of the waiting join, or (`leave`) of the waiting leave.
+fn waiting_slot(saved: &mut Saved, leave: bool) -> &mut Option<Pending> {
+    if leave {
+        &mut saved.leave_pending
+    } else {
+        &mut saved.pending
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Status {
@@ -126,6 +136,11 @@ impl Engine {
 
     fn evaluate(&mut self, config: &DomainConfig, now: Instant) -> Duration {
         self.edition = self.backend.edition();
+        if config.leave {
+            // Before the Home check and the name check: neither matters for leaving, and a
+            // Home PC (never in a domain) should simply answer "left".
+            return self.leave_evaluate(config, now);
+        }
         if self.edition.as_deref().is_some_and(is_home_edition) {
             self.set(State::UnsupportedEdition, None, Some("Windows Home can't join a domain".into()));
             return SLOW;
@@ -151,7 +166,7 @@ impl Engine {
             Membership::Domain(joined) if config.is_ours(&joined) => match waiting {
                 Some(_) => {
                     self.set(State::JoinedPendingReboot, Some(config.domain.clone()), None);
-                    self.restart_step(now, saved)
+                    self.restart_step(now, saved, false)
                 }
                 None => {
                     if had_pending {
@@ -167,7 +182,7 @@ impl Engine {
             Membership::NotJoined => match (waiting, had_pending) {
                 (Some(p), _) => {
                     self.set(State::JoinedPendingReboot, Some(p.domain.clone()), None);
-                    self.restart_step(now, saved)
+                    self.restart_step(now, saved, false)
                 }
                 (None, true) => {
                     self.finish_pending(saved);
@@ -278,7 +293,8 @@ impl Engine {
             joined_unix: unix,
             restart_requested: false,
         };
-        let saved = Saved { pending: Some(pending), last_join_unix: Some(unix) };
+        // A new join ends any leave that was waiting: its note must not outlive it.
+        let saved = Saved { pending: Some(pending), last_join_unix: Some(unix), leave_pending: None };
         if let Err(e) = self.store.save(&saved) {
             // Without the note an agent restart before the PC restarts would not know it
             // still has to restart; Windows' own state (NetGetJoinInformation) mostly shows it.
@@ -293,18 +309,106 @@ impl Engine {
         SOON
     }
 
+    /// The server wants this PC out of the domain. Runs instead of all join logic, so a
+    /// PC that is leaving never fetches join data, whatever `blob` says.
+    fn leave_evaluate(&mut self, config: &DomainConfig, now: Instant) -> Duration {
+        let membership = match self.backend.membership() {
+            Ok(m) => m,
+            Err(e) => {
+                log::warn!("domain: can't read the domain membership: {e:#}");
+                return FAIL_MIN;
+            }
+        };
+        let saved = self.store.load();
+        let waiting = saved.leave_pending.clone().filter(|p| !self.restarted(p));
+        let ours = match &membership {
+            Membership::Domain(joined) if !config.is_ours(joined) => {
+                // Not ours to leave: hands off, exactly like a join.
+                self.set(State::JoinedOtherDomain, Some(joined.clone()), None);
+                return SLOW;
+            }
+            Membership::Domain(_) => true,
+            Membership::NotJoined => false,
+        };
+        // An offline join waiting for its restart becomes real at that restart, although
+        // Windows still shows the workgroup now. Reporting "left" here would be a lie: let the
+        // join's restart happen first, then unjoin (two restarts, never a surprise member).
+        if let Some(p) = saved.pending.clone().filter(|p| !self.restarted(p)) {
+            self.set(State::JoinedPendingReboot, Some(p.domain), None);
+            return self.restart_step(now, saved, false);
+        }
+        // Unjoined and waiting for the restart. Checked for NotJoined too: Windows may
+        // already show the workgroup before the restart, and "left" is only true after it.
+        if waiting.is_some() {
+            self.set(State::LeftPendingReboot, Some(config.domain.clone()), None);
+            return self.restart_step(now, saved, true);
+        }
+        if !ours {
+            // A workgroup: done, whether it was always one or the restart just made it one.
+            // The notes of a join or leave that is over are dropped (the join time stays).
+            if saved.pending.is_some() || saved.leave_pending.is_some() {
+                self.save_saved(&Saved { pending: None, leave_pending: None, ..saved });
+            }
+            self.set(State::Left, None, None);
+            return SLOW;
+        }
+        // Still in our domain with nothing waiting.
+        if saved.leave_pending.is_some() {
+            // The restart happened and the unjoin did not stick: note it, then (after the
+            // pause) unjoin again.
+            self.save_saved(&Saved { leave_pending: None, ..saved });
+            return self.back_off(now, State::LeaveFailed, "the computer is still in the domain after the restart".into());
+        }
+        if let Some(at) = self.retry_at.filter(|&at| now < at) {
+            return at - now;
+        }
+        if let Err(e) = self.backend.leave() {
+            return self.back_off(now, State::LeaveFailed, format!("leaving the domain failed: {e:#}"));
+        }
+        log::info!("domain: left {} (unjoined locally); the computer needs a restart", config.domain);
+        let unix = self.backend.unix_now();
+        let uptime = self.backend.uptime().unwrap_or_default();
+        let pending = Pending {
+            domain: config.domain.clone(),
+            uptime_s: uptime.as_secs(),
+            boot_unix: unix.saturating_sub(uptime.as_secs()),
+            joined_unix: unix,
+            restart_requested: false,
+        };
+        // Written before anything else: an agent restart before the PC restarts must not
+        // unjoin again, nor report "left" while Windows still says domain.
+        self.save_saved(&Saved { leave_pending: Some(pending), ..saved });
+        self.retry_at = None;
+        self.retry_delay = FAIL_MIN / 2;
+        self.set(State::LeftPendingReboot, Some(config.domain.clone()), None);
+        SOON
+    }
+
+    fn save_saved(&self, saved: &Saved) {
+        if let Err(e) = self.store.save(saved) {
+            log::warn!("domain: can't update domainjoin.json: {e}");
+        }
+    }
+
     fn fail(&mut self, now: Instant, error: String) -> Duration {
+        self.back_off(now, State::Failed, error)
+    }
+
+    /// Report `state` with `error` and wait longer after every failure in a row (a join
+    /// and a leave share the pause, they never run together).
+    fn back_off(&mut self, now: Instant, state: State, error: String) -> Duration {
         log::warn!("domain: {error}");
         self.retry_delay = (self.retry_delay * 2).clamp(FAIL_MIN, FAIL_MAX);
         self.retry_at = Some(now + self.retry_delay);
-        self.set(State::Failed, None, Some(error));
+        self.set(state, None, Some(error));
         self.retry_delay
     }
 
-    /// The join is done and waits for a restart: do it when P9-2 allows.
-    fn restart_step(&mut self, now: Instant, saved: Saved) -> Duration {
+    /// The join (`leave`: the unjoin) is done and waits for a restart: do it when P9-2 allows.
+    fn restart_step(&mut self, now: Instant, saved: Saved, leave: bool) -> Duration {
         let Some(config) = self.config.clone() else { return IDLE };
-        if saved.pending.as_ref().is_some_and(|p| p.restart_requested) {
+        let mut with_flag = saved.clone();
+        if waiting_slot(&mut with_flag, leave).as_ref().is_some_and(|p| p.restart_requested) {
             log::warn!("domain: a restart was asked for but has not happened; it is not asked for again (restart the computer by hand)");
             return SLOW;
         }
@@ -323,14 +427,14 @@ impl Engine {
             return TICK;
         }
         // Written first: if the system goes down inside the call, the note is already there.
-        let mut with_flag = saved.clone();
-        if let Some(p) = with_flag.pending.as_mut() {
+        if let Some(p) = waiting_slot(&mut with_flag, leave).as_mut() {
             p.restart_requested = true;
         }
         if let Err(e) = self.store.save(&with_flag) {
             log::warn!("domain: can't write domainjoin.json: {e}");
         }
-        match self.backend.restart(RESTART_GRACE, RESTART_MESSAGE) {
+        let message = if leave { LEAVE_RESTART_MESSAGE } else { RESTART_MESSAGE };
+        match self.backend.restart(RESTART_GRACE, message) {
             Ok(()) => {
                 log::info!("domain: restart asked for ({} user session(s) idle or none)", sessions.len());
                 SLOW

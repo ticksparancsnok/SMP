@@ -58,6 +58,8 @@ Two files in the `wgshared` Docker volume (`/wg-shared` in the `server` containe
 
 ## Several units on one gateway (`peers.json` v2)
 
+> **Multi-unit (several schools on one instance) is still being tested and is not stable yet.** Use a single-unit install for production.
+
 One `wg0`, one key, one UDP port serve several units (schools); each unit has its own tunnel subnet, peers, allow list, domain controller and DNS upstream, and the firewall keeps a unit's PCs to their own unit's destinations. This is for instances that host several units and are **tunnel and DoH only** (no LAN mode). Wave 2 of `docs/plans/phase11-multiunit-dc2.md` writes this file from the server; nothing in the gateway needs a setting to switch it on.
 
 **The switch is the file.** A `peers.json` with a `units` member is v2; one without is v1 (everything above, unchanged). The gateway follows the file in both directions at run time (a v1 file after a v2 file takes the single-unit setup back; see "Switching" below). An old gateway that reads a v2 file refuses it (`subnet` is missing) and keeps its last state, so a half-upgraded stack fails safe. In a v2 file the top-level `subnet`, `gateway_address`, `peers` and `allow` are **ignored**: do not write them.

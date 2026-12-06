@@ -101,7 +101,7 @@ class Desired:
 @dataclass
 class BuildContext:
     domain: str
-    staff_roles: frozenset[str]  # roles that hold the staff permission (classroom.staff_session)
+    staff_roles: frozenset[str]  # roles that hold the staff permission (directory.staff_session)
     taken_sam: set[str] = field(default_factory=set)  # lower-case names used outside OU=SMP (and by unmanaged objects)
     taken_upn: set[str] = field(default_factory=set)
     mapped_sam: dict[str, str] = field(default_factory=dict)  # user key -> the name the account has now
@@ -187,7 +187,7 @@ def build(snap: Snapshot, ctx: BuildContext) -> Desired:  # noqa: PLR0915
                                      frozenset(by_role.get(role, ()))))
     if (sam := group_sam("SMP-Staff", "staff", STAFF_GROUP_KEY)) is not None:
         out.groups.append(DGroup(STAFF_GROUP_KEY, "rolegroup", OU_ROLES, roles_alloc.take(sam, STAFF_GROUP_KEY), sam,
-                                 "Staff: everyone in OU=Staff (users with the classroom.staff_session permission)",
+                                 "Staff: everyone in OU=Staff (users with the directory.staff_session permission)",
                                  frozenset(user_keys[u.id] for u in users if place[u.id] == OU_STAFF)))
     building_roles = [r for r in _role_order() if ROLE_DEFS[r].scopes & {SCOPE_BUILDING, SCOPE_ROOM}]
     for b in buildings:

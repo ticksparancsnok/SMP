@@ -434,12 +434,18 @@ async function saveAssign() {
   <!-- ------------------------------------------------------------ assignments -->
   <template v-if="tab === 'assignments'">
     <div class="toolbar" style="flex-wrap: wrap; gap: 8px">
-      <input v-model="searchQuery" type="search" :placeholder="t('policies.filter_placeholder')" style="max-width: 260px" />
+      <input v-model="searchQuery" type="search" :aria-label="t('policies.filter_placeholder')" :placeholder="t('policies.filter_placeholder')" style="max-width: 260px" />
       <span class="grow"></span>
-      <button v-if="canAssign" :disabled="!policies.length" @click="openAssign">{{ t('policies.new_assignment') }}</button>
+      <span v-if="canAssign && !policies.length" class="muted small">{{ t('policies.assign_needs_policy') }}</span>
+      <button
+        v-if="canAssign"
+        :disabled="!policies.length"
+        :title="policies.length ? '' : t('policies.assign_needs_policy')"
+        @click="openAssign"
+      >{{ t('policies.new_assignment') }}</button>
     </div>
     <div class="card table-wrap">
-      <table>
+      <table class="stack">
         <thead>
           <tr>
             <th>{{ t('policies.policy') }}</th>
@@ -453,20 +459,20 @@ async function saveAssign() {
         </thead>
         <tbody>
           <tr v-for="a in assignmentPage.rows" :key="a.id">
-            <td>
+            <td :data-label="t('policies.policy')">
               <strong>{{ policyOf(a.policy_id)?.name ?? '?' }}</strong>
               <span class="badge" style="margin-left: 6px">{{ policyOf(a.policy_id)?.kind }}</span>
               <br v-if="a.label" /><span class="muted small">{{ a.label }}</span>
             </td>
-            <td>{{ targetTypeLabel(a.target_type) }}: {{ targetName(a) }}</td>
-            <td>{{ scheduleName(a.schedule_id) ?? '–' }}</td>
-            <td>{{ a.priority }}</td>
-            <td class="small">{{ fmtDate(a.starts_at) }} → {{ fmtDate(a.ends_at) }}</td>
-            <td>
+            <td :data-label="t('policies.target')">{{ a.target_type === 'org' ? targetName(a) : `${targetTypeLabel(a.target_type)}: ${targetName(a)}` }}</td>
+            <td :data-label="t('policies.schedule')">{{ scheduleName(a.schedule_id) ?? '–' }}</td>
+            <td :data-label="t('policies.priority')">{{ a.priority }}</td>
+            <td class="small nowrap" :data-label="t('policies.period')">{{ fmtDate(a.starts_at) }} → {{ fmtDate(a.ends_at) }}</td>
+            <td :data-label="t('common.status')">
               <span v-if="isActiveNow(a)" class="badge ok">{{ t('policies.in_effect') }}</span>
               <span v-else class="badge closed">{{ t('policies.inactive') }}</span>
             </td>
-            <td>
+            <td class="actions">
               <div v-if="canAssign" class="actions">
                 <button class="danger small" @click="del(`/policy-assignments/${a.id}`, t('policies.the_assignment'))">{{ t('common.delete') }}</button>
               </div>
@@ -485,12 +491,12 @@ async function saveAssign() {
   <template v-if="tab === 'policies'">
     <div v-if="!kinds.length" class="alert ok">{{ t('policies.no_kinds') }}</div>
     <div class="toolbar" style="flex-wrap: wrap; gap: 8px">
-      <input v-model="searchQuery" type="search" :placeholder="t('policies.filter_placeholder')" style="max-width: 260px" />
+      <input v-model="searchQuery" type="search" :aria-label="t('policies.filter_placeholder')" :placeholder="t('policies.filter_placeholder')" style="max-width: 260px" />
       <span class="grow"></span>
       <button v-if="canWrite" :disabled="!kinds.length" @click="openPolicy(null)">{{ t('policies.new_policy') }}</button>
     </div>
     <div class="card table-wrap">
-      <table>
+      <table class="stack">
         <thead>
           <tr>
             <th>{{ t('common.name') }}</th>
@@ -503,12 +509,12 @@ async function saveAssign() {
         </thead>
         <tbody>
           <tr v-for="p in policyPage.rows" :key="p.id">
-            <td><strong>{{ p.name }}</strong></td>
-            <td><span class="badge">{{ p.kind }}</span></td>
-            <td class="muted">{{ p.description }}</td>
-            <td class="small">{{ buildingName(p.building_id) }}</td>
-            <td class="muted">{{ fmtDate(p.updated_at) }}</td>
-            <td>
+            <td :data-label="t('common.name')"><strong>{{ p.name }}</strong></td>
+            <td :data-label="t('common.type')"><span class="badge">{{ p.kind }}</span></td>
+            <td class="muted" :data-label="t('common.description')">{{ p.description }}</td>
+            <td class="small" :data-label="t('policies.owner')">{{ buildingName(p.building_id) }}</td>
+            <td class="muted nowrap" :data-label="t('policies.modified')">{{ fmtDate(p.updated_at) }}</td>
+            <td class="actions">
               <div v-if="canEditOwner(p.building_id)" class="actions">
                 <button class="ghost small" @click="openPolicy(p)">{{ t('common.edit') }}</button>
                 <button class="danger small" @click="del(`/policies/${p.id}`, p.name)">{{ t('common.delete') }}</button>
@@ -527,12 +533,12 @@ async function saveAssign() {
   <!-- ------------------------------------------------------------ schedules -->
   <template v-if="tab === 'schedules'">
     <div class="toolbar" style="flex-wrap: wrap; gap: 8px">
-      <input v-model="searchQuery" type="search" :placeholder="t('policies.filter_placeholder')" style="max-width: 260px" />
+      <input v-model="searchQuery" type="search" :aria-label="t('policies.filter_placeholder')" :placeholder="t('policies.filter_placeholder')" style="max-width: 260px" />
       <span class="grow"></span>
       <button v-if="canWrite" @click="openSchedule(null)">{{ t('policies.new_schedule') }}</button>
     </div>
     <div class="card table-wrap">
-      <table>
+      <table class="stack">
         <thead>
           <tr>
             <th>{{ t('common.name') }}</th>
@@ -544,11 +550,11 @@ async function saveAssign() {
         </thead>
         <tbody>
           <tr v-for="s in schedulePage.rows" :key="s.id">
-            <td><strong>{{ s.name }}</strong></td>
-            <td class="small">{{ describeWindows(s.windows) }}</td>
-            <td class="muted">{{ s.timezone }}</td>
-            <td class="small">{{ buildingName(s.building_id) }}</td>
-            <td>
+            <td :data-label="t('common.name')"><strong>{{ s.name }}</strong></td>
+            <td class="small" :data-label="t('policies.windows')">{{ describeWindows(s.windows) }}</td>
+            <td class="muted" :data-label="t('policies.timezone')">{{ s.timezone }}</td>
+            <td class="small" :data-label="t('policies.owner')">{{ buildingName(s.building_id) }}</td>
+            <td class="actions">
               <div v-if="canEditOwner(s.building_id)" class="actions">
                 <button class="ghost small" @click="openSchedule(s)">{{ t('common.edit') }}</button>
                 <button class="danger small" @click="del(`/schedules/${s.id}`, s.name)">{{ t('common.delete') }}</button>
@@ -570,24 +576,24 @@ async function saveAssign() {
       <div v-if="pError" class="alert err">{{ pError }}</div>
       <div class="row">
         <div class="field">
-          <label>{{ t('policies.kind') }}</label>
-          <select v-model="pForm.kind" :disabled="!!policyDlg.policy" @change="onKindChange(($event.target as HTMLSelectElement).value)">
+          <label for="pol-f1">{{ t('policies.kind') }}</label>
+          <select id="pol-f1" v-model="pForm.kind" :disabled="!!policyDlg.policy" @change="onKindChange(($event.target as HTMLSelectElement).value)">
             <option v-for="k in kinds" :key="k.name" :value="k.name">{{ moduleTitle(k) }} ({{ k.name }})</option>
           </select>
           <span v-if="kindHelp" class="muted small">{{ kindHelp }}</span>
         </div>
         <div class="field">
-          <label>{{ t('common.name') }}</label>
-          <input v-model="pForm.name" required />
+          <label for="pol-f2">{{ t('common.name') }}</label>
+          <input id="pol-f2" v-model="pForm.name" required />
         </div>
       </div>
       <div class="field">
-        <label>{{ t('common.description') }}</label>
-        <input v-model="pForm.description" />
+        <label for="pol-f3">{{ t('common.description') }}</label>
+        <input id="pol-f3" v-model="pForm.description" />
       </div>
       <div class="field">
-        <label>{{ t('policies.owner') }}</label>
-        <select v-model="pForm.building_id" :required="!orgWide">
+        <label for="pol-f4">{{ t('policies.owner') }}</label>
+        <select id="pol-f4" v-model="pForm.building_id" :required="!orgWide">
           <option v-if="orgWide" value="">{{ t('policies.school_wide') }}</option>
           <option v-else value="" disabled>{{ t('policies.choose') }}</option>
           <option v-for="b in ownerBuildings" :key="b.id" :value="b.id">{{ b.name }}</option>
@@ -624,17 +630,17 @@ async function saveAssign() {
       <div v-if="sError" class="alert err">{{ sError }}</div>
       <div class="row">
         <div class="field">
-          <label>{{ t('common.name') }}</label>
-          <input v-model="sForm.name" required :placeholder="t('policies.schedule_name_placeholder')" />
+          <label for="pol-f5">{{ t('common.name') }}</label>
+          <input id="pol-f5" v-model="sForm.name" required :placeholder="t('policies.schedule_name_placeholder')" />
         </div>
         <div class="field">
-          <label>{{ t('policies.timezone') }}</label>
-          <input v-model="sForm.timezone" required />
+          <label for="pol-f6">{{ t('policies.timezone') }}</label>
+          <input id="pol-f6" v-model="sForm.timezone" required />
         </div>
       </div>
       <div class="field">
-        <label>{{ t('policies.owner') }}</label>
-        <select v-model="sForm.building_id" :required="!orgWide">
+        <label for="pol-f7">{{ t('policies.owner') }}</label>
+        <select id="pol-f7" v-model="sForm.building_id" :required="!orgWide">
           <option v-if="orgWide" value="">{{ t('policies.school_wide') }}</option>
           <option v-else value="" disabled>{{ t('policies.choose') }}</option>
           <option v-for="b in ownerBuildings" :key="b.id" :value="b.id">{{ b.name }}</option>
@@ -678,15 +684,15 @@ async function saveAssign() {
         <button type="button" class="ghost small" @click="examPreset(90)">{{ t('policies.exam', { minutes: 90 }) }}</button>
       </div>
       <div class="field">
-        <label>{{ t('policies.policy') }}</label>
-        <select v-model="aForm.policy_id" required>
+        <label for="pol-f8">{{ t('policies.policy') }}</label>
+        <select id="pol-f8" v-model="aForm.policy_id" required>
           <option v-for="p in policies" :key="p.id" :value="p.id">{{ p.name }} ({{ p.kind }})</option>
         </select>
       </div>
       <div class="row">
         <div class="field">
-          <label>{{ t('policies.target_type') }}</label>
-          <select v-model="aForm.target_type">
+          <label for="pol-f9">{{ t('policies.target_type') }}</label>
+          <select id="pol-f9" v-model="aForm.target_type">
             <option v-for="tt in targetTypes" :key="tt" :value="tt">{{ targetTypeLabel(tt) }}</option>
           </select>
         </div>
@@ -716,31 +722,31 @@ async function saveAssign() {
       </div>
       <div class="row">
         <div class="field">
-          <label>{{ t('policies.schedule_optional') }}</label>
-          <select v-model="aForm.schedule_id">
+          <label for="pol-f10">{{ t('policies.schedule_optional') }}</label>
+          <select id="pol-f10" v-model="aForm.schedule_id">
             <option value="">{{ t('policies.always') }}</option>
             <option v-for="s in schedules" :key="s.id" :value="s.id">{{ s.name }}</option>
           </select>
         </div>
         <div class="field">
-          <label>{{ t('policies.priority') }}</label>
-          <input v-model.number="aForm.priority" type="number" min="-1000" max="1000" />
+          <label for="pol-f11">{{ t('policies.priority') }}</label>
+          <input id="pol-f11" v-model.number="aForm.priority" type="number" min="-1000" max="1000" />
           <span v-if="assignHelp" class="muted small">{{ assignHelp }}</span>
         </div>
       </div>
       <div class="row">
         <div class="field">
-          <label>{{ t('policies.starts') }}</label>
-          <input v-model="aForm.starts_at" type="datetime-local" />
+          <label for="pol-f12">{{ t('policies.starts') }}</label>
+          <input id="pol-f12" v-model="aForm.starts_at" type="datetime-local" />
         </div>
         <div class="field">
-          <label>{{ t('policies.ends') }}</label>
-          <input v-model="aForm.ends_at" type="datetime-local" />
+          <label for="pol-f13">{{ t('policies.ends') }}</label>
+          <input id="pol-f13" v-model="aForm.ends_at" type="datetime-local" />
         </div>
       </div>
       <div class="field">
-        <label>{{ t('policies.label') }}</label>
-        <input v-model="aForm.label" :placeholder="t('policies.label_placeholder')" />
+        <label for="pol-f14">{{ t('policies.label') }}</label>
+        <input id="pol-f14" v-model="aForm.label" :placeholder="t('policies.label_placeholder')" />
       </div>
       <div class="modal-foot">
         <button type="button" class="ghost" @click="assignOpen = false">{{ t('common.cancel') }}</button>

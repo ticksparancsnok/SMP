@@ -287,9 +287,10 @@ async def test_agent_config_shapes(app, admin, monkeypatch):
 
     await switch(admin, "org")
     # on, but the sinkhole's address is known nowhere: no lan route, no block address
+    s0 = await section(app, agent)
     assert await section(app, agent) == {
         "enabled": True, "failure_mode": "fail_open", "doh": {"path": "/api/v1/agentdns/agent/query"},
-        "block_ip": "", "block_ttl": 60,
+        "block_ip": "", "block_ttl": 10, "lists_version": s0["lists_version"],
     }
 
     monkeypatch.setattr(settings, "sinkhole_ip", "192.168.1.10")  # the environment's address and port
@@ -323,7 +324,7 @@ async def test_agent_config_shapes(app, admin, monkeypatch):
     assert first == second
     a, b = (await agent.heartbeat()).json(), (await agent.heartbeat()).json()
     assert a["config_version"] == b["config_version"] and a["config"]["agentdns"] == first
-    assert list(first) == ["enabled", "failure_mode", "lan", "doh", "block_ip", "block_ttl"]
+    assert list(first) == ["enabled", "failure_mode", "lan", "doh", "block_ip", "block_ttl", "lists_version"]
 
     # switched off for this one computer: the section goes
     await switch(admin, "device", device_id, enabled=False)
@@ -415,7 +416,10 @@ async def test_a_list_change_changes_the_config_and_wakes_the_agents(app, admin,
     agent, _ = await pc(app, admin)
     await switch(admin, "org")
     hub = app.state.registry.get("agent").hub
-    before = (await agent.heartbeat()).json()["config_version"]
+    first = (await agent.heartbeat()).json()
+    before = first["config_version"]
+    v_before = first["config"]["agentdns"]["lists_version"]
+    assert (await section(app, agent))["lists_version"] == v_before, "stable without a list change"
     generation = hub.generation
 
     await block(admin, "friv.com")
@@ -423,13 +427,16 @@ async def test_a_list_change_changes_the_config_and_wakes_the_agents(app, admin,
     assert hub.generation > generation, "the blocklist event woke the agents"
     after = (await agent.heartbeat()).json()
     assert after["config_version"] != before and after["config"]["agentdns"]["browser_blocklist"] == ["friv.com"]
+    v_block = after["config"]["agentdns"]["lists_version"]
+    assert v_block != v_before
 
     generation = hub.generation
     await allow(admin, "friv.com")
     await settle(app)
     assert hub.generation > generation, "so did the allowlist event"
     third = (await agent.heartbeat()).json()
-    assert "browser_blocklist" not in third["config"]["agentdns"] and third["config_version"] == before  # empty again: as before
+    assert "browser_blocklist" not in third["config"]["agentdns"]  # empty again, but the lists changed twice:
+    assert third["config"]["agentdns"]["lists_version"] not in (v_before, v_block) and third["config_version"] != before
 
     generation = hub.generation
     entries = (await admin.get(BLOCK)).json()["items"]
@@ -646,7 +653,7 @@ async def test_changes_through_the_api_take_effect_at_once(app, admin, dns):
     assert (await admin.delete(f"/api/v1/policy-assignments/{off}")).status_code == 204
     await settle(app)
     assert (await doh(agent, make_query())).status_code == 200
-    assert (await admin.patch(f"/api/v1/devices/{device_id}", json={"status": "retired"})).status_code == 200
+    assert (await admin.post(f"/api/v1/devices/{device_id}/retire")).status_code == 200
     await settle(app)
     assert (await doh(agent, make_query())).status_code == 401
 

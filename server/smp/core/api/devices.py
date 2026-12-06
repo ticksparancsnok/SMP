@@ -11,16 +11,20 @@ agent is installed.
 
 import re
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, status
 from pydantic import BaseModel, Field, IPvAnyAddress, field_validator
 from sqlalchemy import func, or_
 
 from smp.core.api import ORMModel, Page
 from smp.core.context import Ctx, require
+from smp.core.dashboard import ONLINE_WINDOW
+from smp.core.db import utcnow
+from smp.core.errors import AppError
 from smp.core.models import Device, DeviceStatus, Room, TargetType
+from smp.core.orgs import module_on
 from smp.core.policy import effective_policies, emit_policy_changed, remove_assignments_for
 
 router = APIRouter(prefix="/devices", tags=["devices"])
@@ -68,6 +72,7 @@ class DeviceOut(ORMModel):
     observed_ip: str | None = None  # where SMP sees its agent's requests come from (differs behind a NAT)
     room_id: uuid.UUID | None
     status: str
+    retiring_at: datetime | None = None  # set while a retire waits for a module (the PC leaving the domain); status stays active
     agent_id: str | None  # the agent key's SHA-256 fingerprint (null: no enrolled agent)
     agent_version: str | None
     os_name: str | None
@@ -101,6 +106,8 @@ async def list_devices(
     unassigned: bool = False,
     ip: IPvAnyAddress | None = None,
     q: str | None = None,
+    device_status: DeviceStatus | None = Query(None, alias="status"),
+    online: bool = False,
     limit: int = Query(200, le=2000),
     offset: int = 0,
 ):
@@ -117,6 +124,10 @@ async def list_devices(
     if q:
         like = f"%{q}%"
         stmt = stmt.where(or_(Device.hostname.ilike(like), Device.display_name.ilike(like), Device.mac.ilike(like)))
+    if device_status:
+        stmt = stmt.where(Device.status == device_status)
+    if online:  # active and heard from lately, as the home page counts them
+        stmt = stmt.where(Device.status == DeviceStatus.ACTIVE, Device.last_seen_at >= utcnow() - ONLINE_WINDOW)
     total = await ctx.db.scalar(stmt.with_only_columns(func.count()).order_by(None))
     rows = await ctx.db.execute(stmt.order_by(Device.hostname).limit(limit).offset(offset))
     return Page(items=list(rows.scalars()), total=total or 0)
@@ -154,6 +165,11 @@ async def update_device(
         _check_write_in(ctx, changes["room_id"])  # and where it goes
     if changes.get("room_id"):
         await ctx.get(Room, changes["room_id"])
+    if "status" in changes and (changes["status"] == DeviceStatus.RETIRED or d.status == DeviceStatus.RETIRED):
+        raise AppError(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "core.device.use_retire_actions",
+            "use POST /devices/{id}/retire to retire a device and POST /devices/{id}/reactivate to bring it back",
+        )
     old_room = d.room_id
     for k, v in changes.items():
         setattr(d, k, v)
@@ -161,6 +177,61 @@ async def update_device(
     ctx.emit("core.device.updated", _event(d))
     if d.room_id != old_room:  # now gets the other room's policies
         emit_policy_changed(ctx, device_id=d.id, old_room_id=old_room, room_id=d.room_id)
+    await ctx.commit()
+    return d
+
+
+@router.post("/{device_id}/retire", response_model=DeviceOut)
+async def retire_device(
+    device_id: uuid.UUID, force: bool = False, ctx: Ctx = Depends(require("core.devices.write", any_room=True))
+):
+    """Retire an active device. A module may ask the retire to wait (Module.device_retiring: the PC leaves the
+    domain first): the device then stays active with `retiring_at` set and is retired when that module finishes.
+    `force` retires at once, without waiting."""
+    d = await ctx.get(Device, device_id)
+    _check_write_in(ctx, d.room_id)
+    if d.status != DeviceStatus.ACTIVE:
+        raise AppError(status.HTTP_409_CONFLICT, "core.device.not_active", "only an active device can be retired", status=d.status)
+    waiting = False
+    if not force:
+        org = await ctx.get_org()
+        for mod in ctx.registry:  # every on module is asked, so each one starts what it must
+            if module_on(ctx.registry, org, mod.name) and await mod.device_retiring(ctx.db, d):
+                waiting = True
+    if waiting:
+        d.retiring_at = datetime.now(UTC)
+    else:
+        d.status, d.retiring_at = DeviceStatus.RETIRED, None
+    ctx.audit("core.device.retire", d, {"hostname": d.hostname, "waiting": waiting, "force": force})
+    ctx.emit("core.device.updated", _event(d))
+    await ctx.commit()
+    return d
+
+
+@router.post("/{device_id}/cancel-retire", response_model=DeviceOut)
+async def cancel_retire(device_id: uuid.UUID, ctx: Ctx = Depends(require("core.devices.write", any_room=True))):
+    """Stop a retire that is still waiting (a PC that already left the domain joins it again)."""
+    d = await ctx.get(Device, device_id)
+    _check_write_in(ctx, d.room_id)
+    if d.retiring_at is None:
+        raise AppError(status.HTTP_409_CONFLICT, "core.device.not_retiring", "this device is not being retired")
+    d.retiring_at = None
+    ctx.audit("core.device.retire_cancel", d, {"hostname": d.hostname})
+    ctx.emit("core.device.updated", _event(d))
+    await ctx.commit()
+    return d
+
+
+@router.post("/{device_id}/reactivate", response_model=DeviceOut)
+async def reactivate_device(device_id: uuid.UUID, ctx: Ctx = Depends(require("core.devices.write", any_room=True))):
+    """Bring a retired device back: its agent resumes with its old key, and modules turn it back on (a domain PC rejoins)."""
+    d = await ctx.get(Device, device_id)
+    _check_write_in(ctx, d.room_id)
+    if d.status != DeviceStatus.RETIRED:
+        raise AppError(status.HTTP_409_CONFLICT, "core.device.not_retired", "only a retired device can be reactivated", status=d.status)
+    d.status, d.retiring_at = DeviceStatus.ACTIVE, None
+    ctx.audit("core.device.reactivate", d, {"hostname": d.hostname})
+    ctx.emit("core.device.updated", _event(d))
     await ctx.commit()
     return d
 

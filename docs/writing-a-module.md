@@ -96,6 +96,32 @@ Building-level is the safe default: a manager of one building must not get a sch
 
 Add `DnsModule()` to `all_modules()` in `server/smp/modules/__init__.py`.
 
+### Per-unit switch (optional)
+
+A module can be switched off by each unit on the Modules page (design: [architecture.md](architecture.md), "Per-unit feature switches"). `SMP_ENABLED_MODULES` stays the ceiling: a module not in the registry is never on for anybody. A module opts in with class attributes (`smp/core/module.py`), and nothing else is needed: without `feature` it is always on.
+
+```python
+class DnsModule(Module):
+    feature = "dns"                  # the switch's name; modules with the same feature switch together
+    requires = ("directory",)        # modules that must be present and on before the feature can be switched on
+    always_open = ("/agent/report", "/status")  # path suffixes that still answer while the module is off for the unit
+```
+
+What the platform then does for a unit that has it off (you write none of this): every route of your `router()` and `public_router()` answers 404 `module.disabled` (before authentication, WebSockets included, except the `always_open` suffixes), your permissions vanish from the unit's principals (API tokens too), and you are left out of `/modules`, the dashboard, the policy list and the agent config. Policies of your kind can't be created or changed (422) and don't apply; the rows and your data stay.
+
+Hooks, all optional (defaults do nothing):
+
+| Hook | Use |
+|---|---|
+| `agent_config_off(db, device)` | Called **instead of** `agent_config` while the unit has you off. Return a section when the PC must tidy up (domainjoin tells a joined PC to leave), else `None`. A section that simply disappears already makes the agent's capabilities stop and restore what they changed. |
+| `feature_available(db, org)` | A short English reason why the feature can't be **switched on** for this unit (no domain controller...), or `None`. Enabling answers 409 `module.unavailable`; the Modules page shows it greyed. |
+| `toggle_check(db, org, enabled)` | Runs before every switch, in either direction, and for a `dry_run`. Raise `AppError` to refuse (DNS on: 409 `dns.sinkhole_unreachable`); the returned dict is merged into the answer's `details` (domainjoin: `{"domain": {"will_join", "will_leave", "too_old"}}`), which the UI shows as a warning. |
+| `device_retiring(db, device)` | Called on retire for every module that is on. Return `True` when the retire must wait for you (the device stays active, `retiring_at` set); you finish it later by setting `status = RETIRED` and clearing `retiring_at` yourself. May change the session; the caller commits. |
+
+Code that runs outside a request (loops, event handlers) must test the unit itself. `from smp.core.orgs import module_on` and `module_on(registry, org, "dns")` is true when the module is in the registry and not in `org.disabled_modules`; in a handler, `await ctx.module_on("dns")` does the same. A loop over `iter_orgs` skips the units where it is false; `registry.feature_modules(feature)` lists a feature's modules.
+
+**Reacting to a switch:** every change publishes `core.modules.changed` with `{"org_id", "feature"}` (the agent module wakes its waiting agents on it, so PCs get their new config within a second). Subscribe in `subscribe(bus)` and act when `payload["feature"] == self.feature`: the dns module pushes an empty (or the real) blocklist to the sinkhole, classroom ends its live watches and remote sessions, domainjoin starts a pass. Read the state from the database again in the handler; the event is only a hint. `smp modules --enable/--disable` writes the column without publishing it (agents follow at their next heartbeat), so anything that must happen at once has to be done by the command too (the DNS push is).
+
 ## 3. Tables
 
 ```python

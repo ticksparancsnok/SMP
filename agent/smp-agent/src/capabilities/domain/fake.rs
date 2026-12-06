@@ -33,6 +33,12 @@ pub struct Os {
     pub trust: Trust,
     /// Like Windows: a join applies at the next restart (membership changes then).
     pub join_applied_for: Option<String>,
+    /// What leave answers (Err = the text).
+    pub leave_result: Result<(), String>,
+    /// How often leave was called.
+    pub leaves: usize,
+    /// Like Windows: an unjoin applies at the next restart (membership changes then).
+    pub leave_applied: bool,
 }
 
 #[derive(Clone)]
@@ -55,6 +61,9 @@ impl FakeOs {
             restart_fails: false,
             trust: Trust::Ok,
             join_applied_for: None,
+            leave_result: Ok(()),
+            leaves: 0,
+            leave_applied: false,
         })))
     }
 
@@ -73,6 +82,9 @@ impl FakeOs {
             os.uptime = Duration::from_secs(45);
             if let Some(domain) = os.join_applied_for.take() {
                 os.membership = Membership::Domain(domain);
+            }
+            if std::mem::take(&mut os.leave_applied) {
+                os.membership = Membership::NotJoined;
             }
         });
     }
@@ -104,6 +116,18 @@ impl DomainBackend for FakeBackend {
             match &o.join_result {
                 Ok(()) => {
                     o.join_applied_for = Some("EXAMPLE".into());
+                    Ok(())
+                }
+                Err(e) => Err(anyhow!("{e}")),
+            }
+        })
+    }
+    fn leave(&self) -> Result<()> {
+        self.0.with(|o| {
+            o.leaves += 1;
+            match &o.leave_result {
+                Ok(()) => {
+                    o.leave_applied = true;
                     Ok(())
                 }
                 Err(e) => Err(anyhow!("{e}")),

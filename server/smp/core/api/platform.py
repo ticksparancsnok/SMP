@@ -13,12 +13,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, ValidationError
 
 from smp.core.api import ORMModel
-from smp.core.context import Ctx, get_ctx, require
+from smp.core.context import Ctx, get_ctx, module_disabled, require
 from smp.core.dashboard import audit_in_scope
 from smp.core.db import utcnow
 from smp.core.errors import AppError
 from smp.core.models import ApiToken, AuditLog, ModuleSetting
 from smp.core.module import Widget
+from smp.core.orgs import feature_enabled, missing_requirements, module_on, set_feature
 from smp.core.security import new_token
 
 router = APIRouter(tags=["platform"])
@@ -33,7 +34,10 @@ async def dashboard(ctx: Ctx = Depends(get_ctx)):
     """Home-page cards from every module, filtered by the caller's permissions.
     A failing module only loses its own cards."""
     widgets: list[Widget] = []
+    org = await ctx.get_org()
     for m in ctx.registry:
+        if not module_on(ctx.registry, org, m.name):
+            continue
         try:
             widgets.extend(await m.dashboard(ctx))
         except Exception:
@@ -47,15 +51,90 @@ async def dashboard(ctx: Ctx = Depends(get_ctx)):
 
 @router.get("/modules")
 async def list_modules(ctx: Ctx = Depends(get_ctx)) -> list[dict[str, Any]]:
-    """Manifests of all enabled modules. The UI builds its navigation from
+    """Manifests of the modules enabled for this unit. The UI builds its navigation from
     ui_routes, filtered by the permissions returned from /auth/me."""
-    return [m.manifest() for m in ctx.registry]
+    org = await ctx.get_org()
+    return [m.manifest() for m in ctx.registry if module_on(ctx.registry, org, m.name)]
 
 
-def _settings_model(ctx: Ctx, name: str):
+class FeatureOut(BaseModel):
+    feature: str
+    modules: list[str]
+    enabled: bool
+    available: bool
+    reason: str | None = None  # why it can't be switched on (English; the UI translates by feature)
+
+
+class FeatureToggleIn(BaseModel):
+    enabled: bool
+    dry_run: bool = False  # run the checks and report `details`, change nothing
+
+
+class FeatureToggleOut(FeatureOut):
+    details: dict[str, Any] = {}  # what the modules' toggle_check hooks report (warning counts...)
+
+
+async def _feature_out(ctx: Ctx, feature: str) -> FeatureOut:
+    org = await ctx.get_org()
+    mods = ctx.registry.feature_modules(feature)
+    reason = None
+    if missing := missing_requirements(ctx.registry, org, feature):
+        reason = f"needs {', '.join(missing)}"
+    for m in mods:
+        reason = reason or await m.feature_available(ctx.db, org)
+    return FeatureOut(
+        feature=feature,
+        modules=[m.name for m in mods],
+        enabled=feature_enabled(ctx.registry, org, feature),
+        available=reason is None,
+        reason=reason,
+    )
+
+
+@router.get("/modules/features", response_model=list[FeatureOut])
+async def list_features(ctx: Ctx = Depends(require("core.modules.manage"))):
+    """The switchable features of this unit (only those with a module on this server)."""
+    features = dict.fromkeys(m.feature for m in ctx.registry if m.feature)
+    return [await _feature_out(ctx, f) for f in features]
+
+
+# The path parameter is called `name`, like the module name of /modules/{name}/settings, which tests/test_unit_isolation.py
+# treats as install-wide (the same in every unit): a feature is not a per-unit object either.
+@router.put("/modules/features/{name}", response_model=FeatureToggleOut)
+async def toggle_feature(name: str, body: FeatureToggleIn, ctx: Ctx = Depends(require("core.modules.manage"))):
+    """Switch a feature on or off for the caller's own unit. Off: its modules look absent (routes 404
+    `module.disabled`, no permissions, nav, policies or agent config); the data stays."""
+    feature = name
+    mods = ctx.registry.feature_modules(feature)
+    if not mods:
+        raise AppError(status.HTTP_404_NOT_FOUND, "module.unknown_feature", f"no such feature: {feature}", feature=feature)
+    org = await ctx.get_org()
+    if body.enabled:
+        if missing := missing_requirements(ctx.registry, org, feature):
+            raise AppError(
+                status.HTTP_422_UNPROCESSABLE_CONTENT, "module.requires", f"{feature} needs {', '.join(missing)}",
+                feature=feature, requires=missing,
+            )
+        for m in mods:
+            if reason := await m.feature_available(ctx.db, org):
+                raise AppError(status.HTTP_409_CONFLICT, "module.unavailable", reason, feature=feature)
+    details: dict[str, Any] = {}
+    for m in mods:
+        details.update(await m.toggle_check(ctx.db, org, body.enabled))
+    if not body.dry_run:
+        set_feature(ctx.registry, org, feature, body.enabled)
+        ctx.audit("core.modules.toggle", org, {"feature": feature, "enabled": body.enabled})
+        ctx.emit("core.modules.changed", {"org_id": str(org.id), "feature": feature})
+        await ctx.commit()
+    return FeatureToggleOut(**(await _feature_out(ctx, feature)).model_dump(), details=details)
+
+
+async def _settings_model(ctx: Ctx, name: str):
     mod = ctx.registry.get(name)
     if mod is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "unknown module")
+    if not module_on(ctx.registry, await ctx.get_org(), name):
+        raise module_disabled(name)
     if mod.settings_model is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "module has no settings")
     return mod.settings_model
@@ -77,7 +156,7 @@ def settings_access(core_perm: str):
 
 @router.get("/modules/{name}/settings")
 async def get_module_settings(name: str, ctx: Ctx = Depends(settings_access("core.settings.read"))) -> dict[str, Any]:
-    _settings_model(ctx, name)
+    await _settings_model(ctx, name)
     return (await ctx.settings(name)).model_dump(mode="json")
 
 
@@ -85,7 +164,7 @@ async def get_module_settings(name: str, ctx: Ctx = Depends(settings_access("cor
 async def put_module_settings(
     name: str, body: dict[str, Any], ctx: Ctx = Depends(settings_access("core.settings.write"))
 ) -> dict[str, Any]:
-    model = _settings_model(ctx, name)
+    model = await _settings_model(ctx, name)
     await ctx.registry.get(name).validate_settings(ctx.db, ctx.org_id, body)
     try:
         data = model.model_validate(body).model_dump(mode="json")

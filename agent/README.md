@@ -302,7 +302,8 @@ would be done, so no adapter is ever touched there.
              "lan":    {"host": "192.168.1.10", "port": 53},
              "tunnel": {"host": "10.77.0.1", "port": 53},
              "doh":    {"path": "/api/v1/agentdns/agent/query"},
-             "block_ip": "192.168.1.10", "block_ttl": 60,
+             "block_ip": "192.168.1.10", "block_ttl": 10,
+             "lists_version": "a1b2c3",
              "listen": {"port": 53},
              "rules": [{"zone": "ad.example.org", "servers": ["10.77.0.2"]}],
              "browser_blocklist": ["friv.com", ".exact.example.org"]}
@@ -335,18 +336,26 @@ would be done, so no adapter is ever touched there.
 - **Blocked answers off the LAN.** The sinkhole answers a blocked name with `block_ip` (A) or
   `::1` (AAAA) or an empty NOERROR (HTTPS/SVCB). Over the tunnel or DoH the block page isn't
   reachable, so an A answer equal to `block_ip` becomes `0.0.0.0` and an authoritative AAAA
-  `::1` becomes `::` (browsers fail at once, no certificate warning; TTL at most `block_ttl`).
+  `::1` becomes `::` (browsers fail at once, no certificate warning; TTL at most `block_ttl`, default 10 s).
   On the LAN nothing is rewritten. The cache keeps the rewritten form with the kind of route
   (LAN or not) and serves an entry only to the same kind; it is cleared when the sticky route
   changes kind and when the network changes.
 - **Cache**: key = name (lowercase), type, class, DO bit. Positive: shortest TTL, at least 5 s,
-  at most 1 h. Negative: `min(SOA TTL, SOA MINIMUM)` at most 5 min, 5 s without a SOA. SERVFAIL
-  and the like 5 s. Truncated answers never. TTLs count down on a hit. 4096 entries, oldest out.
+  at most 30 s (`cache::MAX_TTL_S`). Negative: `min(SOA TTL, SOA MINIMUM)` at most 30 s, 5 s
+  without a SOA. SERVFAIL and the like 5 s. Truncated answers never. TTLs count down on a hit.
+  4096 entries, oldest out. **Every** answer the agent hands out, the first uncached one and a
+  rule zone's too, has its TTLs cut to 30 s, so Windows' own DNS Client cache can't keep a
+  blocked (or unblocked) name for longer: a block or unblock reaches a PC within seconds.
+- **Windows' DNS cache is flushed** (`DnsBackend::flush_dns_cache`, DnsFlushResolverCache, else
+  `ipconfig /flushdns`) whenever the section changes (a staff switch to `unfiltered`, an edit
+  of the block/allow lists: the optional `lists_version` text changes on every one of them,
+  missing = empty) and when the network changes, besides when the adapters are pointed at the
+  resolver or put back. An unchanged section (the heartbeat sends it every time) flushes nothing.
 - **Rule zones** (`rules`): names at or below the zone (whole labels: `dc1.ad.x` yes, `bad.x`
   no; the longest zone wins) go to the zone's servers instead, 1.5 s each, no TTL floor, failures
   not cached, and a failed server is skipped for 2 s, so the zone fails fast until the tunnel is up.
 - **The server's own name** can't go over DoH (DoH needs it): it is tried on LAN and tunnel, and
-  when nothing answers, answered from the addresses the agent last connected to (TTL 60, not cached).
+  when nothing answers, answered from the addresses the agent last connected to (TTL 60, shown as 30, not cached).
 - **What goes upstream**: a fresh query (random ID, RD, the client's CD and DO, a new OPT of 1232
   bytes: the client's EDNS options such as client subnet are never forwarded); a server that answers
   FORMERR gets it again without OPT. A client without EDNS gets no OPT back; a UDP answer larger

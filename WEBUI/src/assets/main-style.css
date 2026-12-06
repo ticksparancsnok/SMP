@@ -95,8 +95,13 @@ h3 {
 
 .nav {
     flex-direction: column;
+    flex: 1 1 auto;
     gap: 2px;
-    display: flex
+    min-height: 0;
+    display: flex;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent
 }
 
 .nav-group {
@@ -155,11 +160,10 @@ h3 {
 .sidebar-foot {
     background: var(--bg-soft);
     border-top: 1px solid var(--border);
+    flex: none;
     margin-top: auto;
-    padding: 12px 0 18px;
-    font-size: 13px;
-    position: sticky;
-    bottom: -18px
+    padding: 12px 0 0;
+    font-size: 13px
 }
 
 .sidebar-foot .who {
@@ -303,6 +307,7 @@ tbody tr:hover {
     border-radius: 999px;
     padding: 2px 8px;
     font-size: 12px;
+    white-space: nowrap;
     display: inline-block
 }
 
@@ -484,7 +489,13 @@ pre.json {
     margin: 0;
     padding: 12px;
     font-size: 13px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
     overflow: auto
+}
+
+.nowrap {
+    white-space: nowrap
 }
 
 .auth {
@@ -521,7 +532,13 @@ pre.json {
     .topbar button {
         padding: 4px 10px;
         font-size: 18px;
-        line-height: 1
+        line-height: 1;
+        min-width: 44px;
+        min-height: 44px
+    }
+
+    .sidebar-foot button.ghost {
+        min-height: 44px
     }
 
     .sidebar {

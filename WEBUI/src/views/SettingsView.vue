@@ -4,10 +4,11 @@
   Attribution required in modified versions: see NOTICE
 -->
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, shallowRef } from 'vue'
+import { computed, onMounted, reactive, ref, shallowRef, useId } from 'vue'
 import { api, errorText } from '../api/client'
-import type { Token, TokenCreated, TunnelGateway } from '../api/types'
+import type { JsonSchema, Token, TokenCreated, TunnelGateway } from '../api/types'
 import DirectoryStatus from '../components/DirectoryStatus.vue'
+import LangSwitch from '../components/LangSwitch.vue'
 import LockLogoSettings from '../components/LockLogoSettings.vue'
 import Pager from '../components/Pager.vue'
 import SchemaForm from '../components/SchemaForm.vue'
@@ -23,6 +24,14 @@ const canWrite = (m: Mod) => can('core.settings.write') || (!!m.settings_permiss
 const withSettings = computed(() => session.modules.filter((m) => m.settings_schema && canRead(m)))
 
 // ---------------------------------------------------------------- module settings
+// The DNS block page's language is a HU/EN toggle (like the Site blocker page), not the schema's select.
+const hasBlockLang = (m: Mod) => m.name === 'dns' && !!m.settings_schema?.properties?.block_page_language
+function formSchema(m: Mod): JsonSchema {
+  const schema = m.settings_schema!
+  if (!hasBlockLang(m)) return schema
+  const { block_page_language: _lang, ...properties } = schema.properties ?? {}
+  return { ...schema, properties }
+}
 const values = reactive<Record<string, Record<string, unknown>>>({})
 const status = reactive<Record<string, { ok: boolean; text: string } | undefined>>({})
 
@@ -72,6 +81,7 @@ const tokenPage = usePage(tokens, { key: 'tokens' })
 const tokenForm = reactive({ name: '', permissions: [] as string[], expires_at: '' })
 const tokenError = ref('')
 const created = ref<TokenCreated | null>(null)
+const uid = useId()
 
 async function loadTokens() {
   try {
@@ -120,7 +130,19 @@ async function revoke(token: Token) {
       <h2>{{ moduleTitle(m) }} <span class="badge mono">{{ m.name }}</span></h2>
       <div v-if="status[m.name]" class="alert" :class="status[m.name]!.ok ? 'ok' : 'err'">{{ status[m.name]!.text }}</div>
       <div v-if="m.name === 'tunnel' && gateway?.problem" class="alert err">{{ tOr(`settings.tunnel.problem.${gateway.problem}`, gateway.problem) }}</div>
-      <SchemaForm v-if="values[m.name]" v-model="values[m.name]!" :schema="m.settings_schema!" :disabled="!canWrite(m)" :i18n-prefix="`settings.${m.name}`" :required="m.name === 'tunnel' ? tunnelRequired : []" />
+      <SchemaForm v-if="values[m.name]" v-model="values[m.name]!" :schema="formSchema(m)" :disabled="!canWrite(m)" :i18n-prefix="`settings.${m.name}`" :required="m.name === 'tunnel' ? tunnelRequired : []" />
+      <div v-if="hasBlockLang(m) && values[m.name]" class="field">
+        <span class="muted small">{{ t('settings.dns.block_page_language') }}</span>
+        <div>
+          <LangSwitch
+            :model-value="(values[m.name]!.block_page_language as 'hu' | 'en' | undefined) ?? 'hu'"
+            @update:model-value="values[m.name]!.block_page_language = $event"
+            :disabled="!canWrite(m)"
+            :label="t('settings.dns.block_page_language')"
+          />
+        </div>
+        <span class="muted small">{{ t('settings.dns.block_page_language.help') }}</span>
+      </div>
       <div v-if="canWrite(m)"><button>{{ t('common.save') }}</button></div>
       <!-- not a setting field: its own upload, saved at once (the buttons don't submit this form) -->
       <LockLogoSettings v-if="m.name === 'classroom'" :disabled="!canWrite(m)" />
@@ -156,7 +178,7 @@ async function revoke(token: Token) {
     </div>
 
     <div class="table-wrap">
-      <table>
+      <table class="stack">
         <thead>
           <tr>
             <th>{{ t('common.name') }}</th>
@@ -169,18 +191,18 @@ async function revoke(token: Token) {
         </thead>
         <tbody>
           <tr v-for="tok in tokenPage.rows" :key="tok.id">
-            <td>
+            <td :data-label="t('common.name')">
               <strong>{{ tok.name }}</strong><br /><span class="mono muted small">{{ tok.prefix }}…</span>
             </td>
-            <td><div class="chips">
+            <td :data-label="t('common.permissions')"><div class="chips">
               <span v-for="p in tok.permissions" :key="p" class="badge mono">{{ p }}</span>
             </div></td>
-            <td class="small">{{ fmtDate(tok.created_at) }}</td>
-            <td class="small">{{ fmtRelative(tok.last_used_at) }}</td>
-            <td class="small">{{ fmtDate(tok.expires_at) }}</td>
-            <td>
+            <td class="small" :data-label="t('tokens.created_at')">{{ fmtDate(tok.created_at) }}</td>
+            <td class="small" :data-label="t('tokens.last_used')">{{ fmtRelative(tok.last_used_at) }}</td>
+            <td class="small" :data-label="t('common.expires')">{{ fmtDate(tok.expires_at) }}</td>
+            <td class="actions">
               <span v-if="tok.revoked_at" class="badge closed">{{ t('tokens.revoked') }}</span>
-              <div v-else class="actions"><button class="danger small" @click="revoke(tok)">{{ t('tokens.revoke') }}</button></div>
+              <button v-else class="danger small" @click="revoke(tok)">{{ t('tokens.revoke') }}</button>
             </td>
           </tr>
           <tr v-if="!tokens.length">
@@ -195,12 +217,12 @@ async function revoke(token: Token) {
       <h3>{{ t('tokens.new') }}</h3>
       <div class="row">
         <div class="field">
-          <label>{{ t('common.name') }}</label>
-          <input v-model="tokenForm.name" required :placeholder="t('tokens.name_placeholder')" />
+          <label :for="`${uid}-name`">{{ t('common.name') }}</label>
+          <input :id="`${uid}-name`" v-model="tokenForm.name" required :placeholder="t('tokens.name_placeholder')" />
         </div>
         <div class="field">
-          <label>{{ t('tokens.expiry') }}</label>
-          <input v-model="tokenForm.expires_at" type="datetime-local" />
+          <label :for="`${uid}-expiry`">{{ t('tokens.expiry') }}</label>
+          <input :id="`${uid}-expiry`" v-model="tokenForm.expires_at" type="datetime-local" />
         </div>
       </div>
       <div class="check-list">

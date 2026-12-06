@@ -41,7 +41,7 @@ CA_CN_PREFIX = "SMP domain controller CA"
 
 
 def now():
-    return datetime.datetime.now(datetime.timezone.utc)
+    return datetime.datetime.now(datetime.UTC)
 
 
 def read(path):
@@ -76,13 +76,13 @@ def ca_problem(d, min_days):
         ca_key = serialization.load_pem_private_key(read(d + "/smp-ca.key"), None)
         ca = x509.load_pem_x509_certificate(read(d + "/ca.pem"))
     except Exception as e:  # missing, empty, Samba's own files, garbage
-        return None, None, "no usable CA (%s)" % type(e).__name__
+        return None, None, f"no usable CA ({type(e).__name__})"
     if not ca.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value.startswith(CA_CN_PREFIX):
         return None, None, "the CA is not ours"
     if pub(ca_key) != pub(ca):
         return None, None, "the CA key does not match the CA certificate"
     if ca.not_valid_after_utc < now() + datetime.timedelta(days=min_days):
-        return None, None, "the CA expires on %s" % ca.not_valid_after_utc.date()
+        return None, None, f"the CA expires on {ca.not_valid_after_utc.date()}"
     return ca_key, ca, None
 
 
@@ -92,23 +92,23 @@ def leaf_problem(d, domain, ca, min_days):
     try:
         key = serialization.load_pem_private_key(read(d + "/key.pem"), None)
         cert = x509.load_pem_x509_certificate(read(d + "/cert.pem"))
-    except Exception as e:
-        return "no usable server certificate (%s)" % type(e).__name__
+    except Exception as e:  # ruff: ignore[blind-except]
+        return f"no usable server certificate ({type(e).__name__})"
     try:
         cert.verify_directly_issued_by(ca)
-    except Exception:
+    except Exception:  # ruff: ignore[blind-except]
         return "the server certificate is not signed by our CA"
     if pub(key) != pub(cert):
         return "the server key does not match its certificate"
     if cert.not_valid_after_utc < now() + datetime.timedelta(days=min_days):
-        return "the server certificate expires on %s" % cert.not_valid_after_utc.date()
+        return f"the server certificate expires on {cert.not_valid_after_utc.date()}"
     try:
         san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
         cert.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier)
     except x509.ExtensionNotFound:
         return "the server certificate lacks a subjectAltName or authorityKeyIdentifier"
     if host not in [n.lower() for n in san.get_values_for_type(x509.DNSName)]:
-        return "the server certificate is not for %s" % host
+        return f"the server certificate is not for {host}"
     return None
 
 
@@ -117,7 +117,7 @@ def make_ca(d, domain):
     name = x509.Name(
         [
             x509.NameAttribute(NameOID.ORGANIZATION_NAME, "SMP"),
-            x509.NameAttribute(NameOID.COMMON_NAME, "%s (%s)" % (CA_CN_PREFIX, domain)),
+            x509.NameAttribute(NameOID.COMMON_NAME, f"{CA_CN_PREFIX} ({domain})"),
         ]
     )
     t = now() - datetime.timedelta(minutes=5)

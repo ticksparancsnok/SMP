@@ -33,8 +33,9 @@ This module is the control plane for that:
              alone; dns/browser.py says what is in the list and how big it may be)
   doh        POST /api/v1/agentdns/agent/query (api.py, proxy.py): a signed DNS query in,
              the sinkhole's answer out
-  staff      with the policy's `staff_unfiltered` and the setting `unfiltered_upstream`, a PC where a staff
-             member with the permission agentdns.unfiltered is logged in (device.staff_session, classroom
+  staff      with the dns module's switch `staff_unfiltered` (Settings, DNS content filtering; D-L4) and the
+             setting `unfiltered_upstream`, a PC where a staff
+             member with the permission agentdns.unfiltered is logged in (device.staff_session, directory
              module) resolves through DoH only and the server forwards its queries to `unfiltered_upstream`
              (unfiltered_target). Any condition missing = filtered as for everyone (fails closed).
   state      POST /agent/state: what the agent says it is doing (api.py), shown in GET /status
@@ -86,7 +87,7 @@ DOH_PATH = "/api/v1/agentdns/agent/query"
 # generator sets that container's SINKHOLE_IP to this. Hosted units have no school-network route and so no
 # block page; 0.0.0.0 fails at once in browsers, and is the address the agent rewrites to anyway.
 UNIT_BLOCK_IP = "0.0.0.0"
-BLOCK_TTL = 60  # seconds: the TTL the sinkhole gives blocked names (Site-blocker's Corefile); the agent caches them as long
+BLOCK_TTL = 10  # seconds: the TTL the sinkhole gives blocked names (schoolfilter.go, blockTTL); the agent caches them as long
 DEFAULT_DNS_PORT = 53
 BROWSER_LIST_TTL = 300  # seconds: safety net for a list change that sent no event; events clear it at once
 
@@ -264,10 +265,8 @@ class AgentDnsPolicy(BaseModel):
         description="When no route to the sinkhole works: fail_open keeps an unfiltered fallback DNS server on the "
         "computer so the internet still works; fail_closed removes it (no internet until a route works), for exams",
     )
-    staff_unfiltered: bool = Field(
-        False, description="Staff members (permission agentdns.unfiltered) logged in at this computer resolve through "
-        "the server's unfiltered_upstream setting instead of the sinkhole. Needs that setting and staff sessions",
-    )
+    # `staff_unfiltered` used to be here; it is the dns module's unit-wide setting now (D-L4, migration 0028).
+    # Old policy data that still has it is ignored.
 
 
 def unit_sinkhole(slug: str) -> str | None:
@@ -351,22 +350,22 @@ async def _tunnel_gateway(db: AsyncSession, device: Device) -> str | None:
     return str(allocator.gateway_address(net))
 
 
-async def unfiltered_target(db: AsyncSession, registry, device: Device, policy: AgentDnsPolicy,
-                            settings: AgentDnsSettings) -> tuple[str, int] | None:
-    """Where this PC's queries go unfiltered, or None (filtered). Every condition must hold: the policy, the
-    setting, a staff session (the classroom module sets device.staff_session from the user's SID and keeps
+async def unfiltered_target(db: AsyncSession, registry, device: Device, settings: AgentDnsSettings) -> tuple[str, int] | None:
+    """Where this PC's queries go unfiltered, or None (filtered). Every condition must hold: the dns module's
+    switch `staff_unfiltered` (D-L4), the setting `unfiltered_upstream`, a staff session (the directory module sets device.staff_session from the user's SID and keeps
     device -> SID in memory) and the permission of that user. An unknown user, a restart before the next
-    heartbeat, or a missing classroom/directory module all mean None."""
-    if not (policy.staff_unfiltered and settings.unfiltered_upstream and device.staff_session) or registry is None:
+    heartbeat, or a missing directory module all mean None. Independent of Monitoring (the classroom module)."""
+    if not (settings.unfiltered_upstream and device.staff_session) or registry is None:
         return None
-    if (classroom := registry.get("classroom")) is None or (session := classroom._domain_sessions.get(device.id)) is None:
+    switch = await db.get(ModuleSetting, (device.org_id, "dns"))
+    if not (switch and (switch.data or {}).get("staff_unfiltered") is True):  # fails closed: off unless set
+        return None
+    if (directory := registry.get("directory")) is None or (session := directory.staff.domain_sessions.get(device.id)) is None:
         return None
     from smp.core.context import principal_for_user  # ruff: ignore[import-outside-top-level]
-    from smp.modules.classroom import staff_exemption_enabled, staff_session  # ruff: ignore[import-outside-top-level]
+    from smp.modules.directory import lookup  # ruff: ignore[import-outside-top-level]
 
-    if not staff_session.is_staff(device, await staff_exemption_enabled(db, device.org_id)):
-        return None
-    user = await staff_session._user_by_sid(db, device.org_id, session[1])
+    user = await lookup.user_by_sid(db, device.org_id, session[1])
     if user is None or user.disabled or not (await principal_for_user(db, user, registry)).can(UNFILTERED):
         return None
     try:
@@ -385,9 +384,17 @@ class BrowserListCache:
         self._generation: dict[uuid.UUID, int] = {}
         self._cached: dict[uuid.UUID, tuple[int, float, BrowserList]] = {}
         self._locks: dict[uuid.UUID, asyncio.Lock] = {}
+        self._boot = uuid.uuid4().hex[:8]  # a restart starts new versions, so no old one can come back
+        self._epoch = 0
+
+    def version(self, org_id: uuid.UUID) -> str:
+        """Changes whenever the school's lists change (every invalidate); the agents drop their DNS cache on it.
+        shortcut: memory only, so a restart changes it once for everybody (each agent drops its cache once)."""
+        return f"{self._boot}.{self._epoch}.{self._generation.get(org_id, 0)}"
 
     def invalidate(self, org_id: uuid.UUID | None = None) -> None:
         if org_id is None:
+            self._epoch += 1
             self._generation.clear()
             self._cached.clear()
             return
@@ -418,12 +425,14 @@ class BrowserListCache:
 
 class AgentDnsModule(Module):
     name = KIND
+    feature = "dns"
+    requires = ("dns",)
     title = "Agent DNS"
     description = "Site blocking that follows the computer: the agent's DNS resolver, its routes to the sinkhole"
     # The status list follows who may see devices (core.devices.read, scoped like the devices list); the
     # settings are for admins (core.settings.read / write) and unit managers (SETTINGS_MANAGE) of their own unit.
     # UNFILTERED is a property of the user logged in at a PC, not a power to use (like
-    # classroom.staff_session): see unfiltered_target.
+    # directory.staff_session): see unfiltered_target.
     permissions = (
         Permission(UNFILTERED, "Skip the school's DNS filtering while logged in at a shared computer", (TEACHER,),
                    org_wide=True),
@@ -456,12 +465,12 @@ class AgentDnsModule(Module):
         # The same events wake the agents' config (AgentModule.WAKE_ON).
         # agent.config.changed: a staff session started or ended (published after the commit).
         for subject in ("core.policy.changed", "core.settings.changed", "core.device.*", "core.room.*", "core.building.*",
-                        "agent.config.changed"):
+                        "agent.config.changed", "core.modules.changed"):
             bus.subscribe(subject, self.proxy.on_event)
 
         async def user_changed(event: Event) -> None:
             # A role change can take the permission from a logged-in teacher without ending the staff session
-            # (classroom wakes the agents only when that flag changes): forget the cached devices and wake the
+            # (the directory module wakes the agents only when that flag changes): forget the cached devices and wake the
             # agents, so that a PC that was unfiltered gets its filtered config.
             await self.proxy.on_event(event)
             if event.org_id in self._unfiltered.values():  # nobody in this school to take it from: wake nobody
@@ -487,7 +496,7 @@ class AgentDnsModule(Module):
             await self._note_unfiltered(db, device, False)
             return None
         settings = await load_settings(db, device.org_id)
-        unfiltered = await unfiltered_target(db, self.registry, device, policy, settings) is not None
+        unfiltered = await unfiltered_target(db, self.registry, device, settings) is not None
         await self._note_unfiltered(db, device, unfiltered)
         section: dict[str, Any] = {"enabled": True, "failure_mode": policy.failure_mode}
         lan = lan_route(settings)
@@ -501,12 +510,15 @@ class AgentDnsModule(Module):
         own_sinkhole = org is not None and unit_sinkhole(org.slug) is not None
         section["block_ip"] = settings.block_ip or (UNIT_BLOCK_IP if own_sinkhole else lan[0] if lan is not None else "")
         section["block_ttl"] = BLOCK_TTL
+        section["lists_version"] = self.browser_lists.version(device.org_id)  # additive: old agents ignore it
         if org is not None and (rule := ad_rule(org)) is not None:
             section["rules"] = [rule]
+        # The browsers' block list is the school list too: a staff PC goes without it (D-L3). The agent clears its
+        # browser policy when the field is missing, and it comes back with the next config after the logoff.
         browser = await self.browser_lists.get(device.org_id)
-        if browser.entries:
+        if browser.entries and not unfiltered:
             section["browser_blocklist"] = list(browser.entries)
-        if browser.truncated:
+        if browser.truncated and not unfiltered:
             section["browser_blocklist_truncated"] = True
         if unfiltered:  # keys only these PCs get: everybody else's config is as it was
             section["unfiltered"] = True

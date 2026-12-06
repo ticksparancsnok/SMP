@@ -8,6 +8,8 @@
 //!   membership     NetGetJoinInformation
 //!   join           NetRequestOfflineDomainJoin(blob, NETSETUP_PROVISION_ONLINE_CALLER, %SystemRoot%):
 //!                  the blob goes straight from memory into the call; no file is written
+//!   leave          NetUnjoinDomain(no server, no account, no options): local-only unjoin to the
+//!                  workgroup; the computer account in the domain is kept (no NETSETUP_ACCT_DELETE)
 //!   sessions       WTSEnumerateSessionsW + WTSSessionInfoEx (locked? last input? disconnected since?)
 //!   restart        InitiateShutdownW, planned (OS / reconfiguration), with a short grace
 //!   trust          I_NetLogonControl2(NETLOGON_CONTROL_TC_QUERY): the secure channel's last status
@@ -22,9 +24,9 @@ use anyhow::{anyhow, bail, Result};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
 use windows::Win32::NetworkManagement::NetManagement::{
-    I_NetLogonControl2, NetApiBufferFree, NetGetJoinInformation, NetRequestOfflineDomainJoin, NETLOGON_CONTROL_TC_QUERY,
-    NETLOGON_INFO_2, NETSETUP_JOIN_STATUS, NETSETUP_PROVISION_ONLINE_CALLER, NetSetupDomainName, NetSetupUnjoined,
-    NetSetupWorkgroupName,
+    I_NetLogonControl2, NetApiBufferFree, NetGetJoinInformation, NetRequestOfflineDomainJoin, NetUnjoinDomain,
+    NETLOGON_CONTROL_TC_QUERY, NETLOGON_INFO_2, NETSETUP_JOIN_STATUS, NETSETUP_PROVISION_ONLINE_CALLER,
+    NetSetupDomainName, NetSetupUnjoined, NetSetupWorkgroupName,
 };
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME,
@@ -108,6 +110,20 @@ impl DomainBackend for WindowsDomain {
             Ok(())
         } else {
             bail!("NetRequestOfflineDomainJoin failed with error {code} ({})", join_error_meaning(code))
+        }
+    }
+
+    fn leave(&self) -> Result<()> {
+        // No account and no password: Windows then doesn't talk to the domain controller, so
+        // this works away from the school network. Options 0 (not NETSETUP_ACCT_DELETE):
+        // the computer account stays in the domain, so a later join reuses it. The PC is a
+        // member of WORKGROUP after the next restart.
+        // SAFETY: all four arguments are "none"; nothing is borrowed.
+        let code = unsafe { NetUnjoinDomain(PCWSTR::null(), PCWSTR::null(), PCWSTR::null(), 0) };
+        if code == 0 {
+            Ok(())
+        } else {
+            bail!("NetUnjoinDomain failed with error {code} ({})", unjoin_error_meaning(code))
         }
     }
 
@@ -209,6 +225,18 @@ fn join_error_meaning(code: u32) -> &'static str {
         740 => "needs elevation",
         2138 => "the Workstation service is not running",
         2691 => "this computer is already joined to a domain",
+        _ => "see the Windows system error codes",
+    }
+}
+
+fn unjoin_error_meaning(code: u32) -> &'static str {
+    match code {
+        5 => "access denied",
+        50 => "not supported",
+        740 => "needs elevation",
+        2138 => "the Workstation service is not running",
+        2685 => "this computer is a domain controller",
+        2692 => "this computer is not joined to a domain",
         _ => "see the Windows system error codes",
     }
 }

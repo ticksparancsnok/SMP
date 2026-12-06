@@ -11,10 +11,11 @@ import type { components } from '../api/schema'
 import type { AgentDownload, ApproveIn, Building, Device, DeviceJoin, DeviceStatus, DeviceTunnel, InstallCommand, JoinRequest, Page, Room } from '../api/types'
 import { copyText } from '../clipboard'
 import AgentRollout from '../components/AgentRollout.vue'
+import ColumnPicker, { savedColumns } from '../components/ColumnPicker.vue'
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
 import RemotePicker from '../components/RemotePicker.vue'
-import { DEVICE_STATUSES, deviceStatusClass, deviceStatusLabel, fmtDate, fmtFingerprint, fmtRelative, isOnline } from '../format'
+import { deviceStatusClass, deviceStatusLabel, fmtDate, fmtFingerprint, fmtRelative, isOnline } from '../format'
 import { t, tOr } from '../i18n'
 import { usePage, usePageSize } from '../paging'
 import { can, canAnywhere, hasModule } from '../session'
@@ -33,6 +34,22 @@ const error = ref('')
 // '' = all, '__none' = no room, otherwise a room id. Kept in the URL so dashboard/room links work.
 const roomFilter = ref(typeof route.query.room_id === 'string' ? route.query.room_id : '')
 const q = ref('')
+// '' = all, otherwise a device status, or 'online' (seen in the last 90 s).
+// The list API has no status parameter, so this filters in the browser (see load()).
+const statusFilter = ref('')
+const STATUS_FILTERS = ['active', 'online', 'pending', 'retired']
+const statusFilterLabel = (s: string) => (s === 'online' ? t('devices.filter_online') : deviceStatusLabel(s))
+// Which columns the table shows (the name and the actions always show), remembered in this browser.
+const cols = savedColumns('smp.cols.devices', ['name', 'room', 'status', 'last_seen'])
+const columnChoices = computed(() => [
+  { key: 'room', label: t('common.room') },
+  { key: 'status', label: t('common.status') },
+  { key: 'last_seen', label: t('devices.last_seen') },
+  { key: 'net', label: 'MAC / IP' },
+  { key: 'os', label: 'OS' },
+  { key: 'agent', label: t('devices.agent') },
+])
+const colCount = computed(() => 2 + columnChoices.value.filter((c) => cols.value.includes(c.key)).length)
 // A manager writes the computers of their buildings (the permission exists per building).
 const canWrite = computed(() => canAnywhere('core.devices.write'))
 const canWriteDevice = (d: Device) => can('core.devices.write', d.room_id)
@@ -49,6 +66,8 @@ async function load() {
       room_id: roomFilter.value && roomFilter.value !== '__none' ? roomFilter.value : undefined,
       unassigned: roomFilter.value === '__none' ? true : undefined,
       q: q.value,
+      status: statusFilter.value && statusFilter.value !== 'online' ? statusFilter.value : undefined,
+      online: statusFilter.value === 'online' ? true : undefined,
       limit: limit.value,
       offset: offset.value,
     })
@@ -158,6 +177,10 @@ const JOIN_BADGE: Record<string, string> = {
   ready: 'info',
   joined_pending_reboot: 'warning',
   joined: 'ok',
+  leaving: 'warning',
+  left_pending_reboot: 'warning',
+  left: 'closed',
+  leave_failed: 'danger',
   unsupported_edition: 'warning',
   invalid_name: 'warning',
   joined_other_domain: 'warning',
@@ -167,11 +190,14 @@ const JOIN_BADGE: Record<string, string> = {
   external_dc: 'closed',
 }
 // States whose server-side detail (English text) is worth a line of its own.
-const JOIN_SHOWS_ERROR = ['requested', 'failed', 'invalid_name']  // invalid_name: the badge says only "Rename the PC"
+const JOIN_SHOWS_ERROR = ['requested', 'failed', 'leave_failed', 'invalid_name']  // invalid_name: the badge says only "Rename the PC"
 /** The join as the Devices page shows it; null = joining is not on for this PC (or it is not approved). */
+const LEAVE_STATES = new Set(['leaving', 'left_pending_reboot', 'left', 'leave_failed'])
 function joinOf(d: Device): { key: string; info: DeviceJoin } | null {
   const info = joins.value.get(d.id)
-  if (!info || !info.enabled || d.status !== 'active') return null
+  // A PC that is leaving shows it even when the policy no longer targets it (Domain off ignores the policy).
+  const leaving = !!info && (info.leave_unsupported || LEAVE_STATES.has(info.state ?? ''))
+  if (!info || !(info.enabled || leaving) || d.status !== 'active') return null
   return { key: info.state ?? 'none', info }
 }
 const joinLabel = (key: string) => tOr(`devices.join.${key}`, key)
@@ -219,6 +245,7 @@ watch(roomFilter, (v) => {
   router.replace({ query: v ? { room_id: v } : {} })
   firstPage()
 })
+watch(statusFilter, firstPage)
 // One watcher, so a page-size change (which also moves the offset) loads once.
 watch([limit, offset], load)
 
@@ -284,7 +311,11 @@ async function save() {
     notes: form.notes,
   }
   try {
-    if (edit.value) await api.patch(`/devices/${edit.value.id}`, { ...common, status: form.status, room_mode: form.room_mode })
+    // A retired device's status only changes with Reactivate (the server refuses it here).
+    if (edit.value) {
+      const status = edit.value.status === 'retired' ? undefined : form.status
+      await api.patch(`/devices/${edit.value.id}`, { ...common, status, room_mode: form.room_mode })
+    }
     else await api.post('/devices', { ...common, hostname: form.hostname })
     open.value = false
     load()
@@ -463,13 +494,34 @@ async function reject(r: JoinRequest) {
   }
 }
 
+// ---------------------------------------------------------------- retire / reactivate
+// A domain PC is not retired at once: it leaves the domain first (retiring_at is set until then).
+const RETIRE_ACTIONS = {
+  retire: { path: 'retire', confirm: 'devices.confirm_retire' },
+  force: { path: 'retire?force=true', confirm: 'devices.confirm_force_retire' },
+  cancel: { path: 'cancel-retire', confirm: 'devices.confirm_cancel_retire' },
+  reactivate: { path: 'reactivate', confirm: 'devices.confirm_reactivate' },
+} as const
+async function lifecycle(d: Device, action: keyof typeof RETIRE_ACTIONS) {
+  const a = RETIRE_ACTIONS[action]
+  if (!confirm(t(a.confirm, { hostname: d.hostname }))) return
+  try {
+    await api.post(`/devices/${d.id}/${a.path}`)
+    error.value = ''
+  } catch (e) {
+    error.value = errorText(e)
+  }
+  load() // also refreshes the domain state
+}
+
 async function remove(d: Device) {
   if (!confirm(t('devices.confirm_delete', { hostname: d.hostname }))) return
   try {
     await api.del(`/devices/${d.id}`)
+    open.value = false
     load()
   } catch (e) {
-    error.value = errorText(e)
+    error.value = formError.value = errorText(e) // the edit dialog may cover the page
   }
 }
 
@@ -502,17 +554,25 @@ async function showPolicies(d: Device) {
 
   <div class="toolbar">
     <div class="field">
-      <label>{{ t('common.room') }}</label>
-      <select v-model="roomFilter">
+      <label for="dev-filter-room">{{ t('common.room') }}</label>
+      <select id="dev-filter-room" v-model="roomFilter">
         <option value="">{{ t('common.all_rooms') }}</option>
         <option value="__none">{{ t('devices.no_room') }}</option>
         <option v-for="r in rooms" :key="r.id" :value="r.id">{{ r.name }}</option>
       </select>
     </div>
     <div class="field">
-      <label>{{ t('common.search') }}</label>
-      <input v-model="q" :placeholder="t('devices.search_placeholder')" />
+      <label for="dev-filter-status">{{ t('common.status') }}</label>
+      <select id="dev-filter-status" v-model="statusFilter">
+        <option value="">{{ t('common.all') }}</option>
+        <option v-for="s in STATUS_FILTERS" :key="s" :value="s">{{ statusFilterLabel(s) }}</option>
+      </select>
     </div>
+    <div class="field">
+      <label for="dev-filter-q">{{ t('common.search') }}</label>
+      <input id="dev-filter-q" v-model="q" :placeholder="t('devices.search_placeholder')" />
+    </div>
+    <ColumnPicker v-model="cols" :columns="columnChoices" />
   </div>
 
   <div v-if="error" class="alert err">{{ error }}</div>
@@ -593,86 +653,91 @@ async function showPolicies(d: Device) {
   <AgentRollout v-if="canAnywhere('agent.rollout.read')" :rooms="rooms" />
 
   <div class="card table-wrap">
-    <table>
+    <table class="stack">
       <thead>
         <tr>
           <th>{{ t('devices.device') }}</th>
-          <th>{{ t('common.room') }}</th>
-          <th>MAC / IP</th>
-          <th>{{ t('common.status') }}</th>
-          <th>{{ t('devices.last_seen') }}</th>
-          <th>OS</th>
+          <th v-if="cols.includes('room')">{{ t('common.room') }}</th>
+          <th v-if="cols.includes('net')">MAC / IP</th>
+          <th v-if="cols.includes('status')">{{ t('common.status') }}</th>
+          <th v-if="cols.includes('last_seen')">{{ t('devices.last_seen') }}</th>
+          <th v-if="cols.includes('os')">OS</th>
+          <th v-if="cols.includes('agent')">{{ t('devices.agent') }}</th>
           <th></th>
         </tr>
       </thead>
       <tbody>
         <tr v-for="d in devices" :key="d.id">
-          <td>
-            <strong class="mono">{{ d.hostname }}</strong>
+          <td :data-label="t('devices.device')">
+            <strong class="mono nowrap">{{ d.hostname }}</strong>
             <br v-if="d.display_name" /><span class="muted small">{{ d.display_name }}</span>
             <template v-if="d.logged_in_user && isOnline(d.last_seen_at)">
               <br /><span class="muted small">👤 {{ d.logged_in_user }}</span>
               <span v-if="d.staff_session" class="badge info" :title="t('classroom.staff_session_hint')">{{ t('classroom.staff_session') }}</span>
             </template>
           </td>
-          <td>
+          <td v-if="cols.includes('room')" :data-label="t('common.room')">
             {{ roomName(d.room_id) }}
             <span v-if="d.room_mode === 'network'" class="badge info" :title="t('devices.room_network_title')">
               {{ t('devices.room_network_badge') }}
             </span>
           </td>
-          <td class="mono">
+          <td v-if="cols.includes('net')" class="mono nowrap" data-label="MAC / IP">
             {{ d.mac ?? '–' }}<br /><span class="muted">{{ d.last_ip ?? '' }}</span>
             <span v-if="routeOf(d)" class="badge info" :title="routeOf(d)!.title">{{ routeOf(d)!.label }}</span>
             <template v-if="d.observed_ip && d.observed_ip !== d.last_ip">
               <br /><span class="muted small" :title="t('devices.via_title')">{{ t('devices.via', { ip: d.observed_ip }) }}</span>
             </template>
           </td>
-          <td>
-            <span class="badge" :class="deviceStatusClass(d.status)">{{ deviceStatusLabel(d.status) }}</span>
-            <template v-if="joinOf(d)">
-              <br /><span class="badge" :class="JOIN_BADGE[joinOf(d)!.key] ?? ''" :title="joinTitle(d)">{{ joinLabel(joinOf(d)!.key) }}</span>
-              <template v-if="joinOf(d)!.info.error && JOIN_SHOWS_ERROR.includes(joinOf(d)!.key)">
-                <br /><span class="muted small">{{ joinOf(d)!.info.error }}</span>
+          <td v-if="cols.includes('status')" :data-label="t('common.status')">
+            <div class="badges">
+              <span class="badge" :class="deviceStatusClass(d.status)">{{ deviceStatusLabel(d.status) }}</span>
+              <span v-if="d.retiring_at" class="badge warning" :title="t('devices.retiring')">{{ t('devices.retiring_short') }}</span>
+              <template v-if="joinOf(d)">
+                <span class="badge" :class="JOIN_BADGE[joinOf(d)!.key] ?? ''" :title="joinTitle(d)">{{ joinLabel(joinOf(d)!.key) }}</span>
+                <span v-if="joinOf(d)!.info.leave_unsupported" class="badge danger" :title="t('devices.join_leave_unsupported_title')">{{ t('devices.join_leave_unsupported') }}</span>
               </template>
-            </template>
-            <template v-if="dnsOf(d)?.enabled">
-              <br /><span class="badge" :class="dnsBadge(dnsOf(d)!)" :title="dnsOf(d)!.reported?.error ?? ''">{{ dnsLabel(dnsOf(d)!) }}</span>
-            </template>
-            <template v-if="dnsOf(d)?.unfiltered">
-              <br /><span class="badge warning" :title="t('devices.dns_unfiltered_hint')">{{ t('devices.dns_unfiltered') }}</span>
-            </template>
+              <span v-if="dnsOf(d)?.enabled" class="badge" :class="dnsBadge(dnsOf(d)!)" :title="dnsOf(d)!.reported?.error ?? ''">{{ dnsLabel(dnsOf(d)!) }}</span>
+              <span v-if="dnsOf(d)?.unfiltered" class="badge warning" :title="t('devices.dns_unfiltered_hint')">{{ t('devices.dns_unfiltered') }}</span>
+            </div>
+            <div v-if="joinOf(d)?.info.error && JOIN_SHOWS_ERROR.includes(joinOf(d)!.key)" class="muted small">{{ joinOf(d)!.info.error }}</div>
           </td>
-          <td>
-            <span class="dot" :class="{ on: isOnline(d.last_seen_at) }"></span>{{ fmtRelative(d.last_seen_at) }}
-            <template v-if="tunnelOf(d)">
-              <br /><span class="badge" :class="TUNNEL_BADGE[tunnelOf(d)!.state]" :title="tunnelText(d)">{{ tunnelShort(d) }}</span>
-            </template>
+          <td v-if="cols.includes('last_seen')" :data-label="t('devices.last_seen')">
+            <span class="nowrap"><span class="dot" :class="{ on: isOnline(d.last_seen_at) }"></span>{{ fmtRelative(d.last_seen_at) }}</span>
+            <div v-if="tunnelOf(d)" class="badges">
+              <span class="badge" :class="TUNNEL_BADGE[tunnelOf(d)!.state]" :title="tunnelText(d)">{{ tunnelShort(d) }}</span>
+            </div>
           </td>
-          <td class="muted small">
+          <td v-if="cols.includes('os')" class="muted small" data-label="OS">
             {{ [d.os_name, d.os_version].filter(Boolean).join(' ') || '–' }}
+          </td>
+          <td v-if="cols.includes('agent')" class="muted small" :data-label="t('devices.agent')">
             <template v-if="d.agent_version">
-              <br />{{ t('devices.agent_version', { version: d.agent_version }) }}
+              <span class="nowrap">{{ t('devices.agent_version', { version: d.agent_version }) }}</span>
               <span v-if="updatingTo(d)" class="badge info" :title="t('devices.agent_updating_title', { version: updatingTo(d) ?? '' })">
                 {{ t('devices.agent_updating', { version: updatingTo(d) ?? '' }) }}
               </span>
             </template>
+            <template v-else>–</template>
           </td>
-          <td>
-            <div class="actions">
-              <button class="ghost small" @click="showPolicies(d)">{{ t('devices.policies') }}</button>
-              <button v-if="canRetryJoin(d)" class="ghost small" :disabled="retryingJoin.has(d.id)" @click="retryJoin(d)">
-                {{ t('devices.join_retry') }}
-              </button>
-              <template v-if="canWriteDevice(d)">
-                <button class="ghost small" @click="openEdit(d)">{{ t('common.edit') }}</button>
-                <button class="danger small" @click="remove(d)">{{ t('common.delete') }}</button>
+          <td class="actions">
+            <button class="ghost small" @click="showPolicies(d)">{{ t('devices.policies') }}</button>
+            <button v-if="canRetryJoin(d)" class="ghost small" :disabled="retryingJoin.has(d.id)" @click="retryJoin(d)">
+              {{ t('devices.join_retry') }}
+            </button>
+            <template v-if="canWriteDevice(d)">
+              <button class="ghost small" @click="openEdit(d)">{{ t('common.edit') }}</button>
+              <button v-if="d.status === 'active' && !d.retiring_at" class="ghost small" @click="lifecycle(d, 'retire')">{{ t('devices.retire') }}</button>
+              <template v-if="d.status === 'active' && d.retiring_at">
+                <button class="ghost small" @click="lifecycle(d, 'cancel')">{{ t('devices.retire_cancel') }}</button>
+                <button class="danger small" @click="lifecycle(d, 'force')">{{ t('devices.retire_force') }}</button>
               </template>
-            </div>
+              <button v-if="d.status === 'retired'" class="ghost small" @click="lifecycle(d, 'reactivate')">{{ t('devices.reactivate') }}</button>
+            </template>
           </td>
         </tr>
         <tr v-if="!devices.length">
-          <td colspan="7" class="empty">{{ t('devices.empty') }}</td>
+          <td :colspan="colCount" class="empty">{{ t('devices.empty') }}</td>
         </tr>
       </tbody>
     </table>
@@ -684,22 +749,22 @@ async function showPolicies(d: Device) {
       <div v-if="formError" class="alert err">{{ formError }}</div>
       <div class="row">
         <div class="field">
-          <label>{{ t('devices.hostname') }}</label>
-          <input v-model="form.hostname" :disabled="!!edit" required class="mono" placeholder="LAB1-PC01" />
+          <label for="dev-hostname">{{ t('devices.hostname') }}</label>
+          <input id="dev-hostname" v-model="form.hostname" :disabled="!!edit" required class="mono" placeholder="LAB1-PC01" />
         </div>
         <div class="field">
-          <label>{{ t('common.display_name') }}</label>
-          <input v-model="form.display_name" :placeholder="t('devices.display_name_placeholder')" />
+          <label for="dev-display-name">{{ t('common.display_name') }}</label>
+          <input id="dev-display-name" v-model="form.display_name" :placeholder="t('devices.display_name_placeholder')" />
         </div>
       </div>
       <div class="row">
         <div class="field">
-          <label>{{ t('devices.mac') }}</label>
-          <input v-model="form.mac" class="mono" placeholder="aa:bb:cc:dd:ee:ff" />
+          <label for="dev-mac">{{ t('devices.mac') }}</label>
+          <input id="dev-mac" v-model="form.mac" class="mono" placeholder="aa:bb:cc:dd:ee:ff" />
         </div>
         <div class="field">
-          <label>{{ t('common.room') }}</label>
-          <select v-model="form.room_id" :disabled="form.room_mode === 'network'" :required="!orgWide && form.room_mode !== 'network'">
+          <label for="dev-room">{{ t('common.room') }}</label>
+          <select id="dev-room" v-model="form.room_id" :disabled="form.room_mode === 'network'" :required="!orgWide && form.room_mode !== 'network'">
             <option v-if="orgWide" value="">{{ t('devices.none') }}</option>
             <option v-else value="" disabled>{{ t('policies.choose') }}</option>
             <option v-for="r in writableRooms" :key="r.id" :value="r.id">{{ r.name }}</option>
@@ -707,8 +772,8 @@ async function showPolicies(d: Device) {
         </div>
       </div>
       <div v-if="edit?.agent_id" class="field">
-        <label>{{ t('devices.room_mode') }}</label>
-        <select v-model="form.room_mode">
+        <label for="dev-room-mode">{{ t('devices.room_assignment') }}</label>
+        <select id="dev-room-mode" v-model="form.room_mode">
           <option value="fixed">{{ t('devices.room_fixed') }}</option>
           <option value="network">{{ t('devices.room_network') }}</option>
         </select>
@@ -723,7 +788,7 @@ async function showPolicies(d: Device) {
           <template v-if="edit.logged_in_user && isOnline(edit.last_seen_at)"> · 👤 {{ edit.logged_in_user }}
             <span v-if="edit.staff_session" class="badge info" :title="t('classroom.staff_session_hint')">{{ t('classroom.staff_session') }}</span></template>
         </span>
-        <div><button type="button" class="ghost small" @click="resetIdentity(edit)">{{ t('devices.reset_identity') }}</button></div>
+        <div><button type="button" class="danger small" @click="resetIdentity(edit)">{{ t('devices.reset_identity') }}</button></div>
       </div>
       <div v-if="edit && tunnelOf(edit)" class="field">
         <label>{{ t('devices.tunnel') }}</label>
@@ -741,16 +806,23 @@ async function showPolicies(d: Device) {
         </span>
       </div>
       <div v-if="edit" class="field">
-        <label>{{ t('common.status') }}</label>
-        <select v-model="form.status">
-          <option v-for="s in DEVICE_STATUSES" :key="s" :value="s">{{ deviceStatusLabel(s) }}</option>
+        <label for="dev-status">{{ t('common.status') }}</label>
+        <!-- "retired" is set by Retire / Reactivate only (the server refuses it here) -->
+        <select v-if="edit.status === 'retired'" id="dev-status" disabled>
+          <option>{{ deviceStatusLabel('retired') }}</option>
         </select>
+        <select v-else id="dev-status" v-model="form.status">
+          <option value="pending">{{ deviceStatusLabel('pending') }}</option>
+          <option value="active">{{ deviceStatusLabel('active') }}</option>
+        </select>
+        <span v-if="edit.status === 'retired'" class="muted small">{{ t('devices.status_retired_hint') }}</span>
       </div>
       <div class="field">
-        <label>{{ t('devices.notes') }}</label>
-        <textarea v-model="form.notes" style="min-height: 60px"></textarea>
+        <label for="dev-notes">{{ t('devices.notes') }}</label>
+        <textarea id="dev-notes" v-model="form.notes" style="min-height: 60px"></textarea>
       </div>
       <div class="modal-foot">
+        <button v-if="edit && canWriteDevice(edit)" type="button" class="danger delete-device" @click="remove(edit)">{{ t('common.delete') }}</button>
         <button type="button" class="ghost" @click="open = false">{{ t('common.cancel') }}</button>
         <button>{{ t('common.save') }}</button>
       </div>
@@ -856,6 +928,18 @@ async function showPolicies(d: Device) {
 </template>
 
 <style scoped>
+.badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.badges + .badges,
+.nowrap + .badges {
+  margin-top: 4px;
+}
+.delete-device {
+  margin-right: auto;
+}
 .steps {
   margin: 0;
   padding-left: 20px;

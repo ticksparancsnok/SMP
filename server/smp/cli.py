@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from alembic.config import Config  # ruff: ignore[typing-only-third-party-import]
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 if TYPE_CHECKING:
     from smp.core.models import Organization
@@ -263,6 +263,52 @@ async def _unit_add(args) -> None:
         await db.dispose_engine()
     print(f"created unit {slug}: {name} on {hostname}")  # ruff: ignore[print]
     print(f"next: smp bootstrap --org-slug {slug} --org-name {name!r} ...  (its first admin)")  # ruff: ignore[print]
+
+
+async def _modules(args) -> None:
+    """`smp modules`: which features each unit has on; `--enable/--disable FEATURE` switches one for a unit
+    (the same column and audit entry as the Modules page; agents pick it up at their next heartbeat)."""
+    from smp.core import db  # ruff: ignore[import-outside-top-level]
+    from smp.core.config import get_settings  # ruff: ignore[import-outside-top-level]
+    from smp.core.models import AuditLog  # ruff: ignore[import-outside-top-level]
+    from smp.core.orgs import feature_enabled, iter_orgs, missing_requirements, set_feature  # ruff: ignore[import-outside-top-level]
+    from smp.modules import build_registry  # ruff: ignore[import-outside-top-level]
+
+    registry = build_registry(get_settings().enabled_module_names())
+    features = {m.feature: None for m in registry if m.feature}
+    change = args.enable or args.disable
+    db.init_engine()
+    try:
+        async with db.sessionmaker()() as s:
+            if change:
+                if change not in features:
+                    sys.exit(f"unknown feature {change!r}; known: {', '.join(features)}")
+                org = (await s.execute(select(Organization).where(Organization.slug == await _org_slug(s, args.org_slug)))).scalar_one_or_none()
+                if org is None:
+                    sys.exit("no such unit")
+                if args.enable and (missing := missing_requirements(registry, org, change)):
+                    sys.exit(f"{change} needs {', '.join(missing)}")
+                set_feature(registry, org, change, bool(args.enable))
+                s.add(AuditLog(org_id=org.id, actor_type="system", actor_name="cli", action="core.modules.toggle",
+                               target_type="organization", target_id=str(org.id),
+                               details={"feature": change, "enabled": bool(args.enable)}))
+                if change == "monitoring" and not args.enable:  # no event from here: drop the saved locks now (D-L2)
+                    from smp.modules.classroom.models import ClassroomLock  # ruff: ignore[import-outside-top-level]
+
+                    await s.execute(delete(ClassroomLock).where(ClassroomLock.org_id == org.id))
+                await s.commit()
+                if change == "dns":  # no event from here: push the lists now (empty while off), or the sinkhole keeps filtering
+                    from smp.modules.dns.api import sync_org  # ruff: ignore[import-outside-top-level]
+
+                    try:
+                        await sync_org(org.id)
+                    except Exception as e:  # noqa: BLE001 - the switch is saved; `smp dns-sync` retries the push
+                        print(f"warning: the DNS sinkhole wasn't updated ({e}); run `smp dns-sync` once it answers")  # ruff: ignore[print]
+            orgs = [o for o in await iter_orgs(s) if not args.org_slug or o.slug == args.org_slug]
+            for o in orgs:
+                print(o.slug, *(f"{f}={'on' if feature_enabled(registry, o, f) else 'off'}" for f in features))  # ruff: ignore[print]
+    finally:
+        await db.dispose_engine()
 
 
 async def _load_unit_facts() -> list[tuple[Organization, str | None]]:
@@ -817,6 +863,13 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
                          "the main network or the tunnel subnets)")
     uc.add_argument("--list", action="store_true", help="one line per unit instead of the YAML: slug, DC yes/no, tunnel yes/no")
     uc.set_defaults(func=lambda a: asyncio.run(_unit_compose(a)))
+
+    mo = sub.add_parser("modules", help="list each unit's features (dns, monitoring, domain, software, shortlinks), or switch one")
+    mo.add_argument("--unit", "--org-slug", dest="org_slug", default=None, help="the unit (required to switch once the server has several)")
+    mg = mo.add_mutually_exclusive_group()
+    mg.add_argument("--enable", metavar="FEATURE", default=None)
+    mg.add_argument("--disable", metavar="FEATURE", default=None)
+    mo.set_defaults(func=lambda a: asyncio.run(_modules(a)))
 
     st = sub.add_parser("status", help="database reachable? school set up? (KEY=value lines)")  # ruff: ignore[line-too-long]
     st.add_argument("--org-slug", default=None, help="the unit (required once the server has several)")

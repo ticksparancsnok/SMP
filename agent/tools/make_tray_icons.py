@@ -49,4 +49,4 @@ lock = logo.copy()
 lock.thumbnail((LOCK_LOGO_SIZE, LOCK_LOGO_SIZE), Resampling.LANCZOS)
 lock.save(OUT / "lock-logo.png", optimize=True)
 
-print(f"wrote {len(SIZES) * 2} icons and lock-logo.png to {OUT}")  # ruff: ignore[print]
+print(f"wrote {len(SIZES) * 2} icons and lock-logo.png to {OUT}")

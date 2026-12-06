@@ -18,7 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from smp import __version__
 from smp.core import db
 from smp.core.config import get_settings
-from smp.core.context import Ctx, get_ctx
+from smp.core.context import Ctx, get_ctx, module_gate
 from smp.core.errors import AppError
 from smp.core.events import EventBus, InProcessEventBus
 from smp.core.identity import LocalIdentityProvider
@@ -96,12 +96,14 @@ def create_app(  # ruff: ignore[complex-structure, undocumented-public-function]
         m.subscribe(bus)
         for p in m.identity_providers():
             providers[p.source] = p  # pyright: ignore[reportArgumentType]
+        # A module a unit can switch off answers 404 `module.disabled` for that unit, before anything else.
+        gate = [Depends(module_gate(m.name, m.always_open))] if m.feature else []
         if r := m.router():
             # Core routes live directly under /api/v1, module routes under /api/v1/<name>.  # ruff: ignore[line-too-long]
             prefix = "/api/v1" if m.name == "core" else f"/api/v1/{m.name}"
-            app.include_router(r, prefix=prefix, tags=None if m.name == "core" else [m.name])  # ruff: ignore[line-too-long]
+            app.include_router(r, prefix=prefix, tags=None if m.name == "core" else [m.name], dependencies=gate)  # ruff: ignore[line-too-long]
         if pr := m.public_router():
-            app.include_router(pr, tags=[f"{m.name} (public)"])
+            app.include_router(pr, tags=[f"{m.name} (public)"], dependencies=gate)
     app.state.identity_providers = providers
 
     if origins := [o.strip() for o in settings.cors_origins.split(",") if o.strip()]:  # ruff: ignore[line-too-long]
