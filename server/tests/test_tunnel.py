@@ -110,6 +110,13 @@ async def tunnel_section(app, agent: FakeAgent) -> dict | None:
         return (await agent_config(app.state.registry, s, device))[0].get("tunnel")
 
 
+async def tunnel_section_of(app, agent: FakeAgent) -> dict:
+    """tunnel_section() for a PC that must have one."""
+    section = await tunnel_section(app, agent)
+    assert section is not None
+    return section
+
+
 async def ready(app, admin, d: Path, n: int = 1, **settings) -> tuple[list[FakeAgent], list[str]]:
     """The tunnel on for the whole school, endpoints set, the gateway's key known, n PCs."""
     await configure(admin, **settings)
@@ -257,12 +264,12 @@ async def test_agent_config_shapes(app, admin, gateway_dir):
     }  # no "address" before it registered
 
     await configure(admin, endpoint_lan="", public_port=443, keepalive=40, allowed_destinations=["10.77.0.2,udp,53", "10.77.0.1"])
-    section = await tunnel_section(app, agent)
+    section = await tunnel_section_of(app, agent)
     assert section["endpoints"] == [{"kind": "public", "host": "iskola.example.org", "port": 443}]  # empty host: omitted
     assert section["allowed_ips"] == ["10.77.0.1/32", "10.77.0.2/32"] and section["keepalive"] == 40
 
     assert (await register(agent)).status_code == 200
-    registered = await tunnel_section(app, agent)
+    registered = await tunnel_section_of(app, agent)
     assert registered["address"] == "10.77.0.16" and {k: v for k, v in registered.items() if k != "address"} == section
 
     # the same state gives the same config, so the heartbeat's version doesn't move
@@ -368,7 +375,7 @@ async def test_changing_the_subnet_readdresses_on_the_next_registration(app, adm
     await settle(app)
     doc = peers_json(gateway_dir)
     assert doc["subnet"] == "10.88.0.0/16" and doc["gateway_address"] == "10.88.0.1" and doc["peers"] == []
-    assert "address" not in await tunnel_section(app, agent)  # the PC must register again
+    assert "address" not in await tunnel_section_of(app, agent)  # the PC must register again
     st = (await status_of(admin))[device_id]
     assert st["registered"] is False and st["address"] is None
 

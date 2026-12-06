@@ -224,6 +224,7 @@ def unpack(stream, domain, dest):
                     raise ValueError(f"SYSVOL on the primary is larger than {MAX_FILES} files or {MAX_BYTES >> 20} MB")
                 os.makedirs(os.path.dirname(path), mode=0o770, exist_ok=True)
                 src = tf.extractfile(m)
+                assert src is not None  # a regular file (isreg above)
                 with open(path, "wb") as f:
                     shutil.copyfileobj(src, f)
             else:
@@ -236,6 +237,7 @@ def fetch_tree(domain, primary, dest):
         ["smbclient", f"//{primary}/sysvol", "-P", "--use-kerberos=required", "-t", "120", "-D", domain, "-Tc", "-"],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
+    assert p.stdout is not None and p.stderr is not None  # both PIPE
     try:
         try:
             files = unpack(p.stdout, domain, dest)
@@ -404,8 +406,8 @@ def selftest():
             with open(os.path.join(r, "Policies/{X}/GPT.INI"), "wb") as f:
                 f.write(b"v=1")
         check(manifest(a) == manifest(b), "same content, same digest")
-        with open(os.path.join(a, STAMP), "w") as f:
-            f.write("whatever")
+        with open(os.path.join(a, STAMP), "w") as stamp:
+            stamp.write("whatever")
         check(manifest(a) == manifest(b), "the stamp is not part of the digest")
         os.makedirs(os.path.join(b, "Policies/{X}/User"))
         check(manifest(a)[0] != manifest(b)[0], "an extra (empty) folder changes the digest")

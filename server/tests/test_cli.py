@@ -82,12 +82,12 @@ async def test_bootstrap_with_otp_then_status(app, org):
 
     # the one-time password works once, and forces a password change
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://cli-school.test") as c:
-        r = await c.post("/api/v1/auth/login", json={"org": "cli-school", "username": "igazgato", "password": out["SMP_ADMIN_OTP"]})
-        assert r.status_code == 200 and r.json()["must_change_password"] is True
-        assert r.json()["org_name"] == "Teszt Gimnázium és Kollégium"
+        resp = await c.post("/api/v1/auth/login", json={"org": "cli-school", "username": "igazgato", "password": out["SMP_ADMIN_OTP"]})
+        assert resp.status_code == 200 and resp.json()["must_change_password"] is True
+        assert resp.json()["org_name"] == "Teszt Gimnázium és Kollégium"
         assert (await c.get("/api/v1/users")).status_code == 403  # nothing else until the password is changed
-        r = await c.post("/api/v1/auth/password", json={"current_password": out["SMP_ADMIN_OTP"], "new_password": "Sajat-Jelszo-2026"})
-        assert r.status_code == 204
+        resp = await c.post("/api/v1/auth/password", json={"current_password": out["SMP_ADMIN_OTP"], "new_password": "Sajat-Jelszo-2026"})
+        assert resp.status_code == 204
         assert (await c.get("/api/v1/users")).status_code == 200
         # the school name also lands in the core settings (Settings page)
         assert (await c.get("/api/v1/modules/core/settings")).json()["school_name"] == "Teszt Gimnázium és Kollégium"

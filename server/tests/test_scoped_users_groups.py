@@ -9,6 +9,7 @@ import io
 
 import httpx
 from openpyxl import Workbook
+from openpyxl.worksheet.worksheet import Worksheet
 from sqlalchemy import select
 
 from smp.core import db
@@ -51,6 +52,7 @@ def names(r):
 def xlsx(rows) -> bytes:
     wb = Workbook()
     ws = wb.active
+    assert isinstance(ws, Worksheet)
     ws.append(list(HEADERS["en"]))
     for r in rows:
         ws.append(list(r))
@@ -206,6 +208,7 @@ async def test_manager_credentials_slips_cover_only_own_building(app, admin):
         from openpyxl import load_workbook
 
         ws = load_workbook(io.BytesIO((await m.get(f"{U}/credentials.xlsx")).content)).active
+        assert isinstance(ws, Worksheet)
         got = {row[1].value for row in list(ws.iter_rows())[1:]}
         assert got == {"sA", "tRoom"}  # "both" spans B too, "peer"-like users are not theirs
 

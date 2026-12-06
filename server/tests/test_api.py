@@ -453,6 +453,7 @@ async def test_effective_policies_joins_policies_once(admin, org):
         statements.append(statement)
 
     async with db.sessionmaker()() as s:
+        assert s.bind is not None
         engine = s.bind.sync_engine
         event.listen(engine, "before_cursor_execute", capture)
         try:

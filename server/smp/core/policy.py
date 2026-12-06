@@ -24,7 +24,7 @@ from datetime import datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import ColumnElement, and_, delete, exists, not_, or_, select
+from sqlalchemy import ColumnElement, CursorResult, and_, delete, exists, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import contains_eager
 
@@ -291,4 +291,5 @@ async def remove_assignments_for(ctx: Ctx, target_type: TargetType, target_id: u
             PolicyAssignment.target_id == target_id,
         )
     )
+    assert isinstance(result, CursorResult)  # what a DELETE statement returns
     return result.rowcount or 0

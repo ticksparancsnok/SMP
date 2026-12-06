@@ -92,7 +92,7 @@ def parse_dn(text):
     if not isinstance(text, str) or not text or len(text) > 1024:
         raise ValueError("empty or too long")
     rdns = []
-    cur = []
+    cur: list[str] = []
     i = 0
     n = len(text)
     while i <= n:
@@ -588,9 +588,9 @@ def selftest():
         if not valid_machine_name(n):
             print("FAIL name (should pass):", n)
             fails += 1
-    for n in names_bad:
-        if valid_machine_name(n):
-            print("FAIL name (should be refused):", repr(n))
+    for candidate in names_bad:
+        if valid_machine_name(candidate):
+            print("FAIL name (should be refused):", repr(candidate))
             fails += 1
     reqs_bad = [b"", b"nope", b"[]", b"{}", b'{"machine_name": "A"}',
                 json.dumps({"machine_name": "A", "ou_dn": "OU=Computers,OU=SMP," + base, "reuse": "yes"}).encode(),

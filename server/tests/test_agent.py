@@ -435,9 +435,11 @@ def test_the_offered_build_follows_file_changes(monkeypatch, tmp_path):
     exe.write_bytes(b"MZ-two")  # same size
     os.utime(exe, ns=(1_000_000_000_000_000_000, 1_000_000_000_000_000_000))  # same mtime
     second = download.current_build()
+    assert first is not None and second is not None
     assert second.sha256 != first.sha256 and second.sha256 == hashlib.sha256(b"MZ-two").hexdigest()
     ver.write_text("0.2.0\n")
-    assert download.current_build().version == "0.2.0"
+    third = download.current_build()
+    assert third is not None and third.version == "0.2.0"
 
 
 # --------------------------------------------------------------------------- addresses behind a NAT
@@ -555,7 +557,7 @@ async def test_defaults_leave_hybrid_off(admin):
     assert (got["lan_address"], got["lan_port"]) == ("", 443)
     from smp.modules.agent import AgentSettings
 
-    assert "OS-trusted" in AgentSettings.model_fields["lan_address"].description  # the admin is told about the certificate
+    assert "OS-trusted" in (AgentSettings.model_fields["lan_address"].description or "")  # the admin is told about the certificate
 
 
 async def test_the_lan_route_is_in_the_config_only_when_set(app, admin):

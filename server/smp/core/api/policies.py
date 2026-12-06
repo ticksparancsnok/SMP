@@ -475,7 +475,7 @@ async def list_assignments(
     ]
 
 
-async def _target_names(ctx: Ctx, rows: list[PolicyAssignment]) -> dict[tuple[str, uuid.UUID], str]:
+async def _target_names(ctx: Ctx, rows: list[PolicyAssignment]) -> dict[tuple[str, uuid.UUID | None], str]:
     """Names of the assignments' targets, one query per target type, so the UI can show
     them without downloading every device and user of the school. Only names the caller
     could read from the matching list endpoint (/rooms, /devices, /groups, /users)."""
@@ -485,7 +485,7 @@ async def _target_names(ctx: Ctx, rows: list[PolicyAssignment]) -> dict[tuple[st
             wanted.setdefault(TargetType(a.target_type), set()).add(a.target_id)
     p = ctx.principal
     assert p is not None
-    names: dict[tuple[str, uuid.UUID], str] = {}
+    names: dict[tuple[str, uuid.UUID | None], str] = {}
     for tt, ids in wanted.items():
         if tt == TargetType.BUILDING:
             if not p.can_anywhere("core.buildings.read"):

@@ -10,6 +10,7 @@ import re
 
 import httpx
 from openpyxl import load_workbook
+from openpyxl.worksheet.worksheet import Worksheet
 from sqlalchemy import select, text
 
 from smp.core import db
@@ -27,8 +28,9 @@ async def login(c, username, password):
     return await c.post("/api/v1/auth/login", json={"username": username, "password": password})
 
 
-def credentials(xlsx_bytes: bytes) -> dict[str, tuple]:
+def credentials(xlsx_bytes: bytes) -> dict[object, tuple]:
     ws = load_workbook(io.BytesIO(xlsx_bytes)).active
+    assert isinstance(ws, Worksheet)
     rows = [tuple(c.value for c in r) for r in ws.iter_rows()]
     assert rows[0] == ("Name", "Username", "Class", "One-time password", "Valid until")  # API default: English
     return {r[1]: r for r in rows[1:]}
@@ -53,7 +55,7 @@ async def test_new_users_get_individual_one_time_passwords(app, admin):
     # stored encrypted, not in plaintext; the hash is the login credential
     async with db.sessionmaker()() as s:
         u = (await s.execute(select(User).where(User.username == "otp.a"))).scalar_one()
-        assert u.otp_secret and otp_a not in u.otp_secret and u.password_hash.startswith("$argon2")
+        assert u.otp_secret and otp_a not in u.otp_secret and u.password_hash is not None and u.password_hash.startswith("$argon2")
     # the audit log records that an OTP was issued, never the value
     assert otp_a not in str((await admin.get("/api/v1/audit")).json())
 
@@ -116,9 +118,12 @@ async def test_credentials_export(app, admin):
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", rows["slip.a"][4])  # valid-until, English format
     # Hungarian headers and date format on request
     hu = await admin.get("/api/v1/users/credentials.xlsx", params={"lang": "hu"})
-    hu_rows = [tuple(c.value for c in r) for r in load_workbook(io.BytesIO(hu.content)).active.iter_rows()]
+    hu_ws = load_workbook(io.BytesIO(hu.content)).active
+    assert isinstance(hu_ws, Worksheet)
+    hu_rows = [tuple(c.value for c in r) for r in hu_ws.iter_rows()]
     assert hu_rows[0] == ("Név", "Felhasználónév", "Osztály", "Egyszeri jelszó", "Érvényes eddig")
-    assert re.fullmatch(r"\d{4}\.\d{2}\.\d{2}\. \d{2}:\d{2}", {r[1]: r for r in hu_rows[1:]}["slip.a"][4])
+    hu_until = {r[1]: r for r in hu_rows[1:]}["slip.a"][4]
+    assert isinstance(hu_until, str) and re.fullmatch(r"\d{4}\.\d{2}\.\d{2}\. \d{2}:\d{2}", hu_until)
     assert 'filename="belepesi-adatok-' in hu.headers["content-disposition"]
     # same filters as the list
     rows = credentials((await admin.get("/api/v1/users/credentials.xlsx", params={"group_id": g["id"]})).content)
@@ -269,6 +274,7 @@ async def test_password_change_rotates_session(app, admin):
         assert (await c.get("/api/v1/auth/me")).status_code == 200  # continues on the new session
         assert (await other_device.get("/api/v1/auth/me")).status_code == 401
     async with make_client(app) as stale:
+        assert old_cookie is not None
         stale.cookies.set("smp_session", old_cookie)
         assert (await stale.get("/api/v1/auth/me")).status_code == 401
 

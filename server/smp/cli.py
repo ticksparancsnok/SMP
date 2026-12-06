@@ -166,6 +166,7 @@ async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-
             (digest,) = hash_otps([otp])
             set_otp(user, otp, digest, utcnow() + timedelta(days=CoreSettings().otp_valid_days))
         else:
+            assert password is not None  # read above whenever args.otp is off
             user.password_hash = hash_password(password)  # chosen here, so no forced change
         s.add(user)
         await s.flush()
@@ -681,8 +682,8 @@ async def _directory_sync(args) -> None:
     for w in result.warnings:
         print(f"directory-sync: note: {w}", file=sys.stderr)  # ruff: ignore[print]
     if not result.ok:
-        for e in result.errors:
-            print(f"directory-sync: error: {e}", file=sys.stderr)  # ruff: ignore[print]
+        for err in result.errors:
+            print(f"directory-sync: error: {err}", file=sys.stderr)  # ruff: ignore[print]
         sys.exit(f"directory-sync: {len(result.errors)} object(s) could not be synced")
 
 

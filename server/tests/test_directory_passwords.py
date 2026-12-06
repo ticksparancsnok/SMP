@@ -14,6 +14,7 @@ import io
 import pytest
 from ldap3.core.exceptions import LDAPSocketOpenError
 from openpyxl import Workbook
+from openpyxl.worksheet.worksheet import Worksheet
 from sqlalchemy import select
 
 from smp.core import db
@@ -190,7 +191,9 @@ async def test_login_slip_shows_the_otp_that_works_in_the_domain(app, admin, dc)
     assert r.status_code == 200
     from openpyxl import load_workbook
 
-    rows = [tuple(c.value for c in row) for row in load_workbook(io.BytesIO(r.content)).active.iter_rows()]
+    ws = load_workbook(io.BytesIO(r.content)).active
+    assert isinstance(ws, Worksheet)
+    rows = [tuple(c.value for c in row) for row in ws.iter_rows()]
     assert any(created["one_time_password"] in row for row in rows)
     assert dc.password_of("diak.slip") == created["one_time_password"]
     await settle()
@@ -461,6 +464,7 @@ async def test_own_password_change_with_the_domain_down_or_locked(app, admin, dc
 def _xlsx(rows) -> bytes:
     wb = Workbook()
     ws = wb.active
+    assert isinstance(ws, Worksheet)
     ws.append(list(HEADERS["hu"]))
     for r in rows:
         ws.append(list(r))
@@ -477,7 +481,9 @@ async def test_import_makes_domain_accounts(app, admin, dc):
     slips = (await admin.get("/api/v1/users/credentials.xlsx")).content
     from openpyxl import load_workbook
 
-    rows = [tuple(c.value for c in row) for row in load_workbook(io.BytesIO(slips)).active.iter_rows()]
+    ws = load_workbook(io.BytesIO(slips)).active
+    assert isinstance(ws, Worksheet)
+    rows = [tuple(c.value for c in row) for row in ws.iter_rows()]
     for name in ("imp.egy", "imp.ketto", "imp.harom"):
         row = await user_row(name)
         assert row.auth_source == "ldap" and row.password_hash is None

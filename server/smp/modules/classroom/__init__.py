@@ -43,7 +43,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core.events import Event
-from smp.core.module import EventSubject, Module, Permission, UiRoute
+from smp.core.module import EventSubject, Module, ModuleRegistry, Permission, UiRoute
 from smp.core.orgs import module_on
 
 log = logging.getLogger(__name__)
@@ -274,11 +274,15 @@ class ClassroomModule(Module):
                 section["remote"] = remote  # likewise: only the one PC being controlled
         if exemption and device.logged_in_user:
             section["session_user"] = device.logged_in_user  # whom this config was made for (the agent's session guard)
-        if exemption and self.registry.get("directory") is not None and (sid := await staff_group_sid(db, device.org_id)):
+        if exemption and self._siblings().get("directory") is not None and (sid := await staff_group_sid(db, device.org_id)):
             section["staff_group_sid"] = sid  # the agent's offline staff check (a stale config, a teacher just logged on)
         # The agent wipes the profile of a guest after logoff (not tied to the exemption), and any it finds of a listed SID.
         section |= await _guest_config(db, device.org_id)
         return section
+
+    def _siblings(self) -> ModuleRegistry:
+        assert self.registry is not None  # set when the module was registered
+        return self.registry
 
     def staff_session_started(self, device_id: uuid.UUID) -> None:
         """A staff member logged on at this PC (directory/staff.py): it loses its remote session and pictures at once."""

@@ -15,7 +15,7 @@ from smp.core import db
 from smp.core.config import get_settings
 from smp.core.models import Organization
 from smp.modules.agentdns import UNIT_BLOCK_IP, ad_rule, load_settings, unit_sinkhole, upstream_of
-from tests.test_agentdns import configure, fresh_proxy, pc, section, settle, switch  # noqa: F401
+from tests.test_agentdns import configure, fresh_proxy, pc, section, section_of, settle, switch  # noqa: F401
 
 
 def unit(**kw) -> Organization:
@@ -31,12 +31,15 @@ def test_the_rule_lists_both_dcs_of_a_single_unit_install(monkeypatch):
     monkeypatch.setattr(s, "dc2_ip", "192.168.1.9")
     assert ad_rule(unit()) == {"zone": "ad.school.hu", "servers": ["10.77.0.2", "192.168.1.9"]}
     monkeypatch.setattr(s, "dc2_ip", "10.77.0.2")  # the same twice: once
-    assert ad_rule(unit())["servers"] == ["10.77.0.2"]
+    rule = ad_rule(unit())
+    assert rule is not None and rule["servers"] == ["10.77.0.2"]
     monkeypatch.setattr(s, "dc2_ip", "not an ip")  # a bad one is dropped, the good one stays
-    assert ad_rule(unit())["servers"] == ["10.77.0.2"]
+    rule = ad_rule(unit())
+    assert rule is not None and rule["servers"] == ["10.77.0.2"]
     monkeypatch.setattr(s, "dc_ip", "")  # only the second: still a rule
     monkeypatch.setattr(s, "dc2_ip", "192.168.1.9")
-    assert ad_rule(unit())["servers"] == ["192.168.1.9"]
+    rule = ad_rule(unit())
+    assert rule is not None and rule["servers"] == ["192.168.1.9"]
 
 
 def test_a_unit_has_its_own_domain_and_one_dc(monkeypatch):
@@ -92,11 +95,11 @@ async def test_the_doh_upstream_follows_the_units_sinkhole(app, admin, units_dir
 async def test_a_unit_with_its_own_sinkhole_blocks_to_the_documented_address(app, admin, units_dir):
     agent, _ = await pc(app, admin)
     await switch(admin, "org")
-    assert (await section(app, agent))["block_ip"] == ""  # as before: no sinkhole of its own, no LAN address
+    assert (await section_of(app, agent))["block_ip"] == ""  # as before: no sinkhole of its own, no LAN address
     give_sinkhole(units_dir, "default")
     assert UNIT_BLOCK_IP == "0.0.0.0"
-    assert (await section(app, agent))["block_ip"] == UNIT_BLOCK_IP
+    assert (await section_of(app, agent))["block_ip"] == UNIT_BLOCK_IP
     await configure(admin, block_ip="10.1.2.99")  # an explicit setting still wins
-    assert (await section(app, agent))["block_ip"] == "10.1.2.99"
+    assert (await section_of(app, agent))["block_ip"] == "10.1.2.99"
     # the settings API shows what the admin set, not the unit's default
     assert (await admin.get("/api/v1/modules/agentdns/settings")).json()["upstream"] == ""

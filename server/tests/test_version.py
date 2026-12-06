@@ -8,6 +8,7 @@ Checks its format, that the line-based reader the Docker builds use (tools/versi
 agrees with a real TOML parser, and that no component got a version of its own back."""
 
 import json
+import re
 import shutil
 import subprocess
 import tomllib
@@ -36,9 +37,13 @@ FOLLOW_THE_RELEASE = ("server", "WEBUI", "agent")
 
 def test_components_carry_the_release_number():
     versions = version.load(VERSION_TOML)
-    release = version.VERSION_RE.match(versions["release"]).groups()[:3]
+    release_match = version.VERSION_RE.match(versions["release"])
+    assert release_match is not None
+    release = release_match.groups()[:3]
     for section in FOLLOW_THE_RELEASE:
-        number = version.VERSION_RE.match(versions[section]).groups()[:3]
+        section_match = version.VERSION_RE.match(versions[section])
+        assert section_match is not None
+        number = section_match.groups()[:3]
         assert number == release, (
             f'[{section}] is {versions[section]!r} but [release] is {versions["release"]!r}: '
             "components built with the release carry its number (only the letter counts development)"
@@ -97,8 +102,11 @@ def test_pep440(value, pep440):
 
 @pytest.mark.parametrize("bad", ["1.0", "1.0.2C", "1.0.2 c", "1.0.2  C", "v1.0.2", "1.0.2 AB", ""])
 def test_bad_versions_are_refused(tmp_path, bad):
-    text = VERSION_TOML.read_text().replace('version = "1.0.0 A"', f'version = "{bad}"')
-    assert f'"{bad}"' in text  # the Site-blocker line was replaced
+    # the Site-blocker's version line, whatever it holds now (a fixed old value stops matching on the next bump)
+    text, replaced = re.subn(
+        r'(\[Site-blocker\][^\[]*?\nversion = )"[^"]*"', lambda m: f'{m.group(1)}"{bad}"', VERSION_TOML.read_text(), count=1
+    )
+    assert replaced == 1  # the Site-blocker line was replaced
     f = tmp_path / "Version.toml"
     f.write_text(text)
     with pytest.raises(ValueError, match=r"\[Site-blocker\]"):

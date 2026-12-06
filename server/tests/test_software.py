@@ -69,6 +69,13 @@ async def software_config(agent: FakeAgent) -> dict | None:
     return r.json()["config"].get("software")
 
 
+async def software_section(agent: FakeAgent) -> dict:
+    """software_config() for a PC that must have a section."""
+    cfg = await software_config(agent)
+    assert cfg is not None
+    return cfg
+
+
 async def signed(agent: FakeAgent, method: str, path: str, raw: bytes = b"", headers: dict | None = None) -> httpx.Response:
     ts = str(int(time.time()))
     der = agent.key.sign(signed_message(method, path, ts, raw), ec.ECDSA(hashes.SHA256()))
@@ -213,22 +220,22 @@ async def test_agents_get_their_packages(app, admin, software_dir):
     r = await assign(admin, vlc, "room", lab["id"])
     assert r.status_code == 409 and r.json()["code"] == "software.assignment_exists"
 
-    cfg = await software_config(a1)
+    cfg = await software_section(a1)
     assert [(p["name"], p["action"]) for p in cfg["packages"]] == [("7-Zip", "install"), ("VLC", "install")]
     entry = cfg["packages"][0]
     assert entry["url"] == f"/api/v1/software/agent/packages/{zip7['id']}" and entry["sha256"] == zip7["sha256"]
     assert entry["reboot"] == "always" and entry["kind"] == "msi" and entry["detection"]["type"] == "msi"
     assert cfg["status_path"] == "/api/v1/software/agent/status" and cfg["spread_s"] == 120
-    assert [(p["name"], p["action"]) for p in (await software_config(a2))["packages"]] == \
+    assert [(p["name"], p["action"]) for p in (await software_section(a2))["packages"]] == \
         [("7-Zip", "install"), ("VLC", "remove")]
-    assert [(p["name"], p["action"]) for p in (await software_config(o1))["packages"]] == [("7-Zip", "remove")]
+    assert [(p["name"], p["action"]) for p in (await software_section(o1))["packages"]] == [("7-Zip", "remove")]
 
     # Deleting an assignment doesn't uninstall: the computer just isn't told anything.
     (office_remove,) = [a for a in (await admin.get(f"/api/v1/software/packages/{zip7['id']}/assignments")).json()
                         if a["target_type"] == "room"]
     assert office_remove["target_name"] == "Office"
     assert (await admin.delete(f"/api/v1/software/assignments/{office_remove['id']}")).status_code == 204
-    assert [(p["name"], p["action"]) for p in (await software_config(o1))["packages"]] == [("7-Zip", "install")]
+    assert [(p["name"], p["action"]) for p in (await software_section(o1))["packages"]] == [("7-Zip", "install")]
     r = await admin.patch(f"/api/v1/software/assignments/{office_remove['id']}", json={"action": "remove"})
     assert r.status_code == 404
 
@@ -348,7 +355,7 @@ async def test_reports_show_up_per_package_and_computer(app, admin, software_dir
     new = (await upload(admin, storage.MSI_MAGIC + os.urandom(5000), "7z2409-x64.msi")).json()
     r = await admin.patch(f"/api/v1/software/packages/{package['id']}", json={"upload_id": new["id"], "version": "24.09"})
     assert r.status_code == 200 and r.json()["sha256"] == new["sha256"] and r.json()["counts"] == {"pending": 2}
-    (entry,) = (await software_config(a1))["packages"]
+    (entry,) = (await software_section(a1))["packages"]
     assert entry["sha256"] == new["sha256"] and entry["version"] == "24.09"
 
     # Nonsense is refused; reports about other schools' or unknown packages are ignored.

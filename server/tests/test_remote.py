@@ -7,6 +7,7 @@ who may control what, and how it ends."""
 
 import asyncio
 import json
+import uuid
 
 import httpx
 import pytest
@@ -30,7 +31,9 @@ class WsClient:
         self.scope = {"type": "websocket", "asgi": {"version": "3.0"}, "http_version": "1.1", "scheme": "ws",
                       "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
                       "headers": headers, "client": ("10.9.9.9", 40000), "server": ("test", 80), "subprotocols": []}
-        self.app, self.to_app, self.from_app = app, asyncio.Queue(), asyncio.Queue()
+        self.app = app
+        self.to_app: asyncio.Queue[dict] = asyncio.Queue()
+        self.from_app: asyncio.Queue[dict] = asyncio.Queue()
         self.closed: tuple[int, str] | None = None
 
     async def connect(self) -> WsClient:
@@ -65,7 +68,9 @@ class WsClient:
 
 
 def cookie_of(client: httpx.AsyncClient) -> str:
-    return client.cookies.get("smp_session")
+    cookie = client.cookies.get("smp_session")
+    assert cookie is not None
+    return cookie
 
 
 async def signed(agent: FakeAgent, method: str, path: str, body: bytes = b"", headers: dict | None = None) -> httpx.Response:
@@ -89,6 +94,12 @@ async def remote_of(agent: FakeAgent) -> dict | None:
     return (await agent.heartbeat(capabilities=["classroom", "lock", "remote"])).json()["config"]["classroom"].get("remote")
 
 
+async def remote_section(agent: FakeAgent) -> dict:
+    remote = await remote_of(agent)
+    assert remote is not None
+    return remote
+
+
 async def setup(app, admin, n=1, capable=True):
     room, agents = await setup_room(app, admin, n=n)
     for a in agents:
@@ -106,7 +117,7 @@ async def test_remote_control_flow(app, admin):
 
         ws = await WsClient(app, f"/api/v1/classroom/devices/{device_id}/remote", cookie_of(t)).connect()
         assert (await ws.json()) == {"type": "ready", "hostname": "LabA-PC1", "user": "diak01"}
-        remote = await remote_of(pc)
+        remote = await remote_section(pc)
         assert remote["interval_ms"] == 200 and remote["width"] == 1600 and remote["quality"] == 60
         assert remote["frame_path"] == "/api/v1/classroom/agent/remote/frame"
         controlled = (await t.get(f"/api/v1/classroom/rooms/{room['id']}")).json()["devices"][0]
@@ -136,11 +147,11 @@ async def test_remote_control_flow(app, admin):
         assert remote["block_local"] is False
         await ws.send({"block_input": True})
         assert await ws.json() == {"type": "block_input", "on": True}
-        remote = await remote_of(pc)
+        remote = await remote_section(pc)
         assert remote["block_local"] is True
         await ws.send({"block_input": False})
         assert await ws.json() == {"type": "block_input", "on": False}
-        assert (await remote_of(pc))["block_local"] is False
+        assert (await remote_section(pc))["block_local"] is False
 
         # the PC's next poll waits; closing the view ends it at once
         poll = asyncio.create_task(signed(pc, "GET", f"{remote['input_path']}?session={remote['session']}&n=4"))
@@ -196,7 +207,7 @@ async def test_old_agents_cant_be_controlled(app, admin):
 
 
 async def test_input_waits_and_ends():
-    s = RemoteSession(*(None,) * 6)
+    s = RemoteSession(uuid.uuid4(), None, uuid.uuid4(), "pc", uuid.uuid4(), "teacher")
     assert await s.take_input(wait_s=0.05) == []  # nothing within the wait
     s.push_input([{"t": "key", "code": "KeyB", "down": True}])
     assert await s.take_input() == [{"t": "key", "code": "KeyB", "down": True}]

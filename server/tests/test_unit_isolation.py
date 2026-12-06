@@ -381,13 +381,13 @@ async def seed_unit(app, org_id: uuid.UUID, note: str, *, admin_pw: str | None, 
                      target_id=str(lab1.id), details={"note": note}),
         ])
         await s.flush()
-        sd.ids.update(
+        seeded = dict(
             building=main.id, room=lab1.id, group=group.id, user=teacher.id, student=student.id, device=device.id,
             device2=device2.id, schedule=schedule.id, policy=policy.id, assignment=assign.id, token=tok.id, link=link.id,
             own_link=own_link.id, package=pkg.id, upload=upload.id, sw_assignment=sw_assign.id, block_entry=blocked.id,
             allow_entry=allowed.id, join_request=join_agent_row.id, room2=lab2.id,
         )
-        sd.ids = {k: str(v) for k, v in sd.ids.items()}
+        sd.ids = {k: str(v) for k, v in {**sd.ids, **seeded}.items()}
         await s.commit()
     return sd
 
@@ -507,8 +507,9 @@ def example(schema: dict, ids: dict[str, str], name: str = "") -> Any:
             return ids[kind]
         if s.get("format") == "uuid":
             return ids["room"]
-        return {"date-time": "2031-01-01T00:00:00Z", "email": "someone@example.test", "uri": "https://example.test/"}.get(
-            s.get("format"), STRINGS.get(name, "x" * max(1, s.get("minLength", 1))))
+        formats: dict[str | None, str] = {
+            "date-time": "2031-01-01T00:00:00Z", "email": "someone@example.test", "uri": "https://example.test/"}
+        return formats.get(s.get("format"), STRINGS.get(name, "x" * max(1, s.get("minLength", 1))))
     if t == "integer":
         lo, hi = s.get("minimum", 1), s.get("maximum", 10**6)
         return min(max(lo, 1), hi)
@@ -570,10 +571,13 @@ def build_request(case: Case, u: Units) -> tuple[str, dict[str, Any], dict[str, 
 
 def xlsx_bytes() -> bytes:
     from openpyxl import Workbook
+    from openpyxl.worksheet.worksheet import Worksheet
 
     wb = Workbook()
-    wb.active.append(["username", "display_name"])
-    wb.active.append(["imported-by-a", "Imported"])
+    ws = wb.active
+    assert isinstance(ws, Worksheet)
+    ws.append(["username", "display_name"])
+    ws.append(["imported-by-a", "Imported"])
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
@@ -658,6 +662,7 @@ async def test_a_session_or_token_of_one_unit_is_nothing_on_the_other(app, units
     url, kw, _ = build_request(case, units)
     before = await fingerprint_of(units.b.org_id)
     cookie = units.ca.cookies.get(get_settings().session_cookie_name)
+    assert cookie is not None
     async with at(app, B_HOST) as stolen:
         stolen.cookies.set(get_settings().session_cookie_name, cookie)
         r1 = await stolen.request(route.method, url, **kw)

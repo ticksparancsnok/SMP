@@ -170,10 +170,12 @@ def test_dns_decision_order():
     block = by_domain([E(domain="example.com", include_subdomains=True), E(domain="exact.test", include_subdomains=False),
                        E(domain="co.uk", include_subdomains=True)])  # legacy TLD entry: ignored
     allow = by_domain([E(domain="edu.example.com", include_subdomains=True)])
-    assert blocked_by("www.example.com", allow, block).domain == "example.com"
+    hit = blocked_by("www.example.com", allow, block)
+    assert hit is not None and hit.domain == "example.com"
     assert blocked_by("edu.example.com", allow, block) is None  # 1. allowlist wins
     assert blocked_by("x.edu.example.com", allow, block) is None
-    assert blocked_by("exact.test", allow, block).domain == "exact.test"  # 2. blocklist
+    hit = blocked_by("exact.test", allow, block)
+    assert hit is not None and hit.domain == "exact.test"  # 2. blocklist
     assert blocked_by("sub.exact.test", allow, block) is None  # not include_subdomains
     assert blocked_by("bbc.co.uk", allow, block) is None  # public-suffix entries never apply
     assert blocked_by("other.org", allow, block) is None  # 3. everything else is allowed
@@ -185,7 +187,8 @@ def test_dns_builtin_blocklist():
     from smp.modules.dns.domains import BuiltinBlock, blocked_by, by_domain
 
     assert isinstance(blocked_by("dns.google", {}, {}), BuiltinBlock)
-    assert blocked_by("chrome.cloudflare-dns.com", {}, {}).domain == "cloudflare-dns.com"  # with subdomains
+    hit = blocked_by("chrome.cloudflare-dns.com", {}, {})
+    assert hit is not None and hit.domain == "cloudflare-dns.com"  # with subdomains
     assert blocked_by("google.com", {}, {}) is None
     allow = by_domain([E(domain="mask.icloud.com", include_subdomains=True)])
     assert blocked_by("mask.icloud.com", allow, {}) is None  # an allowlist entry overrides it

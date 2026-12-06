@@ -107,11 +107,14 @@ async def test_class_teacher_downloads_slips_for_own_students_only(app, admin):
     import io
 
     from openpyxl import load_workbook
+    from openpyxl.worksheet.worksheet import Worksheet
 
     b10, a9, mine, other, colleague = await setup_school(admin)
 
-    def usernames(content: bytes) -> set[str]:
-        rows = list(load_workbook(io.BytesIO(content)).active.iter_rows(values_only=True))
+    def usernames(content: bytes) -> set[object]:
+        ws = load_workbook(io.BytesIO(content)).active
+        assert isinstance(ws, Worksheet)
+        rows = list(ws.iter_rows(values_only=True))
         assert rows[0][3] == "One-time password"
         return {r[1] for r in rows[1:]}
 

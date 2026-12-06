@@ -28,6 +28,7 @@ dev = [
     "httpx>=0.27",
     "pytest>=8",
     "pytest-asyncio>=0.24",
+    "pytest-xdist>=3.8.0",
     "ruff>=0.6",
 ]
 typing = [
@@ -58,9 +59,19 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]
+# In parallel by default (pytest-xdist), one file per worker: tests/conftest.py gives each worker a database
+# of its own. `pytest -n 0` runs them one by one, e.g. to debug a single test.
+addopts = "-n auto --dist loadfile"
 
 [tool.mypy]
 plugins = ["pydantic.mypy"]
+check_untyped_defs = true
+
+# Samba's Python bindings ship with Samba itself (mostly C extensions, no stubs or py.typed),
+# and no stub package exists for them.
+[[tool.mypy.overrides]]
+module = ["ldb", "samba", "samba.*"]
+ignore_missing_imports = true
 
 [tool.ruff]
 line-length = 130
