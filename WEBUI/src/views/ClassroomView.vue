@@ -176,6 +176,18 @@ function cellDevice(r: number, c: number): ScreenDevice | undefined {
 }
 const unplaced = computed(() => devices.value.filter((d) => !(d.id in (layout.value?.positions ?? {}))))
 
+// "Online only" (#35): hides offline PCs from the tile list, remembered per browser. The seating plan keeps every
+// seat (it is the room's real layout; an offline seat is greyed), and editing always shows everything.
+const onlineOnly = ref(localStorageGet('smp.classroom.online_only') === '1')
+watch(onlineOnly, (on) => {
+  try {
+    localStorage.setItem('smp.classroom.online_only', on ? '1' : '0')
+  } catch {
+    /* private mode: just not remembered */
+  }
+})
+const visible = (list: ScreenDevice[]) => (onlineOnly.value && !editing.value ? list.filter(isOnline) : list)
+
 function frameUrl(id: string, kind: 'thumb' | 'detail', f: FrameInfo): string {
   // the timestamp changes the URL only when a new frame arrived: no needless downloads
   return `/api/v1/classroom/devices/${id}/frame?kind=${kind}&t=${f.at}`
@@ -399,6 +411,11 @@ async function setMode(mode: 'auto' | 'grid') {
       </template>
       <template v-if="!editing">
         <div class="segmented">
+          <button class="ghost small" :class="{ active: onlineOnly }" :aria-pressed="onlineOnly" @click="onlineOnly = !onlineOnly">
+            {{ t('classroom.online_only') }}
+          </button>
+        </div>
+        <div class="segmented">
           <button class="ghost small" :class="{ active: view.layout.mode === 'auto' }" :disabled="!view.can_edit_layout"
                   @click="setMode('auto')">{{ t('classroom.mode_auto') }}</button>
           <button class="ghost small" :class="{ active: view.layout.mode === 'grid' }" :disabled="!view.can_edit_layout"
@@ -478,10 +495,13 @@ async function setMode(mode: 'auto' | 'grid') {
     </div>
 
     <!-- auto order (and PCs not placed on the seating plan) -->
+    <p v-if="onlineOnly && !editing && layout?.mode === 'auto' && devices.length && !devices.some(isOnline)" class="empty">
+      {{ t('classroom.none_online') }}
+    </p>
     <template v-if="layout && devices.length && (layout.mode === 'auto' || unplaced.length)">
       <h3 v-if="layout.mode === 'grid'" class="muted small">{{ t('classroom.unplaced') }}</h3>
       <div class="screen-grid" @dragover.prevent @drop="onDrop(null, null)">
-        <figure v-for="d in layout.mode === 'auto' ? devices : unplaced" :key="d.id" class="screen"
+        <figure v-for="d in visible(layout.mode === 'auto' ? devices : unplaced)" :key="d.id" class="screen"
                 :class="{ offline: !isOnline(d) }" :draggable="editing" @dragstart="dragging = d.id" @click="enlarge(d)">
           <div class="shot" :style="{ aspectRatio: aspect(live[d.id]?.thumb) }">
             <span v-if="isStaff(d)" class="placeholder staff" :title="t('classroom.staff_session_hint')">🧑‍🏫 {{ t('classroom.staff_session') }}</span>

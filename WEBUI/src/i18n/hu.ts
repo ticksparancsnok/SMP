@@ -1225,7 +1225,8 @@ const hu: Dictionary = {
   'modules.off.monitoring': 'Nincs miniatűr, zárolás és távvezérlés. A zárolt gépek azonnal feloldódnak (vizsga közben is).',
   'modules.off.software': 'Nincsenek telepítési körök és letöltések. A már telepített programok megmaradnak.',
   'modules.off.shortlinks': 'A rövid linkek és oldalaik megszűnnek (404). Az adatok megmaradnak.',
-  'modules.domain.unavailable': 'Tartományvezérlő kell hozzá. Külső tartományvezérlőt egyelőre nem támogatunk.',
+  'modules.domain.unavailable': 'Tartományvezérlő kell hozzá.',
+  'modules.domain.external': 'Külső tartományvezérlő: a gépeket a saját rendszergazdái léptetik a tartományba, és az SMP sosem lépteti ki őket. Ez a kapcsoló nem állítható.',
   'modules.domain.warn_on': 'A Tartomány bekapcsolása az egység összes gépét érinti.',
   'modules.domain.warn_off': 'A Tartomány kikapcsolása az egység összes gépét érinti.',
   'modules.domain.will_join': 'Tartományba lépő gépek: {n}.',
@@ -1244,6 +1245,8 @@ const hu: Dictionary = {
   // ------------------------------------------------------------ UI review #28 (2026-12)
   'devices.filter_online': 'Jelenleg online',
   'devices.room_assignment': 'Terem-hozzárendelés',
+  'classroom.online_only': 'Csak az online gépek',
+  'classroom.none_online': 'A teremben egy gép sem online.',
   'classroom.unplace': 'Eltávolítás az ülésrendből',
   'widget.core.buildings': 'Épületek',
   'widget.core.modules': 'Modulok',

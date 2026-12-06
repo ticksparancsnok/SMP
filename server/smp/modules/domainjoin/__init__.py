@@ -278,7 +278,9 @@ class DomainJoinModule(Module):
 
     async def feature_available(self, db: AsyncSession, org: Organization) -> str | None:
         if get_settings().external_dc:
-            return "joining PCs to an external domain controller isn't supported yet"  # D15: leave works, join does not
+            # D15: the external domain's own admins join the PCs. Locked both ways: "off" would make PCs that were
+            # joined to that domain by hand leave it. The UI tells this case apart by the word "external".
+            return "the PCs are joined to the external domain controller by its own admins"
         if ldapconn.readiness(unit_of(org)).state == "not_configured":
             return "no domain controller"
         return None
