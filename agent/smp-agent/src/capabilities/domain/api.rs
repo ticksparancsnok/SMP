@@ -31,6 +31,11 @@ pub enum State {
     Joined,
     TrustBroken,
     Failed,
+    /// The unjoin is done; the PC leaves the domain at its next restart.
+    LeftPendingReboot,
+    /// A workgroup now (also: it already was one).
+    Left,
+    LeaveFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -135,6 +140,9 @@ mod tests {
             (State::Joined, "joined"),
             (State::TrustBroken, "trust_broken"),
             (State::Failed, "failed"),
+            (State::LeftPendingReboot, "left_pending_reboot"),
+            (State::Left, "left"),
+            (State::LeaveFailed, "leave_failed"),
         ] {
             assert_eq!(serde_json::to_value(state).unwrap(), serde_json::json!(text));
         }

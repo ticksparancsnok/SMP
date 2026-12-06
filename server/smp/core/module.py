@@ -24,6 +24,9 @@ What a module provides (optional hooks):
   - dashboard(ctx)    : cards for the portal's home page
   - agent_config(db, device): this module's section of the config the device agent
                         receives (e.g. "screen": interval, size); None = nothing
+  - agent_config_off(db, device): the same, while the unit has the module switched off
+  - feature_available / toggle_check: checks before a unit switches the module's feature
+                        (smp/core/api/platform.py)
   - startup()/shutdown()
 """
 
@@ -43,7 +46,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from smp.core.context import Ctx
 from smp.core.events import EventBus
 from smp.core.identity import IdentityProvider
-from smp.core.models import Device
+from smp.core.models import Device, Organization
 from smp.core.roles import ADMIN, with_inherited
 from smp.version import SERVER_VERSION
 
@@ -122,6 +125,12 @@ class Module:
     # THIS module's settings of their own unit (GET/PUT /modules/<name>/settings), e.g. a unit manager's DNS servers.
     settings_permission: ClassVar[str | None] = None
     policy_model: ClassVar[type[BaseModel] | None] = None
+    # Per-unit switch: modules with the same `feature` are switched together (Modules page). None = always on.
+    feature: ClassVar[str | None] = None
+    # Modules that must be on (and present) before this one's feature can be switched on.
+    requires: ClassVar[tuple[str, ...]] = ()
+    # Path suffixes (under this module's routers) that stay reachable while the module is off for the unit.
+    always_open: ClassVar[tuple[str, ...]] = ()
     registry: ModuleRegistry | None = None  # set by ModuleRegistry (for a module that needs to look at its siblings)
 
     def router(self) -> APIRouter | None:
@@ -152,6 +161,27 @@ class Module:
         whether anything changed. Publish `agent.config.changed` when that state
         changes, so waiting agents ask again at once."""
         return None
+
+    async def agent_config_off(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:
+        """Called instead of agent_config while the device's unit has this module switched off
+        (e.g. domainjoin tells the PC to leave the domain). Default: no section."""
+        return None
+
+    async def device_retiring(self, db: AsyncSession, device: Device) -> bool:
+        """A device is being retired. Return True when the retire must wait for this module (e.g. the PC leaves
+        the domain first); the device then stays ACTIVE with `retiring_at` set until the module finishes it.
+        Only called while the module is on for the unit. May change the session; the caller commits.
+        Default: nothing to wait for."""
+        return False
+
+    async def feature_available(self, db: AsyncSession, org: Organization) -> str | None:  # noqa: B027
+        """Why the feature can't be switched on for this unit (a short English reason), or None."""
+        return None
+
+    async def toggle_check(self, db: AsyncSession, org: Organization, enabled: bool) -> dict[str, Any]:
+        """Run before the unit's feature is switched; raise AppError to refuse. The returned dict is
+        merged into the `details` of the toggle answer (warning counts). Default: nothing."""
+        return {}
 
     async def startup(self) -> None:  # noqa: B027
         pass
@@ -241,6 +271,9 @@ class ModuleRegistry:
         for name in with_inherited(role):
             perms |= self._role_perms.get(name, frozenset())
         return perms
+
+    def feature_modules(self, feature: str) -> list[Module]:
+        return [m for m in self._modules.values() if m.feature == feature]
 
     def policy_model(self, kind: str) -> type[BaseModel] | None:
         m = self._modules.get(kind)

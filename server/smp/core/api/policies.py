@@ -146,6 +146,12 @@ def _validate_policy_data(ctx: Ctx, kind: str, data: dict[str, Any]) -> dict[str
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, e.errors(include_url=False)) from e
 
 
+async def _require_kind_on(ctx: Ctx, kind: str) -> None:
+    """Policies of a module the unit switched off can be neither made nor changed (their rows are kept)."""
+    if not await ctx.module_on(kind):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"module {kind!r} is switched off for this unit")
+
+
 def _deny(perm: str) -> AppError:
     return AppError(status.HTTP_403_FORBIDDEN, "permission.missing", f"missing permission {perm}", permission=perm)
 
@@ -185,6 +191,8 @@ def _may_use(ctx: Ctx, owner_id: uuid.UUID | None) -> bool:
 @router.get("/policies", response_model=list[PolicyOut])
 async def list_policies(kind: str | None = None, ctx: Ctx = Depends(require("core.policies.read", any_room=True))):
     stmt = ctx.select(Policy).order_by(Policy.kind, Policy.name)
+    if off := (await ctx.get_org()).disabled_modules:
+        stmt = stmt.where(Policy.kind.not_in(off))
     if (visible := _readable_owner(ctx, Policy)) is not None:
         stmt = stmt.where(visible)
     if kind:
@@ -196,6 +204,7 @@ async def list_policies(kind: str | None = None, ctx: Ctx = Depends(require("cor
 async def create_policy(body: PolicyIn, ctx: Ctx = Depends(require("core.policies.write", any_room=True))):
     await _check_owner(ctx, body.building_id)
     data = _validate_policy_data(ctx, body.kind, body.data)
+    await _require_kind_on(ctx, body.kind)
     p = Policy(
         org_id=ctx.org_id,
         building_id=body.building_id,
@@ -229,6 +238,7 @@ async def update_policy(
     policy_id: uuid.UUID, body: PolicyUpdate, ctx: Ctx = Depends(require("core.policies.write", any_room=True))
 ):
     p = await ctx.get(Policy, policy_id)
+    await _require_kind_on(ctx, p.kind)
     changes = body.model_dump(exclude_unset=True)
     old_owner = p.building_id
     await _check_owner(ctx, old_owner)

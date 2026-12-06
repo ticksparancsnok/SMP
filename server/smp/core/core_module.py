@@ -69,6 +69,7 @@ class CoreModule(Module):  # ruff: ignore[undocumented-public-class]
         Permission("core.settings.write", "Change module settings", ADMIN),
         # Shows the Settings page; what is on it depends on core.settings.* or the module's settings_permission.
         Permission("core.settings.view", "Open the Settings page", UNIT_MANAGER),
+        Permission("core.modules.manage", "Switch features on and off for the unit", UNIT_MANAGER),
         Permission("core.tokens.manage", "Create and revoke API tokens", UNIT_MANAGER),
     )
 
@@ -83,6 +84,7 @@ class CoreModule(Module):  # ruff: ignore[undocumented-public-class]
         UiRoute("/devices", "Devices", "💻", "core.devices.read", "admin"),
         UiRoute("/policies", "Policies", "📋", "core.policies.read", "admin"),
         UiRoute("/audit", "Audit log", "📜", "core.audit.read", "admin"),
+        UiRoute("/modules", "Modules", "🧩", "core.modules.manage", "admin"),
         UiRoute("/settings", "Settings", "⚙️", "core.settings.view", "admin"),
     )
 
@@ -106,6 +108,7 @@ class CoreModule(Module):  # ruff: ignore[undocumented-public-class]
         EventSubject("core.device.deleted", "Device deleted"),
         EventSubject("core.policy.changed", "Anything that may change effective policies"),  # ruff: ignore[line-too-long]
         EventSubject("core.settings.changed", "A module's settings were changed"),  # ruff: ignore[line-too-long]
+        EventSubject("core.modules.changed", "A unit switched a feature on or off"),
     )
 
     settings_model = CoreSettings

@@ -34,6 +34,7 @@ from smp.core.models import (
     Device,
     GroupBuilding,
     GroupMember,
+    Organization,
     Policy,
     PolicyAssignment,
     RoleAssignment,
@@ -162,6 +163,9 @@ async def effective_policies(
     )
     if kinds:
         q = q.where(Policy.kind.in_(kinds))
+    org = await db.get(Organization, org_id)
+    if org is not None and org.disabled_modules:  # a switched-off module's policies don't apply (the rows stay)
+        q = q.where(Policy.kind.not_in(org.disabled_modules))
     assignments = list((await db.execute(q)).scalars().unique())
 
     schedule_ids = {a.schedule_id for a in assignments if a.schedule_id}

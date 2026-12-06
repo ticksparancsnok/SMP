@@ -7,12 +7,13 @@
 //!
 //! ```json
 //! {"enabled": true, "domain": "ad.example.org", "netbios": "EXAMPLE",
-//!  "state": "blob_ready", "blob": true, "reboot": {"nightly": "02:00"}}
+//!  "state": "blob_ready", "blob": true, "leave": false, "reboot": {"nightly": "02:00"}}
 //! ```
 //!
 //! `state` is the server's view of this PC (informational); `blob` says the server has
 //! the join data ready to be fetched; `reboot.nightly` is the local time of the nightly
-//! restart window (default 02:00). Unknown fields are ignored.
+//! restart window (default 02:00); `leave: true` tells the PC to leave the domain instead of
+//! joining it (default false; old servers never send it). Unknown fields are ignored.
 
 use serde_json::Value;
 
@@ -27,6 +28,8 @@ pub struct DomainConfig {
     pub netbios: Option<String>,
     /// The server has the join data ready for this PC.
     pub blob: bool,
+    /// The server wants this PC out of the domain (retire, or the Domain module switched off).
+    pub leave: bool,
     /// Minutes after local midnight.
     pub nightly: u16,
     /// What the server thinks the state is (logged only).
@@ -90,13 +93,18 @@ fn parse_enabled(section: &Value) -> Result<DomainConfig, String> {
         Some(Value::Bool(b)) => *b,
         Some(other) => return Err(format!("blob {other} is not true or false")),
     };
+    let leave = match section.get("leave") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => return Err(format!("leave {other} is not true or false")),
+    };
     let nightly = match section.get("reboot").and_then(|r| r.get("nightly")) {
         None | Some(Value::Null) => DEFAULT_NIGHTLY,
         Some(Value::String(s)) => parse_time(s).ok_or_else(|| format!("reboot.nightly {s:?} is not HH:MM"))?,
         Some(other) => return Err(format!("reboot.nightly {other} is not HH:MM")),
     };
     let server_state = section.get("state").and_then(Value::as_str).map(str::to_string);
-    Ok(DomainConfig { domain: domain.to_string(), netbios, blob, nightly, server_state })
+    Ok(DomainConfig { domain: domain.to_string(), netbios, blob, leave, nightly, server_state })
 }
 
 /// "02:00" or "2:05" -> minutes after midnight.
@@ -125,7 +133,7 @@ mod tests {
 
     fn full() -> Value {
         json!({"enabled": true, "domain": "ad.example.org", "netbios": "EXAMPLE", "state": "blob_ready",
-               "blob": true, "reboot": {"nightly": "03:30"}})
+               "blob": true, "leave": false, "reboot": {"nightly": "03:30"}})
     }
 
     fn on(section: &Value) -> DomainConfig {
@@ -140,7 +148,7 @@ mod tests {
         let c = on(&full());
         assert_eq!(c.domain, "ad.example.org");
         assert_eq!(c.netbios.as_deref(), Some("EXAMPLE"));
-        assert!(c.blob);
+        assert!(c.blob && !c.leave);
         assert_eq!(c.nightly, 3 * 60 + 30);
         assert_eq!(c.server_state.as_deref(), Some("blob_ready"));
     }
@@ -148,7 +156,18 @@ mod tests {
     #[test]
     fn defaults_and_unknown_fields() {
         let c = on(&json!({"enabled": true, "domain": "ad.example.org", "future": {"x": 1}}));
-        assert_eq!((c.netbios, c.blob, c.nightly), (None, false, DEFAULT_NIGHTLY));
+        assert_eq!((c.netbios, c.blob, c.leave, c.nightly), (None, false, false, DEFAULT_NIGHTLY));
+    }
+
+    #[test]
+    fn leave_is_parsed_and_defaults_to_false() {
+        let mut section = full();
+        section["leave"] = json!(true);
+        assert!(on(&section).leave);
+        section["leave"] = Value::Null;
+        assert!(!on(&section).leave);
+        section.as_object_mut().unwrap().remove("leave");
+        assert!(!on(&section).leave, "an old server sends no leave key");
     }
 
     #[test]
@@ -168,6 +187,8 @@ mod tests {
             json!({"enabled": true, "domain": "ad example.org"}),
             json!({"enabled": true, "domain": "ad.example.org", "netbios": "WAY-TOO-LONG-NETBIOS"}),
             json!({"enabled": true, "domain": "ad.example.org", "blob": "yes"}),
+            json!({"enabled": true, "domain": "ad.example.org", "leave": "yes"}),
+            json!({"enabled": true, "domain": "ad.example.org", "leave": 1}),
             json!({"enabled": true, "domain": "ad.example.org", "reboot": {"nightly": "25:00"}}),
             json!({"enabled": true, "domain": "ad.example.org", "reboot": {"nightly": 2}}),
         ] {

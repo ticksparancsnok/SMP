@@ -11,7 +11,7 @@ from smp.core import db
 from smp.core.models import AuditLog
 from tests.conftest import make_building
 from tests.test_agentdns import FakeDns, configure, dns, doh, fresh_proxy, make_query, pc, settle, status_of  # noqa: F401
-from tests.test_staff_session import DOM, FakeDirectory, make_user
+from tests.test_staff_session import DOM, FakeDirectory, make_user, set_exemption, staff_flag
 
 SID = f"{DOM}-2001"
 STUDENT_SID = f"{DOM}-2002"
@@ -71,7 +71,7 @@ async def test_no_unfiltered_upstream_means_everybody_is_filtered(app, admin, mo
 async def test_a_staff_user_without_the_permission_is_filtered(app, admin, monkeypatch):
     registry = app.state.registry
     monkeypatch.setitem(registry._role_perms, "teacher", registry._role_perms["teacher"] - {"agentdns.unfiltered"})
-    assert "classroom.staff_session" in registry.role_permissions("teacher")  # still staff, just not unfiltered
+    assert "directory.staff_session" in registry.role_permissions("teacher")  # still staff, just not unfiltered
     agent, _ = await staff_school(app, admin, monkeypatch)
     cfg = await login(agent, "teacher")
     assert "unfiltered" not in cfg and "lan" in cfg
@@ -134,3 +134,84 @@ async def test_audit_entry_when_a_pc_switches_to_or_from_unfiltered(app, admin, 
     assert start.details["user"] == "staff.teacher"
     await login(agent, "student")
     assert [e.action for e in await entries()] == ["agentdns.unfiltered.start", "agentdns.unfiltered.stop"]
+
+
+# --------------------------------------------------------------------------- independent of Monitoring (D17)
+
+FEATURES = "/api/v1/modules/features"
+
+
+async def switch(admin, feature: str, enabled: bool) -> None:
+    r = await admin.put(f"{FEATURES}/{feature}", json={"enabled": enabled})
+    assert r.status_code == 200, r.text
+
+
+async def test_dns_staff_exemption_works_with_monitoring_off(app, admin, monkeypatch):
+    agent, device_id = await staff_school(app, admin, monkeypatch)
+    await set_exemption(admin, True)  # a classroom setting left on makes no difference either
+    await switch(admin, "monitoring", False)
+    assert (await login(agent, "teacher"))["unfiltered"] is True
+    assert await staff_flag(agent) is True
+    assert (await status_of(admin))[device_id]["unfiltered"] is True
+    assert "unfiltered" not in await login(agent, "student") and await staff_flag(agent) is False
+
+
+async def test_dns_staff_exemption_works_with_the_classroom_setting_off(app, admin, monkeypatch):
+    agent, device_id = await staff_school(app, admin, monkeypatch)
+    await set_exemption(admin, False)
+    assert (await login(agent, "teacher"))["unfiltered"] is True and await staff_flag(agent) is True
+    # the classroom side still ignores the flag: nothing of the staff exemption in its config
+    assert (await agent.heartbeat(user="staff.teacher", user_sid=SID)).json()["config"]["classroom"] == {"active": False}
+
+
+async def test_the_flag_is_computed_only_when_a_consumer_wants_it(app, admin, monkeypatch):
+    agent, _ = await staff_school(app, admin, monkeypatch, upstream="")  # DNS doesn't want it; classroom's setting is off
+    await login(agent, "teacher")
+    assert await staff_flag(agent) is False
+    await set_exemption(admin, True)  # Monitoring wants it
+    await login(agent, "teacher")
+    assert await staff_flag(agent) is True
+    await switch(admin, "monitoring", False)  # ... but Monitoring is off for the unit
+    await login(agent, "teacher")
+    assert await staff_flag(agent) is False
+    await configure(admin, lan_address="10.1.2.3", unfiltered_upstream="127.0.0.1:5353")  # DNS wants it
+    await login(agent, "teacher")
+    assert await staff_flag(agent) is True
+    await switch(admin, "dns", False)  # DNS off for the unit, Monitoring off too: nobody wants it
+    await agent.heartbeat(user="staff.teacher", user_sid=SID)
+    assert await staff_flag(agent) is False
+
+
+# --------------------------------------------------------------------------- the permission rename
+
+
+async def test_the_permission_is_the_directorys(app):
+    reg = app.state.registry
+    assert "directory.staff_session" in reg.permissions and "classroom.staff_session" not in reg.permissions
+    assert "directory.staff_session" in reg.role_permissions("teacher")
+    assert "directory.staff_session" not in reg.role_permissions("student")
+
+
+async def test_migration_0027_renames_the_permission_in_tokens(app, admin):
+    import importlib
+
+    from smp.core.models import ApiToken, Organization
+
+    mig = importlib.import_module("smp.migrations.versions.20261205_0027_staff_permission")
+    async with db.sessionmaker()() as s:
+        org_id = (await s.execute(select(Organization.id))).scalars().first()
+        for name, perms in (("old", ["core.rooms.read", "classroom.staff_session"]), ("new", ["directory.staff_session"]),
+                            ("both", ["classroom.staff_session", "directory.staff_session"]), ("none", ["core.rooms.read"]),
+                            ("empty", [])):
+            s.add(ApiToken(org_id=org_id, name=name, prefix=name.ljust(12, "x"), token_hash=name, permissions=perms))
+        await s.commit()
+
+        async def perms() -> dict[str, list[str]]:
+            s.expire_all()
+            return {t.name: t.permissions for t in (await s.execute(select(ApiToken))).scalars()}
+
+        await s.run_sync(lambda ss: mig.rename_permission(ss.connection(), mig.OLD, mig.NEW))
+        assert await perms() == {"old": ["core.rooms.read", "directory.staff_session"], "new": ["directory.staff_session"],
+                                 "both": ["directory.staff_session"], "none": ["core.rooms.read"], "empty": []}
+        await s.run_sync(lambda ss: mig.rename_permission(ss.connection(), mig.NEW, mig.OLD))
+        assert (await perms())["old"] == ["core.rooms.read", "classroom.staff_session"]

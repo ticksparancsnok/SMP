@@ -46,12 +46,12 @@ from smp.core.config import get_settings
 from smp.core.db import utcnow
 from smp.core.events import Event
 from smp.core.identity import LDAP_SOURCE
-from smp.core.models import AuditLog, Device, ModuleSetting, Room, User
+from smp.core.models import AuditLog, Device, ModuleSetting, Organization, Room, User
 from smp.core.module import ModuleRegistry
 from smp.core.orgs import Unit, iter_orgs, unit_of
 from smp.core.otp import clear_otp
 from smp.core.roles import ROLE_DEFS
-from smp.modules.directory import DirectorySettings
+from smp.modules.directory import STAFF_PERMISSION, DirectorySettings
 from smp.modules.directory.desired import OU_UNASSIGNED, BuildContext, build
 from smp.modules.directory.external import sync_external
 from smp.modules.directory.ldapconn import DirectoryError, DirInfo, readiness, require_ready, service_connection
@@ -67,7 +67,6 @@ DEBOUNCE_S = 2.0  # events within this time of the first one share a run (tests:
 TICK_S = 30.0  # how often the timer looks whether a run is due
 STARTUP_DELAY_S = 5.0  # the first run after the server started
 RETRY_S = 60.0  # after a failed run
-STAFF_PERMISSION = "classroom.staff_session"
 DOMAINJOIN_MODULE = "domainjoin"
 MAX_AUDITED_ERRORS = 20  # new kinds of error audited per run
 MAX_LISTED = 200  # entries of the "unmanaged" / "not managed by SMP" lists kept for the status
@@ -117,7 +116,7 @@ class OrgState:
 
 
 def _staff_roles(registry: ModuleRegistry, snap: Snapshot) -> frozenset[str]:
-    """The roles that carry the staff permission: the one definition of "staff" (classroom.staff_session)."""
+    """The roles that carry the staff permission: the one definition of "staff" (directory.staff_session)."""
     roles = set(ROLE_DEFS) | {a[0] for u in snap.users for a in u.assignments}
     out = set()
     for r in roles:
@@ -130,6 +129,16 @@ def _staff_roles(registry: ModuleRegistry, snap: Snapshot) -> frozenset[str]:
 def _domainjoin_enabled(registry: ModuleRegistry | None) -> bool:
     """Is the domainjoin module (the one that makes computer accounts) installed and enabled? `None`: not known yet (assume so)."""
     return registry is None or registry.get(DOMAINJOIN_MODULE) is not None
+
+
+async def _domainjoin_on(registry: ModuleRegistry | None, s: AsyncSession, org_id: uuid.UUID) -> bool:
+    """`_domainjoin_enabled`, and not switched off by this unit (a unit with Domain off looks like an install without the module)."""
+    if registry is None:
+        return True
+    if not _domainjoin_enabled(registry):
+        return False
+    org = await s.get(Organization, org_id)
+    return org is None or DOMAINJOIN_MODULE not in (org.disabled_modules or ())  # the registry part is `_domainjoin_enabled`
 
 
 async def load_settings(s: AsyncSession, org_id: uuid.UUID) -> DirectorySettings:
@@ -266,8 +275,10 @@ class DirectoryService:
     async def on_event(self, event: Event, bus: Any = None) -> None:
         if not await self._ready(event.org_id):  # no domain, or the unit's DC is not up: nothing to do (the timer will run when it is)
             return
-        if event.subject.startswith(("core.device.", "domainjoin.")) and not _domainjoin_enabled(self.registry):
-            return  # no domain join on this install: devices have no computer accounts
+        if event.subject.startswith(("core.device.", "domainjoin.")):
+            async with db.sessionmaker()() as s:
+                if not await _domainjoin_on(self.registry, s, event.org_id):
+                    return  # no domain join here (absent or switched off for the unit): devices have no computer accounts
         self.schedule(event.org_id, bus)
 
     async def on_policy_changed(self, event: Event, bus: Any = None) -> None:
@@ -422,7 +433,7 @@ class DirectoryService:
                 mapping = {(r.kind, r.smp_key): MapEntry(r.kind, r.smp_key, r.object_guid, r.object_sid, r.sam_account_name,
                                                         r.dn, r.state, r.deleted_at, dict(r.data or {})) for r in rows}
                 snap = await load_snapshot(session or s, org_id, computers=only_users is None,
-                                           joins=_domainjoin_enabled(registry))
+                                           joins=await _domainjoin_on(registry, s, org_id))
                 # Before the directory is read (see _clear_activated for why that order matters).
                 pending = await _pending_passwords(s, org_id) if only_users is None else {}
             only = {str(u) for u in only_users} if only_users is not None else None

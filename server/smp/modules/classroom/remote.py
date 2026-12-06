@@ -129,6 +129,9 @@ class RemoteSessions:
             if (s := self._by_device.get(device_id)) is not None:
                 s.end(reason)  # its WebSocket notices and finishes it
 
+    def end_org(self, org_id: uuid.UUID, reason: str) -> None:
+        self.end_devices({d for d, s in self._by_device.items() if s.org_id == org_id}, reason)
+
     def controllers(self) -> dict[uuid.UUID, str]:
         """Who controls which PC (for the Monitoring page)."""
         return {d: s.user_name for d, s in self._by_device.items() if not s.ended.is_set()}

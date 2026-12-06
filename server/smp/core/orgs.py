@@ -31,6 +31,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from fastapi import status
 from sqlalchemy import select
@@ -39,6 +40,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from smp.core.config import get_settings
 from smp.core.errors import AppError
 from smp.core.models import Organization
+
+if TYPE_CHECKING:
+    from smp.core.module import ModuleRegistry
 
 # The folders the server shares with the DC (a volume each); modules/directory/ldapconn.py and
 # modules/domainjoin/dcqueue.py read the same variables for a single-unit install.
@@ -90,6 +94,30 @@ async def require_org(db: AsyncSession, host: str | None, *, none_exist: Excepti
     if (org := match_org(orgs, host)) is not None:
         return org
     raise unknown_unit() if orgs else none_exist
+
+
+def module_on(registry: ModuleRegistry, org: Organization, name: str) -> bool:
+    """Is the module in the registry (SMP_ENABLED_MODULES, the instance ceiling) and not switched off by the
+    unit? The one test behind every per-unit gate; usable outside a request (loops, event handlers)."""
+    return registry.get(name) is not None and name not in (org.disabled_modules or ())
+
+
+def feature_enabled(registry: ModuleRegistry, org: Organization, feature: str) -> bool:
+    """A feature is on while none of its modules is in the unit's disabled list."""
+    return not any(m.name in (org.disabled_modules or ()) for m in registry.feature_modules(feature))
+
+
+def set_feature(registry: ModuleRegistry, org: Organization, feature: str, enabled: bool) -> None:
+    """Switch every module of a feature (the column is reassigned, not mutated, so the change is saved)."""
+    names = {m.name for m in registry.feature_modules(feature)}
+    current = set(org.disabled_modules or ())
+    org.disabled_modules = sorted(current - names if enabled else current | names)
+
+
+def missing_requirements(registry: ModuleRegistry, org: Organization, feature: str) -> list[str]:
+    """Modules the feature needs that are absent or switched off (those of the feature itself come on with it)."""
+    own = {m.name for m in registry.feature_modules(feature)}
+    return sorted({r for m in registry.feature_modules(feature) for r in m.requires if r not in own and not module_on(registry, org, r)})
 
 
 @dataclass(frozen=True, slots=True)

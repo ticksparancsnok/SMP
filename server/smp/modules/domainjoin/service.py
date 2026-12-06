@@ -28,12 +28,23 @@ from sqlalchemy import select
 from smp.core import db
 from smp.core.config import get_settings
 from smp.core.events import Event
-from smp.core.models import AuditLog, Device, DeviceStatus, Policy, PolicyAssignment, Room
+from smp.core.models import AuditLog, Device, DeviceStatus, Organization, Policy, PolicyAssignment, Room
 from smp.core.orgs import Unit, iter_orgs, unit_of
 from smp.core.security import encrypt_secret
 from smp.modules.directory import ldapconn
 from smp.modules.directory.ldapconn import DirectoryError
-from smp.modules.domainjoin import KIND, NAME_HELP, agentdns_applies, dcqueue, domainjoin_policy, valid_netbios_name
+from smp.modules.domainjoin import (
+    KIND,
+    NAME_HELP,
+    agentdns_applies,
+    begin_leave,
+    cancel_leave,
+    dcqueue,
+    domain_off,
+    domainjoin_policy,
+    leave_wanted_for,
+    valid_netbios_name,
+)
 from smp.modules.domainjoin import models as m
 from smp.modules.domainjoin.models import DomainJoin
 
@@ -47,7 +58,9 @@ BATCH = 20  # requests with the DC at the same time
 ERROR_MAX = 500
 
 # Rows a pass leaves alone: the next step belongs to the PC, a person or the timer.
-_HANDS_OFF = {m.READY, m.JOINED_PENDING_REBOOT, m.JOINED, m.UNSUPPORTED_EDITION, m.JOINED_OTHER_DOMAIN, m.TRUST_BROKEN}
+# A row that is leaving or has left is never provisioned: _sync_leaves turns it back (rejoin) when the leave is cancelled.
+_HANDS_OFF = {m.READY, m.JOINED_PENDING_REBOOT, m.JOINED, m.UNSUPPORTED_EDITION, m.JOINED_OTHER_DOMAIN, m.TRUST_BROKEN,
+              m.LEAVING, m.LEFT_PENDING_REBOOT, m.LEFT, m.LEAVE_FAILED}
 
 
 def backoff_s(attempts: int) -> int:
@@ -129,6 +142,10 @@ class DomainJoinService:
         if event.payload.get("module") == "directory":
             await self.kick()
 
+    async def on_modules_changed(self, event: Event) -> None:
+        if event.payload.get("feature") == "domain":
+            await self.kick()
+
     async def kick(self) -> None:
         """A change happened: do a pass once the running one (if any) is done. Several changes
         meanwhile share one pass. Never raises."""
@@ -165,6 +182,8 @@ class DomainJoinService:
         # Housekeeping (blobs nobody fetched, restart leftovers) is the same whether or not the DC is there. A unit
         # without a domain has nothing to provision: it gets that and no more.
         await self._housekeeping(org_id, unit)
+        if await self._sync_leaves(org_id):
+            return  # Domain is off for this unit: nothing is provisioned, PCs leave
         if get_settings().external_dc:
             return  # an external domain controller is read only for SMP: no computer accounts, no join blobs
         if not dcqueue.dir_present(unit) or ldapconn.readiness(unit).info is None:
@@ -176,6 +195,33 @@ class DomainJoinService:
                 # The DC answers none of them: asking for the rest now would only wait for as long.
                 log.warning("domainjoin: the domain controller of %s did not answer; the others wait for the next pass", unit.slug)
                 break
+
+    async def _sync_leaves(self, org_id: uuid.UUID) -> bool:
+        """Bring every row in line with whether its PC must leave the domain (Domain off, or the device is being retired):
+        PCs that must leave are started on it; PCs that no longer must are turned back (rejoin). Returns True when the
+        unit has Domain off."""
+        woken: list[uuid.UUID] = []
+        async with db.sessionmaker()() as s:
+            org = await s.get(Organization, org_id)
+            if org is None:
+                return False
+            rows = (await s.execute(select(DomainJoin, Device).join(Device, Device.id == DomainJoin.device_id).where(
+                DomainJoin.org_id == org_id, Device.status == DeviceStatus.ACTIVE, Device.agent_public_key.is_not(None)))).all()
+            for row, device in rows:
+                before = row.state
+                if leave_wanted_for(org, device):
+                    begin_leave(row)
+                else:
+                    cancel_leave(row)
+                if row.state != before:
+                    woken.append(device.id)
+            await s.commit()
+            off = domain_off(org)
+        if self.bus is not None:  # the PC's section changed (its state is in it)
+            for device_id in woken:
+                await self.bus.publish(Event(subject="agent.config.changed", org_id=org_id, payload={
+                    "device_id": str(device_id), "reason": "domain leave state changed"}))
+        return off
 
     @staticmethod
     async def _anything_to_do() -> bool:
@@ -216,7 +262,8 @@ class DomainJoinService:
                     PolicyAssignment.org_id == org_id, Policy.kind == KIND).limit(1)) is None:
                 return todo  # nobody assigned a policy yet (the usual case): skip the lookup per PC
             devices = (await s.execute(select(Device).where(
-                Device.org_id == org_id, Device.status == DeviceStatus.ACTIVE, Device.agent_public_key.is_not(None)))).scalars().all()
+                Device.org_id == org_id, Device.status == DeviceStatus.ACTIVE, Device.agent_public_key.is_not(None),
+                Device.retiring_at.is_(None)))).scalars().all()  # a PC being retired is never joined
             rows = {r.device_id: r for r in (await s.execute(select(DomainJoin).where(DomainJoin.org_id == org_id))).scalars()}
             t = now()
             for device in devices:
@@ -309,7 +356,7 @@ class DomainJoinService:
     async def _requeue(self, device_id: uuid.UUID, reason: str) -> None:
         async with db.sessionmaker()() as s:
             row = (await s.execute(select(DomainJoin).where(DomainJoin.device_id == device_id))).scalar_one_or_none()
-            if row is None:
+            if row is None or row.state != m.PROVISIONING:  # (moved on meanwhile: the PC is leaving)
                 return
             row.state, row.last_error = m.REQUESTED, reason[:ERROR_MAX]
             row.attempts = max(row.attempts - 1, 0)
@@ -320,7 +367,7 @@ class DomainJoinService:
         async with db.sessionmaker()() as s:
             device = await s.get(Device, device_id)
             row = (await s.execute(select(DomainJoin).where(DomainJoin.device_id == device_id))).scalar_one_or_none()
-            if device is None or row is None:
+            if device is None or row is None or row.state != m.PROVISIONING:
                 return
             row.state, row.last_error, row.reuse = m.FAILED, error[:ERROR_MAX], reuse
             row.next_attempt_at = now() + timedelta(seconds=backoff_s(row.attempts))
@@ -333,8 +380,8 @@ class DomainJoinService:
         async with db.sessionmaker()() as s:
             device = await s.get(Device, device_id)
             row = (await s.execute(select(DomainJoin).where(DomainJoin.device_id == device_id))).scalar_one_or_none()
-            if device is None or row is None:
-                return  # removed meanwhile
+            if device is None or row is None or row.state != m.PROVISIONING:
+                return  # removed meanwhile, or the PC started to leave: the account stays (a rejoin reuses it), the blob is dropped
             row.state, row.machine_name = m.READY, result.machine_name
             row.computer_dn, row.computer_sid = result.dn, result.sid
             row.blob_enc, row.blob_created_at, row.delivered_at = encrypt_secret(result.savefile_b64), now(), None

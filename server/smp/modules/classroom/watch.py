@@ -83,6 +83,16 @@ class WatchRegistry:
                 del self._rooms[room_id]
         return gone
 
+    def drop_org(self, org_id: uuid.UUID) -> list[tuple[uuid.UUID, Viewer]]:
+        """Remove every viewer of a unit (Monitoring switched off); returns them (for the audit log)."""
+        gone = []
+        for room_id in list(self._rooms):
+            viewers = self._rooms[room_id]
+            gone += [(room_id, viewers.pop(s)) for s in [s for s, v in viewers.items() if v.org_id == org_id]]
+            if not viewers:
+                del self._rooms[room_id]
+        return gone
+
     def is_watched(self, room_id: uuid.UUID | None) -> bool:
         if room_id is None:
             return False

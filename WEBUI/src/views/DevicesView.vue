@@ -14,7 +14,7 @@ import AgentRollout from '../components/AgentRollout.vue'
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
 import RemotePicker from '../components/RemotePicker.vue'
-import { DEVICE_STATUSES, deviceStatusClass, deviceStatusLabel, fmtDate, fmtFingerprint, fmtRelative, isOnline } from '../format'
+import { deviceStatusClass, deviceStatusLabel, fmtDate, fmtFingerprint, fmtRelative, isOnline } from '../format'
 import { t, tOr } from '../i18n'
 import { usePage, usePageSize } from '../paging'
 import { can, canAnywhere, hasModule } from '../session'
@@ -158,6 +158,10 @@ const JOIN_BADGE: Record<string, string> = {
   ready: 'info',
   joined_pending_reboot: 'warning',
   joined: 'ok',
+  leaving: 'warning',
+  left_pending_reboot: 'warning',
+  left: 'closed',
+  leave_failed: 'danger',
   unsupported_edition: 'warning',
   invalid_name: 'warning',
   joined_other_domain: 'warning',
@@ -167,11 +171,14 @@ const JOIN_BADGE: Record<string, string> = {
   external_dc: 'closed',
 }
 // States whose server-side detail (English text) is worth a line of its own.
-const JOIN_SHOWS_ERROR = ['requested', 'failed', 'invalid_name']  // invalid_name: the badge says only "Rename the PC"
+const JOIN_SHOWS_ERROR = ['requested', 'failed', 'leave_failed', 'invalid_name']  // invalid_name: the badge says only "Rename the PC"
 /** The join as the Devices page shows it; null = joining is not on for this PC (or it is not approved). */
+const LEAVE_STATES = new Set(['leaving', 'left_pending_reboot', 'left', 'leave_failed'])
 function joinOf(d: Device): { key: string; info: DeviceJoin } | null {
   const info = joins.value.get(d.id)
-  if (!info || !info.enabled || d.status !== 'active') return null
+  // A PC that is leaving shows it even when the policy no longer targets it (Domain off ignores the policy).
+  const leaving = !!info && (info.leave_unsupported || LEAVE_STATES.has(info.state ?? ''))
+  if (!info || !(info.enabled || leaving) || d.status !== 'active') return null
   return { key: info.state ?? 'none', info }
 }
 const joinLabel = (key: string) => tOr(`devices.join.${key}`, key)
@@ -284,7 +291,11 @@ async function save() {
     notes: form.notes,
   }
   try {
-    if (edit.value) await api.patch(`/devices/${edit.value.id}`, { ...common, status: form.status, room_mode: form.room_mode })
+    // A retired device's status only changes with Reactivate (the server refuses it here).
+    if (edit.value) {
+      const status = edit.value.status === 'retired' ? undefined : form.status
+      await api.patch(`/devices/${edit.value.id}`, { ...common, status, room_mode: form.room_mode })
+    }
     else await api.post('/devices', { ...common, hostname: form.hostname })
     open.value = false
     load()
@@ -463,6 +474,26 @@ async function reject(r: JoinRequest) {
   }
 }
 
+// ---------------------------------------------------------------- retire / reactivate
+// A domain PC is not retired at once: it leaves the domain first (retiring_at is set until then).
+const RETIRE_ACTIONS = {
+  retire: { path: 'retire', confirm: 'devices.confirm_retire' },
+  force: { path: 'retire?force=true', confirm: 'devices.confirm_force_retire' },
+  cancel: { path: 'cancel-retire', confirm: 'devices.confirm_cancel_retire' },
+  reactivate: { path: 'reactivate', confirm: 'devices.confirm_reactivate' },
+} as const
+async function lifecycle(d: Device, action: keyof typeof RETIRE_ACTIONS) {
+  const a = RETIRE_ACTIONS[action]
+  if (!confirm(t(a.confirm, { hostname: d.hostname }))) return
+  try {
+    await api.post(`/devices/${d.id}/${a.path}`)
+    error.value = ''
+  } catch (e) {
+    error.value = errorText(e)
+  }
+  load() // also refreshes the domain state
+}
+
 async function remove(d: Device) {
   if (!confirm(t('devices.confirm_delete', { hostname: d.hostname }))) return
   try {
@@ -630,8 +661,10 @@ async function showPolicies(d: Device) {
           </td>
           <td>
             <span class="badge" :class="deviceStatusClass(d.status)">{{ deviceStatusLabel(d.status) }}</span>
+            <span v-if="d.retiring_at" class="badge warning" :title="t('devices.retiring')">{{ t('devices.retiring_short') }}</span>
             <template v-if="joinOf(d)">
               <br /><span class="badge" :class="JOIN_BADGE[joinOf(d)!.key] ?? ''" :title="joinTitle(d)">{{ joinLabel(joinOf(d)!.key) }}</span>
+              <span v-if="joinOf(d)!.info.leave_unsupported" class="badge danger" :title="t('devices.join_leave_unsupported_title')">{{ t('devices.join_leave_unsupported') }}</span>
               <template v-if="joinOf(d)!.info.error && JOIN_SHOWS_ERROR.includes(joinOf(d)!.key)">
                 <br /><span class="muted small">{{ joinOf(d)!.info.error }}</span>
               </template>
@@ -666,6 +699,12 @@ async function showPolicies(d: Device) {
               </button>
               <template v-if="canWriteDevice(d)">
                 <button class="ghost small" @click="openEdit(d)">{{ t('common.edit') }}</button>
+                <button v-if="d.status === 'active' && !d.retiring_at" class="ghost small" @click="lifecycle(d, 'retire')">{{ t('devices.retire') }}</button>
+                <template v-if="d.status === 'active' && d.retiring_at">
+                  <button class="ghost small" @click="lifecycle(d, 'cancel')">{{ t('devices.retire_cancel') }}</button>
+                  <button class="danger small" @click="lifecycle(d, 'force')">{{ t('devices.retire_force') }}</button>
+                </template>
+                <button v-if="d.status === 'retired'" class="ghost small" @click="lifecycle(d, 'reactivate')">{{ t('devices.reactivate') }}</button>
                 <button class="danger small" @click="remove(d)">{{ t('common.delete') }}</button>
               </template>
             </div>
@@ -742,9 +781,15 @@ async function showPolicies(d: Device) {
       </div>
       <div v-if="edit" class="field">
         <label>{{ t('common.status') }}</label>
-        <select v-model="form.status">
-          <option v-for="s in DEVICE_STATUSES" :key="s" :value="s">{{ deviceStatusLabel(s) }}</option>
+        <!-- "retired" is set by Retire / Reactivate only (the server refuses it here) -->
+        <select v-if="edit.status === 'retired'" disabled>
+          <option>{{ deviceStatusLabel('retired') }}</option>
         </select>
+        <select v-else v-model="form.status">
+          <option value="pending">{{ deviceStatusLabel('pending') }}</option>
+          <option value="active">{{ deviceStatusLabel('active') }}</option>
+        </select>
+        <span v-if="edit.status === 'retired'" class="muted small">{{ t('devices.status_retired_hint') }}</span>
       </div>
       <div class="field">
         <label>{{ t('devices.notes') }}</label>

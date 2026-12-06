@@ -503,6 +503,68 @@ export interface paths {
         patch: operations["update_device_api_v1_devices__device_id__patch"];
         trace?: never;
     };
+    "/api/v1/devices/{device_id}/retire": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Retire Device
+         * @description Retire an active device. A module may ask the retire to wait (Module.device_retiring: the PC leaves the
+         *     domain first): the device then stays active with `retiring_at` set and is retired when that module finishes.
+         *     `force` retires at once, without waiting.
+         */
+        post: operations["retire_device_api_v1_devices__device_id__retire_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/devices/{device_id}/cancel-retire": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel Retire
+         * @description Stop a retire that is still waiting (a PC that already left the domain joins it again).
+         */
+        post: operations["cancel_retire_api_v1_devices__device_id__cancel_retire_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/devices/{device_id}/reactivate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reactivate Device
+         * @description Bring a retired device back: its agent resumes with its old key, and modules turn it back on (a domain PC rejoins).
+         */
+        post: operations["reactivate_device_api_v1_devices__device_id__reactivate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/devices/{device_id}/effective-policies": {
         parameters: {
             query?: never;
@@ -683,11 +745,52 @@ export interface paths {
         };
         /**
          * List Modules
-         * @description Manifests of all enabled modules. The UI builds its navigation from
+         * @description Manifests of the modules enabled for this unit. The UI builds its navigation from
          *     ui_routes, filtered by the permissions returned from /auth/me.
          */
         get: operations["list_modules_api_v1_modules_get"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/modules/features": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Features
+         * @description The switchable features of this unit (only those with a module on this server).
+         */
+        get: operations["list_features_api_v1_modules_features_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/modules/features/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Toggle Feature
+         * @description Switch a feature on or off for the caller's own unit. Off: its modules look absent (routes 404
+         *     `module.disabled`, no permissions, nav, policies or agent config); the data stays.
+         */
+        put: operations["toggle_feature_api_v1_modules_features__name__put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1985,6 +2088,11 @@ export interface components {
             domain?: string | null;
             /** Edition */
             edition?: string | null;
+            /**
+             * Leave Unsupported
+             * @default false
+             */
+            leave_unsupported: boolean;
         };
         /** DeviceOut */
         DeviceOut: {
@@ -2007,6 +2115,8 @@ export interface components {
             room_id: string | null;
             /** Status */
             status: string;
+            /** Retiring At */
+            retiring_at?: string | null;
             /** Agent Id */
             agent_id: string | null;
             /** Agent Version */
@@ -2141,6 +2251,49 @@ export interface components {
             active: boolean;
             /** Inactivereason */
             inactiveReason?: string | null;
+        };
+        /** FeatureOut */
+        FeatureOut: {
+            /** Feature */
+            feature: string;
+            /** Modules */
+            modules: string[];
+            /** Enabled */
+            enabled: boolean;
+            /** Available */
+            available: boolean;
+            /** Reason */
+            reason?: string | null;
+        };
+        /** FeatureToggleIn */
+        FeatureToggleIn: {
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Dry Run
+             * @default false
+             */
+            dry_run: boolean;
+        };
+        /** FeatureToggleOut */
+        FeatureToggleOut: {
+            /** Feature */
+            feature: string;
+            /** Modules */
+            modules: string[];
+            /** Enabled */
+            enabled: boolean;
+            /** Available */
+            available: boolean;
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Details
+             * @default {}
+             */
+            details: {
+                [key: string]: unknown;
+            };
         };
         /**
          * FileDetection
@@ -5146,6 +5299,101 @@ export interface operations {
             };
         };
     };
+    retire_device_api_v1_devices__device_id__retire_post: {
+        parameters: {
+            query?: {
+                force?: boolean;
+            };
+            header?: never;
+            path: {
+                device_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_retire_api_v1_devices__device_id__cancel_retire_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reactivate_device_api_v1_devices__device_id__reactivate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     device_effective_policies_api_v1_devices__device_id__effective_policies_get: {
         parameters: {
             query?: never;
@@ -5627,6 +5875,61 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     }[];
+                };
+            };
+        };
+    };
+    list_features_api_v1_modules_features_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FeatureOut"][];
+                };
+            };
+        };
+    };
+    toggle_feature_api_v1_modules_features__name__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FeatureToggleIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FeatureToggleOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

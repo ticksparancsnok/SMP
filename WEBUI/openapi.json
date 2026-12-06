@@ -7,7 +7,7 @@
    "name": "AGPL-3.0-or-later",
    "identifier": "AGPL-3.0-or-later"
   },
-  "version": "1.1.0 C"
+  "version": "1.1.0 D"
  },
  "paths": {
   "/api/v1/auth/login": {
@@ -1988,6 +1988,148 @@
     }
    }
   },
+  "/api/v1/devices/{device_id}/retire": {
+   "post": {
+    "tags": [
+     "devices"
+    ],
+    "summary": "Retire Device",
+    "description": "Retire an active device. A module may ask the retire to wait (Module.device_retiring: the PC leaves the\ndomain first): the device then stays active with `retiring_at` set and is retired when that module finishes.\n`force` retires at once, without waiting.",
+    "operationId": "retire_device_api_v1_devices__device_id__retire_post",
+    "parameters": [
+     {
+      "name": "device_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Device Id"
+      }
+     },
+     {
+      "name": "force",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "boolean",
+       "default": false,
+       "title": "Force"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DeviceOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/devices/{device_id}/cancel-retire": {
+   "post": {
+    "tags": [
+     "devices"
+    ],
+    "summary": "Cancel Retire",
+    "description": "Stop a retire that is still waiting (a PC that already left the domain joins it again).",
+    "operationId": "cancel_retire_api_v1_devices__device_id__cancel_retire_post",
+    "parameters": [
+     {
+      "name": "device_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Device Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DeviceOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/devices/{device_id}/reactivate": {
+   "post": {
+    "tags": [
+     "devices"
+    ],
+    "summary": "Reactivate Device",
+    "description": "Bring a retired device back: its agent resumes with its old key, and modules turn it back on (a domain PC rejoins).",
+    "operationId": "reactivate_device_api_v1_devices__device_id__reactivate_post",
+    "parameters": [
+     {
+      "name": "device_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Device Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DeviceOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/devices/{device_id}/effective-policies": {
    "get": {
     "tags": [
@@ -2725,7 +2867,7 @@
      "platform"
     ],
     "summary": "List Modules",
-    "description": "Manifests of all enabled modules. The UI builds its navigation from\nui_routes, filtered by the permissions returned from /auth/me.",
+    "description": "Manifests of the modules enabled for this unit. The UI builds its navigation from\nui_routes, filtered by the permissions returned from /auth/me.",
     "operationId": "list_modules_api_v1_modules_get",
     "responses": {
      "200": {
@@ -2739,6 +2881,85 @@
          },
          "type": "array",
          "title": "Response List Modules Api V1 Modules Get"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/modules/features": {
+   "get": {
+    "tags": [
+     "platform"
+    ],
+    "summary": "List Features",
+    "description": "The switchable features of this unit (only those with a module on this server).",
+    "operationId": "list_features_api_v1_modules_features_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "$ref": "#/components/schemas/FeatureOut"
+         },
+         "type": "array",
+         "title": "Response List Features Api V1 Modules Features Get"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/modules/features/{name}": {
+   "put": {
+    "tags": [
+     "platform"
+    ],
+    "summary": "Toggle Feature",
+    "description": "Switch a feature on or off for the caller's own unit. Off: its modules look absent (routes 404\n`module.disabled`, no permissions, nav, policies or agent config); the data stays.",
+    "operationId": "toggle_feature_api_v1_modules_features__name__put",
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Name"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/FeatureToggleIn"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/FeatureToggleOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
         }
        }
       }
@@ -6190,6 +6411,11 @@
        }
       ],
       "title": "Edition"
+     },
+     "leave_unsupported": {
+      "type": "boolean",
+      "title": "Leave Unsupported",
+      "default": false
      }
     },
     "type": "object",
@@ -6262,6 +6488,18 @@
      "status": {
       "type": "string",
       "title": "Status"
+     },
+     "retiring_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Retiring At"
      },
      "agent_id": {
       "anyOf": [
@@ -6709,6 +6947,114 @@
      "addedAt"
     ],
     "title": "EntryOut"
+   },
+   "FeatureOut": {
+    "properties": {
+     "feature": {
+      "type": "string",
+      "title": "Feature"
+     },
+     "modules": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Modules"
+     },
+     "enabled": {
+      "type": "boolean",
+      "title": "Enabled"
+     },
+     "available": {
+      "type": "boolean",
+      "title": "Available"
+     },
+     "reason": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Reason"
+     }
+    },
+    "type": "object",
+    "required": [
+     "feature",
+     "modules",
+     "enabled",
+     "available"
+    ],
+    "title": "FeatureOut"
+   },
+   "FeatureToggleIn": {
+    "properties": {
+     "enabled": {
+      "type": "boolean",
+      "title": "Enabled"
+     },
+     "dry_run": {
+      "type": "boolean",
+      "title": "Dry Run",
+      "default": false
+     }
+    },
+    "type": "object",
+    "required": [
+     "enabled"
+    ],
+    "title": "FeatureToggleIn"
+   },
+   "FeatureToggleOut": {
+    "properties": {
+     "feature": {
+      "type": "string",
+      "title": "Feature"
+     },
+     "modules": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Modules"
+     },
+     "enabled": {
+      "type": "boolean",
+      "title": "Enabled"
+     },
+     "available": {
+      "type": "boolean",
+      "title": "Available"
+     },
+     "reason": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Reason"
+     },
+     "details": {
+      "additionalProperties": true,
+      "type": "object",
+      "title": "Details",
+      "default": {}
+     }
+    },
+    "type": "object",
+    "required": [
+     "feature",
+     "modules",
+     "enabled",
+     "available"
+    ],
+    "title": "FeatureToggleOut"
    },
    "FileDetection": {
     "properties": {

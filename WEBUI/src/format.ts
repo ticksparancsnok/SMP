@@ -46,7 +46,6 @@ export function roleScopeName(
   return ''
 }
 
-export const DEVICE_STATUSES = ['pending', 'active', 'retired'] as const
 const DEVICE_STATUS_CLASS: Record<string, string> = { pending: 'warning', active: 'ok', retired: 'closed' }
 export const deviceStatusLabel = (s: string) => tOr(`device_status.${s}`, s)
 export const deviceStatusClass = (s: string) => DEVICE_STATUS_CLASS[s] ?? ''

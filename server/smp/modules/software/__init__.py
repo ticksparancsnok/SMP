@@ -90,6 +90,7 @@ def agent_entry(package, action: str) -> dict[str, Any]:
 
 class SoftwareModule(Module):
     name = "software"
+    feature = "software"
     title = "Software deployment"
     description = "Install and remove programs on the school's Windows computers"
     permissions = (

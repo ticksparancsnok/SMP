@@ -9,6 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from smp.core.errors import AppError
 from smp.core.module import EventSubject, Module, Permission, UiRoute, Widget
 from smp.core.roles import UNIT_MANAGER
 
@@ -35,6 +36,7 @@ class DnsPolicy(BaseModel):
 
 class DnsModule(Module):
     name = "dns"
+    feature = "dns"
     title = "DNS content filtering"
     description = "Hosts blocklist and allowlist, DNS sinkhole synchronization and import"
     permissions = (
@@ -83,6 +85,34 @@ class DnsModule(Module):
                 log.warning("DNS settings changed, but the sinkhole couldn't be updated yet: %s", e)
 
         bus.subscribe("core.settings.changed", settings_changed)
+
+        async def modules_changed(event) -> None:
+            # DNS switched off: the sinkhole gets empty lists (sync_payload); on again: the real ones.
+            if (event.payload or {}).get("feature") != self.feature or event.org_id is None:
+                return
+            from smp.modules.dns import api
+
+            try:
+                await api.sync_org(event.org_id)
+            except Exception as e:  # noqa: BLE001 - the switch is saved; the next sync carries it
+                log.warning("DNS switched, but the sinkhole couldn't be updated yet: %s", e)
+
+        bus.subscribe("core.modules.changed", modules_changed)
+
+    async def toggle_check(self, db, org, enabled: bool) -> dict:
+        """Switching DNS on is refused while the unit's sinkhole doesn't answer (PCs set to fail closed would lose DNS).
+        Fail closed: any trouble probing counts as no answer. Switching off needs nothing."""
+        if not enabled:
+            return {}
+        from smp.modules.dns import api
+
+        try:
+            answers = await api.sinkhole_answers(await api.sinkhole_target(db, org.id))
+        except Exception:  # noqa: BLE001
+            answers = False
+        if not answers:
+            raise AppError(409, "dns.sinkhole_unreachable", "the DNS sinkhole of this unit doesn't answer, so DNS filtering can't be switched on")
+        return {}
 
     async def dashboard(self, ctx) -> list[Widget]:
         if not ctx.principal.can("dns.blocklist.read"):

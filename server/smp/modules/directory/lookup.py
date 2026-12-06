@@ -78,7 +78,7 @@ async def user_by_sid(db: AsyncSession, org_id: uuid.UUID, sid: str) -> User | N
 
 
 async def staff_group_sid(db: AsyncSession, org_id: uuid.UUID) -> str | None:
-    """The objectSid of the SMP-Staff group (desired.py: every user with `classroom.staff_session`), from the mapping
+    """The objectSid of the SMP-Staff group (desired.py: every user with `directory.staff_session`), from the mapping
     table like the lookups above; None while the group isn't in the directory (no domain, no sync yet)."""
     return await _group_sid(db, org_id, STAFF_GROUP_KEY, _staff_group_sids)
 

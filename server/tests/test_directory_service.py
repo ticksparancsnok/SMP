@@ -1060,9 +1060,9 @@ def test_permission_and_staff_definition_come_from_the_role_table(app):
     assert "directory.manage" in reg.role_permissions("unit_manager")
     assert "directory.manage" not in reg.role_permissions("manager") and "directory.manage" not in reg.role_permissions("teacher")
     mod = reg.get("directory")
-    assert [p.code for p in mod.permissions] == ["directory.manage"] and not mod.permissions[0].org_wide
+    assert [p.code for p in mod.permissions] == ["directory.manage", "directory.staff_session"] and not mod.permissions[0].org_wide
     assert [e.subject for e in mod.events] == ["directory.synced"]
     from smp.modules.directory.snapshot import Snapshot
 
     staff = service_mod._staff_roles(reg, Snapshot())
-    assert staff == {"admin", "unit_manager", "manager", "teacher"}  # "staff" is the classroom.staff_session permission
+    assert staff == {"admin", "unit_manager", "manager", "teacher"}  # "staff" is the directory.staff_session permission

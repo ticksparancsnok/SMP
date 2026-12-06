@@ -21,14 +21,25 @@ INVALID_NAME = "invalid_name"  # the PC's name is not a NetBIOS name: "rename th
 JOINED_OTHER_DOMAIN = "joined_other_domain"
 TRUST_BROKEN = "trust_broken"
 FAILED = "failed"  # the domain controller failed (no blob), or the PC failed to join with the blob (blob kept)
+# Leaving the domain (the Domain switch is off for the unit, or the device is being retired). The computer account is kept.
+LEAVING = "leaving"  # told to leave; the agent has not confirmed anything yet
+LEFT_PENDING_REBOOT = "left_pending_reboot"  # unjoined on the PC, waits for the restart
+LEFT = "left"  # the PC is in a workgroup
+LEAVE_FAILED = "leave_failed"  # the PC could not unjoin (the agent retries)
 # Shown (never stored): the PC is not in the domain yet and agentdns does not apply to it, so it would
 # find no domain controller (the LAN sinkhole has no AD zone). Nothing is provisioned until it applies.
 NEEDS_AGENT_DNS = "needs_agent_dns"
 # The states a PC is still on its way in from: only these are held back by NEEDS_AGENT_DNS.
 NOT_JOINED = (REQUESTED, PROVISIONING, READY, FAILED)
 
+# Joined to our domain: leaving means unjoining on the PC. The leave states in progress: it still has to.
+JOINED_TO_OURS = (JOINED_PENDING_REBOOT, JOINED, TRUST_BROKEN)
+LEAVE_IN_PROGRESS = (LEAVING, LEFT_PENDING_REBOOT, LEAVE_FAILED)
+NEEDS_LEAVE = JOINED_TO_OURS + LEAVE_IN_PROGRESS
+
 # What the agent may report (its own view; the server adds requested, provisioning and ready).
-REPORTED_STATES = (UNSUPPORTED_EDITION, INVALID_NAME, JOINED_OTHER_DOMAIN, JOINED_PENDING_REBOOT, JOINED, TRUST_BROKEN, FAILED)
+REPORTED_STATES = (UNSUPPORTED_EDITION, INVALID_NAME, JOINED_OTHER_DOMAIN, JOINED_PENDING_REBOOT, JOINED, TRUST_BROKEN, FAILED,
+                   LEFT_PENDING_REBOOT, LEFT, LEAVE_FAILED)
 
 
 class DomainJoin(UUIDPk, Timestamps, OrgScoped, Base):

@@ -34,7 +34,7 @@ This module is the control plane for that:
   doh        POST /api/v1/agentdns/agent/query (api.py, proxy.py): a signed DNS query in,
              the sinkhole's answer out
   staff      with the policy's `staff_unfiltered` and the setting `unfiltered_upstream`, a PC where a staff
-             member with the permission agentdns.unfiltered is logged in (device.staff_session, classroom
+             member with the permission agentdns.unfiltered is logged in (device.staff_session, directory
              module) resolves through DoH only and the server forwards its queries to `unfiltered_upstream`
              (unfiltered_target). Any condition missing = filtered as for everyone (fails closed).
   state      POST /agent/state: what the agent says it is doing (api.py), shown in GET /status
@@ -354,19 +354,17 @@ async def _tunnel_gateway(db: AsyncSession, device: Device) -> str | None:
 async def unfiltered_target(db: AsyncSession, registry, device: Device, policy: AgentDnsPolicy,
                             settings: AgentDnsSettings) -> tuple[str, int] | None:
     """Where this PC's queries go unfiltered, or None (filtered). Every condition must hold: the policy, the
-    setting, a staff session (the classroom module sets device.staff_session from the user's SID and keeps
+    setting, a staff session (the directory module sets device.staff_session from the user's SID and keeps
     device -> SID in memory) and the permission of that user. An unknown user, a restart before the next
-    heartbeat, or a missing classroom/directory module all mean None."""
+    heartbeat, or a missing directory module all mean None. Independent of Monitoring (the classroom module)."""
     if not (policy.staff_unfiltered and settings.unfiltered_upstream and device.staff_session) or registry is None:
         return None
-    if (classroom := registry.get("classroom")) is None or (session := classroom._domain_sessions.get(device.id)) is None:
+    if (directory := registry.get("directory")) is None or (session := directory.staff.domain_sessions.get(device.id)) is None:
         return None
     from smp.core.context import principal_for_user  # ruff: ignore[import-outside-top-level]
-    from smp.modules.classroom import staff_exemption_enabled, staff_session  # ruff: ignore[import-outside-top-level]
+    from smp.modules.directory import lookup  # ruff: ignore[import-outside-top-level]
 
-    if not staff_session.is_staff(device, await staff_exemption_enabled(db, device.org_id)):
-        return None
-    user = await staff_session._user_by_sid(db, device.org_id, session[1])
+    user = await lookup.user_by_sid(db, device.org_id, session[1])
     if user is None or user.disabled or not (await principal_for_user(db, user, registry)).can(UNFILTERED):
         return None
     try:
@@ -418,12 +416,14 @@ class BrowserListCache:
 
 class AgentDnsModule(Module):
     name = KIND
+    feature = "dns"
+    requires = ("dns",)
     title = "Agent DNS"
     description = "Site blocking that follows the computer: the agent's DNS resolver, its routes to the sinkhole"
     # The status list follows who may see devices (core.devices.read, scoped like the devices list); the
     # settings are for admins (core.settings.read / write) and unit managers (SETTINGS_MANAGE) of their own unit.
     # UNFILTERED is a property of the user logged in at a PC, not a power to use (like
-    # classroom.staff_session): see unfiltered_target.
+    # directory.staff_session): see unfiltered_target.
     permissions = (
         Permission(UNFILTERED, "Skip the school's DNS filtering while logged in at a shared computer", (TEACHER,),
                    org_wide=True),
@@ -456,12 +456,12 @@ class AgentDnsModule(Module):
         # The same events wake the agents' config (AgentModule.WAKE_ON).
         # agent.config.changed: a staff session started or ended (published after the commit).
         for subject in ("core.policy.changed", "core.settings.changed", "core.device.*", "core.room.*", "core.building.*",
-                        "agent.config.changed"):
+                        "agent.config.changed", "core.modules.changed"):
             bus.subscribe(subject, self.proxy.on_event)
 
         async def user_changed(event: Event) -> None:
             # A role change can take the permission from a logged-in teacher without ending the staff session
-            # (classroom wakes the agents only when that flag changes): forget the cached devices and wake the
+            # (the directory module wakes the agents only when that flag changes): forget the cached devices and wake the
             # agents, so that a PC that was unfiltered gets its filtered config.
             await self.proxy.on_event(event)
             if event.org_id in self._unfiltered.values():  # nobody in this school to take it from: wake nobody

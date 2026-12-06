@@ -9,7 +9,7 @@ generated from SMP and overwritten when someone edits it by hand; nothing outsid
 (the layout is docs/plans/domain-tunnel-roadmap.md section 14.1):
 
     users        every SMP user except those flagged `local_only` (the bootstrap admin): OU=Staff for
-                 anyone with the classroom.staff_session permission, OU=Students for anyone else with a
+                 anyone with the directory.staff_session permission, OU=Students for anyone else with a
                  role, OU=Disabled (account disabled) for a user with no role. A new account gets a
                  random password nobody knows and "must change at next logon" (Phase 8 sets real ones).
     groups       one security group per SMP group (class); generated role groups (SMP-Teachers, ...,
@@ -35,6 +35,7 @@ from pydantic import BaseModel, Field
 from smp.core.module import EventSubject, Module, Permission
 
 MANAGE = "directory.manage"
+STAFF_PERMISSION = "directory.staff_session"
 
 
 class DirectorySettings(BaseModel):
@@ -70,14 +71,21 @@ class DirectoryModule(Module):
     # org-wide, so only a unit manager or an admin gets in (a building manager does not).
     permissions = (
         Permission(MANAGE, "See the state of the domain directory sync and run it", ("unit_manager",)),
+        # Not a power to use but a property of who is logged in at a PC: while such a user is (staff.py), the PC's
+        # staff flag is set, which exempts it from screen locks, monitoring and remote control (classroom) and
+        # from DNS filtering (agentdns). Here, not in classroom, so it doesn't vanish with Monitoring.
+        Permission(STAFF_PERMISSION, "Be exempt from screen locks, monitoring and remote control "
+                   "while logged in at a shared computer", ("teacher",), org_wide=True),
     )
     events = (EventSubject("directory.synced", "A run of the directory sync finished"),)
     settings_model = DirectorySettings
 
     def __init__(self) -> None:
         from smp.modules.directory.service import service
+        from smp.modules.directory.staff import StaffTracker
 
         self.service = service  # one per process, see service.py
+        self.staff = StaffTracker()  # which PCs have which domain user logged in, and who of them is staff (staff.py)
         self.bus = None  # this app's: the service has none of its own (a test process has several apps)
 
     def router(self) -> APIRouter:
@@ -109,6 +117,13 @@ class DirectoryModule(Module):
             bus.subscribe(subject, on_event)
         bus.subscribe("core.policy.changed", on_policy_changed)
         bus.subscribe("core.settings.changed", on_settings_changed)
+
+        async def user_changed(event) -> None:
+            await self.staff.recheck(bus, event)
+
+        # A role change (or a disabled or deleted user) can make a logged-in teacher a student or back.
+        for subject in ("core.user.updated", "core.user.deleted"):
+            bus.subscribe(subject, user_changed)
 
     async def startup(self) -> None:
         await self.service.start(self.bus)

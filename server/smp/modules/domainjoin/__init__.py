@@ -39,11 +39,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core.config import get_settings
+from smp.core.errors import AppError
 from smp.core.models import Device, DeviceStatus, Organization
 from smp.core.module import EventSubject, Module, Permission
 from smp.core.orgs import unit_of
 from smp.core.policy import effective_policies
 from smp.modules.directory import ldapconn
+from smp.modules.domainjoin import models as m
+from smp.modules.domainjoin.models import DomainJoin
 
 log = logging.getLogger(__name__)
 
@@ -99,13 +102,80 @@ async def agentdns_applies(db: AsyncSession, device: Device) -> bool:
 
 def initial_state(device: Device) -> str:
     """What the join is before the service has looked at the PC (no row yet): decided by its name alone."""
-    from smp.modules.domainjoin.models import INVALID_NAME, REQUESTED
+    return m.REQUESTED if valid_netbios_name(device.hostname) else m.INVALID_NAME
 
-    return REQUESTED if valid_netbios_name(device.hostname) else INVALID_NAME
+
+# --------------------------------------------------------------------------- leaving the domain
+
+
+def domain_off(org: Organization) -> bool:
+    """Did the unit switch the Domain feature off? (Read from the column: the module is in the registry whenever this
+    code runs, so this is what core.orgs.module_on would answer.)"""
+    return KIND in (org.disabled_modules or ())
+
+
+def leave_wanted_for(org: Organization, device: Device) -> bool:
+    return (device.status == DeviceStatus.ACTIVE and device.agent_public_key is not None
+            and (device.retiring_at is not None or domain_off(org)))
+
+
+async def leave_wanted(db: AsyncSession, device: Device) -> bool:
+    """Must this PC leave the domain: it is approved (a retired or unapproved PC can't be told anything) and it is
+    being retired (`retiring_at`), or its unit has Domain off. The one place that decides."""
+    if device.status != DeviceStatus.ACTIVE or device.agent_public_key is None:
+        return False
+    org = await db.get(Organization, device.org_id)
+    return org is not None and leave_wanted_for(org, device)
+
+
+def begin_leave(row: DomainJoin) -> bool:
+    """Move a row towards "left". True: the PC is (or may be) joined to our domain and must unjoin; False: it is
+    done already, because the PC never joined (the blob is dropped) or has left."""
+    if row.state in m.LEAVE_IN_PROGRESS:
+        return True
+    if row.state == m.LEFT:
+        return False
+    row.last_error, row.attempts, row.next_attempt_at = None, 0, None
+    if row.state in m.JOINED_TO_OURS:
+        row.state = m.LEAVING
+        return True
+    # Not joined (requested, provisioning, ready, failed, invalid_name, unsupported_edition, joined_other_domain):
+    # nothing to unjoin. A request still with the DC finds the row moved on and drops its result (service.py).
+    row.state, row.blob_enc, row.blob_created_at = m.LEFT, None, None
+    return False
+
+
+def cancel_leave(row: DomainJoin) -> None:
+    """Leave is no longer wanted. A PC that left (or unjoined, waiting for the restart) joins again through the normal
+    path, reusing its account; one that never unjoined is still joined and must NOT be provisioned again (reuse would
+    reset the machine password of an account in use)."""
+    if row.state in (m.LEFT, m.LEFT_PENDING_REBOOT):
+        row.state, row.reuse, row.attempts, row.next_attempt_at, row.last_error = m.REQUESTED, True, 0, None, None
+    elif row.state in (m.LEAVING, m.LEAVE_FAILED):
+        row.state, row.last_error = m.JOINED, None
+
+
+async def start_leave(db: AsyncSession, device: Device) -> bool:
+    """Tell a device to leave the domain (phase 6 calls this on retire). Returns True when the PC must really unjoin
+    (the caller then waits for it to report `left`), False when it is done at once (no row, never joined, or left).
+    Only changes the session: the caller commits, and wakes the agent (core.device.updated does)."""
+    row = (await db.execute(select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
+    return row is not None and begin_leave(row)
+
+
+async def needs_leave(db: AsyncSession, device: Device) -> bool:
+    """Is the PC joined to our domain, or on its way out of it (so a retire has to wait for it)?"""
+    state = await db.scalar(select(DomainJoin.state).where(DomainJoin.device_id == device.id))
+    return state in m.NEEDS_LEAVE
 
 
 class DomainJoinModule(Module):
     name = "domainjoin"
+    feature = "domain"
+    requires = ("directory",)
+    # A PC that is leaving the domain must still be able to report, and the Devices page must still see the leave
+    # (Domain off is when PCs leave). /status is read-only and needs core.devices.read.
+    always_open = ("/agent/report", "/status")
     title = "Domain join"
     description = "Joins approved computers to the school's Windows domain through their agents"
     # Building-level (neither room_scoped nor org_wide): a manager of one building acts on that
@@ -126,6 +196,9 @@ class DomainJoinModule(Module):
 
         self.service = DomainJoinService()
 
+    async def device_retiring(self, db: AsyncSession, device: Device) -> bool:
+        return await start_leave(db, device)
+
     def router(self) -> APIRouter:
         from smp.modules.domainjoin.api import router
 
@@ -137,6 +210,7 @@ class DomainJoinModule(Module):
         for subject in ("core.device.*", "core.policy.changed"):
             bus.subscribe(subject, self.service.on_event)
         bus.subscribe("core.settings.changed", self.service.on_settings_changed)
+        bus.subscribe("core.modules.changed", self.service.on_modules_changed)
 
     async def startup(self) -> None:
         await self.service.start()
@@ -147,22 +221,27 @@ class DomainJoinModule(Module):
     async def agent_config(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:
         """The "domainjoin" section: absent unless the policy is on for this PC, it is approved and the
         directory is ready. Pure function of the database (configs are hashed): the same state gives the
-        same section. "blob": a provisioned blob waits to be fetched."""
+        same section. "blob": a provisioned blob waits to be fetched. A PC being retired gets the leave section instead."""
         if device.status != DeviceStatus.ACTIVE or device.agent_public_key is None:
             return None
         org = await db.get(Organization, device.org_id)  # the PC's own unit: its domain, its DC's files
-        if org is None or (info := ldapconn.readiness(unit_of(org)).info) is None:
+        if org is None:
+            return None
+        row = (await db.execute(select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
+        if leave_wanted_for(org, device):
+            return await self._leave_section(db, device, org, row)
+        if (info := ldapconn.readiness(unit_of(org)).info) is None:
             return None
         if (policy := await domainjoin_policy(db, device)) is None:
             return None
-        from smp.modules.domainjoin.models import NEEDS_AGENT_DNS, NOT_JOINED, DomainJoin
-
-        row = (await db.execute(select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
         state = row.state if row is not None else initial_state(device)
         blob = row is not None and row.blob_enc is not None
-        if state in NOT_JOINED and not await agentdns_applies(db, device):
+        if state in m.NOT_JOINED and not await agentdns_applies(db, device):
             # A deployed agent only logs `state` and joins when `blob` is true, so it simply waits.
-            state, blob = NEEDS_AGENT_DNS, False
+            state, blob = m.NEEDS_AGENT_DNS, False
+        # A leave that is no longer wanted: show what the row becomes at the next pass (service.py), so the section
+        # does not change twice. (A PC that never unjoined is still joined; one that left joins again.)
+        state = {m.LEFT: m.REQUESTED, m.LEFT_PENDING_REBOOT: m.REQUESTED, m.LEAVING: m.JOINED, m.LEAVE_FAILED: m.JOINED}.get(state, state)
         return {
             "enabled": True,
             "domain": info.domain,
@@ -171,6 +250,54 @@ class DomainJoinModule(Module):
             "blob": blob,
             "reboot": {"nightly": policy.nightly_reboot},
         }
+
+    async def agent_config_off(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:
+        """The unit has Domain off: a PC that is (or may be) joined is told to leave; the rest gets nothing."""
+        org = await db.get(Organization, device.org_id)
+        if org is None or not leave_wanted_for(org, device):
+            return None
+        row = (await db.execute(select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
+        return await self._leave_section(db, device, org, row)
+
+    @staticmethod
+    async def _leave_section(db: AsyncSession, device: Device, org: Organization, row: DomainJoin | None) -> dict[str, Any] | None:
+        """`leave: true`, no blob. Needs neither a ready DC nor the policy: the unjoin is local-only. The agent only has
+        to know which domain it is to leave (a PC joined to another domain is left alone)."""
+        if row is None or row.state not in m.NEEDS_LEAVE:
+            return None  # nothing to leave: left already, or never joined (the next pass settles those rows as left)
+        info = ldapconn.readiness(unit_of(org)).info
+        domain = info.domain if info else unit_of(org).ad_domain or row.reported_domain
+        if not domain:
+            return None
+        netbios = (info.netbios if info else org.ad_netbios) or domain.split(".")[0].upper()
+        nightly = policy.nightly_reboot if (policy := await domainjoin_policy(db, device)) else DomainJoinPolicy().nightly_reboot
+        return {
+            "enabled": True, "domain": domain, "netbios": netbios, "state": row.state, "blob": False, "leave": True,
+            "reboot": {"nightly": nightly},
+        }
+
+    async def feature_available(self, db: AsyncSession, org: Organization) -> str | None:
+        if get_settings().external_dc:
+            return "joining PCs to an external domain controller isn't supported yet"  # D15: leave works, join does not
+        if ldapconn.readiness(unit_of(org)).state == "not_configured":
+            return "no domain controller"
+        return None
+
+    async def toggle_check(self, db: AsyncSession, org: Organization, enabled: bool) -> dict[str, Any]:
+        """Refused both ways while the feature is unavailable. Otherwise: how many PCs the switch will move.
+        shortcut: will_join counts every PC that left, whatever the policy says, and takes no account of the PCs
+        the policy does not target; good enough for a warning, exact counts need a policy lookup per PC."""
+        if reason := await self.feature_available(db, org):
+            raise AppError(409, "module.unavailable", reason, feature=self.feature)
+        rows = (await db.execute(select(DomainJoin.state, Device.agent_capabilities, Device.retiring_at).join(
+            Device, Device.id == DomainJoin.device_id).where(
+            DomainJoin.org_id == org.id, Device.status == DeviceStatus.ACTIVE))).all()
+        leave = [caps for state, caps, _ in rows if state in m.JOINED_TO_OURS]
+        return {"domain": {
+            "will_join": sum(1 for state, _, retiring in rows if state in (m.LEFT, m.LEFT_PENDING_REBOOT) and retiring is None),
+            "will_leave": len(leave),
+            "too_old": sum(1 for caps in leave if "domain_leave" not in (caps or [])),
+        }}
 
 
 from smp.modules.domainjoin import models  # noqa: E402, F401  (so Alembic sees the tables)

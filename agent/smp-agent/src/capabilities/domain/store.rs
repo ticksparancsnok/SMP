@@ -20,6 +20,11 @@ pub struct Saved {
     /// while after it, so a server that keeps offering join data can't make a restart loop.
     #[serde(default)]
     pub last_join_unix: Option<u64>,
+    /// A leave that waits for its restart. Kept apart from `pending` on purpose: a finished
+    /// `pending` with the PC still in a workgroup means "the join didn't take" (failed),
+    /// which would be wrong for a leave. (Same shape: the restart detection is shared.)
+    #[serde(default)]
+    pub leave_pending: Option<Pending>,
 }
 
 pub struct Store {
@@ -62,10 +67,19 @@ mod tests {
         let saved = Saved {
             pending: Some(Pending { domain: "d".into(), uptime_s: 5, boot_unix: 6, joined_unix: 7, restart_requested: true }),
             last_join_unix: Some(7),
+            leave_pending: Some(Pending { domain: "d".into(), uptime_s: 8, boot_unix: 9, joined_unix: 10, restart_requested: false }),
         };
         store.save(&saved).unwrap();
         assert_eq!(store.load(), saved);
         std::fs::write(dir.path().join("domainjoin.json"), b"{ not json").unwrap();
         assert_eq!(store.load(), Saved::default());
+    }
+
+    #[test]
+    fn a_file_from_before_leaving_existed_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("domainjoin.json"), br#"{"last_join_unix": 7}"#).unwrap();
+        let saved = Store::new(dir.path()).load();
+        assert_eq!((saved.last_join_unix, saved.leave_pending), (Some(7), None));
     }
 }

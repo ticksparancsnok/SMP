@@ -24,6 +24,13 @@ pub trait Capability: Send {
         self.name()
     }
 
+    /// Extra markers this capability adds to the heartbeat's `capabilities` list, for
+    /// things the server must know this agent can do ("domain_leave"): an agent without
+    /// the marker is too old for that request. Each at most 32 characters (server limit).
+    fn features(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Called whenever the server's config changed; `section` is None when the server
     /// sends nothing for this capability (it should then stop / stay idle).
     fn apply_config(&mut self, section: Option<&Value>);
@@ -68,8 +75,10 @@ impl Registry {
         }
     }
 
+    /// What the heartbeat reports (and the start-up log shows): every capability's name,
+    /// followed by its feature markers. The server checks the list for the markers.
     pub fn names(&self) -> Vec<&'static str> {
-        self.capabilities.iter().map(|c| c.name()).collect()
+        self.capabilities.iter().flat_map(|c| std::iter::once(c.name()).chain(c.features().iter().copied())).collect()
     }
 }
 
@@ -120,5 +129,23 @@ mod tests {
         reg.apply(&serde_json::json!({"lock": {"x": 1}, "classroom": {"active": false}}));
         assert_eq!(seen.lock().unwrap()[0], Some(serde_json::json!({"active": false})));
         assert_eq!(reg.names(), ["lock"]);
+    }
+
+    struct WithFeatures;
+    impl Capability for WithFeatures {
+        fn name(&self) -> &'static str {
+            "domain"
+        }
+        fn features(&self) -> &'static [&'static str] {
+            &["domain_leave"]
+        }
+        fn apply_config(&mut self, _section: Option<&Value>) {}
+    }
+
+    #[test]
+    fn feature_markers_follow_the_name_in_the_reported_list() {
+        let reg = Registry::new(vec![Box::new(WithFeatures), Box::new(SharedSection(Arc::default()))]);
+        assert_eq!(reg.names(), ["domain", "domain_leave", "lock"]);
+        assert!(reg.names().iter().all(|n| n.len() <= 32));
     }
 }

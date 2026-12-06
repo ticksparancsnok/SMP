@@ -70,6 +70,8 @@ class Organization(UUIDPk, Timestamps, Base):
     ad_domain: Mapped[str | None] = mapped_column(String(255))
     ad_netbios: Mapped[str | None] = mapped_column(String(15))
     dc_ip: Mapped[str | None] = mapped_column(String(45))
+    # Modules this unit switched off (names, e.g. ["dns", "agentdns"]); empty = all on. See orgs.module_on.
+    disabled_modules: Mapped[list[str]] = mapped_column(JSONType, default=list, server_default=text("'[]'"))
 
 
 # --------------------------------------------------------------------------- people
@@ -306,7 +308,7 @@ class Device(UUIDPk, Timestamps, OrgScoped, Base):
     # "lock", "remote", ...]): the UI offers a feature only to agents that have it.  # ruff: ignore[line-too-long]
     # None: the agent hasn't sent a heartbeat since it was approved.
     agent_capabilities: Mapped[list[Any] | None] = mapped_column(JSONType)
-    # A staff member (a user with classroom.staff_session) is logged in at this PC, so the
+    # A staff member (a user with directory.staff_session) is logged in at this PC, so the
     # classroom module's screen lock, monitoring and remote control are off for it (Phase S).
     # Set only by the heartbeat, only while the classroom setting staff_exemption is on.
     staff_session: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
@@ -317,6 +319,8 @@ class Device(UUIDPk, Timestamps, OrgScoped, Base):
     os_name: Mapped[str | None] = mapped_column(String(64))
     os_version: Mapped[str | None] = mapped_column(String(64))
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Set while a retire waits for the PC to leave the domain: the status stays ACTIVE until the agent reports it left.
+    retiring_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     notes: Mapped[str] = mapped_column(Text, default="")
 

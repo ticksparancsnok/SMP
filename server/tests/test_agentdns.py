@@ -646,7 +646,7 @@ async def test_changes_through_the_api_take_effect_at_once(app, admin, dns):
     assert (await admin.delete(f"/api/v1/policy-assignments/{off}")).status_code == 204
     await settle(app)
     assert (await doh(agent, make_query())).status_code == 200
-    assert (await admin.patch(f"/api/v1/devices/{device_id}", json={"status": "retired"})).status_code == 200
+    assert (await admin.post(f"/api/v1/devices/{device_id}/retire")).status_code == 200
     await settle(app)
     assert (await doh(agent, make_query())).status_code == 401
 

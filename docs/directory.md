@@ -14,7 +14,7 @@ The module does nothing unless `SMP_AD_DOMAIN` is set and the DC has published i
 DC=ad,DC=iskola,DC=hu
 +- OU=SMP
    +- OU=Users
-   |   +- OU=Staff        users with a role that carries classroom.staff_session
+   |   +- OU=Staff        users with a role that carries directory.staff_session
    |   +- OU=Students     every other user with a role
    |   +- OU=Disabled     users with no role (account disabled); users deleted in SMP
    +- OU=Groups          one security group per SMP group (class)
@@ -33,7 +33,7 @@ Computer accounts are not made by this module: the domain join (module `domainjo
 ### Who gets an account, and where
 
 - **Every SMP user gets an account**, except users flagged `local_only` (`users.local_only`). `smp bootstrap` flags the first administrator: the break-glass login that works while the DC is down. A user who becomes `local_only` later is treated as deleted (below).
-- **OU by roles**, recomputed on every sync, so a role change moves the account: Staff when any of the user's roles holds the `classroom.staff_session` permission (the role table decides, so a new role needs no change here), Students when the user has any other role, Disabled (and the account disabled) when the user has none. The same definition gives the `SMP-Staff` group.
+- **OU by roles**, recomputed on every sync, so a role change moves the account: Staff when any of the user's roles holds the `directory.staff_session` permission (the role table decides, so a new role needs no change here), Students when the user has any other role, Disabled (and the account disabled) when the user has none. The same definition gives the `SMP-Staff` group.
 - **Disabled in SMP** (`users.disabled`) disables the account (it stays in its OU).
 - A new account is created in one operation with a random password nobody knows and "must change at next logon". Real passwords are Phase 8's.
 - **Activation seen at the PC:** a user who replaces a one-time (or admin-set) password at a Windows logon screen is no longer "Awaiting activation" after the next full sync (at most `reconcile_interval_minutes` later): the sync reads `pwdLastSet` and, when the domain password was set after SMP's, clears the one-time password state as a portal login would (audit `directory.user.activated`). A new one-time password issued while the sync runs is never cleared (the row is re-checked under a lock).

@@ -23,6 +23,7 @@ class ShortlinksSettings(BaseModel):
 
 class ShortlinksModule(Module):
     name = "shortlinks"
+    feature = "shortlinks"
     title = "Short links"
     description = "Short links with expiry and per-teacher ownership"
 

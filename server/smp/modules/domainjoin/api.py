@@ -29,10 +29,21 @@ from smp.core.config import get_settings
 from smp.core.context import Ctx, require
 from smp.core.errors import AppError
 from smp.core.events import Event
-from smp.core.models import Device, DeviceStatus, Policy, PolicyAssignment
+from smp.core.models import Device, DeviceStatus, Organization, Policy, PolicyAssignment
 from smp.core.security import decrypt_secret
 from smp.modules.agent.api import _audit, authenticate_agent
-from smp.modules.domainjoin import KIND, MANAGE, NAME_HELP, agentdns_applies, domainjoin_policy, initial_state, valid_netbios_name
+from smp.modules.domainjoin import (
+    KIND,
+    MANAGE,
+    NAME_HELP,
+    agentdns_applies,
+    domainjoin_policy,
+    initial_state,
+    leave_wanted,
+    leave_wanted_for,
+    start_leave,
+    valid_netbios_name,
+)
 from smp.modules.domainjoin import models as m
 from smp.modules.domainjoin.models import DomainJoin
 from smp.modules.domainjoin.service import ERROR_MAX, DomainJoinService, building_ids_of
@@ -54,6 +65,15 @@ async def _enabled_device(s, found) -> Device:
     device = await s.get(Device, found.id)
     if (device is None or device.org_id != found.org_id or device.status != DeviceStatus.ACTIVE
             or device.agent_public_key is None or await domainjoin_policy(s, device) is None):
+        raise AppError(status.HTTP_403_FORBIDDEN, "domainjoin.not_enabled", "joining the domain is not enabled for this computer")
+    return device
+
+
+async def _reporting_device(s, found) -> Device:
+    """The agent's device for a report: approved (ACTIVE with a key). Not the unit's Domain switch: a PC that is leaving
+    must be heard while the feature is off. (The policy is checked by the caller, which knows the state reported.)"""
+    device = await s.get(Device, found.id)
+    if device is None or device.org_id != found.org_id or device.status != DeviceStatus.ACTIVE or device.agent_public_key is None:
         raise AppError(status.HTTP_403_FORBIDDEN, "domainjoin.not_enabled", "joining the domain is not enabled for this computer")
     return device
 
@@ -91,7 +111,7 @@ async def blob(request: Request) -> JSONResponse:
 
 class ReportIn(BaseModel):
     state: Literal["unsupported_edition", "invalid_name", "joined_other_domain", "joined_pending_reboot", "joined",
-                   "trust_broken", "failed"]
+                   "trust_broken", "failed", "left_pending_reboot", "left", "leave_failed"]
     domain: str | None = Field(None, max_length=255)  # the domain the PC is joined to now, if any
     edition: str | None = Field(None, max_length=64)  # Windows edition, e.g. "Professional"
     error: str | None = Field(None, max_length=ERROR_MAX)
@@ -105,26 +125,38 @@ class ReportOut(BaseModel):
 async def report(request: Request) -> ReportOut:
     """How the join went on the PC (a signed request). Everything is stored; a change of state is audited.
     The blob is deleted once the PC has joined, and when it can't use it (it stays after a failure: the
-    PC may try again)."""
+    PC may try again). A PC that reports `left` while its device is being retired is retired now."""
     found, raw = await authenticate_agent(request)
     try:
         body = ReportIn.model_validate_json(raw or b"{}")
     except ValidationError as e:
         raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "domainjoin.bad_request", "invalid body") from e
     async with db.sessionmaker()() as s:
-        device = await _enabled_device(s, found)
+        device = await _reporting_device(s, found)
+        wanted = await leave_wanted(s, device)
+        # The policy is needed for a join report only: a leave is heard without it, and a PC that must leave is heard
+        # whatever it says (a stale `joined` is turned back into `leaving` below).
+        if not wanted and body.state not in (m.LEFT_PENDING_REBOOT, m.LEFT, m.LEAVE_FAILED) and await domainjoin_policy(s, device) is None:
+            raise AppError(status.HTTP_403_FORBIDDEN, "domainjoin.not_enabled", "joining the domain is not enabled for this computer")
         row = (await s.execute(select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
         if row is None:
             row = DomainJoin(org_id=device.org_id, device_id=device.id, state=m.REQUESTED, machine_name=device.hostname)
             s.add(row)
         old_state, old_error = row.state, row.last_error
         row.state = body.state
-        row.last_error = (body.error or None) if body.state not in (m.JOINED, m.JOINED_PENDING_REBOOT) else None
+        row.last_error = (body.error or None) if body.state not in (m.JOINED, m.JOINED_PENDING_REBOOT, m.LEFT, m.LEFT_PENDING_REBOOT) else None
         row.reported_at, row.reported_domain, row.edition = datetime.now(UTC), body.domain, body.edition
         if body.state != m.FAILED:  # a failed PC may try again with the blob; in every other state it has no use
             row.blob_enc = row.blob_created_at = None
         if body.state in (m.JOINED, m.JOINED_PENDING_REBOOT):
             row.attempts, row.next_attempt_at = 0, None
+        if wanted and body.state in m.JOINED_TO_OURS:
+            await start_leave(s, device)  # a stale report must not undo the order to leave
+        retired = wanted and body.state == m.LEFT and device.retiring_at is not None
+        if retired:  # the retire waited for this (D4): the PC is out of the domain, the account stays (D11)
+            device.status, device.retiring_at = DeviceStatus.RETIRED, None
+            _audit(s, found.org_id, "core.device.retire", request, device,
+                   {"hostname": device.hostname, "reason": "left the domain"}, building_ids=await building_ids_of(s, device))
         changed = (old_state, old_error) != (row.state, row.last_error)
         if changed:
             details = {"hostname": device.hostname, "domain": body.domain, "edition": body.edition, "error": row.last_error}
@@ -133,12 +165,17 @@ async def report(request: Request) -> ReportOut:
             _audit(s, found.org_id, f"domainjoin.{body.state}", request, device, details, building_ids=await building_ids_of(s, device))
         await s.commit()
         state = row.state
+        event = {"id": str(device.id), "hostname": device.hostname, "room_id": str(device.room_id) if device.room_id else None}
     if changed and old_state != state:  # the PC's own config shows the state; the directory module follows it
         bus = request.app.state.bus
         await bus.publish(Event(subject="domainjoin.state_changed", org_id=found.org_id, payload={
             "device_id": str(found.id), "state": state, "old_state": old_state}))
         await bus.publish(Event(subject="agent.config.changed", org_id=found.org_id, payload={
             "device_id": str(found.id), "reason": "domain join state changed"}))
+    if retired:
+        await request.app.state.bus.publish(Event(subject="core.device.updated", org_id=found.org_id, payload=event))
+    if state in (m.LEFT, m.LEFT_PENDING_REBOOT, m.LEAVE_FAILED) and not wanted:
+        _service(request).kick_background()  # the leave was cancelled meanwhile: the PC joins again
     return ReportOut(state=state)
 
 
@@ -149,7 +186,7 @@ class DeviceJoin(BaseModel):
     device_id: uuid.UUID
     enabled: bool  # joining is on for it by policy
     # None: not on, or not approved yet and nothing happened. Otherwise one of requested, provisioning, ready,
-    # joined_pending_reboot, joined, unsupported_edition, invalid_name, joined_other_domain, trust_broken, failed,
+    # joined_pending_reboot, joined, leaving, left_pending_reboot, left, leave_failed, unsupported_edition, invalid_name, joined_other_domain, trust_broken, failed,
     # needs_agent_dns (not joined yet, and agentdns does not apply to it: nothing is provisioned) and external_dc
     # (not joined yet, and the domain is an external DC: SMP provisions nothing).
     state: str | None = None
@@ -162,9 +199,12 @@ class DeviceJoin(BaseModel):
     reported_at: datetime | None = None  # the PC's last report
     domain: str | None = None  # the domain the PC says it is joined to
     edition: str | None = None  # its Windows edition, as it reported
+    # It has to leave the domain (Domain off, or being retired), is joined or on its way out, and its agent has no
+    # "domain_leave" capability: it is too old and stays joined.
+    leave_unsupported: bool = False
 
 
-async def _entry(s, device: Device, row: DomainJoin | None, enabled: bool) -> DeviceJoin:
+async def _entry(s, device: Device, row: DomainJoin | None, enabled: bool, org: Organization) -> DeviceJoin:
     state = row.state if row is not None else (initial_state(device) if enabled and device.status == DeviceStatus.ACTIVE else None)
     if enabled and state in m.NOT_JOINED and get_settings().external_dc:
         state = "external_dc"  # shown only: SMP provisions no joins with an external domain controller
@@ -173,8 +213,11 @@ async def _entry(s, device: Device, row: DomainJoin | None, enabled: bool) -> De
     if row is None:
         return DeviceJoin(device_id=device.id, enabled=enabled, state=state,
                           error=NAME_HELP if state == m.INVALID_NAME else None)
+    unsupported = (row.state in m.NEEDS_LEAVE and leave_wanted_for(org, device)
+                   and "domain_leave" not in (device.agent_capabilities or []))
     return DeviceJoin(
         device_id=device.id, enabled=enabled, state=state, machine_name=row.machine_name or None, error=row.last_error,
+        leave_unsupported=unsupported,
         attempts=row.attempts, next_attempt_at=row.next_attempt_at, blob_waiting=row.blob_enc is not None,
         delivered_at=row.delivered_at, reported_at=row.reported_at, domain=row.reported_domain, edition=row.edition,
     )
@@ -192,7 +235,8 @@ async def join_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))) 
         select(PolicyAssignment.id).join(Policy, Policy.id == PolicyAssignment.policy_id)
         .where(PolicyAssignment.org_id == ctx.org_id, Policy.kind == KIND).limit(1)
     ) is not None
-    return [await _entry(ctx.db, d, rows.get(d.id), any_policy and await domainjoin_policy(ctx.db, d) is not None) for d in devices]
+    org = await ctx.get_org()
+    return [await _entry(ctx.db, d, rows.get(d.id), any_policy and await domainjoin_policy(ctx.db, d) is not None, org) for d in devices]
 
 
 # --------------------------------------------------------------------------- retry
@@ -228,7 +272,7 @@ async def retry(device_id: uuid.UUID, ctx: Ctx = Depends(require(MANAGE, any_roo
     ctx.audit("domainjoin.retry", device, {"hostname": device.hostname, "from": old_state, "to": row.state})
     await ctx.commit()
     _service_of(ctx).kick_background()
-    return await _entry(ctx.db, device, row, True)
+    return await _entry(ctx.db, device, row, True, await ctx.get_org())
 
 
 def _service_of(ctx: Ctx) -> DomainJoinService:
