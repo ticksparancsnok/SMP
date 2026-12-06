@@ -37,7 +37,9 @@ def app_error(e: DirectoryError) -> AppError:
     """The API's answer to a failure of the directory. What is the user's to know is kept (the password policy said no, the
     account is locked, the current password is wrong); anything else is "the directory can't be used" (the details are logged)."""
     if isinstance(e, passwords.PasswordRejected):
-        return AppError(e.status, e.code, e.message, **({"reason": e.reason} if e.reason else {}))
+        if e.reason:
+            return AppError(e.status, e.code, e.message, reason=e.reason)
+        return AppError(e.status, e.code, e.message)
     if isinstance(e, passwords.WrongPassword | passwords.AccountLocked) or e.code == "directory.external":
         return AppError(e.status, e.code, e.message)
     log.warning("directory: %s: %s", e.code, e.message)

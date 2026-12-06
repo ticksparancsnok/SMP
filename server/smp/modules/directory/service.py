@@ -160,8 +160,9 @@ async def _unit_or_none(org_id: uuid.UUID) -> Unit | None:
 
 
 @asynccontextmanager
-async def _advisory_lock(org_id: uuid.UUID) -> AsyncIterator[None]:
-    """One run per school across processes (the server and `smp directory-sync`)."""
+async def directory_lock(org_id: uuid.UUID) -> AsyncIterator[None]:
+    """One run per school across processes (the server and `smp directory-sync`); a guest's password set waits for it too
+    (passwords.py, _reset_account)."""
     key = int.from_bytes(org_id.bytes[:8], "big", signed=True) ^ 0x4449524543  # "DIREC"
     async with db.sessionmaker()() as s:
         await s.execute(text("SELECT pg_advisory_lock(:k)"), {"k": key})
@@ -319,6 +320,9 @@ class DirectoryService:
         """Wait for the scheduled runs (tests)."""
         while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
+            # a task that has finished stays in the set until its discard callback runs on the next loop pass;
+            # gather() over finished tasks returns without yielding, so yield here or this loop never ends
+            await asyncio.sleep(0)
 
     async def run_quiet(self, org_id: uuid.UUID, reason: str, bus: Any = None) -> None:
         """run() for the timer and events: never raises, the failure is in the status."""
@@ -362,7 +366,7 @@ class DirectoryService:
             st = self.state(org_id)
             st.running = True
             try:
-                async with _advisory_lock(org_id):
+                async with directory_lock(org_id):
                     return await self._run_locked(org_id, unit, info, reason, registry, only_users, session, bus, only_ous)
             finally:
                 st.running = False
@@ -382,7 +386,7 @@ class DirectoryService:
             st = self.state(org_id)
             st.running = True
             try:
-                async with _advisory_lock(org_id):
+                async with directory_lock(org_id):
                     return await self._run_external_locked(org_id, unit, app, reason, settings, st)
             finally:
                 st.running = False
@@ -619,16 +623,16 @@ async def _clear_activated(org_id: uuid.UUID, pending: dict[uuid.UUID, datetime]
     try:
         async with db.sessionmaker()() as s:
             users = (await s.execute(select(User).where(User.org_id == org_id, User.id.in_(list(todo))).with_for_update())).scalars()
-            for u in users:
-                if (u.updated_at != pending[u.id] or u.auth_source != LDAP_SOURCE or u.local_only
-                        or not (u.must_change_password or u.otp_secret is not None)):
+            for user in users:
+                if (user.updated_at != pending[user.id] or user.auth_source != LDAP_SOURCE or user.local_only
+                        or not (user.must_change_password or user.otp_secret is not None)):
                     continue
-                u.must_change_password = False
-                clear_otp(u)
+                user.must_change_password = False
+                clear_otp(user)
                 s.add(AuditLog(
                     org_id=org_id, actor_type="system", actor_name="directory", action="directory.user.activated",
-                    target_type="user", target_id=str(u.id), building_ids=_uuids(todo[u.id][1]),
-                    details={"username": u.username, "reason": "the password was changed in the domain"}))
+                    target_type="user", target_id=str(user.id), building_ids=_uuids(todo[user.id][1]),
+                    details={"username": user.username, "reason": "the password was changed in the domain"}))
             await s.commit()
     except Exception:  # noqa: BLE001 - a missed clearing is tried again by the next run; it must not fail this one
         log.exception("directory: could not clear the one-time passwords of users who changed them in the domain")

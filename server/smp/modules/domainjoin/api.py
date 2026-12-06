@@ -36,6 +36,7 @@ from smp.modules.domainjoin import (
     KIND,
     MANAGE,
     NAME_HELP,
+    DomainJoinModule,
     agentdns_applies,
     domainjoin_policy,
     initial_state,
@@ -276,4 +277,6 @@ async def retry(device_id: uuid.UUID, ctx: Ctx = Depends(require(MANAGE, any_roo
 
 
 def _service_of(ctx: Ctx) -> DomainJoinService:
-    return ctx.registry.get("domainjoin").service
+    module = ctx.registry.get("domainjoin")
+    assert isinstance(module, DomainJoinModule)  # these routes are this module's own
+    return module.service

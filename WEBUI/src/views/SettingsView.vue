@@ -57,8 +57,9 @@ const gateway = ref<TunnelGateway | null>(null)
 const loadGateway = async () => {
   gateway.value = await api.get<TunnelGateway>('/tunnel/gateway').catch(() => null)
 }
-// A problem only exists in an install with several units: there each unit must name its tunnel network.
-const tunnelRequired = computed(() => (gateway.value?.problem ? ['subnet'] : []))
+// The subnet problems exist only in an install with several units: there each unit must name its tunnel network.
+// "no_endpoint" is about the endpoints (either one will do), so it marks nothing as required.
+const tunnelRequired = computed(() => (gateway.value?.problem && gateway.value.problem !== 'no_endpoint' ? ['subnet'] : []))
 
 // Bumped when the directory settings were saved, so its status block looks again.
 const directoryReload = ref(0)

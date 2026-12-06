@@ -155,6 +155,7 @@ async def put_frame(request: Request):
 
     w, h = size("x-smp-frame-size")
     sw, sh = size("x-smp-screen-size")
+    assert device.room_id is not None  # is_watched() is False without a room: answered 409 above
     mod.frames.put(device.id, kind, Frame(jpeg=body, width=w, height=h, screen_width=sw or w, screen_height=sh or h,
                                           room_id=device.room_id))
 

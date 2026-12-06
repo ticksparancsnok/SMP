@@ -64,6 +64,13 @@ async def settle(app) -> None:
     await app.state.bus.drain()
 
 
+def last_run(org_id: uuid.UUID) -> service_mod.RunInfo:
+    """The unit's last directory run: there must have been one."""
+    run = service.state(org_id).last_run
+    assert run is not None
+    return run
+
+
 async def mk_user(org, username, *roles, display=None, local_only=False, disabled=False) -> User:
     """A user in the database. A role is a name, or (name, building_id, room_id)."""
     async with db.sessionmaker()() as s:
@@ -140,7 +147,7 @@ async def test_run_syncs_maps_audits_and_publishes(app, org, dc):  # noqa: F811
     assert set(users) == {f"user:{d[k].id}" for k in ("teacher", "mgr", "anna")} | {u for u in users if u.endswith(admin_id)}
     r = users[f"user:{d['anna'].id}"]
     assert r.state == "active" and r.sam_account_name == "anna" and r.dn == f"CN=Anna Kiss,{STUDENTS}"
-    assert r.object_sid.startswith("S-1-5-21-111-222-333-") and len(r.object_guid) == 36
+    assert r.object_sid is not None and r.object_sid.startswith("S-1-5-21-111-222-333-") and len(r.object_guid) == 36
     assert len(await rows(org, "group")) == 1 and len(await rows(org, "rolegroup")) == 7 + 3 and len(await rows(org, "ou")) == 10 + 2  # the fixed ones, the building, the room
 
     log = await audit(org, "directory.sync")
@@ -150,7 +157,7 @@ async def test_run_syncs_maps_audits_and_publishes(app, org, dc):  # noqa: F811
 
     # the status block
     st = service.state(org.id)
-    assert st.last_run is info and st.last_success_at and st.next_due_at > utcnow() + timedelta(minutes=14)
+    assert st.last_run is info and st.last_success_at and st.next_due_at is not None and st.next_due_at > utcnow() + timedelta(minutes=14)
 
 
 async def test_second_run_is_silent(app, org, dc):  # noqa: F811
@@ -168,6 +175,7 @@ async def test_lookups(app, org, dc):  # noqa: F811
     d = await school(org)
     await service.run(org.id)
     r = (await rows(org, "user"))[f"user:{d['mgr'].id}"]
+    assert r.object_sid is not None
     async with db.sessionmaker()() as s:
         u = await lookup.user_by_sid(s, org.id, r.object_sid.lower())  # case-insensitive
         assert u is not None and u.id == d["mgr"].id
@@ -252,7 +260,8 @@ async def test_errors_are_per_object_audited_once_with_buildings(app, org, dc): 
     assert errs[0].actor_type == "system" and errs[0].target_id == str(bad.id) and errs[0].building_ids == [uuid.UUID(bid)]
     assert "bad" in errs[0].details["message"]
     # a failed run is retried soon, not after the full interval
-    assert service.state(org.id).next_due_at < utcnow() + timedelta(seconds=service_mod.RETRY_S + 5)
+    due = service.state(org.id).next_due_at
+    assert due is not None and due < utcnow() + timedelta(seconds=service_mod.RETRY_S + 5)
     # fixed: a clean run clears what was reported, so a later failure is reported again
     ldapconn.set_connection_factory(dc.factory)
     assert (await service.run(org.id)).ok
@@ -263,15 +272,12 @@ async def test_errors_are_per_object_audited_once_with_buildings(app, org, dc): 
 
 
 async def test_a_dc_that_cannot_be_reached_is_one_audit_row_not_one_per_retry(app, org, dc):  # noqa: F811
-    from ldap3.core.exceptions import LDAPSocketOpenError
 
     from smp.modules.directory import ldapconn
-    from tests.test_directory_support import SYNC_DN, SYNC_PASSWORD, DirMock
+    from tests.test_directory_support import SYNC_DN, SYNC_PASSWORD, UnreachableMock
 
     def down(info, user, password):
-        c = DirMock(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
-        c.bind = lambda: (_ for _ in ()).throw(LDAPSocketOpenError("down"))  # type: ignore[method-assign]
-        return c
+        return UnreachableMock(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
 
     ldapconn.set_connection_factory(down)
     for _ in range(3):
@@ -373,7 +379,7 @@ async def test_a_burst_of_events_is_one_run_and_runs_never_overlap(app, org, dc,
     assert len(service._tasks) == 1
     await service.wait_idle()
     assert stats["runs"] == 1  # ten changes, one run
-    assert service.state(org.id).last_run.reason == "event"
+    assert last_run(org.id).reason == "event"
     # a change while a run is going on gets a run of its own afterwards
     gate = threading.Event()
     stats = slow_work(monkeypatch, gate=gate)
@@ -419,7 +425,7 @@ async def test_events_trigger_a_sync_and_unrelated_ones_do_not(app, org, dc, adm
     assert r.status_code == 201, r.text
     await settle(app)
     assert dc.find("newbie")[0].startswith("CN=newbie,")
-    assert service.state(org.id).last_run.reason == "event"
+    assert last_run(org.id).reason == "event"
     assert [e.payload["reason"] for e in mine] == ["event"] and theirs == []
     # a rename of a group shows up too (core.group.updated)
     g = (await admin.post("/api/v1/groups", json={"name": "11.A"})).json()
@@ -436,7 +442,8 @@ async def test_events_trigger_a_sync_and_unrelated_ones_do_not(app, org, dc, adm
     assert r.status_code == 200, r.text
     await settle(app)
     assert service.state(org.id).last_run is not stamp
-    assert service.state(org.id).next_due_at > utcnow() + timedelta(minutes=29)
+    due = service.state(org.id).next_due_at
+    assert due is not None and due > utcnow() + timedelta(minutes=29)
 
 
 async def test_events_do_nothing_without_a_domain(app, org, admin, monkeypatch):
@@ -589,14 +596,11 @@ async def test_status_error_state_and_unreachable_dc(app, org, admin, dc):  # no
     r = await admin.post(SYNC)
     assert r.status_code == 200 and r.json()["ok"] is False and len(r.json()["errors"]) == 1
     assert (await admin.get(STATUS)).json()["state"] == "error"
-    from ldap3.core.exceptions import LDAPSocketOpenError
 
-    from tests.test_directory_support import SYNC_DN, SYNC_PASSWORD, DirMock
+    from tests.test_directory_support import SYNC_DN, SYNC_PASSWORD, UnreachableMock
 
     def down(info, user, password):
-        c = DirMock(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
-        c.bind = lambda: (_ for _ in ()).throw(LDAPSocketOpenError("down"))  # type: ignore[method-assign]
-        return c
+        return UnreachableMock(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
 
     ldapconn.set_connection_factory(down)
     r = await admin.post(SYNC)
@@ -734,6 +738,7 @@ async def test_nothing_outside_the_managed_ou_is_touched_by_a_full_life_cycle(ap
         await s.delete(await s.get(User, d["anna"].id))
         await s.delete(await s.get(Group, d["cls"].id))
         u = await s.get(User, d["teacher"].id)
+        assert u is not None
         u.display_name = "Renamed Teacher"
         await s.commit()
     await service.run(org.id)
@@ -802,6 +807,7 @@ async def test_computer_ou_dn_makes_the_ou_path_for_a_room_a_building_less_room_
     # a rename is followed: ask again for the DN
     async with db.sessionmaker()() as s:
         b = await s.get(Building, uuid.UUID(bid))
+        assert b is not None
         b.name = "Main Campus"
         await s.commit()
     async with db.sessionmaker()() as s:
@@ -842,10 +848,9 @@ async def test_computer_ou_dn_sees_the_callers_uncommitted_room_and_works_before
 
 
 async def test_computer_ou_dn_raises_the_modules_errors(app, org, dc, tmp_path, monkeypatch):  # noqa: F811
-    from ldap3.core.exceptions import LDAPSocketOpenError
 
     from smp.modules.directory import ldapconn
-    from tests.test_directory_support import SYNC_DN, SYNC_PASSWORD, DirMock
+    from tests.test_directory_support import SYNC_DN, SYNC_PASSWORD, UnreachableMock
 
     dev = await mk_device(org, "PC-01")
     async with db.sessionmaker()() as s:
@@ -860,9 +865,7 @@ async def test_computer_ou_dn_raises_the_modules_errors(app, org, dc, tmp_path, 
         await s.commit()
 
     def down(info, user, password):
-        c = DirMock(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
-        c.bind = lambda: (_ for _ in ()).throw(LDAPSocketOpenError("down"))  # type: ignore[method-assign]
-        return c
+        return UnreachableMock(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
 
     ldapconn.set_connection_factory(down)
     async with db.sessionmaker()() as s:
@@ -916,7 +919,7 @@ async def test_computer_accounts_follow_their_device_from_the_join_to_the_purge(
     assert dc.has(moved) and not dc.has(account) and dc.has(f"CN=PC-02,{ou}")
     assert [w[0] for w in dc.writes if w[0] != "members"] == ["move"]  # one modifyDN: the account
     row = (await rows(org, "computer"))[f"computer:{dev.id}"]
-    assert row.object_guid == guid and row.dn == moved and service.state(org.id).last_run.reason == "event"
+    assert row.object_guid == guid and row.dn == moved and last_run(org.id).reason == "event"
     # a PC that leaves its room
     r = await admin.patch(f"/api/v1/devices/{dev.id}", json={"room_id": None})
     assert r.status_code == 200, r.text
@@ -1042,7 +1045,8 @@ async def test_device_events_matter_only_with_the_domainjoin_module(app, org, dc
             stamp = service.state(org.id).last_run
             await app.state.bus.publish(Event(subject=subject, org_id=org.id, payload=payload))
             await settle(app)
-            assert service.state(org.id).last_run is not stamp and service.state(org.id).last_run.reason == "event", subject
+            run = service.state(org.id).last_run
+            assert run is not stamp and run is not None and run.reason == "event", subject
         stamp = service.state(org.id).last_run  # a policy change that is not a device moving does not
         for payload in ({}, {"device_id": "x"}, {"device_id": "x", "old_room_id": "y", "room_id": "y"}):
             await app.state.bus.publish(Event(subject="core.policy.changed", org_id=org.id, payload=payload))

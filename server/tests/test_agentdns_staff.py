@@ -157,6 +157,7 @@ async def test_audit_entry_when_a_pc_switches_to_or_from_unfiltered(app, admin, 
     await login(agent, "teacher")
     await login(agent, "teacher")  # no change: no second entry
     (start,) = await entries()
+    assert start.building_ids is not None
     assert start.action == "agentdns.unfiltered.start" and [str(b) for b in start.building_ids] == [building]
     assert start.details["user"] == "staff.teacher"
     await login(agent, "student")
@@ -227,10 +228,10 @@ async def test_migration_0027_renames_the_permission_in_tokens(app, admin):
     mig = importlib.import_module("smp.migrations.versions.20261205_0027_staff_permission")
     async with db.sessionmaker()() as s:
         org_id = (await s.execute(select(Organization.id))).scalars().first()
-        for name, perms in (("old", ["core.rooms.read", "classroom.staff_session"]), ("new", ["directory.staff_session"]),
+        for name, token_perms in (("old", ["core.rooms.read", "classroom.staff_session"]), ("new", ["directory.staff_session"]),
                             ("both", ["classroom.staff_session", "directory.staff_session"]), ("none", ["core.rooms.read"]),
                             ("empty", [])):
-            s.add(ApiToken(org_id=org_id, name=name, prefix=name.ljust(12, "x"), token_hash=name, permissions=perms))
+            s.add(ApiToken(org_id=org_id, name=name, prefix=name.ljust(12, "x"), token_hash=name, permissions=token_perms))
         await s.commit()
 
         async def perms() -> dict[str, list[str]]:
@@ -259,9 +260,13 @@ async def test_migration_0028_turns_the_switch_on_where_a_policy_had_the_flag(ap
             await s.run_sync(lambda ss: mig.switch_on_where_a_policy_had_it(ss.connection()))
             await s.commit()
             s.expire_all()
-            return (await s.get(ModuleSetting, (org_id, "dns"))).data
+            row = await s.get(ModuleSetting, (org_id, "dns"))
+            assert row is not None
+            return row.data
 
         assert await migrate() == {"staff_unfiltered": True}  # no settings yet: a row of its own
-        (await s.get(ModuleSetting, (org_id, "dns"))).data = {"block_page_language": "en"}
+        setting = await s.get(ModuleSetting, (org_id, "dns"))
+        assert setting is not None
+        setting.data = {"block_page_language": "en"}
         await s.commit()
         assert await migrate() == {"block_page_language": "en", "staff_unfiltered": True}  # the other settings stay

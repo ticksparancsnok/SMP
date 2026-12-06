@@ -165,7 +165,9 @@ async def put_module_settings(
     name: str, body: dict[str, Any], ctx: Ctx = Depends(settings_access("core.settings.write"))
 ) -> dict[str, Any]:
     model = await _settings_model(ctx, name)
-    await ctx.registry.get(name).validate_settings(ctx.db, ctx.org_id, body)
+    mod = ctx.registry.get(name)
+    assert mod is not None  # _settings_model answered 404 for an unknown module
+    await mod.validate_settings(ctx.db, ctx.org_id, body)
     try:
         data = model.model_validate(body).model_dump(mode="json")
     except ValidationError as e:

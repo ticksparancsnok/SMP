@@ -859,6 +859,41 @@ pc_server() {
     local mode host; mode=$(env_get SMP_ACCESS_MODE); host=$(env_get SMP_PUBLIC_HOSTNAME)
     if { [ "$mode" = hybrid ] || [ "$mode" = online ]; } && [ -n "$host" ]; then printf '%s%s' "$host" "$(public_port_suffix)"; else printf '%s' "$1"; fi
 }
+# tunnel_seed_args: the `smp tunnel-seed` arguments (one per line) for this .env: the device tunnel's endpoints, as the
+# PCs reach the gateway. Nothing for several schools (each sets its own, with a tunnel network of its own) or when no
+# route is known: frp forwards the WireGuard port only with SMP_WG_PUBLIC_UDP_PORT; with `direct` the router forwards it.
+tunnel_seed_args() {
+    local mode route lan="" public="" pub_port="" wg_port
+    [ -z "${UNITS_BASE:-}" ] && [[ $(env_get SMP_CERT_NAMES) != *'*.'* ]] || return 0
+    mode=$(env_get SMP_ACCESS_MODE); mode=${mode:-local}; route=$(env_get SMP_PUBLIC_ROUTE)
+    [ "$mode" = online ] || lan=$(env_get SMP_SINKHOLE_IP)  # this server's LAN address
+    if [ "$mode" != local ]; then
+        if [ "$route" = direct ]; then
+            public=$(env_get SMP_PUBLIC_HOSTNAME)
+        else
+            pub_port=$(env_get SMP_WG_PUBLIC_UDP_PORT)
+            [ -z "$pub_port" ] || public=$(env_get SMP_PUBLIC_HOSTNAME)
+        fi
+    fi
+    [ -n "$lan$public" ] || return 0
+    wg_port=$(env_get SMP_WG_PORT)
+    [ -z "$lan" ] || printf '%s\n' --lan "$lan"
+    [ -z "$public" ] || printf '%s\n' --public "$public"
+    [ -z "$pub_port" ] || printf '%s\n' --public-port "$pub_port"
+    [ -z "$wg_port" ] || printf '%s\n' --port "$wg_port"
+}
+# tunnel_seed: first-time setup only. Without an endpoint no PC gets a tunnel, so a tunnel policy would do nothing until
+# someone fills them in under Settings -> Device tunnel. An admin's own settings are never changed (the CLI checks).
+tunnel_seed() {
+    local args out
+    mapfile -t args < <(tunnel_seed_args)
+    [ ${#args[@]} -gt 0 ] || return 0
+    if out=$(dc exec -T server smp tunnel-seed "${args[@]}" 2>&1); then
+        say "$out"
+    else
+        warn "the device tunnel's endpoints were not set ($out): set them in Settings -> Device tunnel"
+    fi
+}
 
 # Sourced (the tests do that): only the helpers above are wanted, not an installation.
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
@@ -1313,6 +1348,7 @@ else
     otp=$(sed -n 's/^SMP_ADMIN_OTP=//p' <<<"$out")
     until=$(sed -n 's/^SMP_ADMIN_OTP_VALID_UNTIL=//p' <<<"$out")
     created=yes
+    tunnel_seed
 fi
 
 # The DNS container keeps its lists on a volume, but a new or emptied volume (or a

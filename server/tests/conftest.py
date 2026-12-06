@@ -11,12 +11,17 @@ DISTINCT and a plpgsql trigger). Start one with:
 Override with SMP_TEST_DATABASE_URL. Only the separate smp_test database is touched.
 
 The test database is dropped and recreated on every run.
+
+In parallel (pytest-xdist: `pytest -n auto`), each worker has a database of its own, named
+after it (smp_test_gw0, smp_test_gw1, ...), because the tests empty theirs between tests.
+`pytest -n 0` runs them one by one in smp_test.
 """
 
 import asyncio
 import os
 import threading
 import uuid
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
@@ -26,8 +31,12 @@ import pytest
 import pytest_asyncio
 from pydantic import BaseModel
 from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 
 TEST_DB_URL = os.environ.get("SMP_TEST_DATABASE_URL", "postgresql+asyncpg://smp:smp@127.0.0.1:5432/smp_test")
+if _xdist_worker := os.environ.get("PYTEST_XDIST_WORKER"):  # "gw0", "gw1", ... (set before this file is imported)
+    _url = urlsplit(TEST_DB_URL)
+    TEST_DB_URL = _url._replace(path=f"{_url.path}_{_xdist_worker}").geturl()
 os.environ.update(
     SMP_DATABASE_URL=TEST_DB_URL,
     SMP_COOKIE_SECURE="false",
@@ -125,11 +134,28 @@ async def app(migrated_db, testpol):
         yield application
 
 
+async def _empty_tables() -> None:
+    """TRUNCATE locks its tables one by one, so a timer of the session-wide app (directory sync, domainjoin
+    tick, tunnel sync, ...) writing at that moment can deadlock with it. Postgres then aborts one side: when
+    that is the TRUNCATE, try it again."""
+    for attempt in range(5):
+        try:
+            async with db.sessionmaker()() as s:
+                await s.execute(text("TRUNCATE organizations CASCADE"))
+                await s.commit()
+            return
+        except DBAPIError as e:
+            if attempt == 4 or getattr(e.orig, "sqlstate", None) != "40P01":  # 40P01: deadlock_detected
+                raise
+            await asyncio.sleep(0.05)
+
+
 @pytest_asyncio.fixture(loop_scope="session")
 async def org(app, testpol):
     """Fresh data for every test: one org with an admin user."""
+    await app.state.bus.drain()  # handlers the previous test left running would write while the tables are emptied
+    await _empty_tables()
     async with db.sessionmaker()() as s:
-        await s.execute(text("TRUNCATE organizations CASCADE"))
         o = Organization(slug="default", name="Test School")
         s.add(o)
         await s.flush()
@@ -180,7 +206,7 @@ async def login_as(app, admin: httpx.AsyncClient, username: str, roles: list[dic
         yield c
 
 
-async def make_building(name: str, rooms: list[str] = ()) -> tuple[str, list[str]]:
+async def make_building(name: str, rooms: Sequence[str] = ()) -> tuple[str, list[str]]:
     """Create a building (and rooms in it) directly in the DB: (building id, room ids)."""
     from smp.core.models import Building, Room
 

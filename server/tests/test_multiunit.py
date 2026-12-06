@@ -80,7 +80,8 @@ async def test_one_unit_answers_on_any_host_or_none(app, org):
         await s.execute(update(Organization).values(hostname=A_HOST))
         await s.commit()
         for host in ("a.smp.tools", "LOCALHOST", None):  # still the only unit
-            assert (await resolve_org(s, host)).id == org.id
+            resolved = await resolve_org(s, host)
+            assert resolved is not None and resolved.id == org.id
     # and a login on a host nobody named works, as before
     async with at(app, "10.0.0.5:8000") as c:
         assert (await login(c, "admin", ADMIN_PW)).status_code == 200
@@ -90,8 +91,10 @@ async def test_one_unit_answers_on_any_host_or_none(app, org):
 async def test_two_units_resolve_by_host_and_unknown_is_none(app, units):
     a, b = units
     async with db.sessionmaker()() as s:
-        assert (await resolve_org(s, "a.smp.tools")).id == a
-        assert (await resolve_org(s, "B.SMP.TOOLS:443")).id == b
+        unit_a = await resolve_org(s, "a.smp.tools")
+        assert unit_a is not None and unit_a.id == a
+        unit_b = await resolve_org(s, "B.SMP.TOOLS:443")
+        assert unit_b is not None and unit_b.id == b
         assert await resolve_org(s, "c.smp.tools") is None
         assert await resolve_org(s, None) is None  # no silent default once there are several
         assert await resolve_org(s, "localhost") is None
@@ -101,7 +104,7 @@ async def test_two_units_resolve_by_host_and_unknown_is_none(app, units):
             await require_org(s, "c.smp.tools", none_exist=RuntimeError("none"))
         except Exception as e:  # noqa: BLE001
             err = e
-        assert getattr(err, "code", None) == "core.unknown_unit" and err.status_code == 404
+        assert getattr(err, "code", None) == "core.unknown_unit" and getattr(err, "status_code", None) == 404
 
 
 async def test_no_unit_at_all_is_the_callers_answer(app, org):

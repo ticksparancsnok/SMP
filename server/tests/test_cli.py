@@ -82,12 +82,12 @@ async def test_bootstrap_with_otp_then_status(app, org):
 
     # the one-time password works once, and forces a password change
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://cli-school.test") as c:
-        r = await c.post("/api/v1/auth/login", json={"org": "cli-school", "username": "igazgato", "password": out["SMP_ADMIN_OTP"]})
-        assert r.status_code == 200 and r.json()["must_change_password"] is True
-        assert r.json()["org_name"] == "Teszt Gimnázium és Kollégium"
+        resp = await c.post("/api/v1/auth/login", json={"org": "cli-school", "username": "igazgato", "password": out["SMP_ADMIN_OTP"]})
+        assert resp.status_code == 200 and resp.json()["must_change_password"] is True
+        assert resp.json()["org_name"] == "Teszt Gimnázium és Kollégium"
         assert (await c.get("/api/v1/users")).status_code == 403  # nothing else until the password is changed
-        r = await c.post("/api/v1/auth/password", json={"current_password": out["SMP_ADMIN_OTP"], "new_password": "Sajat-Jelszo-2026"})
-        assert r.status_code == 204
+        resp = await c.post("/api/v1/auth/password", json={"current_password": out["SMP_ADMIN_OTP"], "new_password": "Sajat-Jelszo-2026"})
+        assert resp.status_code == 204
         assert (await c.get("/api/v1/users")).status_code == 200
         # the school name also lands in the core settings (Settings page)
         assert (await c.get("/api/v1/modules/core/settings")).json()["school_name"] == "Teszt Gimnázium és Kollégium"
@@ -138,3 +138,26 @@ async def test_dns_sync_pushes_the_database_lists(admin):
 
     r = smp("dns-sync", SMP_DNS_SINKHOLE_URL="http://127.0.0.1:9")  # nothing listens there
     assert r.returncode == 1 and "didn't take the lists" in r.stderr
+
+
+async def test_tunnel_seed_sets_the_endpoints_only_while_nothing_is_saved(org):
+    """install.sh's first-time setup: without an endpoint no PC gets a tunnel (lab 2026-12-06)."""
+    from smp.core.models import ModuleSetting
+
+    assert smp("tunnel-seed").returncode != 0  # nothing to set
+    bad = smp("tunnel-seed", "--public", "not a host name")
+    assert bad.returncode != 0 and "tunnel-seed:" in bad.stderr
+
+    r = smp("tunnel-seed", "--lan", "192.168.1.10", "--public", "iskola.example.org", "--public-port", "7001")
+    assert r.returncode == 0, r.stderr
+    assert "school network 192.168.1.10:51820, public iskola.example.org:7001" in r.stdout
+    async with db.sessionmaker()() as s:
+        data = (await s.get(ModuleSetting, (org.id, "tunnel"))).data
+    assert (data["endpoint_lan"], data["endpoint_public"], data["port"], data["public_port"]) == (
+        "192.168.1.10", "iskola.example.org", 51820, 7001)
+
+    # an admin's own settings (here: the first seed) are never changed
+    again = smp("tunnel-seed", "--lan", "10.0.0.5")
+    assert again.returncode == 0 and "left as they are" in again.stdout
+    async with db.sessionmaker()() as s:
+        assert (await s.get(ModuleSetting, (org.id, "tunnel"))).data == data

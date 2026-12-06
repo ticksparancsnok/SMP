@@ -950,6 +950,8 @@ const hu: Dictionary = {
   'settings.tunnel.gateway_none': 'Ezen a telepítésen nincs átjáró-konténer.',
   'settings.tunnel.problem.no_subnet':
     'Ezen a szerveren több iskola osztozik, és ennek az iskolának még nincs saját alagúthálózata, ezért nincs alagútja. Add meg lent, és mentsd el.',
+  'settings.tunnel.problem.no_endpoint':
+    'Sem az átjáró iskolai hálózati címe, sem a nyilvános gazdaneve nincs megadva, ezért egyik gép sem kap alagutat. Adj meg lent legalább egyet, és mentsd el.',
   'settings.tunnel.problem.subnet_overlap':
     'Ennek az iskolának az alagúthálózata átfedésben van egy másik iskoláéval. Amíg valamelyiket nem módosítod, az átjáró géplistája egyik iskolánál sem frissül.',
   'settings.tunnel.problem.unit_id':

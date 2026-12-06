@@ -577,3 +577,27 @@ def test_pc_server_is_the_public_name_on_hybrid_and_online(tmp_path: Path, env: 
 def test_answers_public_port_must_be_a_port(fresh: Path) -> None:
     r = answers_flow(fresh, ["SMP_PUBLIC_PORT=https"])
     assert r.returncode != 0 and "SMP_PUBLIC_PORT is not a port number" in r.stderr
+
+
+@pytest.mark.parametrize(("env", "expected"), [
+    # hybrid over frp with the WireGuard UDP port forwarded: both routes, the public one on that port
+    ({"SMP_ACCESS_MODE": "hybrid", "SMP_PUBLIC_ROUTE": "frp", "SMP_PUBLIC_HOSTNAME": "smp.iskola.hu",
+      "SMP_SINKHOLE_IP": "192.168.1.10", "SMP_WG_PUBLIC_UDP_PORT": "7001"},
+     ["--lan", "192.168.1.10", "--public", "smp.iskola.hu", "--public-port", "7001"]),
+    # frp without a UDP port forwards no tunnel: the school network only
+    ({"SMP_ACCESS_MODE": "hybrid", "SMP_PUBLIC_ROUTE": "frp", "SMP_PUBLIC_HOSTNAME": "smp.iskola.hu",
+      "SMP_SINKHOLE_IP": "192.168.1.10"}, ["--lan", "192.168.1.10"]),
+    # direct: the router forwards the gateway's own port; online has no school network route
+    ({"SMP_ACCESS_MODE": "online", "SMP_PUBLIC_ROUTE": "direct", "SMP_PUBLIC_HOSTNAME": "smp.iskola.hu",
+      "SMP_SINKHOLE_IP": "192.168.1.10", "SMP_WG_PORT": "51999"}, ["--public", "smp.iskola.hu", "--port", "51999"]),
+    ({"SMP_ACCESS_MODE": "local", "SMP_SINKHOLE_IP": "10.0.0.2"}, ["--lan", "10.0.0.2"]),
+    ({"SMP_ACCESS_MODE": "online", "SMP_PUBLIC_ROUTE": "frp", "SMP_PUBLIC_HOSTNAME": "smp.iskola.hu"}, []),
+    # several schools: each sets its own
+    ({"SMP_ACCESS_MODE": "online", "SMP_PUBLIC_ROUTE": "direct", "SMP_PUBLIC_HOSTNAME": "a.smp.tools",
+      "SMP_CERT_NAMES": "*.smp.tools,smp.tools"}, []),
+])
+def test_tunnel_seed_args_follow_the_access_answers(tmp_path: Path, env: dict[str, str], expected: list[str]) -> None:
+    (tmp_path / ".env").write_text("".join(f"{k}={v}\n" for k, v in env.items()))
+    r = run(tmp_path, "tunnel_seed_args", None)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines() == expected

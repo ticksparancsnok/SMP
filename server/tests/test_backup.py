@@ -120,7 +120,7 @@ def test_chunks_cant_be_moved_between_backups():
 )
 def test_backup_key_problems(key, problem):
     found = Settings(backup_key=key).backup_key_problem()
-    assert (found is None) if problem is None else (problem in found)
+    assert (found is None) if problem is None else (found is not None and problem in found)
 
 
 def run_cli(action: str, data: bytes, key: str | None = KEY) -> subprocess.CompletedProcess:

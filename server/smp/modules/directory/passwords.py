@@ -28,6 +28,7 @@ from ldap3.core.exceptions import LDAPException
 from sqlalchemy import select
 
 from smp.core.config import get_settings
+from smp.core.db import sessionmaker
 from smp.core.identity import LDAP_SOURCE
 from smp.core.models import User
 from smp.core.orgs import Unit
@@ -37,7 +38,7 @@ from smp.modules.directory.ldapconn import DirectoryError, encode_password
 from smp.modules.directory.ldapdir import read_pwd_last_set
 from smp.modules.directory.lookup import dn_of_user, unit_of_org_id, upn_of
 from smp.modules.directory.models import KIND_USER, DirectoryObject
-from smp.modules.directory.service import ensure_users, external_refused
+from smp.modules.directory.service import directory_lock, ensure_users, external_refused
 
 log = logging.getLogger(__name__)
 
@@ -178,14 +179,25 @@ async def _record_guest_password(db, user: User, last_set: int | None) -> None:
 async def _reset_account(db, user: User, password: str, *, must_change: bool, unlock: bool) -> None:
     dn = await _dn(db, user)
     unit = await unit_of_org_id(user.org_id, db)
+    guest = is_guest(ra.role for ra in user.roles)
+
+    async def reset(dn: str) -> None:
+        if not guest:
+            await asyncio.to_thread(_reset_one, unit, dn, password, must_change=must_change, unlock=unlock)
+            return
+        # Not while a sync runs, and its pwdLastSet committed before the next may start: a sync that read the guest's old
+        # password from the database and this account after the change would "restore" the old one and record it as SMP's.
+        async with directory_lock(user.org_id), sessionmaker()() as s:
+            last_set = await asyncio.to_thread(_reset_one, unit, dn, password, must_change=must_change, unlock=unlock)
+            await _record_guest_password(s, user, last_set)
+            await s.commit()
+
     try:
-        last_set = await asyncio.to_thread(_reset_one, unit, dn, password, must_change=must_change, unlock=unlock)
+        await reset(dn)
     except _NoSuchObject:
         # The remembered DN is stale (the account moved, or was removed by hand): find or make it again.
         dn = await _dn(db, user, refresh=True)
-        last_set = await asyncio.to_thread(_reset_one, unit, dn, password, must_change=must_change, unlock=unlock)
-    if is_guest(ra.role for ra in user.roles):
-        await _record_guest_password(db, user, last_set)
+        await reset(dn)
 
 
 async def set_password(db, user: User, password: str, *, must_change: bool) -> None:

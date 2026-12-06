@@ -98,9 +98,11 @@ def public_suffix_source() -> str:
     return f"Public Suffix List (ICANN section, tldextract {tldextract.__version__} bundled snapshot)"
 
 
-class _Entry(Protocol):
-    domain: str
-    include_subdomains: bool
+class _Entry(Protocol):  # read only: a frozen BuiltinBlock is one too
+    @property
+    def domain(self) -> str: ...
+    @property
+    def include_subdomains(self) -> bool: ...
 
 
 # The built-in part of the blocklist: public DNS-over-HTTPS servers and Apple's iCloud

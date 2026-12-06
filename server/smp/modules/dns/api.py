@@ -286,7 +286,7 @@ async def sinkhole_target(s: AsyncSession, org_id: uuid.UUID) -> SinkholeTarget:
     if token is not None:
         port = urlsplit(get_settings().dns_sinkhole_url).port or 8080
         return SinkholeTarget(f"http://dns-sinkhole-{slug}:{port}", token)
-    if await s.scalar(select(func.count()).select_from(Organization)) > 1:
+    if (await s.execute(select(func.count()).select_from(Organization))).scalar_one() > 1:
         raise SinkholeNotConfigured(f"school {slug!r} has no DNS sinkhole of its own ({units_dir()}/<slug>/dns-sync-token)")
     return env_target()
 

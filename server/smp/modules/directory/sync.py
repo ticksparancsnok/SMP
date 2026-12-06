@@ -170,7 +170,8 @@ class Reconciler:
     def _with_parents(self, keys: set[str]) -> set[str]:
         parent = {d.key: d.parent for d in self.desired.ous}
         out: set[str] = set()
-        for k in keys:
+        for key in keys:
+            k: str | None = key
             while k is not None and k not in out:
                 out.add(k)
                 k = parent.get(k)

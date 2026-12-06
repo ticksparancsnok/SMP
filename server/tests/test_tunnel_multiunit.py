@@ -120,6 +120,7 @@ async def two_units(app, org, gateway_dir):
     """Unit "default" (A) and unit "b", each with its own subnet and DC; a third, "c", has no subnet of its own."""
     async with db.sessionmaker()() as s:
         a = await s.get(Organization, org.id)
+        assert a is not None
         a.hostname = "a.smp.tools"
         await s.commit()
     a_id, a_keys = await add_unit("default", subnet="10.77.1.0/24", dc_ip="10.77.1.2", peers=2, base=a,
@@ -164,7 +165,9 @@ async def test_a_unit_with_a_sinkhole_gets_its_dns_upstream(app, two_units, gate
 
 async def test_a_dc_outside_the_unit_subnet_is_left_out_of_the_route_only(app, two_units, gateway_dir):
     async with db.sessionmaker()() as s:
-        (await s.get(Organization, two_units["b"][0])).dc_ip = "10.77.2.99"  # not .2-.15
+        unit_b = await s.get(Organization, two_units["b"][0])
+        assert unit_b is not None
+        unit_b.dc_ip = "10.77.2.99"  # not .2-.15
         await s.commit()
     await svc(app).render()
     b = {u["id"]: u for u in peers_json(gateway_dir)["units"]}["b"]
@@ -197,7 +200,9 @@ async def test_overlapping_subnets_are_refused_and_the_last_file_stays(app, two_
     before = (gateway_dir / "peers.json").read_text()
     b_id = two_units["b"][0]
     async with db.sessionmaker()() as s:
-        (await s.get(ModuleSetting, (b_id, "tunnel"))).data = {"endpoint_lan": "192.168.1.10", "subnet": "10.77.0.0/22"}
+        setting = await s.get(ModuleSetting, (b_id, "tunnel"))
+        assert setting is not None
+        setting.data = {"endpoint_lan": "192.168.1.10", "subnet": "10.77.0.0/22"}
         await s.commit()
         # 10.77.0.0/22 holds 10.77.1.0/24: both overlap
         assert await unit_problem(s, b_id) == "subnet_overlap"
@@ -258,7 +263,9 @@ async def test_saving_an_overlapping_subnet_is_refused_with_several_units(app, t
 async def test_the_settings_endpoint_refuses_a_missing_or_overlapping_subnet(app, two_units):
     c_id = two_units["c"][0]
     async with db.sessionmaker()() as s:
-        (await s.get(Organization, c_id)).hostname = "c.smp.tools"
+        unit_c = await s.get(Organization, c_id)
+        assert unit_c is not None
+        unit_c.hostname = "c.smp.tools"
         s.add(User(org_id=c_id, username="admin", password_hash=hash_password(ADMIN_PW),
                    roles=[RoleAssignment(org_id=c_id, role=Role.ADMIN)]))
         await s.commit()

@@ -29,7 +29,7 @@ from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import Device, DeviceStatus, Policy, PolicyAssignment, Room
 from smp.modules.agent.api import _audit, authenticate_agent
-from smp.modules.tunnel import allocator, effective_subnet, tunnel_enabled, wg
+from smp.modules.tunnel import allocator, effective_subnet, load_settings, tunnel_enabled, wg
 from smp.modules.tunnel.models import TunnelPeer
 from smp.modules.tunnel.service import TunnelService, make_plan, unit_problem
 
@@ -96,6 +96,7 @@ async def register(request: Request) -> RegisterOut:
         if (net := await effective_subnet(s, found.org_id)) is None:  # several units, none of its own for this one
             raise AppError(status.HTTP_403_FORBIDDEN, "tunnel.not_enabled", "this school has no tunnel network")
 
+        details: dict[str, str | bool]
         for _ in range(ALLOCATION_TRIES):
             # Looked up again each time: after a rollback the objects of the failed attempt are gone.
             device = (await s.execute(select(Device).where(Device.id == found.id))).scalar_one()
@@ -198,8 +199,15 @@ class GatewayOut(BaseModel):
     # Why this school has no tunnel network although the install could give it one (several schools share
     # the gateway): "no_subnet" (it has no `subnet` of its own in its settings), "subnet_overlap" (another
     # school's network overlaps it: the gateway's list is not updated for anyone until one is changed),
-    # "unit_id" (its slug can't be a gateway unit id). null: nothing wrong.
+    # "unit_id" (its slug can't be a gateway unit id), "no_endpoint" (neither endpoint is set, so no PC gets a tunnel).
+    # null: nothing wrong.
     problem: str | None = None
+
+
+async def _endpoint_problem(s, org_id: uuid.UUID) -> str | None:
+    """Without an endpoint agent_config() sends no tunnel section at all: say so where the endpoints are set."""
+    settings = await load_settings(s, org_id)
+    return None if settings.endpoint_lan or settings.endpoint_public else "no_endpoint"
 
 
 @router.get("/gateway", response_model=GatewayOut)
@@ -211,5 +219,5 @@ async def gateway(ctx: Ctx = Depends(require(READ_SETTINGS))) -> GatewayOut:
         peers_total=len(plan.peers),
         peers_with_handshake=sum(1 for p in plan.peers if (stat := gw.peers.get(p.public_key)) and stat.last_handshake > 0),
         shared_dir_present=wg.dir_present(),
-        problem=await unit_problem(ctx.db, ctx.org_id),
+        problem=await unit_problem(ctx.db, ctx.org_id) or await _endpoint_problem(ctx.db, ctx.org_id),
     )

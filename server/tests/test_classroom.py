@@ -299,6 +299,13 @@ async def lock_of(agent: FakeAgent) -> dict | None:
     return (await agent.heartbeat()).json()["config"]["classroom"].get("lock")
 
 
+async def lock_section(agent: FakeAgent) -> dict:
+    """lock_of() for a PC that must be locked."""
+    lock = await lock_of(agent)
+    assert lock is not None
+    return lock
+
+
 async def test_lock_and_unlock_a_room(app, admin):
     room, (pc1, pc2) = await setup_room(app, admin)
     assert await lock_of(pc1) is None  # unlocked PCs get no "lock" key at all
@@ -313,7 +320,7 @@ async def test_lock_and_unlock_a_room(app, admin):
         r = await t.post(f"/api/v1/classroom/rooms/{room['id']}/lock", json={"message": "  Figyelj a táblára!\r\n "})
         assert r.status_code == 200 and sorted(r.json()["locked"]) == sorted(ids)
         assert await lock_of(pc1) == {"message": "Figyelj a táblára!", "language": "hu", "logo": None}
-        assert (await lock_of(pc2))["message"] == "Figyelj a táblára!"
+        assert (await lock_section(pc2))["message"] == "Figyelj a táblára!"
         # a lock doesn't need anyone watching: the screen part stays off
         assert (await pc1.heartbeat()).json()["config"]["classroom"]["active"] is False
 
@@ -322,7 +329,7 @@ async def test_lock_and_unlock_a_room(app, admin):
 
         # locking again changes the message; unlocking one leaves the other locked
         await t.post(f"/api/v1/classroom/rooms/{room['id']}/lock", json={"message": "", "device_ids": [ids[1]]})
-        assert (await lock_of(pc2))["message"] == "A számítógépet a tanár zárolta."  # empty: the built-in one
+        assert (await lock_section(pc2))["message"] == "A számítógépet a tanár zárolta."  # empty: the built-in one
         r = await t.post(f"/api/v1/classroom/rooms/{room['id']}/unlock", json={"device_ids": [ids[0]]})
         assert r.json()["locked"] == [ids[1]]
         assert await lock_of(pc1) is None and await lock_of(pc2) is not None
@@ -367,7 +374,7 @@ async def test_a_lock_holds_only_in_its_room(app, admin):
     assert not (await admin.get(f"/api/v1/classroom/rooms/{other['id']}")).json()["devices"][0]["locked"]
     # ...and back before anyone unlocked it: locked again
     await admin.patch(f"/api/v1/devices/{device_id}", json={"room_id": room["id"]})
-    assert (await lock_of(pc1))["message"] == "stop"
+    assert (await lock_section(pc1))["message"] == "stop"
     # deleting the room frees it for good (no lock without its room)
     await admin.patch(f"/api/v1/devices/{device_id}", json={"room_id": other["id"]})
     assert (await admin.delete(f"/api/v1/rooms/{room['id']}")).status_code in (200, 204)
@@ -404,7 +411,7 @@ async def test_lock_screen_logo(app, admin):
 
     # a locked PC's config names the logo by fingerprint; it fetches it with a signed request
     await admin.post(f"/api/v1/classroom/rooms/{room['id']}/lock", json={})
-    logo = (await lock_of(pc1))["logo"]
+    logo = (await lock_section(pc1))["logo"]
     assert logo == {"sha256": info["sha256"], "size": len(png), "url": "/api/v1/classroom/agent/lock-logo"}
     r = await signed_get(pc1, logo["url"])
     assert r.status_code == 200 and r.content == png and r.headers["content-type"] == "image/png"
@@ -423,7 +430,7 @@ async def test_lock_screen_logo(app, admin):
         assert r.status_code == 403
 
     assert (await admin.delete("/api/v1/classroom/lock-logo")).status_code == 204
-    assert (await lock_of(pc1))["logo"] is None  # back to the SMP logo
+    assert (await lock_section(pc1))["logo"] is None  # back to the SMP logo
     assert (await signed_get(pc1, "/api/v1/classroom/agent/lock-logo")).status_code == 404
     actions = [e["action"] for e in (await admin.get("/api/v1/audit", params={"action": "classroom.lock_logo."})).json()]
     assert {"classroom.lock_logo.update", "classroom.lock_logo.delete"} <= set(actions)
@@ -451,14 +458,14 @@ async def test_lock_text_follows_the_block_page_language(app, admin):
     assert await lock_of(pc1) == {"message": "A számítógépet a tanár zárolta.", "language": "hu", "logo": None}
 
     assert (await admin.put("/api/v1/modules/dns/settings", json={"block_page_language": "en"})).status_code == 200
-    assert (await lock_of(pc1))["message"] == "This computer was locked by the teacher."
-    assert (await lock_of(pc1))["language"] == "en"
+    assert (await lock_section(pc1))["message"] == "This computer was locked by the teacher."
+    assert (await lock_section(pc1))["language"] == "en"
     assert (await admin.get(f"/api/v1/classroom/rooms/{room['id']}")).json()["lock_default"] == \
         "This computer was locked by the teacher."
 
     r = await admin.put("/api/v1/modules/classroom/settings", json={"lock_message": "Kérlek, figyelj!"})
     assert r.status_code == 200
-    assert (await lock_of(pc1))["message"] == "Kérlek, figyelj!"
+    assert (await lock_section(pc1))["message"] == "Kérlek, figyelj!"
     # a teacher's own text wins
     await admin.post(f"/api/v1/classroom/rooms/{room['id']}/lock", json={"message": "Szünet!"})
-    assert (await lock_of(pc1))["message"] == "Szünet!"
+    assert (await lock_section(pc1))["message"] == "Szünet!"

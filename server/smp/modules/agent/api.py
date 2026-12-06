@@ -50,7 +50,7 @@ from fastapi import APIRouter, Depends, Request, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import func, or_, select
+from sqlalchemy import Table, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core import db
@@ -87,6 +87,13 @@ RoomMode = Literal["fixed", "network"]
 
 def _module(request: Request):
     return request.app.state.registry.get("agent")
+
+
+def _join_table() -> Table:
+    """The agent_join_requests table, for the bulk deletes that bypass the ORM."""
+    table = AgentJoinRequest.__table__
+    assert isinstance(table, Table)  # a declarative model's own table
+    return table
 
 
 def _unauthorized(why: str) -> AppError:
@@ -282,7 +289,7 @@ async def join(request: Request):
                            server_time=_server_time())
         if owner is not None:
             return JoinOut(status="approved", fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp), server_time=_server_time())
-        await s.execute(AgentJoinRequest.__table__.delete().where(AgentJoinRequest.expires_at <= now))
+        await s.execute(_join_table().delete().where(AgentJoinRequest.expires_at <= now))
         mac = normalize_mac(body.mac)
         req = (
             await s.execute(select(AgentJoinRequest).where(AgentJoinRequest.org_id == org.id, AgentJoinRequest.fingerprint == fp))
@@ -303,7 +310,7 @@ async def join(request: Request):
         if req is None:
             pending = AgentJoinRequest.rejected_at.is_(None)
             if mac:  # one request per machine: a reinstalled PC's new request replaces its old one
-                await s.execute(AgentJoinRequest.__table__.delete().where(
+                await s.execute(_join_table().delete().where(
                     AgentJoinRequest.org_id == org.id, AgentJoinRequest.mac == mac, pending))
             # Don't let anyone flood the admins' approval list. Counted by where the
             # requests come from (what a script can't fake), not by key or MAC (it can).
@@ -376,6 +383,7 @@ async def authenticate_agent(request: Request) -> tuple[AgentDevice, bytes]:
             raise _unauthorized("unknown device")
         await _check_unit(s, request, device)
         key = device.agent_public_key
+        assert key is not None  # selected with agent_public_key IS NOT NULL
         found = AgentDevice(id=device.id, org_id=device.org_id, room_id=device.room_id, hostname=device.hostname)
     await _verify(request, key, raw)
     return found, raw
@@ -484,6 +492,7 @@ async def heartbeat(request: Request):
         if device is None or device.status == DeviceStatus.RETIRED:
             raise _unauthorized("unknown device")
         await _check_unit(s, request, device)
+        assert device.agent_public_key is not None  # selected with agent_public_key IS NOT NULL
         await _verify(request, device.agent_public_key, raw)
         device.last_seen_at = datetime.now(UTC)
         device.last_ip = reported or observed  # None when the agent can't tell its own
@@ -621,17 +630,18 @@ async def _join_requests(ctx: Ctx, rejected: bool) -> list[JoinRequestOut]:
     rooms = ctx.principal.rooms_with(WRITE)  # the same scope, as rooms: the devices a request may point at
     if buildings is not None:
         stmt = stmt.where(AgentJoinRequest.building_id.in_(buildings))
-    names = dict((await ctx.db.execute(select(Building.id, Building.name).where(Building.org_id == ctx.org_id))).all())
+    names: dict[uuid.UUID | None, str] = dict(
+        (await ctx.db.execute(select(Building.id, Building.name).where(Building.org_id == ctx.org_id))).all())
     out = []
     for r in (await ctx.db.execute(stmt.order_by(AgentJoinRequest.created_at))).scalars():
-        stmt = ctx.select(Device).where(func.lower(Device.hostname) == r.hostname.lower())
+        match_stmt = ctx.select(Device).where(func.lower(Device.hostname) == r.hostname.lower())
         if r.mac:  # a MAC match is the better hint (hostnames get reused)
-            stmt = ctx.select(Device).where(
+            match_stmt = ctx.select(Device).where(
                 or_(func.lower(Device.hostname) == r.hostname.lower(), Device.mac == r.mac.lower())
             ).order_by((Device.mac == r.mac.lower()).desc())
         if rooms is not None:  # a manager hears nothing about devices outside their buildings
-            stmt = stmt.where(Device.room_id.in_(rooms))
-        match = (await ctx.db.execute(stmt.limit(1))).scalar_one_or_none()
+            match_stmt = match_stmt.where(Device.room_id.in_(rooms))
+        match = (await ctx.db.execute(match_stmt.limit(1))).scalar_one_or_none()
         out.append(JoinRequestOut(
             id=r.id, hostname=r.hostname, mac=r.mac, ip=r.reported_ip or r.ip, observed_ip=r.ip,
             os_name=r.os_name, os_version=r.os_version,

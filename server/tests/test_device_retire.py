@@ -16,7 +16,7 @@ from smp.core.models import Device, DeviceStatus, Organization, RoleAssignment, 
 from smp.core.roles import ADMIN
 from smp.core.security import hash_password
 from tests.conftest import login_as
-from tests.test_domainjoin import REPORT, audits, dc, pc, row_of, section, settle, switch  # noqa: F401
+from tests.test_domainjoin import REPORT, audits, dc, pc, row_of, section, settle, stored_row, switch  # noqa: F401
 from tests.test_domainjoin_leave import FEATURE, LEAVE_SECTION, device_of, joined_pc
 from tests.test_multiunit import B_HOST, B_PW, at, login
 
@@ -55,7 +55,7 @@ async def test_a_domain_pc_waits_for_the_leave_and_a_cancelled_retire_rejoins(ap
     r = await retire(admin, device_id)
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "active" and r.json()["retiring_at"] is not None
-    assert (await row_of(device_id)).state == "leaving"
+    assert (await stored_row(device_id)).state == "leaving"
     await settle(app)
     assert (await section(app, agent)) == {**LEAVE_SECTION, "state": "leaving"}
     assert (await agent.heartbeat()).status_code == 200  # still served meanwhile
@@ -65,7 +65,7 @@ async def test_a_domain_pc_waits_for_the_leave_and_a_cancelled_retire_rejoins(ap
     assert (await agent.post(REPORT, {"state": "left"})).status_code == 200
     d = await device_of(device_id)
     assert d.status == DeviceStatus.RETIRED and d.retiring_at is None
-    assert (await row_of(device_id)).state == "left"
+    assert (await stored_row(device_id)).state == "left"
     assert (await admin.post(f"{DEVICES}/{device_id}/cancel-retire")).json()["code"] == "core.device.not_retiring"
 
     # reactivate: the old key works again and the PC rejoins (reusing its account)
@@ -74,7 +74,7 @@ async def test_a_domain_pc_waits_for_the_leave_and_a_cancelled_retire_rejoins(ap
     assert len(await audits("core.device.reactivate")) == 1
     await settle(app)
     assert (await agent.heartbeat()).status_code == 200
-    assert (await row_of(device_id)).state in ("requested", "provisioning", "ready")
+    assert (await stored_row(device_id)).state in ("requested", "provisioning", "ready")
     assert (await admin.post(f"{DEVICES}/{device_id}/reactivate")).json()["code"] == "core.device.not_retired"
 
     # a second retire, cancelled while the PC is still joined: back to joined, nothing lost
@@ -84,7 +84,7 @@ async def test_a_domain_pc_waits_for_the_leave_and_a_cancelled_retire_rejoins(ap
     r = await admin.post(f"{DEVICES}/{device_id}/cancel-retire")
     assert r.status_code == 200 and r.json()["retiring_at"] is None and r.json()["status"] == "active"
     await settle(app)
-    assert (await row_of(device_id)).state == "joined"
+    assert (await stored_row(device_id)).state == "joined"
     assert len(await audits("core.device.retire_cancel")) == 1
 
 
@@ -95,14 +95,14 @@ async def test_force_retires_at_once_and_reactivate_turns_the_domain_back_on(app
     r = await retire(admin, device_id, force="true")  # ... then forced
     assert r.status_code == 200 and r.json()["status"] == "retired" and r.json()["retiring_at"] is None
     assert (await audits("core.device.retire"))[-1].details == {"hostname": "RET3", "waiting": False, "force": True}
-    assert (await row_of(device_id)).state == "leaving"  # the domain row stays
+    assert (await stored_row(device_id)).state == "leaving"  # the domain row stays
     await settle(app)
     assert (await agent.heartbeat()).status_code == 401
 
     assert (await admin.post(f"{DEVICES}/{device_id}/reactivate")).status_code == 200
     await settle(app)
     assert (await agent.heartbeat()).status_code == 200
-    assert (await row_of(device_id)).state == "joined"  # it never left: no new join
+    assert (await stored_row(device_id)).state == "joined"  # it never left: no new join
 
 
 async def test_domain_off_for_the_unit_retires_at_once(app, admin, dc):

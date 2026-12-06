@@ -32,6 +32,7 @@ import logging
 import re
 import socket
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -55,7 +56,7 @@ _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 
 @dataclass(frozen=True, slots=True)
 class DeviceEntry:
-    device_id: object  # uuid.UUID
+    device_id: uuid.UUID
     org_id: object
     key: ec.EllipticCurvePublicKey
     enabled: bool
@@ -83,7 +84,8 @@ def check_query(wire: bytes) -> None:
 
 def query_name(wire: bytes) -> str:
     """The first question's name, for DEBUG logging only. Never raises."""
-    labels, i = [], 12
+    labels: list[str] = []
+    i = 12
     try:
         while (n := wire[i]) and len(labels) < 128:
             if n & 0xC0:  # a compression pointer has no place in a question

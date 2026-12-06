@@ -56,8 +56,15 @@ async def request_of(client, agent: FakeAgent) -> dict | None:
     return next((x for x in r.json() if x["fingerprint"] == agent.fingerprint), None)
 
 
-async def approve_as(client, agent: FakeAgent, **body):
+async def listed_request(client, agent: FakeAgent) -> dict:
+    """request_of() for a PC that must be on the list."""
     req = await request_of(client, agent)
+    assert req is not None
+    return req
+
+
+async def approve_as(client, agent: FakeAgent, **body):
+    req = await listed_request(client, agent)
     assert req is not None
     return await client.post(f"{REQUESTS}/{req['id']}/approve", json=body)
 
@@ -140,6 +147,7 @@ async def test_managers_assign_only_inside_their_buildings(app, admin, software_
     school = (await assign(admin, package, "org")).json()
 
     async with login_scoped(app, "manager1", [{"role": "manager", "building_id": b1}]) as manager:
+        target_id: str | None
         for target_type, target_id in (("building", b1), ("room", r1a), ("device", d1)):
             r = await assign(manager, package, target_type, target_id)
             assert r.status_code == 201, (target_type, r.text)
@@ -243,14 +251,14 @@ async def test_the_join_hint_resolves_by_name_or_id(app, admin):
     for hint, expected in cases:
         agent = new_agent(app, "PC-HINT")
         assert (await join(agent, hint))["status"] == "pending"
-        req = await request_of(admin, agent)
+        req = await listed_request(admin, agent)
         assert req["building_id"] == expected, hint
         assert req["building_hint"] == (hint.strip() or None)
         assert req["building_name"] == ("Main Building" if expected else None)
     # No hint at all (the body of an agent from before buildings).
     agent = new_agent(app, "PC-OLD")
     assert set(await join(agent)) == {"status", "fingerprint", "fingerprint_display", "server_time"}
-    req = await request_of(admin, agent)
+    req = await listed_request(admin, agent)
     assert req["building_hint"] is None and req["building_id"] is None and req["building_name"] is None
     assert (await join(agent, None))["status"] == "pending"  # an explicit null too
 
@@ -260,18 +268,18 @@ async def test_a_repeated_join_updates_the_hint(app, admin):
     b2, _ = await make_building("Annex")
     agent = new_agent(app, "PC-LATE")
     await join(agent)  # the first join comes without a hint
-    assert (await request_of(admin, agent))["building_id"] is None
+    assert (await listed_request(admin, agent))["building_id"] is None
     await join(agent, "main")
-    req = await request_of(admin, agent)
+    req = await listed_request(admin, agent)
     assert (req["building_hint"], req["building_id"]) == ("main", b1)
     await join(agent, "Annex")
-    req = await request_of(admin, agent)
+    req = await listed_request(admin, agent)
     assert (req["building_hint"], req["building_id"]) == ("Annex", b2)
     await join(agent, "typo")  # the hint is replaced even if it matches nothing now
-    req = await request_of(admin, agent)
+    req = await listed_request(admin, agent)
     assert (req["building_hint"], req["building_id"]) == ("typo", None)
     await join(agent)  # an agent that says nothing doesn't erase what it said
-    assert (await request_of(admin, agent))["building_hint"] == "typo"
+    assert (await listed_request(admin, agent))["building_hint"] == "typo"
     assert sum(1 for r in (await admin.get(REQUESTS)).json() if r["fingerprint"] == agent.fingerprint) == 1
 
 
@@ -299,7 +307,7 @@ async def test_managers_see_and_approve_only_their_buildings_requests(app, admin
         base = f"{REQUESTS}/{req['id']}"
         # Requests of other buildings and without one are not theirs, whatever they try.
         for other in (theirs, nobody):
-            other_req = await request_of(admin, other)
+            other_req = await listed_request(admin, other)
             assert (await manager.post(f"{REQUESTS}/{other_req['id']}/approve",
                                        json={"room_mode": "fixed", "room_id": r1a})).status_code == 403
             assert (await manager.post(f"{REQUESTS}/{other_req['id']}/reject")).status_code == 403
@@ -374,7 +382,7 @@ async def test_managers_reject_and_allow_again_their_own_requests(app, admin):
         (rejected,) = (await manager.get(f"{REQUESTS}/rejected")).json()
         assert rejected["fingerprint"] == agent.fingerprint and rejected["building_name"] == "Main"
         # Someone else's rejection is not theirs to undo.
-        other = await request_of(admin, stranger)
+        other = await listed_request(admin, stranger)
         assert (await admin.post(f"{REQUESTS}/{other['id']}/reject")).status_code == 204
         assert (await manager.get(f"{REQUESTS}/rejected")).json() == [rejected]
         assert (await manager.post(f"{REQUESTS}/{other['id']}/allow")).status_code == 403

@@ -959,6 +959,8 @@ const en = {
   'settings.tunnel.gateway_none': 'No gateway container on this install.',
   'settings.tunnel.problem.no_subnet':
     'Several schools share this server and this school has no tunnel network of its own yet, so it has no tunnel. Enter one below and save.',
+  'settings.tunnel.problem.no_endpoint':
+    'Neither the gateway address on the school network nor the public gateway host name is set, so no computer gets a tunnel. Enter at least one below and save.',
   'settings.tunnel.problem.subnet_overlap':
     "This school's tunnel network overlaps another school's. Until one of them is changed, the gateway's list of computers is not updated for any school.",
   'settings.tunnel.problem.unit_id':

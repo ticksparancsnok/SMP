@@ -30,8 +30,10 @@ from tests.test_domainjoin import (  # noqa: F401  (dc: an autouse fixture of th
     pc,
     row_of,
     section,
+    section_of,
     settle,
     status_of,
+    stored_row,
     switch,
 )
 
@@ -45,12 +47,15 @@ async def domain(admin, enabled: bool, **extra):
 
 async def device_of(device_id: str) -> Device:
     async with db.sessionmaker()() as s:
-        return await s.get(Device, uuid.UUID(device_id))
+        device = await s.get(Device, uuid.UUID(device_id))
+        assert device is not None
+        return device
 
 
 async def set_retiring(app, device_id: str, on: bool = True) -> None:
     async with db.sessionmaker()() as s:
         d = await s.get(Device, uuid.UUID(device_id))
+        assert d is not None
         d.retiring_at = datetime.now(UTC) if on else None
         await s.commit()
     await app.state.bus.publish(Event(subject="core.device.updated", org_id=d.org_id, payload={"id": device_id}))
@@ -63,12 +68,12 @@ async def set_retiring(app, device_id: str, on: bool = True) -> None:
 async def test_domain_off_makes_a_joined_pc_leave_and_the_policy_is_not_needed(app, admin, dc):
     await switch(admin, "org")
     agent, device_id = await joined_pc(app, admin, "LEAVE1")
-    assert (await section(app, agent))["state"] == "joined" and "leave" not in await section(app, agent)
+    assert (await section_of(app, agent))["state"] == "joined" and "leave" not in await section_of(app, agent)
 
     r = await domain(admin, False)
     assert r.status_code == 200, r.text
     await settle(app)
-    assert (await row_of(device_id)).state == "leaving"
+    assert (await stored_row(device_id)).state == "leaving"
     assert await section(app, agent) == {**LEAVE_SECTION, "state": "leaving"}
     assert (await device_of(device_id)).status == DeviceStatus.ACTIVE  # a Domain switch retires nobody
 
@@ -77,11 +82,11 @@ async def test_domain_off_makes_a_joined_pc_leave_and_the_policy_is_not_needed(a
     r = await admin.get("/api/v1/domainjoin/status")
     assert r.status_code == 200 and [e["state"] for e in r.json() if e["device_id"] == str(device_id)] == ["leaving"]
     assert (await agent.post(REPORT, {"state": "left_pending_reboot", "domain": "ad.test"})).status_code == 200
-    assert (await row_of(device_id)).state == "left_pending_reboot"
+    assert (await stored_row(device_id)).state == "left_pending_reboot"
     assert await section(app, agent) == {**LEAVE_SECTION, "state": "left_pending_reboot"}  # until it is restarted
 
     assert (await agent.post(REPORT, {"state": "left"})).status_code == 200
-    assert (await row_of(device_id)).state == "left" and await section(app, agent) is None
+    assert (await stored_row(device_id)).state == "left" and await section(app, agent) is None
     assert (await device_of(device_id)).status == DeviceStatus.ACTIVE
     assert len(await audits("domainjoin.left")) == 1
     assert (await agent.post(BLOB, {})).status_code == 404  # the blob route is shut with the rest of the module
@@ -101,7 +106,7 @@ async def test_a_leave_section_needs_neither_the_policy_nor_a_ready_dc(app, admi
     monkeypatch.setenv("SMP_AD_DOMAIN", "School.Test")
     get_settings.cache_clear()
     try:
-        s = await section(app, agent)
+        s = await section_of(app, agent)
         assert s["leave"] is True and s["domain"] == "School.Test" and s["netbios"] == "SCHOOL" and s["state"] == "leaving"
     finally:
         monkeypatch.delenv("SMP_AD_DOMAIN")
@@ -112,7 +117,7 @@ async def joined_pc(app, admin, hostname, capabilities=("domain", "domain_leave"
     """A PC under the org-wide policy (switch(admin, "org") first) that fetched its blob and reported `joined`."""
     agent, device_id = await pc(app, admin, hostname=hostname)
     await settle(app)
-    assert (await row_of(device_id)).state == "ready"
+    assert (await stored_row(device_id)).state == "ready"
     assert (await agent.heartbeat(capabilities=list(capabilities))).status_code == 200
     assert (await agent.post(REPORT, {"state": "joined", "domain": "ad.test"})).status_code == 200
     return agent, device_id
@@ -122,10 +127,10 @@ async def test_pcs_that_never_joined_go_straight_to_left(app, admin, dc):
     await switch(admin, "org")
     agent, device_id = await pc(app, admin, hostname="NEVER1")
     await settle(app)
-    assert (await row_of(device_id)).state == "ready" and len(dc.seen) == 1
+    assert (await stored_row(device_id)).state == "ready" and len(dc.seen) == 1
     assert (await domain(admin, False)).status_code == 200
     await settle(app)
-    row = await row_of(device_id)
+    row = await stored_row(device_id)
     assert row.state == "left" and row.blob_enc is None
     assert await section(app, agent) is None
     await settle(app)
@@ -142,10 +147,10 @@ async def test_domain_back_on_rejoins_the_pc_that_left_with_its_account(app, adm
 
     assert (await domain(admin, True)).status_code == 200
     await settle(app)
-    row = await row_of(device_id)
+    row = await stored_row(device_id)
     assert row.state == "ready" and row.blob_enc is not None
     assert len(dc.seen) == 2 and dc.seen[1]["reuse"] is True and dc.seen[1]["machine_name"] == "REJOIN1"
-    assert (await section(app, agent))["state"] == "ready" and "leave" not in await section(app, agent)
+    assert (await section_of(app, agent))["state"] == "ready" and "leave" not in await section_of(app, agent)
 
 
 async def test_switching_back_before_the_pc_unjoined_does_not_provision_it_again(app, admin, dc):
@@ -154,16 +159,16 @@ async def test_switching_back_before_the_pc_unjoined_does_not_provision_it_again
     other, other_id = await joined_pc(app, admin, "KEEP2")
     assert (await domain(admin, False)).status_code == 200
     await settle(app)
-    assert (await row_of(device_id)).state == "leaving"
+    assert (await stored_row(device_id)).state == "leaving"
     assert (await other.post(REPORT, {"state": "leave_failed", "error": "ERROR_ACCESS_DENIED"})).status_code == 200
-    r = await row_of(other_id)
+    r = await stored_row(other_id)
     assert r.state == "leave_failed" and r.last_error == "ERROR_ACCESS_DENIED"
 
     assert (await domain(admin, True)).status_code == 200
     await settle(app)
-    assert (await row_of(device_id)).state == "joined" and (await row_of(other_id)).state == "joined"
+    assert (await stored_row(device_id)).state == "joined" and (await stored_row(other_id)).state == "joined"
     assert len(dc.seen) == 2  # one blob each, from the first join; no new request (reuse would reset the machine password)
-    assert (await section(app, agent))["state"] == "joined" and "leave" not in await section(app, agent)
+    assert (await section_of(app, agent))["state"] == "joined" and "leave" not in await section_of(app, agent)
 
 
 async def test_a_stale_joined_report_does_not_undo_the_order_to_leave(app, admin, dc):
@@ -172,7 +177,7 @@ async def test_a_stale_joined_report_does_not_undo_the_order_to_leave(app, admin
     assert (await domain(admin, False)).status_code == 200
     await settle(app)
     assert (await agent.post(REPORT, {"state": "joined", "domain": "ad.test"})).status_code == 200
-    assert (await row_of(device_id)).state == "leaving"
+    assert (await stored_row(device_id)).state == "leaving"
 
 
 # --------------------------------------------------------------------------- retiring
@@ -182,7 +187,7 @@ async def test_a_retiring_pc_leaves_and_is_retired_when_it_reports_left(app, adm
     await switch(admin, "org")
     agent, device_id = await joined_pc(app, admin, "RETIRE1")
     await set_retiring(app, device_id)
-    assert (await row_of(device_id)).state == "leaving"
+    assert (await stored_row(device_id)).state == "leaving"
     s = await section(app, agent)
     assert s == {**LEAVE_SECTION, "state": "leaving"}  # Domain is on, the policy is on: still the leave section
     d = await device_of(device_id)
@@ -200,7 +205,7 @@ async def test_a_retiring_pc_leaves_and_is_retired_when_it_reports_left(app, adm
     assert (await agent.post(REPORT, {"state": "left"})).status_code == 200
     d = await device_of(device_id)
     assert d.status == DeviceStatus.RETIRED and d.retiring_at is None
-    assert (await row_of(device_id)).state == "left"  # the account is kept
+    assert (await stored_row(device_id)).state == "left"  # the account is kept
     [entry] = await audits("core.device.retire")
     assert entry.target_id == device_id and entry.details["hostname"] == "RETIRE1"
     await app.state.bus.drain()
@@ -212,9 +217,9 @@ async def test_a_retiring_pc_is_never_provisioned_and_a_cancelled_retire_rejoins
     await switch(admin, "org")
     agent, device_id = await pc(app, admin, hostname="RETIRE2")
     await settle(app)
-    assert (await row_of(device_id)).state == "ready" and len(dc.seen) == 1
+    assert (await stored_row(device_id)).state == "ready" and len(dc.seen) == 1
     await set_retiring(app, device_id)
-    row = await row_of(device_id)
+    row = await stored_row(device_id)
     assert row.state == "left" and row.blob_enc is None  # never joined: left at once
     assert await section(app, agent) is None
 
@@ -228,7 +233,7 @@ async def test_a_retiring_pc_is_never_provisioned_and_a_cancelled_retire_rejoins
     assert await row_of(late_id) is None and len(dc.seen) == 1
 
     await set_retiring(app, device_id, False)  # cancelled
-    row = await row_of(device_id)
+    row = await stored_row(device_id)
     assert row.state == "ready" and len(dc.seen) == 2 and dc.seen[1]["reuse"] is True
 
 
@@ -243,10 +248,11 @@ async def test_reports_are_heard_from_active_devices_only(app, admin, dc):
     assert (await agent.post(REPORT, {"state": "leave_failed", "error": "x"})).status_code == 200  # Domain off, still heard
     async with db.sessionmaker()() as s:
         d = await s.get(Device, uuid.UUID(device_id))
+        assert d is not None
         d.status = DeviceStatus.RETIRED
         await s.commit()
     assert (await agent.post(REPORT, {"state": "left"})).status_code == 401
-    assert (await row_of(device_id)).state == "leave_failed"
+    assert (await stored_row(device_id)).state == "leave_failed"
 
 
 # --------------------------------------------------------------------------- helpers and the status list
@@ -310,7 +316,7 @@ async def test_dry_run_counts_who_will_leave_and_who_will_join(app, admin, dc):
     r = await domain(admin, False, dry_run=True)
     assert r.status_code == 200 and r.json()["details"] == {"domain": {"will_join": 0, "will_leave": 2, "too_old": 1}}
     assert r.json()["enabled"] is True  # a dry run changes nothing
-    assert (await row_of(a)).state == "joined" and (await row_of(b)).state == "joined"
+    assert (await stored_row(a)).state == "joined" and (await stored_row(b)).state == "joined"
 
     assert (await domain(admin, False)).status_code == 200
     await settle(app)

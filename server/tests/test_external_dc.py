@@ -94,7 +94,7 @@ def test_readiness_is_built_from_the_settings(ext_env, monkeypatch):
     assert i.sync_upn == "smp-read@school.lan" and i.sync_user == "smp-read" and i.smp_ou == ""
     assert i.password_file == str(ext_env) and ldapconn.read_sync_password(i) == BIND_PW
     reload(monkeypatch, SMP_EXT_DC_BASE_DN="OU=School,DC=school,DC=lan", SMP_EXT_DC_BIND_USER="CN=smp,CN=Users,DC=school,DC=lan")
-    i = ldapconn.readiness().info
+    i = ready_info()
     assert i.base_dn == "OU=School,DC=school,DC=lan" and i.sync_upn == "CN=smp,CN=Users,DC=school,DC=lan" and i.sync_user == ""
     reload(monkeypatch, SMP_EXT_DC_URL="http://10.0.0.5")  # plain, or anything else: refused, with the reason
     r = ldapconn.readiness()
@@ -125,7 +125,7 @@ def test_samba_readiness_is_untouched(tmp_path, monkeypatch):
 def test_ldaps_server_checks_the_certificate(ext_env, tmp_path):
     ca = tmp_path / "ca.pem"
     ca.write_text("x")
-    info = ldapconn.readiness().info
+    info = ready_info()
     srv = ldapconn._server(info)
     assert (srv.host, srv.port, srv.ssl) == ("10.0.0.5", 636, True)
     assert srv.tls.validate == ssl.CERT_REQUIRED and srv.tls.valid_names == ["dc1.school.lan"] and srv.tls.ca_certs_file is None
@@ -147,7 +147,7 @@ def test_a_url_without_a_host_is_refused_not_crashed_on(ext_env):
 def test_ldap_url_means_mandatory_starttls(ext_env):
     from dataclasses import replace
 
-    info = replace(ldapconn.readiness().info, ldap_url="ldap://10.0.0.5")
+    info = replace(ready_info(), ldap_url="ldap://10.0.0.5")
     srv = ldapconn._server(info)
     assert (srv.port, srv.ssl) == (389, False) and srv.tls.validate == ssl.CERT_REQUIRED
     assert type(ldapconn._default_factory(info, "u", "p")) is ldapconn._StartTlsConnection
@@ -157,14 +157,22 @@ def test_ldap_url_means_mandatory_starttls(ext_env):
 def test_starttls_runs_before_the_bind_and_fails_closed(ext_env, monkeypatch):
     from dataclasses import replace
 
-    info = replace(ldapconn.readiness().info, ldap_url="ldap://10.0.0.5")
+    info = replace(ready_info(), ldap_url="ldap://10.0.0.5")
     steps: list[str] = []
-    monkeypatch.setattr(Connection, "bind", lambda self, *a, **k: steps.append("bind") or True)
-    monkeypatch.setattr(Connection, "start_tls", lambda self, *a, **k: steps.append("starttls") or True)
+
+    def step(name: str, result: bool):
+        def record(self, *a, **k) -> bool:
+            steps.append(name)
+            return result
+
+        return record
+
+    monkeypatch.setattr(Connection, "bind", step("bind", True))
+    monkeypatch.setattr(Connection, "start_tls", step("starttls", True))
     assert ldapconn._bind(ldapconn._default_factory(info, "u", "p")) is True
     assert steps == ["starttls", "bind"]
     steps.clear()
-    monkeypatch.setattr(Connection, "start_tls", lambda self, *a, **k: steps.append("starttls") or False)
+    monkeypatch.setattr(Connection, "start_tls", step("starttls", False))
     with pytest.raises(DirectoryError) as e:  # refused StartTLS: the password is never sent
         ldapconn._bind(ldapconn._default_factory(info, "u", "p"))
     assert e.value.code == "directory.unavailable" and steps == ["starttls"]
@@ -281,9 +289,9 @@ async def test_writes_to_the_directory_are_refused(app, org, ext):
     async with db.sessionmaker()() as s:
         user = (await s.execute(select(User).where(User.username == "admin"))).scalar_one()
         for call in (provider.set_password(s, user, "pw", must_change=True), provider.change_password(s, user, "a", "b")):
-            with pytest.raises(Exception) as e:  # noqa: PT011
+            with pytest.raises(Exception) as raised:  # noqa: PT011
                 await call
-            assert getattr(e.value, "code", None) == "directory.external" and e.value.status_code == 409
+            assert getattr(raised.value, "code", None) == "directory.external" and getattr(raised.value, "status_code", None) == 409
         assert [err.code for _, err in await provider.adopt(s, [(user, "x")])] == ["directory.external"]
 
 

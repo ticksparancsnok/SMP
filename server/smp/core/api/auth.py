@@ -104,7 +104,8 @@ class PreferencesPatch(BaseModel):
 def _preferences(user: User | None) -> PreferencesOut:
     # Unknown or no-longer-valid stored values are dropped rather than failing /auth/me.  # ruff: ignore[line-too-long]
     raw = (user.preferences if user else None) or {}
-    sizes = raw.get("page_size") if isinstance(raw.get("page_size"), dict) else {}
+    stored_sizes = raw.get("page_size")
+    sizes = stored_sizes if isinstance(stored_sizes, dict) else {}
     locale = raw.get("locale") if raw.get("locale") in {"hu", "en"} else None
     return PreferencesOut(page_size={k: v for k, v in sizes.items() if v in {10, 50, 100, 500}}, locale=locale)  # ruff: ignore[line-too-long]
 
@@ -412,7 +413,7 @@ async def update_preferences(body: PreferencesPatch, ctx: Ctx = Depends(get_ctx)
 
 async def _me(db: AsyncSession, p, user: User | None, org, registry, app) -> MeOut:
     # Names of the caller's own role scopes: a student has no core.buildings.read to look them up.
-    names = {}
+    names: dict[uuid.UUID, str] = {}
     for model, ids in ((Building, {r.building_id for r in p.roles}), (Room, {r.room_id for r in p.roles})):
         if ids := ids - {None}:
             names |= dict((await db.execute(select(model.id, model.name).where(model.id.in_(ids)))).all())
