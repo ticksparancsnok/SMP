@@ -210,31 +210,46 @@ async def test_guest_group_sid_is_in_the_classroom_config_whatever_the_exemption
 # --------------------------------------------------------------------------- the race, and the guests' SIDs
 
 
-async def test_a_reconcile_between_the_reset_and_the_commit_restores_the_new_password(app, admin, dc, monkeypatch):  # noqa: F811
+async def test_a_password_set_during_a_reconcile_is_not_restored_away(app, admin, dc, monkeypatch):  # noqa: F811
+    """Lab 2026-12-06: a sync read the guest's old password from the database, an admin set a new one, then the sync read
+    the account, saw a pwdLastSet it did not know and "restored" the old password (and recorded it as SMP's)."""
+    import asyncio
+    import concurrent.futures
+
     from smp.modules.directory import passwords
 
     await mk_guest(admin)
     await settle()
     row = await user_row("gast")
-    real, real_reset = passwords._record_guest_password, passwords._reset_one
+    real_work, real_reset = dirservice._work, passwords._reset_one
+    loop = asyncio.get_running_loop()
+    pending: list[concurrent.futures.Future] = []
 
     def reset_with_a_real_stamp(unit, dn, password, **kw):  # the fake always answers -1: give the reset a stamp that differs
         real_reset(unit, dn, password, **kw)
         dc.raw(dn)["pwdLastSet"] = [b"134200000000000000"]
         return 134200000000000000
 
-    async def reconcile_first(session, user, last_set):
-        # The domain password is set, the request has not recorded its pwdLastSet yet: a sync runs now.
-        await dirservice.service.run(row.org_id)
-        await real(session, user, last_set)
+    def work_after_a_reset(*args, **kw):  # the sync's thread: the database is read, the directory not yet
+        if not pending:
+            pending.append(asyncio.run_coroutine_threadsafe(
+                admin.post(f"{U}/{row.id}/password", json={"password": "Uj-Vendeg-Jelszo-5"}), loop))
+            try:
+                pending[0].result(timeout=0.5)  # finishes here only without the lock: the bug
+            except concurrent.futures.TimeoutError:
+                pass
+        return real_work(*args, **kw)
 
-    monkeypatch.setattr(passwords, "_record_guest_password", reconcile_first)
     monkeypatch.setattr(passwords, "_reset_one", reset_with_a_real_stamp)
-    r = await admin.post(f"{U}/{row.id}/password", json={"password": "Uj-Vendeg-Jelszo-5"})
-    assert r.status_code == 200, r.text
-    assert dc.password_of("gast") == "Uj-Vendeg-Jelszo-5"  # the new one, not the old one SMP still stored at that time
+    monkeypatch.setattr(dirservice, "_work", work_after_a_reset)
     await dirservice.service.run(row.org_id)
+    r = await asyncio.wrap_future(pending[0])
+    assert r.status_code == 200, r.text
     assert dc.password_of("gast") == "Uj-Vendeg-Jelszo-5"
+    await dirservice.service.run(row.org_id)  # its pwdLastSet is the recorded one: nothing to restore
+    assert dc.password_of("gast") == "Uj-Vendeg-Jelszo-5"
+    async with db.sessionmaker()() as s:
+        assert not (await s.execute(select(AuditLog).where(AuditLog.action == "directory.guest_password_restored"))).scalars().all()
     await settle()
 
 

@@ -513,6 +513,13 @@ async def test_nothing_is_written_without_the_shared_directory(app, admin, gatew
     assert (await register(agent)).status_code == 200
 
 
+async def test_the_gateway_status_says_when_no_endpoint_is_set(app, admin, gateway_dir):
+    """Without an endpoint no PC gets a tunnel section: Settings shows why (lab 2026-12-06)."""
+    assert (await admin.get("/api/v1/tunnel/gateway")).json()["problem"] == "no_endpoint"
+    await configure(admin, endpoint_public="")
+    assert (await admin.get("/api/v1/tunnel/gateway")).json()["problem"] is None  # one endpoint is enough
+
+
 def test_writes_are_atomic(tmp_path, monkeypatch):
     d = tmp_path / "shared"
     d.mkdir()
