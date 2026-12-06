@@ -11,6 +11,10 @@ DISTINCT and a plpgsql trigger). Start one with:
 Override with SMP_TEST_DATABASE_URL. Only the separate smp_test database is touched.
 
 The test database is dropped and recreated on every run.
+
+In parallel (pytest-xdist: `pytest -n auto`), each worker has a database of its own, named
+after it (smp_test_gw0, smp_test_gw1, ...), because the tests empty theirs between tests.
+`pytest -n 0` runs them one by one in smp_test.
 """
 
 import asyncio
@@ -30,6 +34,9 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 TEST_DB_URL = os.environ.get("SMP_TEST_DATABASE_URL", "postgresql+asyncpg://smp:smp@127.0.0.1:5432/smp_test")
+if _xdist_worker := os.environ.get("PYTEST_XDIST_WORKER"):  # "gw0", "gw1", ... (set before this file is imported)
+    _url = urlsplit(TEST_DB_URL)
+    TEST_DB_URL = _url._replace(path=f"{_url.path}_{_xdist_worker}").geturl()
 os.environ.update(
     SMP_DATABASE_URL=TEST_DB_URL,
     SMP_COOKIE_SECURE="false",
