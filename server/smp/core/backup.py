@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import hmac
 import os
-from typing import BinaryIO
+from typing import BinaryIO, Protocol
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -40,6 +40,12 @@ SALT_LEN, PREFIX_LEN, CHECK_LEN, TAG_LEN = 16, 7, 16, 16
 HEADER_LEN = len(MAGIC) + SALT_LEN + PREFIX_LEN + CHECK_LEN
 CHUNK = 64 * 1024
 MAX_CHUNKS = 2**32  # the counter's range: 256 TiB
+
+
+class Source(Protocol):
+    """What a backup is read from: a file or a pipe (only read() is used; a pipe may return short reads)."""
+
+    def read(self, n: int, /) -> bytes | None: ...
 
 
 class BackupError(Exception):
@@ -65,7 +71,7 @@ def _nonce(prefix: bytes, i: int, last: bool) -> bytes:  # ruff: ignore[boolean-
     return prefix + i.to_bytes(4, "big") + (b"\x01" if last else b"\x00")
 
 
-def _read(src: BinaryIO, n: int) -> bytes:
+def _read(src: Source, n: int) -> bytes:
     """Up to n bytes; fewer only at the end of the stream (pipes return short reads)."""  # ruff: ignore[docstring-missing-returns, line-too-long]
     parts: list[bytes] = []
     missing = n
@@ -81,7 +87,7 @@ def _read(src: BinaryIO, n: int) -> bytes:
     return b"".join(parts)
 
 
-def encrypt(src: BinaryIO, dst: BinaryIO, secret: str) -> None:  # ruff: ignore[undocumented-public-function]
+def encrypt(src: Source, dst: BinaryIO, secret: str) -> None:  # ruff: ignore[undocumented-public-function]
     salt, prefix = os.urandom(SALT_LEN), os.urandom(PREFIX_LEN)
     aead, check = _keys(secret, salt)
     header = MAGIC + salt + prefix + check
@@ -99,7 +105,7 @@ def encrypt(src: BinaryIO, dst: BinaryIO, secret: str) -> None:  # ruff: ignore[
         i, chunk = i + 1, following
 
 
-def decrypt(src: BinaryIO, dst: BinaryIO | None, secret: str) -> int:
+def decrypt(src: Source, dst: BinaryIO | None, secret: str) -> int:
     """Write the dump to dst (None: only checks it) and returns its size in bytes.
 
     Returns:

@@ -112,7 +112,7 @@ async def desired_for_devices(
     if package_id is not None:
         stmt = stmt.where(SoftwareAssignment.package_id == package_id)
     targets = _targets(await db.execute(stmt))
-    building_of = dict((await db.execute(
+    building_of: dict[uuid.UUID | None, uuid.UUID | None] = dict((await db.execute(
         select(Room.id, Room.building_id).where(Room.org_id == org_id, Room.building_id.is_not(None))
     )).all())
     return {device_id: pick(targets, device_id, room_id, building_of.get(room_id)) for device_id, room_id in devices}

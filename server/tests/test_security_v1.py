@@ -46,8 +46,8 @@ def client_from(app, ip: str) -> httpx.AsyncClient:
 
 def test_secret_key_validation():
     assert Settings(secret_key="").secret_key_problem() == "SMP_SECRET_KEY (or SMP_SECRET_KEY_FILE) is not set"
-    assert "at least 32" in Settings(secret_key="x" * 31).secret_key_problem()
-    assert "placeholder" in Settings(secret_key="change-me" * 5).secret_key_problem()
+    assert "at least 32" in (Settings(secret_key="x" * 31).secret_key_problem() or "")
+    assert "placeholder" in (Settings(secret_key="change-me" * 5).secret_key_problem() or "")
     assert Settings(secret_key=KEY_A).secret_key_problem() is None
 
 
@@ -80,6 +80,7 @@ def test_key_rotation_keeps_otps_readable(keys, caplog):
     keys.secret_key, keys.secret_key_previous = KEY_B, KEY_A
     assert decrypt_secret(token) == "abcd-efgh-jkmn"
     rotated = reencrypt_secret(token)
+    assert rotated is not None
     # old key removed: re-encrypted token works, the original one doesn't (and is logged)
     keys.secret_key_previous = ""
     assert decrypt_secret(rotated) == "abcd-efgh-jkmn"
@@ -105,8 +106,10 @@ def _xlsx_cells(data: bytes) -> bytes:
     import io
 
     from openpyxl import load_workbook
+    from openpyxl.worksheet.worksheet import Worksheet
 
     ws = load_workbook(io.BytesIO(data)).active
+    assert isinstance(ws, Worksheet)
     return "|".join(str(c.value) for row in ws.iter_rows() for c in row).encode()
 
 
@@ -160,11 +163,13 @@ async def test_failed_login_audit_commit_failure_still_401(app, admin, monkeypat
 
 
 def test_password_surrounding_whitespace_rejected():
-    assert password_problem(" Tavaszi-Szel-42").code == "password.surrounding_space"
-    assert password_problem("Tavaszi-Szel-42 ").code == "password.surrounding_space"
+    for spaced in (" Tavaszi-Szel-42", "Tavaszi-Szel-42 "):
+        problem = password_problem(spaced)
+        assert problem is not None and problem.code == "password.surrounding_space"
     assert "space" in str(password_problem(" Tavaszi-Szel-42"))  # English message for the CLI
     # Values in the message travel as params, so the UI can translate it.
     short = password_problem("abc12")
+    assert short is not None
     assert short.code == "password.too_short" and short.params == {"min": 8} and "8 characters" in short.message
     assert password_problem("Tavaszi Szel 42") is None  # inner spaces are fine (passphrases)
 

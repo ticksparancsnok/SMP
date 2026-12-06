@@ -202,6 +202,7 @@ async def save(job: ImportJob, actor: Actor, bus, sync_org) -> None:
         async with db.sessionmaker()() as s:
             await s.execute(select(1))  # opens the transaction the raw statements below run in
             pg = (await (await s.connection()).get_raw_connection()).driver_connection  # asyncpg
+            assert pg is not None
             assert pg.is_in_transaction()
             await pg.execute("CREATE TEMP TABLE dns_import (domain varchar(253)) ON COMMIT DROP")
             for start in range(0, len(job.new), CHUNK):

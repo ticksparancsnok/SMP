@@ -111,7 +111,7 @@ async def test_nobody_and_students_are_refused_everywhere(app, admin, anon):
         for method, path in routes(app):
             if (method, path) in PUBLIC:
                 continue
-            body = {"json": {}} if method in ("POST", "PUT", "PATCH") else {}
+            body: dict[str, dict] = {"json": {}} if method in ("POST", "PUT", "PATCH") else {}
             url = fill(path, ids)
             if (r := await anon.request(method, url, **body)).status_code not in REFUSED:
                 problems.append(("not signed in", method, path, r.status_code))

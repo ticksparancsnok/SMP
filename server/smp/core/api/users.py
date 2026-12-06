@@ -869,7 +869,7 @@ async def import_users(
     ctx.db.add_all(
         GroupBuilding(org_id=ctx.org_id, group_id=groups[name].id, building_id=b) for name in missing_groups for b in sorted(chosen)
     )
-    scopes: list[uuid.UUID | None] = sorted(chosen) or [None]  # school-wide when no building
+    scopes: list[uuid.UUID | None] = [*sorted(chosen)] or [None]  # school-wide when no building
     users = [
         User(
             org_id=ctx.org_id,
@@ -890,8 +890,8 @@ async def import_users(
             ctx.db.add(GroupMember(org_id=ctx.org_id, group_id=groups[c].id, user_id=u.id))
             touched_groups.add(groups[c].id)
         ctx.emit("core.user.created", _event(u))
-    for g in missing_groups:
-        ctx.emit("core.group.created", {"id": str(groups[g].id), "name": g})
+    for gname in missing_groups:
+        ctx.emit("core.group.created", {"id": str(groups[gname].id), "name": gname})
     for gid in touched_groups:
         ctx.emit("core.group.members_changed", {"id": str(gid)})
     if touched_groups:

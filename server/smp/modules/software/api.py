@@ -316,7 +316,7 @@ def _tally(current: dict[uuid.UUID, str], devices: list[Device], desired, states
     return counts
 
 
-async def _room_names(ctx: Ctx) -> dict[uuid.UUID, str]:
+async def _room_names(ctx: Ctx) -> dict[uuid.UUID | None, str]:
     return dict((await ctx.db.execute(select(Room.id, Room.name).where(Room.org_id == ctx.org_id))).all())
 
 
@@ -488,17 +488,20 @@ class _Target:
 async def _target(ctx: Ctx, target_type: str, target_id: uuid.UUID | None) -> _Target:
     """The target of an assignment, checking it is this school's."""
     if target_type == "building":
+        assert target_id is not None  # SoftwareAssignmentIn and the table's check constraint: only "org" has none
         building = await ctx.get(Building, target_id)
         return _Target(target_type, building_id=building.id, name=building.name, scope_building_id=building.id)
     if target_type == "room":
+        assert target_id is not None
         room = await ctx.get(Room, target_id)
         return _Target(target_type, room_id=room.id, name=room.name, scope_room_id=room.id,
                        scope_building_id=room.building_id)
     if target_type == "device":
+        assert target_id is not None
         device = await ctx.get(Device, target_id)
-        room = await ctx.db.get(Room, device.room_id) if device.room_id is not None else None
+        device_room = await ctx.db.get(Room, device.room_id) if device.room_id is not None else None
         return _Target(target_type, device_id=device.id, name=device.hostname, scope_room_id=device.room_id,
-                       scope_building_id=room.building_id if room is not None else None)
+                       scope_building_id=device_room.building_id if device_room is not None else None)
     return _Target(target_type)
 
 
@@ -535,7 +538,7 @@ async def list_assignments(package_id: uuid.UUID, ctx: Ctx = Depends(require(REA
     device_ids = [a.device_id for a in rows if a.device_id]
     devices = {d.id: d for d in (await ctx.db.execute(ctx.select(Device).where(Device.id.in_(device_ids)))).scalars()}
     allowed = ctx.principal.rooms_with(READ)
-    visible_buildings: set[uuid.UUID] = set()
+    visible_buildings: set[uuid.UUID | None] = set()
     if allowed:  # a building counts as visible when one of its rooms is
         visible_buildings = set((await ctx.db.execute(
             select(Room.building_id).where(Room.org_id == ctx.org_id, Room.id.in_(allowed), Room.building_id.is_not(None))

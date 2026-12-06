@@ -223,7 +223,7 @@ async def test_manager_of_two_buildings_moves_between_them(app, admin):
         assert (await m.patch(f"/api/v1/rooms/{a1}", json={"building_id": a})).status_code == 200
     # the move was audited against both buildings
     entries = await audit_buildings("core.room.update", a1)
-    assert len(entries) == 2 and all(sorted(e) == sorted([a, b]) for e in entries)
+    assert len(entries) == 2 and all(e is not None and sorted(e) == sorted([a, b]) for e in entries)
 
 
 async def test_room_move_audit_and_policy_event(app, admin):
@@ -238,7 +238,7 @@ async def test_room_move_audit_and_policy_event(app, admin):
     r = await admin.patch(f"/api/v1/rooms/{a1}", json={"building_id": b})
     assert r.status_code == 200, r.text
     (entry,) = await audit_buildings("core.room.update", a1)
-    assert sorted(entry) == sorted([a, b])
+    assert entry is not None and sorted(entry) == sorted([a, b])
     assert any(e.payload.get("room_id") == a1 for e in events)
     # out of every building
     assert (await admin.patch(f"/api/v1/rooms/{a1}", json={"building_id": None})).json()["building_id"] is None

@@ -28,12 +28,13 @@ import re
 import shutil
 import time
 import uuid
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO
+from typing import BinaryIO, Protocol
 
-from fastapi import Request, status
+from fastapi import status
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import delete, exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -114,7 +115,16 @@ def _finish(f: BinaryIO) -> None:
     f.close()
 
 
-async def receive(request: Request, file_name: str, org_id: uuid.UUID) -> Received:
+class Upload(Protocol):
+    """What receive() reads of the request: its headers and its body, as a stream."""
+
+    @property
+    def headers(self) -> Mapping[str, str]: ...
+
+    def stream(self) -> AsyncIterator[bytes]: ...
+
+
+async def receive(request: Upload, file_name: str, org_id: uuid.UUID) -> Received:
     """Store the request body as an installer in the school's folder. Raises AppError for anything that isn't
     one (checked by extension AND content), too large, or no room on the disk."""
     base = org_root(org_id)

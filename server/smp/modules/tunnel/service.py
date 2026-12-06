@@ -302,8 +302,9 @@ class TunnelService:
             if self._known is None:  # first render of this process: the keys the gateway has now
                 self._known = self._published_keys(self._published, orgs)
             previous = {k: v for k, v in self._published.items() if k != "version"}
-            current = {p.public_key: (plan.unit.org_id, p.device_id, p.building_ids)
-                       for plan in plans if plan.unit is not None for p in plan.peers}
+            current: dict[str, tuple[uuid.UUID | None, uuid.UUID | None, tuple[uuid.UUID, ...]]] = {
+                p.public_key: (plan.unit.org_id, p.device_id, p.building_ids)
+                for plan in plans if plan.unit is not None for p in plan.peers}
             self._audit_revoked(s, plans, current)
             changed = previous != doc
             if changed:

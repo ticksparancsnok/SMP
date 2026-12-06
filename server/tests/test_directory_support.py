@@ -20,6 +20,8 @@ import uuid
 from pathlib import Path
 
 from ldap3 import MOCK_SYNC, NONE, Connection, Server
+from ldap3.core.exceptions import LDAPSocketOpenError
+from ldap3.utils.ciDict import CaseInsensitiveDict
 from ldap3.utils.dn import safe_dn
 
 from smp.modules.directory.ldapconn import DirInfo
@@ -39,6 +41,14 @@ _DESC = {0: "success", 16: "noSuchAttribute", 19: "constraintViolation", 32: "no
 def sid_bytes(rid: int) -> bytes:
     subs = [21, 111, 222, 333, rid]
     return struct.pack("<BB", 1, len(subs)) + (5).to_bytes(6, "big") + b"".join(struct.pack("<I", s) for s in subs)
+
+
+class FakeServer(Server):
+    """ldap3's Server, with what is kept on it: the entries (MOCK_SYNC adds them on the first connection) and
+    FakeDC's log of the writes."""
+
+    dit: CaseInsensitiveDict[str, CaseInsensitiveDict[str, list[bytes]]]
+    write_log: list[tuple[str, str]]
 
 
 class DirMock(Connection):
@@ -167,11 +177,18 @@ class DirMock(Connection):
         return self._done(0, "entry renamed or moved", "modDNResponse")
 
 
+class UnreachableMock(DirMock):
+    """A connection to a DC that is down: the bind fails as with no network."""
+
+    def bind(self, read_server_info: bool = True, controls=None) -> bool:
+        raise LDAPSocketOpenError("down")
+
+
 class FakeDC:
     """The domain `ad.test` with a few built-in accounts, the sync account and an empty OU=SMP."""
 
     def __init__(self, share: Path) -> None:
-        self.server = Server("dc.ad.test", get_info=NONE)
+        self.server = FakeServer("dc.ad.test", get_info=NONE)
         self.server.write_log = []
         self.share = share
         self.conn = DirMock(self.server, user=SYNC_DN, password=SYNC_PASSWORD)

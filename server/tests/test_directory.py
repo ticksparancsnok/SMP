@@ -26,7 +26,7 @@ from smp.modules.directory.ldapdir import LdapDir, WriteRefused, is_below, norm_
 from smp.modules.directory.service import _work
 from smp.modules.directory.snapshot import SBuilding, SComputer, SGroup, Snapshot, SRoom, SUser
 from smp.modules.directory.sync import MapEntry, Outcome
-from tests.test_directory_support import BASE, SMP_OU, SYNC_DN, SYNC_PASSWORD, DirMock, FakeDC, sid_bytes
+from tests.test_directory_support import BASE, SMP_OU, SYNC_DN, SYNC_PASSWORD, DirMock, FakeDC, UnreachableMock, sid_bytes
 
 USERS = f"OU=Users,{SMP_OU}"
 STAFF = f"OU=Staff,{USERS}"
@@ -368,7 +368,7 @@ def test_full_sync_builds_the_layout(dc):
     assert dc.raw(dn)["unicodePwd"] and dc.raw(dn)["pwdLastSet"] == [b"0"]  # an unusable password, must change at logon
     # the mapping has the GUID and SID of what was made
     m = sim.entry("user", sim.user("anna").id)
-    assert m.guid and m.sid.startswith("S-1-5-21-111-222-333-") and m.sam == "anna" and m.dn == dn
+    assert m.guid and m.sid is not None and m.sid.startswith("S-1-5-21-111-222-333-") and m.sam == "anna" and m.dn == dn
     assert (("ou", f"r:{lab.id}") in sim.mapping) and ("ou", f"b:{main.id}") in sim.mapping
     # memberships
     assert dc.members("G-" + sim.snap.groups[0].id.hex[:8]) == {f"CN=Anna Kiss,{STUDENTS}", f"CN=Bela Nagy,{STUDENTS}"}
@@ -598,7 +598,7 @@ def test_names_taken_outside_the_managed_ou_are_never_adopted_or_reused(dc):
     assert any("anna@ad.test" in w for w in out.warnings)
     # "kovacs": the plain name is taken, so the account has a generated name but the UPN is the user name
     m = sim.entry("user", sim.user("kovacs").id)
-    assert m.sam != "kovacs" and naming.is_generated_sam(m.sam)
+    assert m.sam != "kovacs" and m.sam is not None and naming.is_generated_sam(m.sam)
     assert dc.entries()[m.dn]["userPrincipalName"] == ["kovacs@ad.test"]
     assert outside(dc) == before and foreign in before
     gen = m.sam
@@ -655,7 +655,7 @@ def test_members_are_written_in_chunks(dc):
 def test_ranged_member_reads_are_followed():
     class FakeConn:
         def __init__(self) -> None:
-            self.response = None
+            self.response: list[dict] | None = None
             self.asked: list[str] = []
 
         def search(self, dn, flt, search_scope=None, attributes=None):
@@ -685,22 +685,21 @@ def test_parsing_guid_and_sid():
 def _refusing(dc: FakeDC, *, add=None, modify=None, code=53):
     """A connection factory whose connections refuse the adds / modifies the predicates pick."""
 
+    refuse_add, refuse_modify = add, modify
+
+    class Refusing(DirMock):
+        def add(self, dn, object_class=None, attributes=None, controls=None):
+            if refuse_add and refuse_add(dn, attributes or {}):
+                return self._done(code, "refused by test", "addResponse")
+            return super().add(dn, object_class, attributes, controls)
+
+        def modify(self, dn, changes, controls=None):
+            if refuse_modify and refuse_modify(dn, changes):
+                return self._done(code, "refused by test")
+            return super().modify(dn, changes, controls)
+
     def factory(info, user, password):
-        c = DirMock(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
-        orig_add, orig_modify = c.add, c.modify
-
-        def add_(dn, object_class=None, attributes=None, controls=None):
-            if add and add(dn, attributes or {}):
-                return c._done(code, "refused by test", "addResponse")
-            return orig_add(dn, object_class, attributes, controls)
-
-        def modify_(dn, changes, controls=None):
-            if modify and modify(dn, changes):
-                return c._done(code, "refused by test")
-            return orig_modify(dn, changes, controls)
-
-        c.add, c.modify = add_, modify_
-        return c
+        return Refusing(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
 
     return factory
 
@@ -777,18 +776,15 @@ def test_a_single_user_sync_touches_only_that_user(dc):
 def test_a_domain_that_goes_away_mid_run_is_a_fatal_error(dc):
     calls = {"n": 0}
 
-    def factory(info, user, password):
-        c = DirMock(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
-        orig = c.add
-
-        def add(dn, object_class=None, attributes=None, controls=None):
+    class Dropping(DirMock):
+        def add(self, dn, object_class=None, attributes=None, controls=None):
             calls["n"] += 1
             if calls["n"] > 3:
                 raise LDAPSocketOpenError("connection reset")
-            return orig(dn, object_class, attributes, controls)
+            return super().add(dn, object_class, attributes, controls)
 
-        c.add = add
-        return c
+    def factory(info, user, password):
+        return Dropping(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
 
     ldapconn.set_connection_factory(factory)
     sim = Sim(dc, school())
@@ -830,6 +826,7 @@ def test_readiness_checks_domain_and_files(dc):
 
 def test_tls_trusts_only_the_dcs_own_ca_and_checks_the_host(dc):
     info = ldapconn.readiness().info
+    assert info is not None
     server = ldapconn._server(info)
     assert server.ssl and server.tls.validate == ssl.CERT_REQUIRED
     assert server.tls.ca_certs_file == info.ca_file and server.host == "dc.ad.test" and server.port == 636
@@ -858,15 +855,13 @@ def test_service_connection_retries_when_the_dc_is_still_starting(dc, monkeypatc
     monkeypatch.setattr(ldapconn, "CONNECT_RETRY_DELAYS_S", (0.0, 0.0))
     state = {"n": 0}
 
-    def factory(info, user, password):
-        c = DirMock(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
-        state["n"] += 1
-        if state["n"] < 3:
-            def refuse():
-                raise LDAPSocketOpenError("connection refused")
+    class Refusing(DirMock):
+        def bind(self, read_server_info: bool = True, controls=None) -> bool:
+            raise LDAPSocketOpenError("connection refused")
 
-            c.bind = refuse  # type: ignore[method-assign]
-        return c
+    def factory(info, user, password):
+        state["n"] += 1
+        return (Refusing if state["n"] < 3 else DirMock)(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
 
     ldapconn.set_connection_factory(factory)
     with ldapconn.service_connection(patient=True) as conn:  # the background sync
@@ -904,9 +899,7 @@ def test_service_connection_gives_up_with_a_stable_code(dc, monkeypatch):
     assert e.value.code == "directory.bind_failed"
 
     def refuse(info, user, password):
-        c = DirMock(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
-        c.bind = lambda: (_ for _ in ()).throw(LDAPSocketOpenError("down"))  # type: ignore[method-assign]
-        return c
+        return UnreachableMock(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
 
     ldapconn.set_connection_factory(refuse)
     with pytest.raises(DirectoryError) as e, ldapconn.service_connection(patient=True):
@@ -939,9 +932,7 @@ def test_user_bind(dc):
     assert ldapconn.user_bind("a@ad.test", "x") == "unavailable"
 
     def down(info, user, password):
-        c = DirMock(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
-        c.bind = lambda: (_ for _ in ()).throw(LDAPSocketOpenError("down"))  # type: ignore[method-assign]
-        return c
+        return UnreachableMock(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
 
     ldapconn.set_connection_factory(down)
     assert ldapconn.user_bind("a@ad.test", "x") == "unavailable"

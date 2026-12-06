@@ -20,11 +20,13 @@ as coded English messages (see errors.py).
 
 import io
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font
+from openpyxl.worksheet.worksheet import Worksheet
 
 from smp.core.errors import Problem
 from smp.core.usernames import check_username
@@ -64,11 +66,12 @@ def natural_key(s: str) -> list:
     return [int(t) if t.isdigit() else t.casefold() for t in re.split(r"(\d+)", s)]
 
 
-def write_users(rows: list[tuple[str, ...]], lang: Lang = "en", credentials: bool = False) -> bytes:
+def write_users(rows: Sequence[tuple[str, ...]], lang: Lang = "en", credentials: bool = False) -> bytes:
     """The user list (or, with credentials=True, the login slips) with `lang` headers."""
     header = CREDENTIALS_HEADERS[lang] if credentials else HEADERS[lang]
     wb = Workbook()
     ws = wb.active
+    assert isinstance(ws, Worksheet)  # a new Workbook always starts with one worksheet, the active one
     ws.title = SHEET_TITLES[lang]
     ws.append(header)
     for cell in ws[1]:
@@ -77,8 +80,8 @@ def write_users(rows: list[tuple[str, ...]], lang: Lang = "en", credentials: boo
         ws.append(list(row))
     # Spreadsheet formula injection: a display name like "=HYPERLINK(...)" must stay
     # text. openpyxl turns strings starting with "=" into formulas, so force text type.
-    for row in ws.iter_rows(min_row=2):
-        for cell in row:
+    for cells in ws.iter_rows(min_row=2):
+        for cell in cells:
             if isinstance(cell.value, str):
                 cell.data_type = "s"
     ws.freeze_panes = "A2"

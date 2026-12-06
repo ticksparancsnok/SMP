@@ -132,6 +132,9 @@ class DomainJoinService:
         """Wait for the passes started by kick_background (tests)."""
         while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
+            # a task that has finished stays in the set until its discard callback runs on the next loop pass;
+            # gather() over finished tasks returns without yielding, so yield here or this loop never ends
+            await asyncio.sleep(0)
 
     # ------------------------------------------------------------------ events
 

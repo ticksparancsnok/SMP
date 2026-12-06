@@ -96,6 +96,7 @@ async def register(request: Request) -> RegisterOut:
         if (net := await effective_subnet(s, found.org_id)) is None:  # several units, none of its own for this one
             raise AppError(status.HTTP_403_FORBIDDEN, "tunnel.not_enabled", "this school has no tunnel network")
 
+        details: dict[str, str | bool]
         for _ in range(ALLOCATION_TRIES):
             # Looked up again each time: after a rollback the objects of the failed attempt are gone.
             device = (await s.execute(select(Device).where(Device.id == found.id))).scalar_one()

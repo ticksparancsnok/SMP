@@ -35,6 +35,7 @@ async def test_sid_present_only_with_exemption_and_a_known_group(app, admin):
 
     async with db.sessionmaker()() as s:
         org_id = (await s.execute(select(Device.org_id))).scalars().first()
+    assert org_id is not None
     await add_staff_group(org_id)
     assert (await config_of(app, pc))["staff_group_sid"] == GROUP_SID
 

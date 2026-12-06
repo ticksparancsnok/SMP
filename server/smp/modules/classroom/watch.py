@@ -101,6 +101,8 @@ class WatchRegistry:
 
     def detail_devices(self, room_id: uuid.UUID | None) -> set[uuid.UUID]:
         now = self._clock()
+        if room_id is None:  # never a key of _rooms
+            return set()
         return {
             v.detail_device for v in self._rooms.get(room_id, {}).values() if v.expires > now and v.detail_device is not None
         }

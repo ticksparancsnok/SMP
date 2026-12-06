@@ -25,7 +25,7 @@ import asyncio
 import logging
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from ldap3.utils.conv import escape_filter_chars
 from sqlalchemy import delete, func, select
@@ -103,7 +103,7 @@ def _find_group(ld: LdapDir, base_dn: str, ref: str) -> _Group | None:
         guid, sid = _first(raw, "objectguid"), _first(raw, "objectsid")
         if len(guid) == 16:
             return _Group(e["dn"], parse_guid(guid), parse_sid(sid) if len(sid) >= 8 else None,
-                          (decoded.get("samaccountname") or [None])[0])
+                          next(iter(decoded.get("samaccountname") or []), None))
     return None
 
 
@@ -170,7 +170,7 @@ async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read)
     changed_users: dict[uuid.UUID, tuple[str, str]] = {}  # id -> (event subject, username)
     disabled: list[str] = []
     enabled: list[str] = []
-    staff_sid: str | None | bool = False  # False: leave as is; None: no staff mapping any more
+    staff_sid: str | None | Literal[False] = False  # False: leave as is; None: no staff mapping any more
 
     async with db.sessionmaker()() as s:
         synced = {u.external_id: u for u in (await s.execute(select(User).where(
@@ -186,8 +186,9 @@ async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read)
         sams = {p.sam.lower() for p in people.values() if p.sam}
         named: dict[str, User] = {}
         if sams:
-            for u in (await s.execute(select(User).where(User.org_id == org_id, func.lower(User.username).in_(sams)))).scalars():
-                named.setdefault(u.username.lower(), u)
+            named_rows = await s.execute(select(User).where(User.org_id == org_id, func.lower(User.username).in_(sams)))
+            for named_user in named_rows.scalars():
+                named.setdefault(named_user.username.lower(), named_user)
         mails = {p.mail.lower() for p in people.values() if p.mail}
         mail_owner: dict[str, uuid.UUID] = {}
         if mails:
