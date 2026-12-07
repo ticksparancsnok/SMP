@@ -29,7 +29,9 @@ fi
 
 # By compose's project label, not `docker compose down`: that needs a complete .env, and
 # this must also work when .env is gone or broken. Nothing outside this project is touched.
-project=$(docker compose config --no-interpolate </dev/null 2>/dev/null | sed -n 's/^name: //p' | head -n 1)
+# A broken .env makes `compose config` fail, and with pipefail so would this line: || true
+# keeps going with the default name instead of stopping after DELETE was typed.
+project=$(docker compose config --no-interpolate </dev/null 2>/dev/null | sed -n 's/^name: //p' | head -n 1) || true
 project=${project:-smp}
 f="label=com.docker.compose.project=$project"
 ids=$(docker ps -aq --filter "$f");             [ -z "$ids" ] || docker rm -f $ids >/dev/null
