@@ -273,8 +273,8 @@ async def _modules(args) -> None:
     (the same column and audit entry as the Modules page; agents pick it up at their next heartbeat)."""
     from smp.core import db  # ruff: ignore[import-outside-top-level]
     from smp.core.config import get_settings  # ruff: ignore[import-outside-top-level]
-    from smp.core.models import AuditLog  # ruff: ignore[import-outside-top-level]
-    from smp.core.orgs import feature_enabled, iter_orgs, missing_requirements, set_feature  # ruff: ignore[import-outside-top-level]
+    from smp.core.models import AuditLog, Organization  # ruff: ignore[import-outside-top-level]
+    from smp.core.orgs import feature_enabled, iter_orgs, missing_requirements, required_by, set_feature  # ruff: ignore[import-outside-top-level]
     from smp.modules import build_registry  # ruff: ignore[import-outside-top-level]
 
     registry = build_registry(get_settings().enabled_module_names())
@@ -291,6 +291,8 @@ async def _modules(args) -> None:
                     sys.exit("no such unit")
                 if args.enable and (missing := missing_requirements(registry, org, change)):
                     sys.exit(f"{change} needs {', '.join(missing)}")
+                if args.disable and (rb := await required_by(registry, s, org, change)):
+                    sys.exit(f"{change} is needed by {', '.join(rb)}: switch that off first")
                 set_feature(registry, org, change, bool(args.enable))
                 s.add(AuditLog(org_id=org.id, actor_type="system", actor_name="cli", action="core.modules.toggle",
                                target_type="organization", target_id=str(org.id),

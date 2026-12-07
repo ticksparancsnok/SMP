@@ -164,3 +164,13 @@ async def test_tunnel_seed_sets_the_endpoints_only_while_nothing_is_saved(org):
     async with db.sessionmaker()() as s:
         row = await s.get(ModuleSetting, (org.id, "tunnel"))
     assert row is not None and row.data == data
+
+
+async def test_modules_switches_a_feature_off_and_on(org):
+    """`smp modules --disable/--enable` crashed (NameError) before any switch: found on the lab 2026-12-07."""
+    off = smp("modules", "--disable", "shortlinks")
+    assert off.returncode == 0, off.stderr
+    assert "shortlinks=off" in off.stdout
+    on = smp("modules", "--enable", "shortlinks")
+    assert on.returncode == 0, on.stderr
+    assert "shortlinks=on" in on.stdout

@@ -19,7 +19,7 @@ from smp.core.db import utcnow
 from smp.core.errors import AppError
 from smp.core.models import ApiToken, AuditLog, ModuleSetting
 from smp.core.module import Widget
-from smp.core.orgs import feature_enabled, missing_requirements, module_on, set_feature
+from smp.core.orgs import feature_enabled, missing_requirements, module_on, required_by, set_feature
 from smp.core.security import new_token
 
 router = APIRouter(tags=["platform"])
@@ -63,6 +63,8 @@ class FeatureOut(BaseModel):
     enabled: bool
     available: bool
     reason: str | None = None  # why it can't be switched on (English; the UI translates by feature)
+    requires_missing: list[str] = []  # the modules it needs that are off (part of `reason`)
+    required_by: list[str] = []  # features that are on and need it: it can't be switched off while they are
 
 
 class FeatureToggleIn(BaseModel):
@@ -88,6 +90,8 @@ async def _feature_out(ctx: Ctx, feature: str) -> FeatureOut:
         enabled=feature_enabled(ctx.registry, org, feature),
         available=reason is None,
         reason=reason,
+        requires_missing=missing,
+        required_by=await required_by(ctx.registry, ctx.db, org, feature),
     )
 
 
@@ -118,6 +122,11 @@ async def toggle_feature(name: str, body: FeatureToggleIn, ctx: Ctx = Depends(re
         for m in mods:
             if reason := await m.feature_available(ctx.db, org):
                 raise AppError(status.HTTP_409_CONFLICT, "module.unavailable", reason, feature=feature)
+    elif rb := await required_by(ctx.registry, ctx.db, org, feature):
+        raise AppError(
+            status.HTTP_409_CONFLICT, "module.required_by", f"{feature} is needed by {', '.join(rb)}",
+            feature=feature, required_by=rb,
+        )
     details: dict[str, Any] = {}
     for m in mods:
         details.update(await m.toggle_check(ctx.db, org, body.enabled))

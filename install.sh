@@ -764,6 +764,7 @@ replica_dc_install() {  # replica_dc_install THIS_HOSTS_MAIN_ADDRESS
     say "created .env and secrets/ad_admin_password (mode 600)"
 
     step "Building and starting the replica (it joins the domain: allow a few minutes)"
+    nonlocal_bind
     dc up -d --build || die "building / starting the replica failed (see above); fix the cause, then run: docker compose up -d --build"
     dc_wait
     if [ $dc_ok != yes ]; then
@@ -897,6 +898,21 @@ tunnel_seed() {
 
 # Sourced (the tests do that): only the helpers above are wanted, not an installation.
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
+
+# The DNS filter (and a DC with LAN access) bind port 53 on this host's LAN address. At boot Docker can
+# start before DHCP has set that address; the bind then fails and Docker never retries, so the filter
+# stays down until someone starts it by hand. Binding an address the host doesn't have yet avoids that.
+nonlocal_bind() {
+    local f=/etc/sysctl.d/90-smp.conf
+    [ -f $f ] && [ "$(sysctl -n net.ipv4.ip_nonlocal_bind 2>/dev/null)" = 1 ] && return 0
+    if [ "$(id -u)" = 0 ] && printf '# SMP (install.sh): Docker may start before this host has its LAN address\nnet.ipv4.ip_nonlocal_bind = 1\n' > $f \
+        && sysctl -q -p $f >/dev/null; then
+        say "set net.ipv4.ip_nonlocal_bind = 1 ($f): the DNS filter starts even if the network comes up late at boot"
+    else
+        warn "Couldn't set net.ipv4.ip_nonlocal_bind (needs root). Without it the DNS filter may not start after a reboot."
+        warn "As root: echo 'net.ipv4.ip_nonlocal_bind = 1' > $f && sysctl -p $f"
+    fi
+}
 
 # ------------------------------------------------------------------ getting SMP
 # Where SMP is downloaded from. A modified SMP served elsewhere: --download-url, or change
@@ -1281,6 +1297,7 @@ if ! dc build; then
     die "building failed (see above). Most often a download during the build (\"Could not find a version\", \"timed out\", \"Temporary failure in name resolution\"): this server can't reach the package registries (PyPI, npm, Rust crates, Go modules); check its DNS, firewall or proxy, then run ./install.sh again. SMP as it was keeps running."
 fi
 step "Starting the containers"
+nonlocal_bind
 if ! dc up -d; then
     die "starting the containers failed (see above). If a port is already in use on this machine: SMP_HTTP_PORT / SMP_HTTPS_PORT (80/443) and SMP_DNS_PORT (53) in .env, then run ./install.sh again"
 fi

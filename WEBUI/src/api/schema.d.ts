@@ -2264,6 +2264,10 @@ export interface components {
             available: boolean;
             /** Reason */
             reason?: string | null;
+            /** Required By */
+            required_by?: string[];
+            /** Requires Missing */
+            requires_missing?: string[];
         };
         /** FeatureToggleIn */
         FeatureToggleIn: {

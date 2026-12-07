@@ -172,7 +172,7 @@ async def needs_leave(db: AsyncSession, device: Device) -> bool:
 class DomainJoinModule(Module):
     name = "domainjoin"
     feature = "domain"
-    requires = ("directory",)
+    requires = ("directory", "agentdns")  # agentdns: only the PC agent's resolver knows the AD zone
     # A PC that is leaving the domain must still be able to report, and the Devices page must still see the leave
     # (Domain off is when PCs leave). /status is read-only and needs core.devices.read.
     always_open = ("/agent/report", "/status")

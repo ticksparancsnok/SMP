@@ -92,6 +92,15 @@ async function apply(p: Pending) {
 const title = (f: Feature) => tOr(`modules.feature.${f.feature}`, f.feature)
 // Domain with an external DC: locked on purpose, not a problem to show in red (see domainjoin feature_available).
 const externalDc = (f: Feature) => f.feature === 'domain' && !f.available && !!f.reason?.includes('external')
+const names = (list: string[]) => list.map((n) => tOr(`modules.feature.${n}`, n)).join(', ')
+const requiredBy = (f: Feature) => f.required_by ?? []
+const missing = (f: Feature) => f.requires_missing ?? []
+// requires_missing holds module names: show the title of the feature each one belongs to.
+const missingTitles = (f: Feature) =>
+  names([...new Set(missing(f).map((m) => features.value.find((x) => x.modules.includes(m))?.feature ?? m))])
+// Locked: can't switch on while unavailable; Domain is locked both ways (DC reasons), except when it only lacks DNS.
+const locked = (f: Feature) =>
+  (!f.available && (!f.enabled || (f.feature === 'domain' && !missing(f).length))) || (f.enabled && !!requiredBy(f).length)
 const counts = (n: number | undefined) => (n === undefined ? t('modules.domain.unknown') : String(n))
 </script>
 
@@ -113,7 +122,7 @@ const counts = (n: number | undefined) => (n === undefined ? t('modules.domain.u
             type="checkbox"
             role="switch"
             :checked="f.enabled"
-            :disabled="busy || (!f.available && (!f.enabled || f.feature === 'domain'))"
+            :disabled="busy || locked(f)"
             :aria-label="title(f)"
             @change="ask(f, $event)"
           />
@@ -122,8 +131,10 @@ const counts = (n: number | undefined) => (n === undefined ? t('modules.domain.u
       </div>
       <p v-if="externalDc(f)" class="muted small">{{ t('modules.domain.external') }}</p>
       <p v-else-if="!f.available" class="alert err">
-        {{ f.feature === 'domain' ? t('modules.domain.unavailable') : f.reason || t('modules.unavailable') }}
+        <template v-if="missing(f).length">{{ t('modules.requires_missing', { features: missingTitles(f) }) }}</template>
+        <template v-else>{{ f.feature === 'domain' ? t('modules.domain.unavailable') : f.reason || t('modules.unavailable') }}</template>
       </p>
+      <p v-if="f.enabled && requiredBy(f).length" class="muted small">{{ t('modules.required_by', { features: names(requiredBy(f)) }) }}</p>
       <p class="small"><strong>{{ t('modules.off_means') }}</strong> {{ tOr(`modules.off.${f.feature}`, '') }}</p>
       <p v-if="f.feature === 'domain'" class="small"><strong>{{ t('modules.on_means') }}</strong> {{ t('modules.on.domain') }}</p>
     </section>

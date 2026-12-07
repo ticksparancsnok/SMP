@@ -50,10 +50,11 @@ async def test_off_dns_is_absent_everywhere_and_on_restores_it(app, org, admin):
     assert "dns.blocklist.write" in me["permissions"]
     assert (await admin.get("/api/v1/dns/blocklist")).status_code != 404
 
+    assert (await toggle(admin, "domain", False)).status_code == 200  # DNS can't go off under a running Domain
     r = await toggle(admin, "dns", False)
     assert r.status_code == 200, r.text
     assert r.json()["enabled"] is False and set(r.json()["modules"]) == {"dns", "agentdns"}
-    assert await disabled(org.id) == ["agentdns", "dns"]
+    assert await disabled(org.id) == ["agentdns", "dns", "domainjoin"]
 
     # routes
     r = await admin.get("/api/v1/dns/blocklist")
@@ -68,6 +69,7 @@ async def test_off_dns_is_absent_everywhere_and_on_restores_it(app, org, admin):
 
     # back on: everything returns
     assert (await toggle(admin, "dns", True)).status_code == 200
+    assert (await toggle(admin, "domain", True)).status_code == 200
     assert await disabled(org.id) == []
     assert (await admin.get("/api/v1/dns/blocklist")).status_code != 404
     assert "dns.blocklist.write" in (await admin.get("/api/v1/auth/me")).json()["permissions"]
@@ -177,11 +179,13 @@ async def test_requires_dry_run_unknown_and_listing(app, org, admin):
     by = {f["feature"]: f for f in r.json()}
     assert set(by) == {"dns", "monitoring", "domain", "software", "shortlinks"}
     assert all(f["enabled"] and f["available"] and f["reason"] is None for f in by.values())
+    assert {f: v["required_by"] for f, v in by.items() if v["required_by"]} == {"dns": ["domain"]}
+    assert all(v["requires_missing"] == [] for v in by.values())
 
     assert (await toggle(admin, "nope", False)).status_code == 404
 
     # dry run: the checks run, nothing changes, nothing is audited
-    r = await toggle(admin, "dns", False, dry_run=True)
+    r = await toggle(admin, "software", False, dry_run=True)
     assert r.status_code == 200 and r.json()["details"] == {}
     assert await disabled(org.id) == []
     async with db.sessionmaker()() as s:
@@ -196,6 +200,42 @@ async def test_requires_dry_run_unknown_and_listing(app, org, admin):
     r = await toggle(admin, "domain", True)
     assert r.status_code == 422 and r.json()["code"] == "module.requires"
     assert [f["available"] for f in (await admin.get(FEATURES)).json() if f["feature"] == "domain"] == [False]
+
+
+async def test_dns_is_needed_by_a_running_domain(app, org, admin, monkeypatch):
+    from smp.modules.domainjoin import DomainJoinModule
+
+    # Domain on and usable: DNS can't go off, not even as a dry run, and nothing changes
+    for extra in ({}, {"dry_run": True}):
+        r = await toggle(admin, "dns", False, **extra)
+        assert r.status_code == 409 and r.json()["code"] == "module.required_by", r.text
+        assert r.json()["params"] == {"feature": "dns", "required_by": ["domain"]}
+    assert await disabled(org.id) == []
+    by = {f["feature"]: f for f in (await admin.get(FEATURES)).json()}
+    assert by["dns"]["required_by"] == ["domain"] and by["domain"]["required_by"] == []
+
+    # Domain unusable (external or no DC): its PCs resolve the domain through the LAN's DNS, so DNS may go off
+    async def unavailable(self, db, org):
+        return "no domain controller"
+
+    with monkeypatch.context() as mp:  # not monkeypatch.undo(): that would also drop the fixture's DC and sinkhole
+        mp.setattr(DomainJoinModule, "feature_available", unavailable)
+        by = {f["feature"]: f for f in (await admin.get(FEATURES)).json()}
+        assert by["dns"]["required_by"] == []
+        assert (await toggle(admin, "dns", False)).status_code == 200
+
+    # Domain can't come on while DNS is off (the PCs would lose the AD zone); the UI gets the reason
+    assert (await toggle(admin, "domain", False)).status_code == 200
+    r = await toggle(admin, "domain", True)
+    assert r.status_code == 422 and r.json()["code"] == "module.requires" and r.json()["params"]["requires"] == ["agentdns"], r.text
+    dom = next(f for f in (await admin.get(FEATURES)).json() if f["feature"] == "domain")
+    assert dom["available"] is False and dom["requires_missing"] == ["agentdns"] and dom["reason"] == "needs agentdns"
+
+    # DNS back on, then Domain; and with Domain off, DNS goes off freely
+    assert (await toggle(admin, "dns", True)).status_code == 200
+    assert (await toggle(admin, "domain", True)).status_code == 200
+    assert (await toggle(admin, "domain", False)).status_code == 200
+    assert (await toggle(admin, "dns", False)).status_code == 200
 
 
 async def test_hooks_refuse_and_report(app, org, admin, monkeypatch):

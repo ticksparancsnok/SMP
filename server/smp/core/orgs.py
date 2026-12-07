@@ -120,6 +120,23 @@ def missing_requirements(registry: ModuleRegistry, org: Organization, feature: s
     return sorted({r for m in registry.feature_modules(feature) for r in m.requires if r not in own and not module_on(registry, org, r)})
 
 
+async def required_by(registry: ModuleRegistry, db: AsyncSession, org: Organization, feature: str) -> list[str]:
+    """Other features that are on and usable and need a module of this one (so it can't be switched off).
+    A feature that is on but unavailable (no domain controller...) doesn't count: it isn't running."""
+    mine = {m.name for m in registry.feature_modules(feature)}
+    out = []
+    for other in dict.fromkeys(m.feature for m in registry if m.feature and m.feature != feature):
+        mods = registry.feature_modules(other)
+        if not feature_enabled(registry, org, other) or not any(r in mine for m in mods for r in m.requires):
+            continue
+        if missing_requirements(registry, org, other):
+            continue
+        if any([await m.feature_available(db, org) for m in mods]):
+            continue
+        out.append(other)
+    return sorted(out)
+
+
 @dataclass(frozen=True, slots=True)
 class Unit:
     """One unit's infrastructure facts (empty string / list: not set)."""
