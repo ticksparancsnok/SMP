@@ -748,6 +748,10 @@ builds fine, with a build warning, and just has no tunnel adapter. `--network ho
 needed in the `docker run` line when new crates have to be downloaded and containers have
 no DNS.
 
+GitHub Actions runs the test and both clippy lines (warnings as errors, with `wintun.dll`)
+in the same image on every push to `main` and the version branches and on pull requests
+that change `agent/`: `.github/workflows/agent.yml`.
+
 **Version:** the agent has no version in `Cargo.toml`. It is `[agent]` in
 `../Version.toml` (the one file holding all SMP versions), compiled in by
 `smp-agent/build.rs`: `smp-agent --version`, the heartbeats (Devices page) and the
