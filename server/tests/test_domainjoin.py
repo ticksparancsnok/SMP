@@ -1061,7 +1061,9 @@ async def test_a_retired_pc_lets_go_of_the_account_its_replacement_took_over(app
     _, old = await joined_pc(app, admin, hostname="DJ-HANDOVER")
     old_row = await stored_row(old)
     async with db.sessionmaker()() as s:
-        org_id = (await s.get(Device, uuid.UUID(old))).org_id
+        old_device = await s.get(Device, uuid.UUID(old))
+        assert old_device is not None
+        org_id = old_device.org_id
         s.add(DirectoryObject(org_id=org_id, kind=KIND_COMPUTER, smp_key=old, object_guid=str(uuid.uuid4()),
                               sam_account_name="DJ-HANDOVER$", dn=old_row.computer_dn))
         await s.commit()

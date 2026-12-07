@@ -52,6 +52,7 @@ from smp.core.module import EventSubject, Module, ModuleRegistry  # noqa: E402
 from smp.core.security import hash_password  # noqa: E402
 from smp.main import create_app  # noqa: E402
 from smp.modules import all_modules  # noqa: E402
+from smp.modules.directory import service as dirservice  # noqa: E402
 
 get_settings.cache_clear()
 
@@ -154,6 +155,12 @@ async def _empty_tables() -> None:
 async def org(app, testpol):
     """Fresh data for every test: one org with an admin user."""
     await app.state.bus.drain()  # handlers the previous test left running would write while the tables are emptied
+    # So would directory syncs the previous test started (events, the timer): a run for its school, once its rows
+    # are gone, still writes to the domain controller of this test, where the same accounts sit at the same places.
+    await dirservice.service.wait_idle()
+    for lock in list(dirservice.service._locks.values()):  # a timer run holds its school's lock until it is done
+        async with lock:
+            pass
     await _empty_tables()
     async with db.sessionmaker()() as s:
         o = Organization(slug="default", name="Test School")
