@@ -1,0 +1,44 @@
+name: Domain controller checks
+
+# The domain controller (samba-dc/): samba-dc/tests/run.sh builds the image, checks that wrong
+# settings stop it, then provisions a real domain on a throwaway docker network (run as
+# docker-compose.yml runs it) and checks LDAPS, the smp-sync account and its limits, Kerberos,
+# DNS, SMB, policy, firewall, the offline-join queue, the Group Policy baseline, and backup +
+# restore. samba-dc/tests/replica.sh runs a second job: a primary and a replica (SMP_DC_ROLE=replica)
+# of one domain: the join, replication both ways, the SYSVOL pull, failover to the replica, and
+# that a two-controller backup is only restored with --rebuild. Its Python is also linted by the server workflow (mypy over the whole repository).
+on:
+  push:
+    branches: [main, "v*"]
+    paths:
+      - samba-dc/**
+      - .github/workflows/samba-dc.yml
+  pull_request:
+    paths:
+      - samba-dc/**
+      - .github/workflows/samba-dc.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:  # a newer push to the same branch or PR cancels the run still going
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  samba-dc:
+    name: image tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: samba-dc/tests/run.sh
+
+  replica:
+    name: second domain controller
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: samba-dc/tests/replica.sh
