@@ -198,7 +198,7 @@ if command -v ip >/dev/null 2>&1; then
 fi
 listening() {  # listening PORT: something on this host listens on it (TCP or UDP)
     command -v ss >/dev/null 2>&1 || return 1
-    ss -H -ln -t -u 2>/dev/null | awk '{print $5}' | grep -qE "[:.]$1\$"
+    grep -qE "[:.]$1\$" < <(ss -H -ln -t -u 2>/dev/null | awk '{print $5}')
 }
 overlap() {  # overlap CIDR CIDR
     ip_in_cidr "${1%/*}" "$2" || ip_in_cidr "${2%/*}" "$1"

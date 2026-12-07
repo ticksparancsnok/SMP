@@ -632,6 +632,7 @@ dc_save_external() {
     write_secret ext_dc/bind_password "$EXT_PASS"
     chmod 644 secrets/ext_dc/bind_password
     if [ -n "$EXT_CA" ]; then
+        # shellcheck disable=SC2015  # die if either the copy or the chmod fails
         cp "$EXT_CA" secrets/ext_dc/ca.pem && chmod 644 secrets/ext_dc/ca.pem || die "can't write secrets/ext_dc/ca.pem"
     fi
     env_set COMPOSE_FILE docker-compose.yml:docker-compose.ext-dc.yml
@@ -1136,6 +1137,7 @@ if [ ! -f .env ]; then
         ask answer "Type DELETE to start over, or press Enter to stop"
         [ "$answer" = DELETE ] || die "stopped; restore your .env and run ./install.sh again"
         ids=$(docker ps -aq --filter "volume=$volume" </dev/null)
+        # shellcheck disable=SC2086  # split on purpose: one argument per container id
         [ -n "$ids" ] && docker rm -f $ids >/dev/null
         docker volume rm "$volume" >/dev/null
         db_exists=no
@@ -1311,7 +1313,7 @@ step "Waiting for the server"
 health='import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/healthz", timeout=2)'
 started=no
 for _ in $(seq 1 90); do
-    if dc logs --no-log-prefix server 2>/dev/null | grep -q "SMP can't start"; then
+    if grep -q "SMP can't start" < <(dc logs --no-log-prefix server 2>/dev/null); then
         break
     fi
     if dc exec -T server python -c "$health" >/dev/null 2>&1; then

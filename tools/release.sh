@@ -124,6 +124,7 @@ smp_apply() {
     if [ -n "$backup" ]; then
         mkdir -p "$backup" || return 1
         while IFS= read -r p; do
+            # shellcheck disable=SC2015  # the || part runs if any step fails: intended
             mkdir -p "$backup/$(dirname "$p")" && cp -p -- "$target/$p" "$backup/$p" \
                 || { echo "couldn't back up $p" >&2; return 1; }
         done < <(cat "$plan/changed" "$plan/removed")
@@ -134,6 +135,7 @@ smp_apply() {
     # Copy next to the old file, then rename over it: a script that is running right now
     # (upgrade.sh, install.sh) keeps reading its old copy instead of a half-written one.
     while IFS= read -r p; do
+        # shellcheck disable=SC2015  # the || part runs if any step fails: intended
         mkdir -p "$target/$(dirname "$p")" && cp -p -- "$new/$p" "$target/$p.smp-new" \
             && mv -f -- "$target/$p.smp-new" "$target/$p" \
             || { rm -f -- "$target/$p.smp-new"; echo "couldn't write $p" >&2; return 1; }
@@ -156,6 +158,7 @@ smp_restore_files() {
         [ -f "$backup/$p" ] || { echo "$backup/$p is missing" >&2; return 1; }
     done < <(cat "$backup/changed-files.txt" "$backup/removed-files.txt")
     while IFS= read -r p; do
+        # shellcheck disable=SC2015  # the || part runs if any step fails: intended
         mkdir -p "$target/$(dirname "$p")" && cp -p -- "$backup/$p" "$target/$p.smp-new" \
             && mv -f -- "$target/$p.smp-new" "$target/$p" \
             || { rm -f -- "$target/$p.smp-new"; echo "couldn't put back $p" >&2; return 1; }

@@ -272,6 +272,7 @@ expect_eq "...and no account is made for it" "$(dc_exec samba-tool computer show
 expect_eq "the requests are deleted" "$(dc_exec ls -A /dc-jobs/requests)" ""
 
 gpos=""
+# shellcheck disable=SC2034  # i only counts the tries
 for i in $(seq 100); do  # the loop tries every 30 seconds at first
     gpos=$(dc_exec samba-tool gpo listall 2>/dev/null | grep -c 'SMP Baseline - ' || true)
     [ "$gpos" != 4 ] || break
@@ -282,7 +283,7 @@ links="Students:OU=Students,OU=Users Guests:OU=Guests,OU=Users Staff:OU=Staff,OU
 linked() {  # the GPOs are made first, then linked: wait for the links too
     local pair
     for pair in $links; do
-        dc_exec samba-tool gpo getlink "${pair#*:},$smp_ou" 2>&1 | grep -qF "SMP Baseline - ${pair%%:*}" || return 1
+        grep -qF "SMP Baseline - ${pair%%:*}" < <(dc_exec samba-tool gpo getlink "${pair#*:},$smp_ou" 2>&1) || return 1
     done
 }
 until_ok 40 3 linked || true  # the checks below say which link is missing
@@ -313,6 +314,7 @@ dc_exec samba-tool user create after-backup 'After-Backup-1' >/dev/null
 stop_dc
 
 refused_full "the volume's domain can't be renamed" "A domain cannot be renamed" main "" SMP_AD_DOMAIN=other.example.test
+# shellcheck disable=SC2120  # it is also given arguments, through expect_fails
 restore() {  # restore [ARGS]: dc-restore into the main volume, the backup on stdin
     dc_args main ""
     docker run --rm -i "${dc_opts[@]}" --entrypoint /smp/dc-restore "$image" "$@"

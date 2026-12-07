@@ -1,0 +1,5 @@
+# shellcheck settings for the whole repository (also read by editors and local runs; CI: .github/workflows/lint.yml).
+# Follow `source` / `.` into the sourced files, looked up next to the sourcing script
+# (`. "$(dirname "$0")/lib.sh"`) as well as from the repository root (`# shellcheck source=tools/release.sh`).
+external-sources=true
+source-path=SCRIPTDIR

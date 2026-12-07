@@ -95,6 +95,7 @@ start() {  # start NAME VOLUME [VAR=VALUE...]: start an SMP nginx and wait until
     run_nginx "$@"
     nginx=$run-$1
     local i
+    # shellcheck disable=SC2034  # i only counts the tries
     for i in $(seq 60); do
         if docker exec "$nginx" test -s /run/nginx.pid 2>/dev/null; then
             nginx_ip=$(ip_of "$nginx")

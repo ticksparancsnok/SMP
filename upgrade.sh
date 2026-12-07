@@ -234,7 +234,7 @@ main() {
             else
                 say "available: SMP $offered with other component versions (--force-components):"
                 component_changes "$changed"
-                if printf '%s\n' "$changed" | grep -q "$(printf '\t')down$"; then
+                if grep -q "$(printf '\t')down$" <<<"$changed"; then
                     warn "Some components go BACK to an older version (above): their database changes aren't undone."
                 fi
             fi
@@ -352,7 +352,7 @@ main() {
 
     # docker-compose.units.yml is made by the server (smp unit compose) and is not part of the release: made again
     # by the new one, now that it is up, so that a changed generator takes effect. The upgrade itself worked: only a warning.
-    if [ -f docker-compose.units.yml ] && [ -f tools/units.sh ] && env_get COMPOSE_FILE | tr ':' '\n' | grep -qx docker-compose.units.yml; then
+    if [ -f docker-compose.units.yml ] && [ -f tools/units.sh ] && grep -qx docker-compose.units.yml < <(env_get COMPOSE_FILE | tr ':' '\n'); then
         step "Making the schools' compose file again (tools/units.sh)"
         warn "Multi-unit (several schools on one instance) is still being tested and is not stable yet. Use a single-unit install for production."
         sh tools/units.sh || warn "tools/units.sh failed (see above): the units run as before; run it again once the cause is fixed."

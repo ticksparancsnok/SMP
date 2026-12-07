@@ -140,6 +140,7 @@ refused_start() {  # refused_start NAME LOG-TEXT [VAR=VALUE...]: the blocker mus
     shift 2
     docker rm -f "$c" >/dev/null 2>&1 || true
     docker run -d --name "$c" --label "$label" --network "$run" "$@" "$image" >/dev/null
+    # shellcheck disable=SC2034  # i only counts the tries
     for i in $(seq 40); do
         [ "$(docker inspect -f '{{.State.Running}}' "$c")" = true ] || break
         sleep 0.5
@@ -277,11 +278,13 @@ expect_eq "an allowlisted subdomain of a blocked domain is asked upstream" "$(an
 expect_eq "...and so are its own subdomains" "$(answer x.ok.example-blocked.test)" "$far"
 expect_eq "an unlisted name is asked upstream" "$(answer elsewhere.test)" "$far"
 expect_eq "...over TCP too" "$(answer elsewhere.test A +tcp)" "$far"
+# shellcheck disable=SC2001  # a sed substitution of a quoted JSON fragment reads clearer than ${var//}
 r=$(sync "$(sed "s/\"$upstream_ip:1053\"/\"$dead_ip:1053\", \"$upstream_ip:1053\"/" <<<"$lists")")
 expect_eq "a sync with a dead first upstream" "$(code "$r")" 200
 start=$(date +%s)
 expect_eq "...a name is still answered, by the second" "$(answer past-the-dead-one.test)" "$far"
 expect_eq "...and the next at once (the dead one is asked last for a while)" "$(answer next.test A +time=1)" "$far"
+# shellcheck disable=SC2015  # ok always returns 0
 [ $(($(date +%s) - start)) -le 8 ] && ok "...both within 8 s" || bad "...both within 8 s" "$(($(date +%s) - start)) s"
 r=$(sync "$lists")
 

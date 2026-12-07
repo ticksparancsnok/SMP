@@ -76,7 +76,7 @@ expect_user() {  # expect_user NAME CONTAINER USER: the account shows up there w
     if until_ok 60 3 user_on "$2" "$3"; then ok "$1"; else bad "$1" "$(docker exec "$2" samba-tool user list 2>&1)"; fi
 }
 log_has() {  # log_has CONTAINER TEXT [SINCE]: its log (since that time) says TEXT
-    docker logs ${3:+--since "$3"} "$1" 2>&1 | grep -qF -- "$2"
+    grep -qF -- "$2" < <(docker logs ${3:+--since "$3"} "$1" 2>&1)
 }
 sysvol_digest() {  # sysvol_digest CONTAINER: the digest of its SYSVOL, as the stamp counts it
     docker exec "$1" python3 -I -c 'import sys; sys.path.insert(0, "/smp"); import sysvol_sync
