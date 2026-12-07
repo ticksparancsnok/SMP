@@ -585,18 +585,6 @@ wheels = [
 ]
 
 [[package]]
-name = "ldap3"
-version = "2.9.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "pyasn1" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/43/ac/96bd5464e3edbc61595d0d69989f5d9969ae411866427b2500a8e5b812c0/ldap3-2.9.1.tar.gz", hash = "sha256:f3e7fc4718e3f09dda568b57100095e0ce58633bcabbed8667ce3f8fbaa4229f", size = 398830, upload-time = "2021-07-18T06:34:21.786Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/4e/f6/71d6ec9f18da0b2201287ce9db6afb1a1f637dedb3f0703409558981c723/ldap3-2.9.1-py2.py3-none-any.whl", hash = "sha256:5869596fc4948797020d3f03b7939da938778a0f9e2009f7a072ccf92b8e8d70", size = 432192, upload-time = "2021-07-18T06:34:12.905Z" },
-]
-
-[[package]]
 name = "librt"
 version = "0.17.0"
 source = { registry = "https://pypi.org/simple" }
@@ -851,6 +839,18 @@ wheels = [
 ]
 
 [[package]]
+name = "pyasn1-modules"
+version = "0.4.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pyasn1" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e9/e6/78ebbb10a8c8e4b61a59249394a4a594c1a7af95593dc933a349c8d00964/pyasn1_modules-0.4.2.tar.gz", hash = "sha256:677091de870a80aae844b1ca6134f54652fa2c8c5a52aa396440ac3106e941e6", size = 307892, upload-time = "2025-03-28T02:41:22.17Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/47/8d/d529b5d697919ba8c11ad626e835d4039be708a35b0d22de83a269a6682c/pyasn1_modules-0.4.2-py3-none-any.whl", hash = "sha256:29253a9207ce32b64c3ac6600edc75368f98473906e8fd1043bd6b5b1de2c14a", size = 181259, upload-time = "2025-03-28T02:41:19.028Z" },
+]
+
+[[package]]
 name = "pycparser"
 version = "3.12"
 source = { registry = "https://pypi.org/simple" }
@@ -1016,6 +1016,16 @@ wheels = [
 ]
 
 [[package]]
+name = "python-ldap"
+version = "3.4.8"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pyasn1" },
+    { name = "pyasn1-modules" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/1c/45/489fcf46984f916ef165cdc6a2a1f1ca01ab6f486d47169256ebe44bdd62/python_ldap-3.4.8.tar.gz", hash = "sha256:18dc7460470c6ff64ed5c04ee21c56dbfee7ab433a53213ba91e407eea44c34c", size = 387710, upload-time = "2026-09-16T12:41:20.15Z" }
+
+[[package]]
 name = "pyyaml"
 version = "6.0.4"
 source = { registry = "https://pypi.org/simple" }
@@ -1105,11 +1115,11 @@ dependencies = [
     { name = "email-validator" },
     { name = "fastapi" },
     { name = "httpx" },
-    { name = "ldap3" },
     { name = "openpyxl" },
     { name = "pillow" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
+    { name = "python-ldap" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "tldextract" },
     { name = "uvicorn", extra = ["standard"] },
@@ -1129,7 +1139,6 @@ typing = [
     { name = "mypy" },
     { name = "numpy" },
     { name = "pydeps" },
-    { name = "types-ldap3" },
     { name = "types-openpyxl" },
     { name = "types-pyyaml" },
 ]
@@ -1146,7 +1155,6 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
-    { name = "ldap3", specifier = ">=2.9" },
     { name = "mypy", marker = "extra == 'typing'", specifier = ">=1.10" },
     { name = "numpy", marker = "extra == 'typing'", specifier = ">=2.5.5" },
     { name = "openpyxl", specifier = ">=3.1" },
@@ -1158,10 +1166,10 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.8.0" },
+    { name = "python-ldap", specifier = ">=3.4.8" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.30" },
     { name = "tldextract", specifier = ">=5.1" },
-    { name = "types-ldap3", marker = "extra == 'typing'" },
     { name = "types-openpyxl", marker = "extra == 'typing'" },
     { name = "types-pyyaml", marker = "extra == 'typing'" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
@@ -1242,33 +1250,12 @@ wheels = [
 ]
 
 [[package]]
-name = "types-ldap3"
-version = "2.9.13.20261122"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "types-pyasn1" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/74/61/544bb94cfdb60030ed253a6e03311f62cd81d37f50744ba6d7261a875801/types_ldap3-2.9.13.20261122.tar.gz", hash = "sha256:0dc949a0039012fcc6680f4f81075c269d59f4e5ed6c798663b0f3a3ef710b66", size = 34763, upload-time = "2026-11-22T09:00:34.378Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/60/ae/ceff733eececbb899090d39564f3c566e387627650a68f3896f46a41b65f/types_ldap3-2.9.13.20261122-py3-none-any.whl", hash = "sha256:fd901bd78dd7f8a92de8a2d2cd750e5815a0a0e5cb671a5ae5b46f739a4f2e16", size = 57470, upload-time = "2026-11-22T09:00:33.312Z" },
-]
-
-[[package]]
 name = "types-openpyxl"
 version = "3.1.5.20261204"
 source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/1d/aa/8c343b5712a76f89ac4384d8407ddeb3d737a7f35de0dd580c517e218bd3/types_openpyxl-3.1.5.20261204.tar.gz", hash = "sha256:bbfeee95a1bf41b3a6264f6a3ad8a1746f5094452e9cf0be7edb120a902d104d", size = 102352, upload-time = "2026-12-04T02:38:21.621Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/93/12/25f5ae886d9c372783bbe1234ac0f8326d17038d2093f6ebc2f84462f7da/types_openpyxl-3.1.5.20261204-py3-none-any.whl", hash = "sha256:abad76f2b02bcef41d978cf148d3d09c9c20311a7a9dc8aaf49c0b2da1b58a8d", size = 166037, upload-time = "2026-12-04T02:38:20.507Z" },
-]
-
-[[package]]
-name = "types-pyasn1"
-version = "0.6.0.20261113"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/33/48/96b33c9584c1583601a0b9859e19ee85cee0a6f5912c9a6a069af46ba4a4/types_pyasn1-0.6.0.20261113.tar.gz", hash = "sha256:d6d480ba957d270ed6d8f93d875294bb996ed073d69aec37988297e4b5057d63", size = 17593, upload-time = "2026-11-13T08:51:18.372Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/7d/fe/b69e9412ab9ceb1a8cc6f6f69a831872055bbd6fb8d7f2e1129b2284317e/types_pyasn1-0.6.0.20261113-py3-none-any.whl", hash = "sha256:ded28464e016027cb24a62bc7118b81e4baff436ac61abbfeed25209c438b161", size = 24099, upload-time = "2026-11-13T08:51:17.335Z" },
 ]
 
 [[package]]

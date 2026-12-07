@@ -10,7 +10,7 @@ SMP does not manage. Writing: add, modify, rename/move, delete, group members. E
 (for "second run = zero writes") and refused unless it is strictly below OU=SMP: nothing outside it
 is ever touched, even by a bug in the caller.
 
-All of it is blocking (ldap3 is synchronous): call it from a thread.
+All of it is blocking (the LDAP client is synchronous): call it from a thread.
 """
 
 from __future__ import annotations
@@ -21,10 +21,16 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
-from ldap3 import BASE, MODIFY_ADD, MODIFY_DELETE, MODIFY_REPLACE, SUBTREE, Connection
-from ldap3.core.exceptions import LDAPException
-from ldap3.utils.dn import escape_rdn
-
+from smp.modules.directory.ldapclient import (
+    MODIFY_ADD,
+    MODIFY_DELETE,
+    MODIFY_REPLACE,
+    SCOPE_BASE,
+    Connection,
+    Entry,
+    LdapError,
+    escape_rdn,
+)
 from smp.modules.directory.ldapconn import DirectoryError, DirInfo
 
 log = logging.getLogger(__name__)
@@ -165,11 +171,10 @@ class AObj:
 def read_pwd_last_set(conn: Connection, dn: str) -> int | None:
     """The account's pwdLastSet now (see AObj.pwd_last_set), None when it can't be read."""
     try:
-        conn.search(dn, "(objectClass=*)", search_scope=BASE, attributes=["pwdLastSet"])
-        entries = [e for e in conn.response or [] if e.get("type") == "searchResEntry"]
+        entries = conn.search(dn, "(objectClass=*)", SCOPE_BASE, ["pwdLastSet"])
         decoded, _ = parse_entry(entries[0]) if entries else ({}, {})
         return int((decoded.get("pwdlastset") or [""])[0])
-    except (LDAPException, ValueError):
+    except (LdapError, ValueError):
         return None
 
 
@@ -185,10 +190,9 @@ def _kind(classes: set[str]) -> str:
     return "other"
 
 
-def parse_entry(entry: dict[str, Any]) -> tuple[dict[str, list[str]], dict[str, list[bytes]]]:
+def parse_entry(entry: Entry) -> tuple[dict[str, list[str]], dict[str, list[bytes]]]:
     """(attributes decoded, raw attributes) of a search result entry, with lower-case names."""
-    raw = {k.lower(): [bytes(v) if isinstance(v, bytes | bytearray) else str(v).encode() for v in vals]
-           for k, vals in (entry.get("raw_attributes") or {}).items()}
+    raw = {k.lower(): [bytes(v) for v in vals] for k, vals in entry.attrs.items()}
     return {k: [_decode(v) for v in vals] for k, vals in raw.items()}, raw
 
 
@@ -270,23 +274,21 @@ class LdapDir:
 
     # -- reading
 
-    def _paged(self, base: str, flt: str, attrs: list[str]) -> list[dict[str, Any]]:
+    def _paged(self, base: str, flt: str, attrs: list[str]) -> list[Entry]:
         try:
-            entries = self.conn.extend.standard.paged_search(
-                base, flt, search_scope=SUBTREE, attributes=attrs, paged_size=PAGE_SIZE, generator=False
-            )
-        except LDAPException as e:
+            entries = self.conn.paged_search(base, flt, attrs, PAGE_SIZE)
+        except LdapError as e:
             raise DirectoryError("directory.unavailable", f"searching {base} failed: {e}") from e
         if self.conn.result and self.conn.result.get("result") not in (0, None):
             raise LdapOpError("search", base, self.conn.result)
-        return [e for e in entries if e.get("type") == "searchResEntry"]
+        return entries
 
     def read_tree(self, *, with_members: bool = True) -> Tree:
         attrs = TREE_ATTRS + (["member"] if with_members else [])
         tree = Tree(self.root)
         root_n = norm_dn(self.root)
         for entry in self._paged(self.root, "(objectClass=*)", attrs):
-            dn = entry["dn"]
+            dn = entry.dn
             if norm_dn(dn) == root_n:
                 continue
             decoded, raw = parse_entry(entry)
@@ -301,11 +303,11 @@ class LdapDir:
                 attrs={k: v for k, v in decoded.items() if k not in ("objectguid", "objectsid", "member")},
             )
             if obj.kind == "group" and with_members:
-                obj.members = self._all_members(dn, decoded, entry)
+                obj.members = self._all_members(dn, decoded)
             tree.add(obj)
         return tree
 
-    def _all_members(self, dn: str, decoded: dict[str, list[str]], entry: dict[str, Any]) -> list[str]:
+    def _all_members(self, dn: str, decoded: dict[str, list[str]]) -> list[str]:
         """The `member` values of a group. A big group comes in ranges ("member;range=0-1499"): ask for the rest."""
         members = list(decoded.get("member", []))
         for k, values in decoded.items():
@@ -314,8 +316,10 @@ class LdapDir:
                 last = k.rsplit("-", 1)[-1]
                 while last != "*":
                     nxt = int(last) + 1
-                    self.conn.search(dn, "(objectClass=*)", search_scope=BASE, attributes=[f"member;range={nxt}-*"])
-                    got = [e for e in self.conn.response or [] if e.get("type") == "searchResEntry"]
+                    try:
+                        got = self.conn.search(dn, "(objectClass=*)", SCOPE_BASE, [f"member;range={nxt}-*"])
+                    except LdapError as e:
+                        raise DirectoryError("directory.unavailable", f"reading the members of {dn} failed: {e}") from e
                     if not got:
                         break
                     more_decoded, _ = parse_entry(got[0])
@@ -331,7 +335,7 @@ class LdapDir:
         root_n = norm_dn(self.root)
         for entry in self._paged(self.info.base_dn, "(|(objectClass=user)(objectClass=group))",
                                  ["sAMAccountName", "userPrincipalName", "objectClass", "displayName"]):
-            dn = entry["dn"]
+            dn = entry.dn
             if norm_dn(dn) == root_n or is_below(dn, self.root):
                 continue
             decoded, _ = parse_entry(entry)
@@ -348,8 +352,10 @@ class LdapDir:
 
     def ids_of(self, dn: str) -> tuple[str, str | None, str]:
         """(objectGUID, objectSid, dn as the directory spells it) of an object just created."""
-        self.conn.search(dn, "(objectClass=*)", search_scope=BASE, attributes=["objectGUID", "objectSid"])
-        entries = [e for e in self.conn.response or [] if e.get("type") == "searchResEntry"]
+        try:
+            entries = self.conn.search(dn, "(objectClass=*)", SCOPE_BASE, ["objectGUID", "objectSid"])
+        except LdapError as e:
+            raise DirectoryError("directory.unavailable", f"reading {dn} failed: {e}") from e
         if not entries:
             raise LdapOpError("search", dn, self.conn.result or {"result": 32, "message": "not found after creation"})
         _, raw = parse_entry(entries[0])
@@ -357,7 +363,7 @@ class LdapDir:
         if len(guid_raw) != 16:
             raise LdapOpError("search", dn, {"result": -1, "message": "the new object has no objectGUID"})
         sid_raw = (raw.get("objectsid") or [b""])[0]
-        return parse_guid(guid_raw), (parse_sid(sid_raw) if len(sid_raw) >= 8 else None), entries[0]["dn"]
+        return parse_guid(guid_raw), (parse_sid(sid_raw) if len(sid_raw) >= 8 else None), entries[0].dn
 
     def read_pwd_last_set(self, dn: str) -> int | None:
         return read_pwd_last_set(self.conn, dn)
@@ -376,8 +382,8 @@ class LdapDir:
     def add(self, dn: str, classes: list[str], attrs: dict[str, Any]) -> None:
         self._guard(dn)
         try:
-            self._do("add", dn, self.conn.add(dn, classes, attrs))
-        except LDAPException as e:
+            self._do("add", dn, self.conn.add(dn, {"objectClass": classes, **attrs}))
+        except LdapError as e:
             raise DirectoryError("directory.unavailable", f"adding {dn} failed: {e}") from e
 
     def modify(self, dn: str, changes: dict[str, list[Any]]) -> None:
@@ -385,7 +391,7 @@ class LdapDir:
         self._guard(dn)
         try:
             self._do("modify", dn, self.conn.modify(dn, {a: [(MODIFY_REPLACE, v)] for a, v in changes.items()}))
-        except LDAPException as e:
+        except LdapError as e:
             raise DirectoryError("directory.unavailable", f"modifying {dn} failed: {e}") from e
 
     def change_members(self, dn: str, add: list[str], remove: list[str]) -> None:
@@ -395,7 +401,7 @@ class LdapDir:
                 for i in range(0, len(values), MEMBER_CHUNK):
                     chunk = values[i : i + MEMBER_CHUNK]
                     self._do("members", dn, self.conn.modify(dn, {"member": [(op, chunk)]}))
-        except LDAPException as e:
+        except LdapError as e:
             raise DirectoryError("directory.unavailable", f"changing the members of {dn} failed: {e}") from e
 
     def rename(self, dn: str, new_rdn: str, new_superior: str | None) -> str:
@@ -406,8 +412,8 @@ class LdapDir:
             if not (norm_dn(new_superior) == norm_dn(self.root) or is_below(new_superior, self.root)):
                 raise WriteRefused(f"refusing to move {dn} to {new_superior}: not below {self.root}")
         try:
-            self._do("move", dn, self.conn.modify_dn(dn, new_rdn, delete_old_dn=True, new_superior=new_superior))
-        except LDAPException as e:
+            self._do("move", dn, self.conn.modify_dn(dn, new_rdn, new_superior))
+        except LdapError as e:
             raise DirectoryError("directory.unavailable", f"moving {dn} failed: {e}") from e
         return f"{new_rdn},{new_superior if new_superior is not None else parent_dn(dn)}"
 
@@ -415,5 +421,5 @@ class LdapDir:
         self._guard(dn)
         try:
             self._do("delete", dn, self.conn.delete(dn))
-        except LDAPException as e:
+        except LdapError as e:
             raise DirectoryError("directory.unavailable", f"deleting {dn} failed: {e}") from e

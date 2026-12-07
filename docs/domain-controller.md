@@ -115,7 +115,7 @@ LDAPS (636) is for SMP's server (the directory sync); Windows PCs use Kerberos a
 
 These are the paths Samba reads by default, so `smb.conf` needs no `tls ...` lines. Only the name `dc.<domain>` is in the certificate.
 
-- **How a client verifies it:** connect to `ldaps://dc.<domain>:636` (inside the compose network the alias resolves to the DC; see below), trust only `/dc-share/ca.pem`, and keep the host name check **on**. Tested with Python 3.13's `ssl` and ldap3 `Tls(validate=ssl.CERT_REQUIRED, ca_certs_file="/dc-share/ca.pem")`: it works with full verification, and fails (as it should) when connecting by IP address or without the CA file. Do not connect by IP address.
+- **How a client verifies it:** connect to `ldaps://dc.<domain>:636` (inside the compose network the alias resolves to the DC; see below), trust only `/dc-share/ca.pem`, and keep the host name check **on**. Tested with Python 3.13's `ssl` and with python-ldap (libldap, `OPT_X_TLS_REQUIRE_CERT = DEMAND`, `OPT_X_TLS_CACERTFILE=/dc-share/ca.pem`): it works with full verification, and fails (as it should) when connecting by IP address or without the CA file. Do not connect by IP address.
 - **Renewal:** at every start the certificates are checked and replaced when they are missing, do not fit (another domain name, not signed by the CA, key mismatch, no `subjectAltName`) or have **less than 180 days** left. Only the server certificate is replaced when the CA is fine, so `ca.pem` stays the same for 15 years and clients need no update. A container that stays up for years re-checks once a day and restarts itself when a certificate has less than 30 days left (compose's `restart: unless-stopped` starts it again; this is skipped when the start could not make certificates at all). A client that reads `/dc-share/ca.pem` once and caches it must re-read it when the connection fails verification.
 - **Backups and restore:** the files are part of the volume, so of the domain backups. A restored state that lacks them (an older backup) gets a new CA and certificate at its next start; `ca.pem` in `/dc-share` follows within the same start.
 - If the certificate cannot be made (the start log says `could not set up the LDAPS certificate: ...`), Samba falls back to its own certificate: Windows and plain `ldapsearch` still work, a verifying client refuses it.
@@ -145,13 +145,14 @@ SMP's server manages the school's accounts in the domain (directory sync, Phase 
 
 The server gets the folder as `SMP_AD_SHARE_DIR=/dc-share`. **`ca.pem` and `info.json` are written before Samba starts** (about 10 seconds after the container starts on a fresh domain, measured), together with the password, so a client that waits for `info.json` finds all three. Re-read the files when a connection fails, not only once at startup (the password is replaced when the file was lost).
 
-**How the server connects.** The service `samba-dc` has the network alias **`dc.${SMP_AD_DOMAIN}`** in the compose network, so the server resolves the name that is in the certificate. Connect to `ldaps://dc.<domain>:636`, bind as **`smp-sync@<domain>`** (the UPN; `TESTNB\smp-sync` works too) with simple authentication and the password from `sync-password`, trust only `ca.pem`, host name check on. Python with ldap3:
+**How the server connects.** The service `samba-dc` has the network alias **`dc.${SMP_AD_DOMAIN}`** in the compose network, so the server resolves the name that is in the certificate. Connect to `ldaps://dc.<domain>:636`, bind as **`smp-sync@<domain>`** (the UPN; `TESTNB\smp-sync` works too) with simple authentication and the password from `sync-password`, trust only `ca.pem`, host name check on. Python with python-ldap:
 
 ```python
-tls = Tls(validate=ssl.CERT_REQUIRED, ca_certs_file="/dc-share/ca.pem")
-conn = Connection(Server("dc.ad.example.hu", port=636, use_ssl=True, tls=tls, get_info=NONE),
-                  user="smp-sync@ad.example.hu", password=open("/dc-share/sync-password").read(),
-                  authentication=SIMPLE, auto_bind=True)
+conn = ldap.initialize("ldaps://dc.ad.example.hu:636")
+conn.set_option(ldap.OPT_X_TLS_CACERTFILE, "/dc-share/ca.pem")
+conn.set_option(ldap.OPT_X_TLS_REQUIRE_CERT, ldap.OPT_X_TLS_DEMAND)
+conn.set_option(ldap.OPT_X_TLS_NEWCTX, 0)  # last: applies the TLS options to this connection
+conn.simple_bind_s("smp-sync@ad.example.hu", open("/dc-share/sync-password").read().strip())
 ```
 
 Setting a password: `unicodePwd` takes the password in double quotes, UTF-16LE, over LDAPS only; `userAccountControl` can be set in the same add (`512` = enabled). Both `modify_password` (the extended operation) and a replace of `unicodePwd` work; `pwdLastSet = 0` makes the user change it at the next logon.
@@ -539,10 +540,20 @@ An existing domain may end in `.local`: the installer accepts it here (it still 
 Prepare on the DC:
 
 - A read-only account, for example `smp-read@school.lan`. It only needs to read users and groups.
-- A certificate for LDAPS (port 636) or for StartTLS (port 389). The name in it must be the DC's DNS host name, for example `dc1.school.lan`. If a private CA signed it, keep the CA certificate (PEM) ready.
+- A certificate for LDAPS (port 636) or for StartTLS (port 389). The name in it must be the DC's DNS host name, for example `dc1.school.lan`, the name you give the installer. The DC's IP address in the certificate is not enough. If a private CA signed it, keep the CA certificate (PEM) ready.
 - The two groups for students and staff.
 
 The installer asks for the domain, the DC's IPv4 address, `ldaps` or `starttls`, the DC's host name, the CA file (empty means the system's CAs), the account and its password. It writes these `.env` keys: `SMP_DC_MODE=external`, `SMP_AD_DOMAIN`, `SMP_DC_IP`, `SMP_EXT_DC_URL` (`ldaps://<ip>` or `ldap://<ip>` for StartTLS, default ports), `SMP_EXT_DC_TLS_NAME`, `SMP_EXT_DC_CA_FILE`, `SMP_EXT_DC_BIND_USER`, `SMP_EXT_DC_BIND_PASSWORD_FILE`. `SMP_EXT_DC_BASE_DN` is optional (empty: derived from the domain). A different port goes into `SMP_EXT_DC_URL` (`ldaps://10.0.0.5:3269`). The server checks `SMP_EXT_DC_URL` when it starts, and `smp preflight` runs the same check: it must be `ldaps://host[:port]` or `ldap://host[:port]`. A URL that has no host once the spaces around it are removed, such as `ldaps:// ` (only a space after `//`), is refused with the reason, and the directory stays not configured. The password and the CA go into `secrets/ext_dc/` (`bind_password`, `ca.pem`), which `docker-compose.ext-dc.yml` mounts read-only into the server at `/run/ext_dc`. The installer adds that file to `COMPOSE_FILE` in `.env` (`docker-compose.yml:docker-compose.ext-dc.yml`), like `docker-compose.dc-lan.yml`. It also empties `SMP_DC_IP` for the tunnel gateway, which would otherwise route that address to a `samba-dc` container that does not exist. `upgrade.sh` never touches `secrets/`; back that folder up yourself.
+
+**How the certificate is checked.** It must chain to `SMP_EXT_DC_CA_FILE` (the system's CAs when empty) and carry `SMP_EXT_DC_TLS_NAME`; when that is empty, the host in `SMP_EXT_DC_URL`. The address in the URL is only where to connect: a certificate that names the address but not `SMP_EXT_DC_TLS_NAME` is refused, and `*` is a name like any other (it does not turn the check off). libldap can only check the name it connects to, so with StartTLS the server opens the connection to the address itself and hands it to libldap under the name. With `ldaps` it checks the certificate with Python's `ssl` first, and binds only if the DC then presents libldap exactly the same certificate. That takes two connections to the URL, one after the other, so both must reach a DC with the same certificate. Behind a load balancer or a round-robin DNS name whose DCs have certificates of their own, the binds then fail now and then. In that case use StartTLS (one connection), or put the DC's own name in `SMP_EXT_DC_URL` (`ldaps://dc1.school.lan`; when it equals `SMP_EXT_DC_TLS_NAME`, one connection). Nothing is sent before TLS is up: a refused StartTLS or a certificate that does not verify fails the connection (`directory.unavailable`).
+
+**Upgrading from server 1.1.1 B or earlier.** Up to 1.1.1 B (ldap3), a certificate was also accepted when it carried only the host in `SMP_EXT_DC_URL`, usually the DC's IP address, and not `SMP_EXT_DC_TLS_NAME`; `SMP_EXT_DC_TLS_NAME=*` turned the name check off. From 1.1.1 C both are refused (see above), and the directory sync stops with `directory.unavailable` until the certificate or `.env` is fixed. Before upgrading, check from the install folder on the server that the certificate carries the name (for StartTLS add `-starttls ldap`, with port 389):
+
+```sh
+openssl s_client -connect 192.168.1.10:636 -CAfile secrets/ext_dc/ca.pem -verify_hostname dc1.school.lan -brief </dev/null
+```
+
+`Verification: OK` is fine. `hostname mismatch` means the certificate lacks the name: give the DC a certificate that carries it, or set `SMP_EXT_DC_TLS_NAME` to a DNS name the certificate does carry (the installer refuses an IP address there). Without a CA file (the system's CAs), leave out `-CAfile`. A `*` in `SMP_EXT_DC_TLS_NAME` must be replaced by the DC's name. Installs made with the installer have the DC's name there, and a certificate made for that name keeps working.
 
 Unattended: `SMP_DC_MODE=external` in the `--answers` file, with `SMP_AD_DOMAIN`, `SMP_DC_IP`, `SMP_EXT_DC_TLS_NAME`, `SMP_EXT_DC_BIND_USER` and `SMP_EXT_DC_BIND_PASSWORD` (and optionally `SMP_EXT_DC_ENCRYPTION`, `SMP_EXT_DC_CA_FILE`).
 
@@ -563,6 +574,7 @@ Unattended: `SMP_DC_MODE=external` in the `--answers` file, with `SMP_AD_DOMAIN`
 - **`host -t A dc.<domain>` shows two addresses**: an old `SMP_DC_IP` left after a change. The next start's DNS update removes it; run `samba_dnsupdate --verbose --current-ip=<SMP_DC_IP>` inside the container to do it at once.
 - **The log shows `samba_dnsupdate ... Failed`**: Samba's DNS self-update. The service sets `dns: 127.0.0.1` in `docker-compose.yml` so that the container asks Samba's DNS for the AD zone and Docker's DNS for everything else; check that line if the entries `Record already exists` flood the log.
 - **Windows says the time is wrong or Kerberos fails**: check the PC's clock against the server; check the host's own time.
+- **External DC: the directory says `directory.unavailable` with `Hostname mismatch` (ldaps) or `hostname does not match name in peer certificate` (StartTLS)** (often right after an upgrade): the DC's certificate does not carry `SMP_EXT_DC_TLS_NAME`. See "Upgrading from server 1.1.1 B or earlier" in "External domain controller". `presented a certificate other than the one checked`: the two `ldaps` connections reached DCs with different certificates (a load balancer); see "How the certificate is checked".
 - **`samba-tool domain backup restore` instead of `dc-restore`**: do not; see "Backups and restore".
 
 ## Not covered here

@@ -18,7 +18,7 @@ import hashlib
 import re
 import uuid
 
-from ldap3.utils.dn import escape_rdn
+from smp.modules.directory.ldapclient import escape_rdn
 
 SAM_MAX = 20
 RDN_MAX = 64

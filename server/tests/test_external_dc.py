@@ -6,11 +6,9 @@
 connection, and every place that would have written to the directory refusing to (the sync, passwords, the domain join)."""
 
 import ipaddress
-import ssl
 import uuid
 
 import pytest
-from ldap3 import Connection
 from pydantic import ValidationError
 from sqlalchemy import select
 
@@ -22,6 +20,7 @@ from smp.core.orgs import Unit, unit_of
 from smp.modules.directory import ldapconn, passwords
 from smp.modules.directory import service as dirservice
 from smp.modules.directory.identity import LdapIdentityProvider
+from smp.modules.directory.ldapclient import Endpoint, LdapConnection, LdapError
 from smp.modules.directory.ldapconn import DirectoryError
 from smp.modules.domainjoin.service import DomainJoinService
 from smp.modules.tunnel.service import Plan, unit_entry
@@ -112,8 +111,8 @@ def test_samba_readiness_is_untouched(tmp_path, monkeypatch):
         assert ldapconn.readiness().state == "dc_not_ready"
         info = FakeDC(tmp_path / "share").info
         assert (info.external, info.bind_user, info.sync_upn) == (False, "", "smp-sync@ad.test")
-        srv = ldapconn._server(info)
-        assert srv.ssl and srv.port == 636 and srv.tls.validate == ssl.CERT_REQUIRED and srv.tls.valid_names is None
+        assert ldapconn._endpoint(info) == Endpoint("dc.ad.test", 636, starttls=False, ca_file=info.ca_file,
+                                                    connect_timeout=info.connect_timeout, timeout=ldapconn.RECEIVE_TIMEOUT_S)
     finally:
         monkeypatch.undo()
         get_settings.cache_clear()
@@ -126,13 +125,13 @@ def test_ldaps_server_checks_the_certificate(ext_env, tmp_path):
     ca = tmp_path / "ca.pem"
     ca.write_text("x")
     info = ready_info()
-    srv = ldapconn._server(info)
-    assert (srv.host, srv.port, srv.ssl) == ("10.0.0.5", 636, True)
-    assert srv.tls.validate == ssl.CERT_REQUIRED and srv.tls.valid_names == ["dc1.school.lan"] and srv.tls.ca_certs_file is None
+    ep = ldapconn._endpoint(info)  # the certificate must carry the name, and chain to the system's CAs
+    assert (ep.host, ep.port, ep.starttls, ep.tls_name, ep.ca_file) == ("10.0.0.5", 636, False, "dc1.school.lan", "")
+    assert ep.checks_other_name
     from dataclasses import replace
 
-    srv = ldapconn._server(replace(info, ldap_url="ldaps://dc.school.lan:3269", ca_file=str(ca), tls_name=""))
-    assert (srv.host, srv.port) == ("dc.school.lan", 3269) and srv.tls.ca_certs_file == str(ca) and srv.tls.valid_names is None
+    ep = ldapconn._endpoint(replace(info, ldap_url="ldaps://dc.school.lan:3269", ca_file=str(ca), tls_name=""))
+    assert (ep.host, ep.port, ep.ca_file, ep.tls_name) == ("dc.school.lan", 3269, str(ca), "") and not ep.checks_other_name
 
 
 def test_a_url_without_a_host_is_refused_not_crashed_on(ext_env):
@@ -140,7 +139,7 @@ def test_a_url_without_a_host_is_refused_not_crashed_on(ext_env):
 
     # the settings check refuses such a URL first; this is the guard behind it
     with pytest.raises(DirectoryError) as e:
-        ldapconn._server(replace(ready_info(), ldap_url="ldaps://"))
+        ldapconn._endpoint(replace(ready_info(), ldap_url="ldaps://"))
     assert e.value.code == "directory.not_configured"
 
 
@@ -148,35 +147,30 @@ def test_ldap_url_means_mandatory_starttls(ext_env):
     from dataclasses import replace
 
     info = replace(ready_info(), ldap_url="ldap://10.0.0.5")
-    srv = ldapconn._server(info)
-    assert (srv.port, srv.ssl) == (389, False) and srv.tls.validate == ssl.CERT_REQUIRED
-    assert type(ldapconn._default_factory(info, "u", "p")) is ldapconn._StartTlsConnection
-    assert type(ldapconn._default_factory(replace(info, ldap_url="ldaps://10.0.0.5"), "u", "p")) is Connection
+    ep = ldapconn._endpoint(info)
+    assert (ep.port, ep.starttls, ep.tls_name) == (389, True, "dc1.school.lan")
+    conn = ldapconn._default_factory(info, "u", "p")
+    assert type(conn) is LdapConnection and conn.endpoint == ep and (conn.user, conn.password) == ("u", "p")
+    assert not ldapconn._endpoint(replace(info, ldap_url="ldaps://10.0.0.5")).starttls
 
 
-def test_starttls_runs_before_the_bind_and_fails_closed(ext_env, monkeypatch):
+def test_a_tls_failure_fails_closed(ext_env, monkeypatch):
+    """(That StartTLS comes before the bind, and the certificate checks: tests/test_ldapclient.py, over real TLS.)"""
     from dataclasses import replace
 
     info = replace(ready_info(), ldap_url="ldap://10.0.0.5")
-    steps: list[str] = []
+    tried: list[Endpoint] = []
 
-    def step(name: str, result: bool):
-        def record(self, *a, **k) -> bool:
-            steps.append(name)
-            return result
+    def refuse(self) -> bool:
+        tried.append(self.endpoint)
+        raise LdapError("StartTLS refused")
 
-        return record
-
-    monkeypatch.setattr(Connection, "bind", step("bind", True))
-    monkeypatch.setattr(Connection, "start_tls", step("starttls", True))
-    assert ldapconn._bind(ldapconn._default_factory(info, "u", "p")) is True
-    assert steps == ["starttls", "bind"]
-    steps.clear()
-    monkeypatch.setattr(Connection, "start_tls", step("starttls", False))
-    with pytest.raises(DirectoryError) as e:  # refused StartTLS: the password is never sent
+    monkeypatch.setattr(LdapConnection, "bind", refuse)
+    with pytest.raises(DirectoryError) as e:
         ldapconn._bind(ldapconn._default_factory(info, "u", "p"))
-    assert e.value.code == "directory.unavailable" and steps == ["starttls"]
+    assert e.value.code == "directory.unavailable" and "StartTLS" in e.value.message
     assert ldapconn.user_bind("alice@school.lan", "pw") == ldapconn.BIND_UNAVAILABLE  # a logon check fails closed too
+    assert tried[0].starttls and tried[1].tls_name == "dc1.school.lan"
 
 
 def test_service_connection_binds_as_the_configured_account(ext_env, tmp_path):

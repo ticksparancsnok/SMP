@@ -6,7 +6,6 @@
 
 import uuid
 
-from ldap3 import MODIFY_REPLACE
 from sqlalchemy import select
 
 from smp.core import db, roles
@@ -15,6 +14,7 @@ from smp.core.models import AuditLog, Device, RoleAssignment, User
 from smp.modules.directory import lookup
 from smp.modules.directory import service as dirservice
 from smp.modules.directory.desired import OU_GUESTS, OU_STAFF, placement
+from smp.modules.directory.ldapclient import MODIFY_REPLACE
 from smp.modules.directory.models import KIND_ROLEGROUP, DirectoryObject
 from smp.modules.directory.snapshot import SUser
 from tests.conftest import login_as, login_scoped

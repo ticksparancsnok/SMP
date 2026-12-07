@@ -31,6 +31,8 @@ jobs:
           version: "0.13.13"  # the same uv as server/Dockerfile
           python-version: "3.15"
       # --locked: fails if uv.lock no longer matches pyproject.toml ("run `uv lock`")
+      # python-ldap is compiled here (it has no wheels): OpenLDAP's and Cyrus SASL's headers
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libldap-dev libsasl2-dev
       - run: uv sync --locked --extra dev --extra typing
       - name: ruff
         run: uv run --no-sync ruff check smp tests
@@ -61,6 +63,8 @@ jobs:
         with:
           version: "0.13.13"
           python-version: "3.15"
+      # python-ldap is compiled here (it has no wheels): OpenLDAP's and Cyrus SASL's headers
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libldap-dev libsasl2-dev
       - run: uv sync --locked --extra dev
       # in parallel, one database per worker (see pyproject.toml and tests/conftest.py), with coverage:
       # the report is in the log, and the job fails below 93% (the total was 95% on 2026-12-07)

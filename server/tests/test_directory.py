@@ -3,24 +3,23 @@
 # Attribution required in modified versions: see NOTICE
 
 """Directory sync, the parts that need no database: names, the desired state, and the reconcile against a fake
-domain controller (ldap3 MOCK_SYNC, tests/test_directory_support.py). The database, API, CLI and service tests
+domain controller (tests/test_directory_support.py). The database, API, CLI and service tests
 are in test_directory_service.py."""
 
 from __future__ import annotations
 
 import copy
 import itertools
-import ssl
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from ldap3.core.exceptions import LDAPSocketOpenError
 
 from smp.core.config import get_settings
 from smp.modules.directory import desired, ldapconn, naming
+from smp.modules.directory.ldapclient import MODIFY_ADD, MODIFY_DELETE, Entry, LdapError
 from smp.modules.directory.ldapconn import DirectoryError
 from smp.modules.directory.ldapdir import LdapDir, WriteRefused, is_below, norm_dn, parse_guid, parse_sid
 from smp.modules.directory.service import _work
@@ -434,7 +433,7 @@ def test_room_move_is_one_modify_dn_and_children_follow(dc):
     annex = next(b for b in sim.snap.buildings if b.name == "Annex")
     lab_dn = f"OU=Lab 1,OU=Main,{COMPUTERS}"
     pc = f"CN=PC-01,{lab_dn}"  # a computer account Phase 9 will have put there
-    dc.conn.strategy.add_entry(pc, {"objectClass": ["top", "computer"], "sAMAccountName": "PC-01$",
+    dc.add_entry(pc, {"objectClass": ["top", "computer"], "sAMAccountName": "PC-01$",
                                     "objectGUID": [uuid.uuid4().bytes_le], "objectSid": [sid_bytes(3000)]})
     guid = sim.entry("ou", f"r:{lab.id}").guid
     sim.snap.rooms = [SRoom(lab.id, lab.name, annex.id, lab.created_at) if r.id == lab.id else r for r in sim.snap.rooms]
@@ -547,7 +546,7 @@ def test_a_deleted_ou_that_still_holds_something_is_kept_and_reported(dc):
     sim.clean()
     lab = next(r for r in sim.snap.rooms if r.name == "Lab 1")
     lab_dn = f"OU=Lab 1,OU=Main,{COMPUTERS}"
-    dc.conn.strategy.add_entry(f"CN=PC-01,{lab_dn}", {"objectClass": ["top", "computer"], "sAMAccountName": "PC-01$",
+    dc.add_entry(f"CN=PC-01,{lab_dn}", {"objectClass": ["top", "computer"], "sAMAccountName": "PC-01$",
                                                        "objectGUID": [uuid.uuid4().bytes_le]})
     sim.snap.rooms = [r for r in sim.snap.rooms if r.id != lab.id]
     out = sim.clean()
@@ -560,14 +559,14 @@ def test_unmanaged_objects_in_the_managed_ou_are_reported_and_left_alone(dc):
     sim = Sim(dc, school())
     sim.clean()
     stray_ou = f"OU=Stray,{SMP_OU}"
-    dc.conn.strategy.add_entry(stray_ou, {"objectClass": ["top", "organizationalUnit"], "ou": "Stray",
+    dc.add_entry(stray_ou, {"objectClass": ["top", "organizationalUnit"], "ou": "Stray",
                                           "objectGUID": [uuid.uuid4().bytes_le]})
     stray_user = f"CN=Hand Made,{stray_ou}"
-    dc.conn.strategy.add_entry(stray_user, {"objectClass": ["top", "person", "organizationalPerson", "user"],
+    dc.add_entry(stray_user, {"objectClass": ["top", "person", "organizationalPerson", "user"],
                                             "sAMAccountName": "handmade", "objectGUID": [uuid.uuid4().bytes_le],
                                             "objectSid": [sid_bytes(4000)]})
     stray_group_dn = f"CN=Club,{GROUPS}"
-    dc.conn.strategy.add_entry(stray_group_dn, {"objectClass": ["top", "group"], "sAMAccountName": "club",
+    dc.add_entry(stray_group_dn, {"objectClass": ["top", "group"], "sAMAccountName": "club",
                                                 "objectGUID": [uuid.uuid4().bytes_le]})
     snapshot = copy.deepcopy(dict(dc.server.dit))
     out = sim.clean()
@@ -629,13 +628,13 @@ def test_manual_group_members_are_removed_it_is_an_exact_mirror(dc):
     cls_dn = dc.find(cls)[0]
     tanar = f"CN=Tanar Tamas,{STAFF}"
     for member in (foreign, tanar):
-        assert dc.conn.modify(cls_dn, {"member": [("MODIFY_ADD", [member])]})
+        assert dc.conn.modify(cls_dn, {"member": [(MODIFY_ADD, [member])]})
     out = sim.clean()
     assert dc.members(cls) == {f"CN=Anna Kiss,{STUDENTS}", f"CN=Bela Nagy,{STUDENTS}"}
     assert out.writes["members"] == 1
     assert sim.run().total_writes == 0
     # and a member of SMP's own that is missing is added back
-    dc.conn.modify(cls_dn, {"member": [("MODIFY_DELETE", [f"CN=Anna Kiss,{STUDENTS}"])]})
+    dc.conn.modify(cls_dn, {"member": [(MODIFY_DELETE, [f"CN=Anna Kiss,{STUDENTS}"])]})
     assert sim.clean().writes["members"] == 1 and f"CN=Anna Kiss,{STUDENTS}" in dc.members(cls)
 
 
@@ -655,21 +654,20 @@ def test_members_are_written_in_chunks(dc):
 def test_ranged_member_reads_are_followed():
     class FakeConn:
         def __init__(self) -> None:
-            self.response: list[dict] | None = None
+            self.result = {"result": 0}
             self.asked: list[str] = []
 
-        def search(self, dn, flt, search_scope=None, attributes=None):
+        def search(self, dn, flt, scope, attributes):
             self.asked.append(attributes[0])
             start = int(attributes[0].split("=")[1].split("-")[0])
             page = [f"CN=u{i},OU=X" for i in range(start, min(start + 2, 5))]
             key = f"member;range={start}-{start + len(page) - 1}" if start + 2 < 5 else f"member;range={start}-*"
-            self.response = [{"type": "searchResEntry", "dn": dn, "raw_attributes": {key: [p.encode() for p in page]}}]
-            return True
+            return [Entry(dn, {key: [p.encode() for p in page]})]
 
     conn = FakeConn()
     ld = LdapDir(conn, SimpleNamespace(smp_ou=SMP_OU))  # type: ignore[arg-type]
     first = {"member;range=0-1": ["CN=u0,OU=X", "CN=u1,OU=X"]}
-    assert ld._all_members("CN=g,OU=X", first, {}) == [f"CN=u{i},OU=X" for i in range(5)]
+    assert ld._all_members("CN=g,OU=X", first) == [f"CN=u{i},OU=X" for i in range(5)]
     assert conn.asked == ["member;range=2-*", "member;range=4-*"]
 
 
@@ -688,15 +686,15 @@ def _refusing(dc: FakeDC, *, add=None, modify=None, code=53):
     refuse_add, refuse_modify = add, modify
 
     class Refusing(DirMock):
-        def add(self, dn, object_class=None, attributes=None, controls=None):
-            if refuse_add and refuse_add(dn, attributes or {}):
-                return self._done(code, "refused by test", "addResponse")
-            return super().add(dn, object_class, attributes, controls)
+        def add(self, dn, attributes):
+            if refuse_add and refuse_add(dn, attributes):
+                return self._done(code, "refused by test")
+            return super().add(dn, attributes)
 
-        def modify(self, dn, changes, controls=None):
+        def modify(self, dn, changes):
             if refuse_modify and refuse_modify(dn, changes):
                 return self._done(code, "refused by test")
-            return super().modify(dn, changes, controls)
+            return super().modify(dn, changes)
 
     def factory(info, user, password):
         return Refusing(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
@@ -777,11 +775,11 @@ def test_a_domain_that_goes_away_mid_run_is_a_fatal_error(dc):
     calls = {"n": 0}
 
     class Dropping(DirMock):
-        def add(self, dn, object_class=None, attributes=None, controls=None):
+        def add(self, dn, attributes):
             calls["n"] += 1
             if calls["n"] > 3:
-                raise LDAPSocketOpenError("connection reset")
-            return super().add(dn, object_class, attributes, controls)
+                raise LdapError("connection reset")
+            return super().add(dn, attributes)
 
     def factory(info, user, password):
         return Dropping(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
@@ -827,9 +825,8 @@ def test_readiness_checks_domain_and_files(dc):
 def test_tls_trusts_only_the_dcs_own_ca_and_checks_the_host(dc):
     info = ldapconn.readiness().info
     assert info is not None
-    server = ldapconn._server(info)
-    assert server.ssl and server.tls.validate == ssl.CERT_REQUIRED
-    assert server.tls.ca_certs_file == info.ca_file and server.host == "dc.ad.test" and server.port == 636
+    ep = ldapconn._endpoint(info)  # ldaps; libldap checks the certificate against the CA file and the host name
+    assert (ep.host, ep.port, ep.starttls, ep.ca_file, ep.tls_name) == ("dc.ad.test", 636, False, info.ca_file, "")
 
 
 def test_service_connection_retries_and_rereads_the_password(dc, monkeypatch):
@@ -856,8 +853,8 @@ def test_service_connection_retries_when_the_dc_is_still_starting(dc, monkeypatc
     state = {"n": 0}
 
     class Refusing(DirMock):
-        def bind(self, read_server_info: bool = True, controls=None) -> bool:
-            raise LDAPSocketOpenError("connection refused")
+        def bind(self) -> bool:
+            raise LdapError("connection refused")
 
     def factory(info, user, password):
         state["n"] += 1
@@ -886,7 +883,7 @@ def test_service_connection_timeouts_interactive_is_short(dc):
     with ldapconn.service_connection(patient=True):
         pass
     assert seen == [ldapconn.INTERACTIVE_CONNECT_TIMEOUT_S, ldapconn.CONNECT_TIMEOUT_S]
-    assert ldapconn._server(dc.info).connect_timeout == ldapconn.CONNECT_TIMEOUT_S
+    assert ldapconn._endpoint(dc.info).connect_timeout == ldapconn.CONNECT_TIMEOUT_S
     ldapconn.user_bind("a@ad.test", "x")
     assert seen[-1] == ldapconn.INTERACTIVE_CONNECT_TIMEOUT_S  # a logon check is interactive too
 
@@ -978,7 +975,7 @@ def pc(name: str, r: SRoom | None = None) -> SComputer:
 def add_account(dc: FakeDC, name: str, ou_dn: str, *, cn: str | None = None) -> str:
     """The computer account the domain join made (`net offlinejoin provision`): a trust password and SPNs the sync must never touch."""
     dn = f"CN={cn or name},{ou_dn}"
-    dc.conn.strategy.add_entry(dn, {
+    dc.add_entry(dn, {
         "objectClass": ["top", "person", "organizationalPerson", "user", "computer"], "sAMAccountName": f"{name.upper()}$",
         "userAccountControl": WS_TRUST, "unicodePwd": b"machine-secret", "servicePrincipalName": [f"HOST/{name}", f"HOST/{name}.ad.test"],
         "objectGUID": [uuid.uuid4().bytes_le], "objectSid": [sid_bytes(5000 + len(dc.server.dit))]})
@@ -1199,7 +1196,7 @@ def test_computers_outside_the_managed_ou_are_never_touched_or_adopted(dc):
     sim.clean()
     stray = add_account(dc, "PC-01", f"CN=Computers,{BASE}") if dc.has(f"CN=Computers,{BASE}") else None
     if stray is None:
-        dc.conn.strategy.add_entry(f"CN=Computers,{BASE}", {"objectClass": ["top", "container"]})
+        dc.add_entry(f"CN=Computers,{BASE}", {"objectClass": ["top", "container"]})
         stray = add_account(dc, "PC-01", f"CN=Computers,{BASE}")  # a PC joined by hand, in the default container
     before = outside(dc)
     dev = pc("PC-01", lab1)
@@ -1225,7 +1222,7 @@ def test_only_a_computer_account_is_adopted_not_a_user_with_the_same_name(dc):
     sim = Sim(dc, snap)
     sim.clean()
     # a user whose sAMAccountName equals what a computer's would be is not a computer account
-    dc.conn.strategy.add_entry(f"CN=Fake,{STUDENTS}", {"objectClass": ["top", "person", "organizationalPerson", "user"],
+    dc.add_entry(f"CN=Fake,{STUDENTS}", {"objectClass": ["top", "person", "organizationalPerson", "user"],
                                                           "sAMAccountName": "PC-01$", "objectGUID": [uuid.uuid4().bytes_le],
                                                           "objectSid": [sid_bytes(7000)]})
     sim.snap.computers = [pc("PC-01", lab1)]

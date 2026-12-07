@@ -6,23 +6,22 @@
 The whole flow against a fake domain: test_directory_passwords.py."""
 
 import pytest
-from ldap3 import MODIFY_REPLACE
-from ldap3.core.exceptions import LDAPSocketSendError
 
 from smp.modules.directory import passwords as pw
+from smp.modules.directory.ldapclient import MODIFY_REPLACE, Connection, LdapError
 from smp.modules.directory.ldapconn import DirectoryError, encode_password
 
 DN = "CN=anna,OU=SMP,DC=school,DC=example"
 
 
-class Conn:
-    """An ldap3 connection that records modifies and answers each with the next of `answers`:
+class Conn(Connection):
+    """A connection that records modifies and answers each with the next of `answers`:
     a result dict (refused), an exception (raised), or None (done)."""
 
     def __init__(self, *answers) -> None:
         self.answers = list(answers)
         self.modifies: list[tuple[str, dict]] = []
-        self.result: dict | None = None
+        self.result: dict = {}
 
     def modify(self, dn, changes):
         self.modifies.append((dn, changes))
@@ -88,7 +87,7 @@ def test_a_refusal_without_a_text_names_the_result_code():
 
 
 def test_a_connection_lost_mid_write_is_the_directory_being_unavailable():
-    c = Conn(LDAPSocketSendError("connection reset"))
+    c = Conn(LdapError("connection reset"))
     with pytest.raises(DirectoryError) as e:
         pw._reset(c, DN, "Tavaszi-Szel-42", must_change=True, unlock=True)
     assert e.value.code == "directory.unavailable" and "cannot reach" in e.value.message

@@ -4,7 +4,7 @@
 
 """Phase 8: passwords of domain users live in Samba AD (ldap identity provider, one-time passwords, resets).
 
-The domain controller is the ldap3 MOCK_SYNC fake of test_directory_support.py. Its password handling is
+The domain controller is the fake of test_directory_support.py. Its password handling is
 imitated here: `unicodePwd` as the service account wrote it, `pwdLastSet` 0 = "must change", and a bind as a
 user compared with them (and a policy that wants three character classes, like AD's complexity rule).
 """
@@ -12,7 +12,6 @@ user compared with them (and a policy that wants three character classes, like A
 import io
 
 import pytest
-from ldap3.core.exceptions import LDAPSocketOpenError
 from openpyxl import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
 from sqlalchemy import select
@@ -25,6 +24,7 @@ from smp.core.xlsx_users import HEADERS, XLSX_MIME
 from smp.modules.directory import ldapconn
 from smp.modules.directory import service as dirservice
 from smp.modules.directory.identity import LdapIdentityProvider
+from smp.modules.directory.ldapclient import LdapError
 from tests.conftest import ADMIN_PW, OWN_PW, login_as, make_client
 from tests.test_directory_support import BASE, SYNC_DN, SYNC_PASSWORD, DirMock, FakeDC
 
@@ -36,19 +36,19 @@ class PolicyMock(DirMock):
 
     down = False
 
-    def bind(self, *a, **kw):
+    def bind(self):
         if type(self).down:
-            raise LDAPSocketOpenError("the domain controller is down")
-        return super().bind(*a, **kw)
+            raise LdapError("the domain controller is down")
+        return super().bind()
 
-    def modify(self, dn, changes, controls=None):
+    def modify(self, dn, changes):
         if "unicodePwd" in changes:
             pw = changes["unicodePwd"][0][1][0].decode("utf-16-le").strip('"')
             classes = sum([any(c.islower() for c in pw), any(c.isupper() for c in pw), any(c.isdigit() for c in pw),
                            any(not c.isalnum() for c in pw)])
             if len(pw) < 7 or classes < 3:
                 return self._done(53, "0000052D: Constraint violation - the password is too weak (check_password_restrictions)")
-        return super().modify(dn, changes, controls)
+        return super().modify(dn, changes)
 
 
 class Dc(FakeDC):

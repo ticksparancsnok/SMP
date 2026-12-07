@@ -4,7 +4,7 @@
 
 """Directory sync with the database: the service (runs, locks, bursts, events, audit), the lookups other modules
 use, ensure_user, the API and its permissions, the CLI, and the migration. The domain controller is the fake of
-tests/test_directory_support.py (ldap3 MOCK_SYNC)."""
+tests/test_directory_support.py."""
 
 from __future__ import annotations
 
@@ -548,7 +548,7 @@ async def test_status_before_and_after(app, org, admin, dc):  # noqa: F811
     assert run["ok"] and run["writes"]["add"] > 10 and run["errors"] == [] and run["counts"]["users"] == 4
     dc.add_foreign_user("student1")
     stray = f"OU=Stray,{SMP_OU}"
-    dc.conn.strategy.add_entry(stray, {"objectClass": ["top", "organizationalUnit"], "ou": "Stray", "objectGUID": [uuid.uuid4().bytes_le]})
+    dc.add_entry(stray, {"objectClass": ["top", "organizationalUnit"], "ou": "Stray", "objectGUID": [uuid.uuid4().bytes_le]})
     assert (await admin.post(SYNC)).json()["writes"] == {}
     body = (await admin.get(STATUS)).json()
     assert body["state"] == "ok" and body["last_run"]["reason"] == "manual" and body["last_success_at"] and body["next_run_at"]

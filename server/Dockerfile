@@ -78,6 +78,18 @@ COPY server/pyproject.toml server/uv.lock Version.toml ./
 COPY server/smp ./smp
 RUN SMP_VERSION_FILE=/p/Version.toml uv export --locked --no-emit-project --format requirements.txt -o requirements.txt
 
+# ---- the dependencies installed, into /install: python-ldap comes as source only and is compiled
+# against OpenLDAP's libldap here, so the compiler and the headers stay out of the server image.
+# Hashes are checked as below (for python-ldap: of its source archive).
+FROM python:3.15-slim AS pybuild
+ENV PIP_NO_CACHE_DIR=1 PIP_ROOT_USER_ACTION=ignore PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_RETRIES=10 PIP_DEFAULT_TIMEOUT=60
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc libc6-dev libldap-dev libsasl2-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=pydeps /p/requirements.txt /tmp/requirements.txt
+RUN pip install --quiet --require-hashes --prefix=/install -r /tmp/requirements.txt
+
 # ---- server
 FROM python:3.15-slim
 # PIP_RETRIES / PIP_DEFAULT_TIMEOUT: a slow or briefly unreachable PyPI (school networks)
@@ -87,10 +99,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 \
     PIP_RETRIES=10 PIP_DEFAULT_TIMEOUT=60
 WORKDIR /app
 
-# 1) The dependencies, each at its locked version and checked against its hash: an image installs
-#    what was tested, not whatever PyPI has that day. Kept as a layer until uv.lock changes.
-COPY --from=pydeps /p/requirements.txt /tmp/requirements.txt
-RUN pip install --quiet --require-hashes -r /tmp/requirements.txt && rm /tmp/requirements.txt
+# 1) The dependencies, each at its locked version and checked against its hash (stage pybuild): an
+#    image installs what was tested, not whatever PyPI has that day. Kept as a layer until uv.lock
+#    changes. libldap2 (with libsasl2-2): the OpenLDAP library python-ldap was compiled against.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libldap2 \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=pybuild /install /usr/local
 
 # 2) SMP itself, without fetching anything else (--no-deps); pip check fails the build if an
 #    installed package's requirements are not met.

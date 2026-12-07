@@ -11,13 +11,13 @@ from __future__ import annotations
 from datetime import timedelta
 
 import pytest
-from ldap3 import MODIFY_REPLACE
 from sqlalchemy import update
 
 from smp.core import db
 from smp.core.db import utcnow
 from smp.core.models import User
 from smp.core.otp import set_otp
+from smp.modules.directory.ldapclient import MODIFY_REPLACE
 from smp.modules.directory.service import DirectoryService, service
 from tests.test_directory import dc  # noqa: F401  (a fixture)
 from tests.test_directory_service import audit, mk_user, quiet  # noqa: F401  (quiet is an autouse fixture)
