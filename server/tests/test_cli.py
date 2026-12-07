@@ -152,7 +152,9 @@ async def test_tunnel_seed_sets_the_endpoints_only_while_nothing_is_saved(org):
     assert r.returncode == 0, r.stderr
     assert "school network 192.168.1.10:51820, public iskola.example.org:7001" in r.stdout
     async with db.sessionmaker()() as s:
-        data = (await s.get(ModuleSetting, (org.id, "tunnel"))).data
+        row = await s.get(ModuleSetting, (org.id, "tunnel"))
+    assert row is not None  # tunnel-seed stored the settings
+    data = row.data
     assert (data["endpoint_lan"], data["endpoint_public"], data["port"], data["public_port"]) == (
         "192.168.1.10", "iskola.example.org", 51820, 7001)
 
@@ -160,4 +162,5 @@ async def test_tunnel_seed_sets_the_endpoints_only_while_nothing_is_saved(org):
     again = smp("tunnel-seed", "--lan", "10.0.0.5")
     assert again.returncode == 0 and "left as they are" in again.stdout
     async with db.sessionmaker()() as s:
-        assert (await s.get(ModuleSetting, (org.id, "tunnel"))).data == data
+        row = await s.get(ModuleSetting, (org.id, "tunnel"))
+    assert row is not None and row.data == data
