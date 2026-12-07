@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2  # setup-uv has no major-version tag (v10), only exact ones
         with:
           version: "0.13.13"  # the same uv as server/Dockerfile
           python-version: "3.15"
@@ -49,7 +49,7 @@ jobs:
           POSTGRES_PASSWORD: smp
           POSTGRES_DB: smp
         ports:
-          - 127.0.0.1:5432:5432
+          - 5432:5432  # the runner is a throwaway VM
         options: >-
           --health-cmd "pg_isready -U smp"
           --health-interval 5s
@@ -57,7 +57,7 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2  # setup-uv has no major-version tag (v10), only exact ones
         with:
           version: "0.13.13"
           python-version: "3.15"
