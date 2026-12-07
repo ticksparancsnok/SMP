@@ -1,0 +1,32 @@
+name: Nginx checks
+
+# SMP's front door (nginx/): nginx/tests/run.sh builds the image and runs it on a throwaway docker
+# network next to stand-ins for the server and the DNS sinkhole, then checks routing, headers,
+# limits, certificates (self-signed, real, reloaded) and the PROXY-protocol listener for frpc.
+on:
+  push:
+    branches: [main, "v*"]
+    paths:
+      - nginx/**
+      - .github/workflows/nginx.yml
+  pull_request:
+    paths:
+      - nginx/**
+      - .github/workflows/nginx.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:  # a newer push to the same branch or PR cancels the run still going
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nginx:
+    name: image tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: nginx/tests/run.sh
