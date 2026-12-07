@@ -27,7 +27,11 @@ verbose=0
 [ "${1:-}" = -v ] && verbose=1
 
 ok() { echo "ok   $*"; }
-bad() { echo "FAIL $*"; fail=1; }
+bad() {
+    echo "FAIL $*"
+    fail=1
+    [ -z "${GITHUB_ACTIONS:-}" ] || printf '::error title=wg ruleset test::%s\n' "$*"
+}
 
 # same_as NAME ACTUAL GOLDEN
 same_as() {

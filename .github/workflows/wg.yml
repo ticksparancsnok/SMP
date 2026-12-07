@@ -1,0 +1,50 @@
+name: Tunnel gateway checks
+
+# The device-tunnel gateway (wg/):
+# - ruleset: wg/tests/ruleset-test.sh, a dry run of nft-ruleset.sh against the golden rulesets
+#   and fixtures (one unit, two isolated units, refused input), first with the runner's sh, then
+#   inside the gateway image (busybox sh as in production, and `nft -c` on every ruleset);
+# - e2e: wg/tests/e2e.sh, real kernel WireGuard in docker: one gateway, PCs in two units and
+#   stub DCs and DNS sinkholes; peers.json is switched live (v1, v2, a peer or a unit removed, a
+#   refused file, back to v1) and packets check reachability and isolation at each step.
+on:
+  push:
+    branches: [main, "v*"]
+    paths:
+      - wg/**
+      - .github/workflows/wg.yml
+  pull_request:
+    paths:
+      - wg/**
+      - .github/workflows/wg.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:  # a newer push to the same branch or PR cancels the run still going
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ruleset:
+    name: ruleset dry run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: sh wg/tests/ruleset-test.sh
+      - name: in the gateway image (busybox sh, nft -c)
+        run: |
+          docker build -q -t wgm-ruleset wg
+          docker run --rm --cap-add NET_ADMIN -e GITHUB_ACTIONS -v "$PWD/wg:/smp:ro" wgm-ruleset sh /smp/tests/ruleset-test.sh
+
+  e2e:
+    name: end-to-end (kernel WireGuard)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      # the gateway and the test PCs create wg0 inside containers: load the module on the host
+      - run: sudo modprobe wireguard
+      - run: bash wg/tests/e2e.sh
