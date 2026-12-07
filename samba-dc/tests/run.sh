@@ -278,7 +278,15 @@ for i in $(seq 100); do  # the loop tries every 30 seconds at first
     sleep 3
 done
 expect_eq "the four baseline GPOs appear once the OUs and groups exist" "$gpos" 4
-for pair in "Students:OU=Students,OU=Users" "Guests:OU=Guests,OU=Users" "Staff:OU=Staff,OU=Users" "Computers:OU=Computers"; do
+links="Students:OU=Students,OU=Users Guests:OU=Guests,OU=Users Staff:OU=Staff,OU=Users Computers:OU=Computers"
+linked() {  # the GPOs are made first, then linked: wait for the links too
+    local pair
+    for pair in $links; do
+        dc_exec samba-tool gpo getlink "${pair#*:},$smp_ou" 2>&1 | grep -qF "SMP Baseline - ${pair%%:*}" || return 1
+    done
+}
+until_ok 40 3 linked || true  # the checks below say which link is missing
+for pair in $links; do
     expect_contains "SMP Baseline - ${pair%%:*} is linked to ${pair#*:},OU=SMP" \
         "$(dc_exec samba-tool gpo getlink "${pair#*:},$smp_ou" 2>&1)" "SMP Baseline - ${pair%%:*}"
 done

@@ -162,7 +162,8 @@ section "replication"
 x1 samba-tool user create bob 'Bob-Pass-1' >/dev/null
 expect_user "an account made on the primary reaches the replica" "$dc2" bob
 # The other way only starts with the primary's first pull from the new controller: Samba's
-# periodic replication, 5 to 10 minutes after the join (checked after SYSVOL, below).
+# periodic replication, 5 to 10 minutes after the join (checked after SYSVOL, below). Until then
+# showrepl on the primary already says "was successful" (at NTTIME(0)), so the data is what counts.
 joined=$(date +%s)
 x2 samba-tool user create carol 'Carol-Pass-1' >/dev/null
 
@@ -207,9 +208,7 @@ expect_contains "DNS on dc: the LDAP SRV records name both DCs (the replica's re
     "$(x1 host -t SRV "_ldap._tcp.$domain" 127.0.0.1 2>&1)" "dc.$domain." "dc2.$domain."
 repl=$(x1 samba-tool drs showrepl 2>&1)
 expect_contains "drs showrepl on dc: inbound replication from dc2" "$repl" "DC2 via RPC" "was successful"
-expect_eq "...every partition really tried (no NTTIME(0)), no failures" \
-    "$(grep -E 'NTTIME\(0\)|[1-9][0-9]* consecutive failure' <<<"$repl" || true)" ""
-# (The replica's own entries keep NTTIME(0) for a while: it got its copy in the join, not by a pull.)
+expect_eq "...no failures" "$(grep -E '[1-9][0-9]* consecutive failure' <<<"$repl" || true)" ""
 repl=$(x2 samba-tool drs showrepl 2>&1)
 expect_contains "drs showrepl on dc2: inbound replication from dc" "$repl" "DC via RPC" "was successful"
 expect_eq "...no failures" "$(grep -E '[1-9][0-9]* consecutive failure' <<<"$repl" || true)" ""
