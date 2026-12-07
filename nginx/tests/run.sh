@@ -5,8 +5,9 @@
 
 # Tests for SMP's nginx image (nginx/): builds it, starts it on a throwaway docker network next
 # to stand-ins for the server and the DNS sinkhole (stub.conf), and checks what a client gets
-# back: routing (portal vs. block page), redirects, headers, limits, the self-signed and the
-# real certificate, the certificate reload, and the PROXY-protocol listener of hybrid/online.
+# back: routing (portal vs. block page), redirects, headers (CSP, HSTS), limits, TLS settings, the
+# self-signed, the real and the block page's nameless certificate, the certificate reload, and the
+# PROXY-protocol listener of hybrid/online.
 #
 #   nginx/tests/run.sh        needs docker; leaves nothing behind but the two images it builds
 #
@@ -144,9 +145,17 @@ code() {  # code URL [CURL OPTIONS...]: the HTTP status only (000: no answer)
 file_fingerprint() {
     docker exec "$nginx" openssl x509 -in /etc/nginx/certs/fullchain.pem -noout -fingerprint -sha256
 }
-served_fingerprint() {  # the certificate nginx actually hands out on 443
-    docker exec "$nginx" sh -c 'openssl s_client -connect 127.0.0.1:443 -servername smp.test </dev/null 2>/dev/null |
-        openssl x509 -noout -fingerprint -sha256'
+served_fingerprint() {  # served_fingerprint [S_CLIENT OPTIONS]: the certificate nginx hands out on 443 (default: for smp.test)
+    [ $# -gt 0 ] || set -- -servername smp.test
+    docker exec "$nginx" sh -c 'openssl s_client -connect 127.0.0.1:443 "$@" </dev/null 2>/dev/null |
+        openssl x509 -noout -fingerprint -sha256' sh "$@"
+}
+tls() {  # tls S_CLIENT OPTIONS...: a TLS handshake with nginx's 443 from the client container (openssl's output)
+    docker exec "$client" sh -c 'openssl s_client -connect "$0:443" "$@" </dev/null 2>&1' "$nginx_ip" "$@" || true
+}
+served_cert() {  # served_cert S_CLIENT OPTIONS...: subject and names of the certificate nginx shows
+    docker exec "$client" sh -c 'openssl s_client -connect "$0:443" "$@" </dev/null 2>/dev/null |
+        openssl x509 -noout -subject -ext subjectAltName 2>&1' "$nginx_ip" "$@" || true
 }
 issue_cert() {  # issue_cert CN: a certificate signed by a test CA (issuer != subject) into the nginx's certs, key kept
     docker exec "$nginx" sh -ec '
@@ -211,8 +220,19 @@ expect_contains "HTTPS to an SMP name reaches the server, over HTTP/2" "$r" \
     "HTTP/2 200" "server host=smp.test xff=$client_ip proto=https" "uri=/api/v1/devices?x=1"
 expect_lacks "a client can't fake X-Forwarded-For" "$r" "198.51.100.9"
 expect_contains "security headers" "$r" \
-    "x-content-type-options: nosniff" "x-frame-options: DENY" \
-    "content-security-policy: frame-ancestors 'none'" "referrer-policy: same-origin"
+    "x-content-type-options: nosniff" "x-frame-options: DENY" "referrer-policy: same-origin" \
+    "content-security-policy: default-src 'self'; script-src 'self'; style-src 'self';" \
+    "object-src 'none'; base-uri 'none'" "frame-ancestors 'none'"
+expect_lacks "...no inline or foreign scripts for the web UI" "$(grep -i '^content-security-policy' <<<"$r")" \
+    "unsafe-inline' http" "script-src 'self' 'unsafe" "jsdelivr"
+expect_lacks "...and no HSTS with the self-signed certificate" "$r" "strict-transport-security"
+r=$(get 'https://smp.test/api/docs')
+expect_contains "/api/docs (Swagger UI from jsDelivr) has its own policy" "$r" "server host=smp.test" "uri=/api/docs" \
+    "content-security-policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/;" \
+    "frame-ancestors 'none'"
+expect_contains "...and the other headers" "$r" "x-content-type-options: nosniff" "x-frame-options: DENY" "referrer-policy: same-origin"
+r=$(get 'https://blocked.test/')
+expect_lacks "the block page gets none of the portal's headers" "$r" "content-security-policy" "strict-transport-security"
 expect_lacks "nginx doesn't tell its version" "$r" "server: nginx/"
 expect_contains "a wildcard name reaches the portal" "$(get 'https://a.units.test/')" "server host=a.units.test"
 
@@ -238,6 +258,31 @@ san=$(docker exec "$nginx" openssl x509 -in /etc/nginx/certs/fullchain.pem -noou
 expect_contains "a self-signed certificate for SMP_SERVER_NAMES is created" "$san" \
     "CN=smp.test" "O=SMP self-signed" "DNS:smp.test" "IP Address:10.0.0.5" "DNS:*.units.test"
 first_cert=$(file_fingerprint)
+
+section "local mode: TLS"
+r=$(served_cert -servername random.example)
+expect_contains "another name gets a certificate that names nothing of SMP's" "$r" "CN=invalid"
+expect_lacks "...no SMP name or address in it" "$r" "smp.test" "10.0.0.5" "units.test" "SMP self-signed"
+expect_contains "...and still the block page (the browser warns first)" "$(get 'https://random.example/x')" "blockpage host=random.example uri=/x"
+expect_eq "no name asked for (https://<address>, agents): SMP's own certificate" \
+    "$(served_fingerprint -noservername)" "$first_cert"
+expect_contains "...which serves the portal by its address" "$(get 'https://10.0.0.5/x')" "server host=10.0.0.5"
+expect_eq "SMP's names: SMP's certificate" "$(served_fingerprint -servername smp.test)" "$first_cert"
+expect_contains "the certificate for other names is kept inside the container" \
+    "$(docker exec "$nginx" sh -c 'ls -ln /run/smp-tls/nameless; ls /etc/nginx/certs')" "privkey.pem"
+expect_lacks "...not in nginx/certs" "$(docker exec "$nginx" ls -a /etc/nginx/certs)" "nameless" "invalid"
+expect_lacks "...and its key is never in the log" "$(docker logs "$nginx" 2>&1)" "PRIVATE KEY"
+expect_contains "TLS 1.2 with a forward-secret AEAD suite works" \
+    "$(tls -servername smp.test -tls1_2 -cipher ECDHE-RSA-AES128-GCM-SHA256)" "Cipher is ECDHE-RSA-AES128-GCM-SHA256"
+# "(NONE)": the handshake was tried and refused (not a suite the client itself wouldn't offer)
+for c in AES128-GCM-SHA256 AES256-SHA256 ECDHE-RSA-AES128-SHA ECDHE-RSA-AES256-SHA384; do
+    expect_contains "TLS 1.2 refuses $c (no forward secrecy or CBC)" \
+        "$(tls -servername smp.test -tls1_2 -cipher "$c:@SECLEVEL=0")" "Cipher is (NONE)"
+done
+expect_contains "TLS 1.1 is refused" "$(tls -servername smp.test -tls1_1 -cipher 'DEFAULT:@SECLEVEL=0')" "Cipher is (NONE)"
+expect_contains "TLS 1.3 works" "$(tls -servername smp.test -tls1_3)" "TLSv1.3"
+expect_lacks "no TLS 1.2 session tickets" "$(tls -servername smp.test -tls1_2)" "session ticket lifetime hint"
+expect_lacks "...on the default server either" "$(tls -servername random.example -tls1_2)" "session ticket lifetime hint"
 stop
 
 # ------------------------------------------------------------------ certificates
@@ -284,6 +329,52 @@ for _ in $(seq 20); do
 done
 expect_eq "a renewed certificate is served without a restart (SMP_CERT_RELOAD=1)" "$served" "$renewed"
 expect_contains "...after a reload" "$(docker logs "$nginx" 2>&1)" "certificate changed, nginx reloaded"
+expect_eq "...also to clients that ask for no name" "$(served_fingerprint -noservername)" "$renewed"
+stop
+
+section "HSTS only with a publicly trusted certificate"
+start untrusted real SMP_SERVER_NAMES=smp.test SMP_CERT_RELOAD=1 SMP_CERT_RELOAD_INTERVAL=1
+expect_contains "a certificate from a CA browsers don't know: no HSTS" "$(docker logs "$nginx" 2>&1)" "no HSTS"
+expect_lacks "...in the portal's headers" "$(get 'https://smp.test/')" "strict-transport-security"
+# Make the test CA "public" inside this container, then renew: the reload decides again.
+docker exec "$nginx" sh -c 'cat /etc/nginx/certs/ca.pem >> /etc/ssl/certs/ca-certificates.crt'
+issue_cert smp.test
+r=""
+for _ in $(seq 20); do
+    r=$(get 'https://smp.test/')
+    ! grep -qi strict-transport-security <<<"$r" || break
+    sleep 0.5
+done
+expect_contains "a trusted certificate: HSTS on the portal (after the reload)" "$r" "strict-transport-security: max-age=604800"
+expect_lacks "...without includeSubDomains" "$r" "includeSubDomains"
+expect_contains "...on /api/docs too" "$(get 'https://smp.test/api/docs')" "strict-transport-security: max-age=604800"
+expect_lacks "...never on the block page" "$(get 'https://blocked.test/')" "strict-transport-security"
+expect_contains "...and logged" "$(docker logs "$nginx" 2>&1)" "HSTS on for 604800 seconds"
+stop
+
+trust_and_renew() {  # trust_and_renew: the test CA becomes "public" in this container, then a renewal is reloaded
+    docker exec "$nginx" sh -c 'cat /etc/nginx/certs/ca.pem >> /etc/ssl/certs/ca-certificates.crt'
+    issue_cert smp.test
+    local i
+    # shellcheck disable=SC2034  # i only counts the tries
+    for i in $(seq 20); do
+        ! grep -q "certificate changed, nginx reloaded" <<<"$(docker logs "$nginx" 2>&1)" || break
+        sleep 0.5
+    done
+}
+
+section "HSTS: SMP_HSTS_MAX_AGE"
+start hsts-year real SMP_SERVER_NAMES=smp.test SMP_CERT_RELOAD=1 SMP_CERT_RELOAD_INTERVAL=1 SMP_HSTS_MAX_AGE=31536000
+trust_and_renew
+expect_contains "a year when asked for" "$(get 'https://smp.test/')" "strict-transport-security: max-age=31536000"
+stop
+start hsts-off real SMP_SERVER_NAMES=smp.test SMP_CERT_RELOAD=1 SMP_CERT_RELOAD_INTERVAL=1 SMP_HSTS_MAX_AGE=0
+trust_and_renew
+expect_contains "0: switched off..." "$(docker logs "$nginx" 2>&1)" "no HSTS (SMP_HSTS_MAX_AGE=0)"
+expect_lacks "...even with a trusted certificate" "$(get 'https://smp.test/')" "strict-transport-security"
+stop
+start hsts-bad real SMP_SERVER_NAMES=smp.test SMP_HSTS_MAX_AGE=1y
+expect_contains "a value that isn't seconds: warned about, a week used" "$(docker logs "$nginx" 2>&1)" "SMP_HSTS_MAX_AGE='1y' is not a number of seconds"
 stop
 
 # ------------------------------------------------------------------ public access

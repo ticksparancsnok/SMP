@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from smp.core.config import get_settings
-from smp.modules.agent.crypto import signed_message
+from smp.modules.agent.crypto import b64url_decode, signed_message
 from tests.conftest import login_as, login_scoped, make_building
 
 
@@ -208,6 +208,13 @@ async def test_signatures_are_enforced(app, admin):
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         assert (await c.post(path, content=raw, headers=good)).status_code == 200
         assert (await c.post(path, content=raw, headers=good)).status_code == 401  # replay
+        # ...also of the same signature in another form: (r, n - s), or spelled with padding
+        sig = b64url_decode(good["x-smp-signature"])
+        n = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+        twin = b64url(sig[:32] + (n - int.from_bytes(sig[32:], "big")).to_bytes(32, "big"))
+        assert (await c.post(path, content=raw, headers={**good, "x-smp-signature": twin})).status_code == 401
+        padded = good["x-smp-signature"] + "=="
+        assert (await c.post(path, content=raw, headers={**good, "x-smp-signature": padded})).status_code == 401
 
     old = agent.headers(path, raw, ts=int(time.time()) - 600)  # outside the allowed clock skew
     assert (await agent.post(path, {"user": "x"}, headers=old)).status_code == 401

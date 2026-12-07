@@ -271,6 +271,83 @@ expect_contains "a request for another OU is refused" "$(result "$wrong")" "Fals
 expect_eq "...and no account is made for it" "$(dc_exec samba-tool computer show TESTPC02 >/dev/null 2>&1 && echo made || echo none)" none
 expect_eq "the requests are deleted" "$(dc_exec ls -A /dc-jobs/requests)" ""
 
+# Reuse resets an existing account's password and hands it over: only to the PC whose account it is.
+# (A PC renamed to TESTPC01 asks for reuse with its own account's SID, or none known.)
+pwd_set() { dc_exec samba-tool computer show "${1:-TESTPC01}" --attributes=pwdLastSet 2>/dev/null | sed -n 's/^pwdLastSet: //p'; }
+sid01=$(dc_exec samba-tool computer show TESTPC01 --attributes=objectSid 2>/dev/null | sed -n 's/^objectSid: //p')
+before_pwd=$(pwd_set)
+other=$(printf 'c%031d' 3)
+own=$(printf 'd%031d' 4)
+request "$other" "{\"machine_name\": \"TESTPC01\", \"ou_dn\": \"OU=Room 101,OU=Computers,$smp_ou\", \"reuse\": true, \"expect_sid\": \"S-1-5-21-1-2-3-99999\"}"
+expect_contains "reuse of an account with another SID than expected is refused" "$(result "$other")" \
+    "False None  False the computer account TESTPC01 belongs to another computer"
+expect_eq "...and its password is left alone" "$(pwd_set)" "$before_pwd"
+request "$own" "{\"machine_name\": \"TESTPC01\", \"ou_dn\": \"OU=Room 101,OU=Computers,$smp_ou\", \"reuse\": true, \"expect_sid\": \"$sid01\"}"
+expect_eq "reuse with the account's own SID gets a new offline-join file" \
+    "$(result "$own")" "True CN=TESTPC01,OU=Room 101,OU=Computers,$smp_ou S-1-5-21- True None"
+
+# Without a SID the server knows, an existing account is only reset for the device the DC made it for
+# (its id, "owner", is in the account's adminDescription): a PC renamed to the name of a leftover account
+# (a retired PC's, one made by hand, or one made before the tags) gets nothing.
+field() {  # field ID KEY: one key of a result already waited for
+    dc_exec python3 -I -c 'import json, sys
+print(json.load(open("/dc-jobs/results/" + sys.argv[1] + ".json")).get(sys.argv[2]))' "$1" "$2"
+}
+tag_of() { dc_exec samba-tool computer show "$1" --attributes=adminDescription 2>/dev/null | sed -n 's/^adminDescription: //p'; }
+dev3=11111111-2222-4333-8444-555555555555
+dev4=66666666-7777-4888-9999-000000000000
+before_pwd=$(pwd_set)
+id=$(printf 'e%031d' 5)
+request "$id" "{\"machine_name\": \"TESTPC01\", \"ou_dn\": \"OU=Room 101,OU=Computers,$smp_ou\", \"reuse\": true, \"expect_sid\": null, \"owner\": \"$dev4\"}"
+expect_contains "reuse of an untagged account without its SID is refused" "$(result "$id")" \
+    "False None  False the computer account TESTPC01 belongs to another computer"
+expect_eq "...as name_taken" "$(field "$id" code)" name_taken
+id=$(printf 'e%031d' 6)
+request "$id" "{\"machine_name\": \"TESTPC01\", \"ou_dn\": \"OU=Room 101,OU=Computers,$smp_ou\", \"reuse\": true}"
+expect_contains "...also without any owner (an older server)" "$(result "$id")" "False None  False"
+expect_eq "...and its password is left alone" "$(pwd_set)" "$before_pwd"
+
+id=$(printf 'e%031d' 7)
+request "$id" "{\"machine_name\": \"TESTPC03\", \"ou_dn\": \"OU=Room 101,OU=Computers,$smp_ou\", \"reuse\": false, \"owner\": \"$dev3\"}"
+expect_eq "a new account for a device" "$(result "$id")" "True CN=TESTPC03,OU=Room 101,OU=Computers,$smp_ou S-1-5-21- True None"
+expect_eq "...is tagged with the device's id" "$(tag_of TESTPC03)" "smp-device:$dev3"
+before_pwd=$(pwd_set TESTPC03)
+id=$(printf 'e%031d' 8)
+request "$id" "{\"machine_name\": \"TESTPC03\", \"ou_dn\": \"OU=Room 101,OU=Computers,$smp_ou\", \"reuse\": true, \"owner\": \"$dev4\"}"
+expect_contains "another device asking for it without its SID is refused" "$(result "$id")" "False None  False"
+expect_eq "...and its password is left alone" "$(pwd_set TESTPC03)" "$before_pwd"
+id=$(printf 'e%031d' 9)
+request "$id" "{\"machine_name\": \"TESTPC03\", \"ou_dn\": \"OU=Room 101,OU=Computers,$smp_ou\", \"reuse\": true, \"owner\": \"$dev3\"}"
+expect_eq "the same device asking again without the SID (the server missed the answer) gets it" \
+    "$(result "$id")" "True CN=TESTPC03,OU=Room 101,OU=Computers,$smp_ou S-1-5-21- True None"
+id=$(printf 'e%031d' 10)
+request "$id" "{\"machine_name\": \"TESTPC01\", \"ou_dn\": \"OU=Room 101,OU=Computers,$smp_ou\", \"reuse\": true, \"expect_sid\": \"$sid01\", \"owner\": \"$dev4\"}"
+expect_eq "reuse with the SID (an account taken over, or made before the tags)" \
+    "$(result "$id")" "True CN=TESTPC01,OU=Room 101,OU=Computers,$smp_ou S-1-5-21- True None"
+expect_eq "...tags it for the device that has it now" "$(tag_of TESTPC01)" "smp-device:$dev4"
+
+# A reused account goes to the room the request names before its password is reset; when that move
+# fails (here: the name is taken in that OU), the PC still gets its file and the account stays.
+for ou in "OU=Room 102,OU=Computers,$smp_ou" "OU=Room 103,OU=Computers,$smp_ou"; do
+    dc_exec samba-tool ou create "$ou" >/dev/null
+done
+dc_exec ldbadd -H /var/lib/samba/private/sam.ldb >/dev/null <<EOF
+dn: CN=TESTPC03,OU=Room 102,OU=Computers,$smp_ou
+objectClass: contact
+EOF
+before_pwd=$(pwd_set TESTPC03)
+id=$(printf 'e%031d' 11)
+request "$id" "{\"machine_name\": \"TESTPC03\", \"ou_dn\": \"OU=Room 102,OU=Computers,$smp_ou\", \"reuse\": true, \"owner\": \"$dev3\"}"
+expect_eq "a reused account that cannot be moved still gets its file" \
+    "$(result "$id")" "True CN=TESTPC03,OU=Room 101,OU=Computers,$smp_ou S-1-5-21- True None"
+expect_contains "...with a warning" "$(field "$id" warning)" "could not be moved"
+expect_lacks "...and a new password" "$(pwd_set TESTPC03)" "$before_pwd"
+id=$(printf 'e%031d' 12)
+request "$id" "{\"machine_name\": \"TESTPC03\", \"ou_dn\": \"OU=Room 103,OU=Computers,$smp_ou\", \"reuse\": true, \"owner\": \"$dev3\"}"
+expect_eq "a reused account is moved to the requested room" \
+    "$(result "$id")" "True CN=TESTPC03,OU=Room 103,OU=Computers,$smp_ou S-1-5-21- True None"
+expect_eq "...without a warning" "$(field "$id" warning)" None
+
 gpos=""
 # shellcheck disable=SC2034  # i only counts the tries
 for i in $(seq 100); do  # the loop tries every 30 seconds at first
@@ -292,6 +369,9 @@ for pair in $links; do
         "$(dc_exec samba-tool gpo getlink "${pair#*:},$smp_ou" 2>&1)" "SMP Baseline - ${pair%%:*}"
 done
 sleep 5  # let the background loop's last run finish writing
+# ...and catch up with what it has not got to yet (it waits 30s between runs; e.g. GptTmpl.inf once the role groups
+# have SIDs): what is checked is that a settle on a converged SYSVOL changes nothing
+dc_exec python3 -I /smp/gpo.py settle "$domain" >/dev/null 2>&1 || true
 before=$(dc_exec sh -c 'cd /var/lib/samba/sysvol && find . -type f | sort | xargs -d "\n" sha256sum')
 expect_ok "gpo.py settle has nothing left to do (exit 0)" dc_exec python3 -I /smp/gpo.py settle "$domain"
 expect_eq "...and changes nothing in SYSVOL" \
@@ -304,6 +384,12 @@ expect_ok "SYSVOL's permissions match the GPOs (samba-tool gpo aclcheck)" dc_exe
 
 section "backup and restore"
 dc_exec samba-tool user create before-backup 'Before-Backup-1' >/dev/null
+private_modes() {  # COMMAND...: private/'s mode, then the directories below it that group or others may enter
+    "$@" sh -c 'stat -c "private %a" "$0" && find "$0" -mindepth 1 -type d -perm /055 -printf "%P %m\n" | sort' "$p"
+}
+p=/var/lib/samba/private
+# (Samba keeps some directories below it open, e.g. tls 755: closed off by private/ itself)
+expect_eq "private/ is closed on the running DC" "$(private_modes dc_exec | head -n 1)" "private 700"
 if dc_exec /smp/dc-backup >"$work/dc.tar.bz2" 2>"$work/backup.log"; then
     ok "dc-backup of the running DC"
 else
@@ -327,6 +413,9 @@ if out=$(restore <"$work/dc.tar.bz2" 2>&1); then
 else
     bad "dc-restore puts the backup back" "$out"
 fi
+p=/v/private
+expect_eq "...and private/ is as closed as before" \
+    "$(private_modes docker run --rm --label "$label" -v "$run-main-samba:/v" --entrypoint "" "$image")" "private 700"
 
 section "the restored DC starts (a later start: no provisioning)"
 start_dc restored main SMP_DC_LAN_ACCESS=allowlist 'SMP_DC_LAN_ALLOW=192.168.1.0/24, 192.168.2.5'

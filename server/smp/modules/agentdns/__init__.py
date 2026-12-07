@@ -265,6 +265,13 @@ class AgentDnsPolicy(BaseModel):
         description="When no route to the sinkhole works: fail_open keeps an unfiltered fallback DNS server on the "
         "computer so the internet still works; fail_closed removes it (no internet until a route works), for exams",
     )
+    stop_port_holders: bool = Field(
+        True,
+        description="When the agent can't take its DNS port because a signed-in user's program holds it (a way to keep "
+        "the filter off), stop that program. Never while a staff member is signed in (their lookups aren't filtered "
+        "anyway). Off: the program is only named in the computer's DNS status, and the agent keeps trying. Services "
+        "are never stopped",
+    )
     # `staff_unfiltered` used to be here; it is the dns module's unit-wide setting now (D-L4, migration 0028).
     # Old policy data that still has it is ignored.
 
@@ -499,6 +506,9 @@ class AgentDnsModule(Module):
         unfiltered = await unfiltered_target(db, self.registry, device, settings) is not None
         await self._note_unfiltered(db, device, unfiltered)
         section: dict[str, Any] = {"enabled": True, "failure_mode": policy.failure_mode}
+        # A staff member's PC isn't filtered, so there is nothing to protect by closing their programs.
+        if policy.stop_port_holders and not unfiltered:
+            section["stop_port_holders"] = True  # additive: old agents ignore it (and stop nothing)
         lan = lan_route(settings)
         # A staff PC resolves through DoH only (the server forwards it, proxy.py), not by the sinkhole's own routes.
         if lan is not None and not unfiltered:

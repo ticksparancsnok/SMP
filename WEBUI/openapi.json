@@ -6442,6 +6442,11 @@
       "type": "boolean",
       "title": "Leave Unsupported",
       "default": false
+     },
+     "name_taken": {
+      "type": "boolean",
+      "title": "Name Taken",
+      "default": false
      }
     },
     "type": "object",

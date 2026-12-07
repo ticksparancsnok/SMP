@@ -2,6 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
+import asyncio
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -321,7 +322,21 @@ class _Access:
             return True
         # Class teachers: only plain students of their groups. Never staff accounts (a
         # teacher must not be able to take over a colleague's or an admin's account).
-        return user.id in self.taught and user.id != self.p.id and {r.role for r in user.roles} == {Role.STUDENT}
+        if not (user.id in self.taught and user.id != self.p.id and {r.role for r in user.roles} == {Role.STUDENT}):
+            return False
+        # A class teacher limited to buildings reaches no student assigned to a building
+        # outside them: group membership alone is no way into another building, since
+        # a manager can fill a group and name its class teachers (also teachers the
+        # manager made). The limit is the caller's own assignments (a room counts as its
+        # building), as a room teacher reads users school-wide; one school-wide
+        # assignment or a room in no building leaves the caller unlimited. A student's
+        # school-wide assignment is no other building's, so it doesn't count against
+        # (unlike may_edit): students imported without a building stay resettable by
+        # the class teachers of a school whose rooms are in buildings.
+        caller_b, caller_unlimited = self.scope((r.room_id, r.building_id) for r in self.p.roles)
+        limits = [b for b in (self.read_b, None if caller_unlimited else caller_b) if b is not None]
+        buildings = self.user_buildings(user)
+        return all(buildings <= b for b in limits)
 
 
 async def _taught_students(ctx: Ctx) -> set[uuid.UUID]:
@@ -348,6 +363,8 @@ async def _access(ctx: Ctx, users: Iterable[User] = ()) -> _Access:
         _grantable_roles(ctx, p),
     )
     await acc.load_users(users)
+    if acc.taught:  # may_reset's class-teacher route needs the caller's rooms' buildings
+        await acc.load_rooms({r.room_id for r in p.roles if r.room_id is not None})
     return acc
 
 
@@ -817,7 +834,7 @@ async def import_users(
     require_secret_key()  # fail before the preview, not after
     data = await read_limited(request, MAX_IMPORT_BYTES)
 
-    parsed = read_users(data)
+    parsed = await asyncio.to_thread(read_users, data)  # seconds for a big file: not on the event loop
     if parsed.errors:
         result = ImportResult(dry_run=dry_run, errors=[ImportIssue(row=r, error=p.message, code=p.code, params=p.params) for r, p in parsed.errors])
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, result.model_dump())

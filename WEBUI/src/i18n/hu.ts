@@ -53,6 +53,8 @@ const hu: Dictionary = {
   // ------------------------------------------------------------ app shell & navigation
   'app.menu': 'Menü',
   'app.versions': 'Szerver: {server} · webes felület: {ui}',
+  'app.load_failed': 'A szerver most nem érhető el ({error}). Újrapróbálom…',
+  'app.retry': 'Újra',
   'nav.section.overview': 'Áttekintés',
   'nav.section.account': 'Fiók',
   'nav.section.admin': 'Adminisztráció',
@@ -609,6 +611,8 @@ const hu: Dictionary = {
   'devices.join.joined': 'A tartományban van',
   'devices.join.unsupported_edition': 'A Windows Home nem csatlakozhat tartományhoz',
   'devices.join.invalid_name': 'Nevezd át a gépet',
+  'devices.join.name_taken': 'Foglalt név',
+  'devices.join.name_taken_help': 'Egy másik gépnek már van ilyen nevű tartományi fiókja. Ha az a gép már nincs meg (ez váltja le, vagy újratelepítették), vezesd ki a régi eszközt (Kivezetés, ha már nem működik: Kényszerített kivezetés), majd nyomd meg itt: Csatlakozás újra. Ha a fiók egyik SMP-eszközé sem (kézzel készült, vagy egy törölt eszközé maradt meg), töröld a tartományvezérlőn (samba-tool computer delete és a név), majd nyomd meg: Csatlakozás újra. Különben nevezd át ezt a gépet.',
   'devices.join.joined_other_domain': 'Másik tartományban van',
   'devices.join.trust_broken': 'A tartományi bizalmi kapcsolat megszakadt',
   'devices.join.failed': 'A csatlakozás nem sikerült',
@@ -748,6 +752,9 @@ const hu: Dictionary = {
   'policies.field.agentdns.failure_mode.help': 'Nyitva marad: a Windows megtart egy tartalék DNS-kiszolgálót a gépen, így az internet szűrés nélkül tovább működik. Zárva marad: nincs tartalék, ezért amíg a sinkhole-hoz nincs működő útvonal, nincs internet (vizsgákhoz).',
   'policies.field.agentdns.failure_mode.fail_open': 'Nyitva marad: tartalék DNS-kiszolgáló megmarad',
   'policies.field.agentdns.failure_mode.fail_closed': 'Zárva marad: nincs tartalék, nincs internet',
+  'policies.field.agentdns.stop_port_holders': 'A DNS-portot foglaló programok leállítása',
+  'policies.field.agentdns.stop_port_holders.help':
+    'Ha egy bejelentkezett felhasználó programja az ügynök előtt lefoglalja a DNS-portot, az iskolai szűrés nem működik. Bekapcsolva (alapértelmezés): az ügynök kérdés nélkül bezárja a programot, kivéve ha munkatárs van bejelentkezve. Kikapcsolva: a program csak a gép DNS-állapotában jelenik meg, és az ügynök tovább próbálkozik. Szolgáltatást soha nem zár be. Kapcsolja ki, ahol a felhasználóknak ilyen programra van szükségük, például saját DNS-kiszolgálót futtató fejlesztőeszközökre.',
   'policies.field.domainjoin.enabled': 'Jóváhagyott számítógépek tartományba léptetése',
   'policies.field.domainjoin.enabled.help':
     'A jóváhagyott számítógépek, amelyekhez ezt a szabályt hozzárendelték, csatlakoznak az iskola tartományához. Kikapcsolva ott is kikapcsolja a csatlakozást, ahol egy tágabb hozzárendelés bekapcsolta.',
@@ -1109,6 +1116,8 @@ const hu: Dictionary = {
   'classroom.remote_reason.classroom.remote_busy': 'Ezt a gépet most valaki más vezérli.',
   'classroom.remote_reason.classroom.remote_taken_over': 'A távvezérlés egy másik ablakban folytatódik.',
   'classroom.remote_reason.classroom.remote_closed': 'A távvezérlés véget ért.',
+  'classroom.remote_reason.classroom.remote_signed_out': 'Kijelentkeztettek: a távvezérlés véget ért. Jelentkezz be újra.',
+  'classroom.remote_reason.classroom.remote_access_lost': 'Ezt a gépet már nem vezérelheted: a távvezérlés véget ért.',
   'classroom.remote_reason.lost': 'Megszakadt a kapcsolat az SMP-vel.',
   'classroom.lock_all': '🔒 Összes zárolása',
   'classroom.unlock_all': 'Összes feloldása',

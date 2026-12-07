@@ -355,8 +355,30 @@ if wait_serving "$sink" "$sink_ip"; then
 fi
 docker rm -f "$sink" >/dev/null
 docker run --rm --label "$label" -v "$sink-data:/d" --entrypoint sh "$image" -c 'echo "{not json" > /d/blocklist.json'
-refused_start "a broken blocklist.json stops it (rather than serving nothing)" "parse blocklist" \
-    -v "$sink-data:/app/data" -e BLOCKLIST_PATH=/app/data/blocklist.json -e SINKHOLE_IP="$sinkhole"
+section "a broken blocklist.json keeps DNS up (no DNS at all would be worse) and says so"
+blocker sink "$sink_ip" DNS_SYNC_TOKEN="$token" SINKHOLE_IP="$sinkhole"
+if wait_serving "$sink" "$sink_ip"; then
+    expect_contains "the log says filtering is off and why" "$(docker logs "$sink" 2>&1)" \
+        "could not be loaded" "parse blocklist" "DNS FILTERING IS OFF"
+    r=$(api GET /api/blocklist/status)
+    expect_contains "status: empty lists and the load error" "$(body "$r")" '"entries":0' '"loadError":"parse blocklist'
+    expect_eq "the built-in private DNS blocks still apply" "$(answer dns.google)" "$sinkhole"
+    r=$(sync '{"entries":[{"domain":"repaired.test","includeSubdomains":true,"addedBy":"admin","addedAt":"2026-11-21T20:00:00Z"}]}')
+    expect_eq "a sync repairs it: 200" "$(code "$r")" 200
+    expect_lacks "...the load error is gone" "$(body "$(api GET /api/blocklist/status)")" loadError
+    expect_eq "...and the synced list applies" "$(answer repaired.test)" "$sinkhole"
+    expect_contains "...and is saved whole" "$(docker exec "$sink" cat /app/data/blocklist.json)" '"repaired.test"'
+fi
+docker rm -f "$sink" >/dev/null
+
+section "a sync the next start would refuse is refused"
+blocker sink "$sink_ip" DNS_SYNC_TOKEN="$token" SINKHOLE_IP="$sinkhole"
+if wait_serving "$sink" "$sink_ip"; then
+    r=$(sync '{"entries":[{"domain":"no-date.test","includeSubdomains":true,"addedBy":"admin"}]}')
+    expect_eq "an entry without addedAt: 400" "$(code "$r")" 400
+    expect_contains "...and the saved lists are unchanged" "$(docker exec "$sink" cat /app/data/blocklist.json)" '"repaired.test"'
+fi
+docker rm -f "$sink" >/dev/null
 
 section "bad settings stop it"
 refused_start "SINKHOLE_IP that isn't an address" 'invalid IPv4 sinkhole address "not-an-ip"' -e SINKHOLE_IP=not-an-ip

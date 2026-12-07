@@ -62,10 +62,17 @@ async function send(method: string, path: string, opts: Options = {}): Promise<R
   return res
 }
 
+/** The calls whose 401 isn't "the session is gone": the login form's (a wrong password,
+ *  shown on the form) and /auth/me's, which loadSession() turns into "not signed in"
+ *  itself (the router guard then opens the login page, keeping the address asked for).
+ *  Any other 401, /auth/password and /auth/preferences included, means the session
+ *  expired or was revoked: back to the login page. */
+const OWN_401 = new Set(['/auth/login', '/auth/me'])
+
 /** The ApiError for a failed response (fetch or XMLHttpRequest), after the global
  *  reactions: signed out -> login page, password reset meanwhile -> change it. */
 function failure(path: string, status: number, statusText: string, text: string): ApiError {
-  if (status === 401 && !path.startsWith('/auth/')) onUnauthorized()
+  if (status === 401 && !OWN_401.has(path)) onUnauthorized()
   let detail: unknown = statusText
   let code: string | null = null
   let params: Params = {}

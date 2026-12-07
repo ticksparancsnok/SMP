@@ -13,6 +13,8 @@
 //!                servers from HKLM\SYSTEM\CurrentControlSet\Services\Tcpip{,6}\Parameters\
 //!                Interfaces\{GUID}\NameServer, SetInterfaceDnsSettings to change them
 //!   policies     HKLM registry values (capabilities/dns/policies.rs)
+//!   squatters    GetExtendedUdpTable / GetExtendedTcpTable name the process on our port when
+//!                the bind fails (`port_holder`): named in the report, or stopped when the policy says so
 //!
 //! `SetInterfaceDnsSettings` (Windows 10 2004 and later) and `DnsFlushResolverCache` are
 //! looked up when used, never linked: an older Windows must still start the agent; there
@@ -28,9 +30,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use windows::core::{GUID, PCSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+use windows::Win32::Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GetIfEntry2, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6,
+    GetAdaptersAddresses, GetExtendedTcpTable, GetExtendedUdpTable, GetIfEntry2, MIB_TCP6TABLE_OWNER_PID,
+    MIB_TCPTABLE_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6,
     DNS_SETTING_NAMESERVER, GET_ADAPTERS_ADDRESSES_FLAGS, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
@@ -41,9 +44,14 @@ use windows::Win32::Networking::WinSock::{
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
 
 use crate::capabilities::dns::adapters::{self, AdapterInfo, AdapterOps};
-use crate::capabilities::dns::backend::{AdapterReport, DnsBackend};
+use crate::capabilities::dns::backend::{AdapterReport, DnsBackend, PortHolder};
 use crate::capabilities::dns::config::{BrowserBlock, FailureMode};
 use crate::capabilities::dns::policies::{self, Data, PolicyOps};
 
@@ -71,6 +79,10 @@ impl DnsBackend for WindowsDnsBackend {
         let raw = exclusive_socket(addr, SOCK_STREAM.0, IPPROTO_TCP.0, true)?;
         // SAFETY: as above: a listening socket we own.
         Ok(unsafe { TcpListener::from_raw_socket(raw as _) })
+    }
+
+    fn port_holder(&self, port: u16, stop: bool) -> Option<PortHolder> {
+        port_holder(port, stop)
     }
 
     fn point_adapters(&mut self, listen: &[IpAddr], mode: FailureMode) -> Result<AdapterReport, String> {
@@ -192,6 +204,124 @@ fn exclusive_socket(addr: SocketAddr, kind: i32, protocol: i32, listening: bool)
         return Err(close_with(failure()));
     }
     Ok(handle.0)
+}
+
+// ------------------------------------------------------------------------------ squatters
+
+/// An IPv4 table row's address takes 127.0.0.1 from us: loopback or any (0.0.0.0).
+fn blocks_loopback(local: u32) -> bool {
+    let ip = Ipv4Addr::from(local.to_ne_bytes());
+    ip.is_loopback() || ip.is_unspecified()
+}
+
+/// An IPv6 table row's address may: `[::]` (dual-stack sockets take 127.0.0.1 too) or `[::1]`.
+fn blocks_loopback6(local: [u8; 16]) -> bool {
+    let ip = Ipv6Addr::from(local);
+    ip.is_unspecified() || ip.is_loopback()
+}
+
+/// The port of an IP Helper table row (network byte order in the low 16 bits).
+fn row_port(raw: u32) -> u16 {
+    u16::from_be((raw & 0xffff) as u16)
+}
+
+/// One IP Helper table: `get` is GetExtended{Udp,Tcp}Table with its family and class. Read twice:
+/// once for the size, once into a buffer of that size (the u64 buffer keeps the rows aligned). A
+/// table that grew in between just fails: None.
+fn ip_table(get: impl Fn(Option<*mut core::ffi::c_void>, &mut u32) -> u32) -> Option<Vec<u64>> {
+    let mut size = 0u32;
+    get(None, &mut size);
+    let mut buf = vec![0u64; (size as usize).div_ceil(8) + 1];
+    let mut size = (buf.len() * 8) as u32;
+    (get(Some(buf.as_mut_ptr().cast()), &mut size) == NO_ERROR.0).then_some(buf)
+}
+
+/// The rows of a table `ip_table` read, as `$table` (a MIB_*TABLE_OWNER_PID).
+macro_rules! table_rows {
+    ($buf:expr, $table:ty) => {
+        // SAFETY: `ip_table` succeeded, so the aligned buffer holds a `$table` with dwNumEntries rows.
+        unsafe {
+            let table = &*($buf.as_ptr().cast::<$table>());
+            std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize)
+        }
+    };
+}
+
+/// The ids of the processes holding UDP or listening TCP `port` where it takes 127.0.0.1 from us:
+/// on 127.0.0.1 or 0.0.0.0, else (only when no IPv4 holder is found) on [::] or [::1], as a
+/// dual-stack socket on [::] holds 127.0.0.1 too but is listed in the IPv6 tables only.
+fn port_owners(port: u16) -> Vec<u32> {
+    let (v4, v6) = (u32::from(AF_INET.0), u32::from(AF_INET6.0));
+    let mut pids = Vec::new();
+    // SAFETY (each call): `buf`/`size` come from `ip_table`, which sizes the buffer for them.
+    if let Some(buf) = ip_table(|buf, size| unsafe { GetExtendedUdpTable(buf, size, false, v4, UDP_TABLE_OWNER_PID, 0) }) {
+        let rows = table_rows!(buf, MIB_UDPTABLE_OWNER_PID);
+        pids.extend(rows.iter().filter(|r| row_port(r.dwLocalPort) == port && blocks_loopback(r.dwLocalAddr)).map(|r| r.dwOwningPid));
+    }
+    if let Some(buf) = ip_table(|buf, size| unsafe { GetExtendedTcpTable(buf, size, false, v4, TCP_TABLE_OWNER_PID_LISTENER, 0) }) {
+        let rows = table_rows!(buf, MIB_TCPTABLE_OWNER_PID);
+        pids.extend(rows.iter().filter(|r| row_port(r.dwLocalPort) == port && blocks_loopback(r.dwLocalAddr)).map(|r| r.dwOwningPid));
+    }
+    if pids.is_empty() {
+        if let Some(buf) = ip_table(|buf, size| unsafe { GetExtendedUdpTable(buf, size, false, v6, UDP_TABLE_OWNER_PID, 0) }) {
+            let rows = table_rows!(buf, MIB_UDP6TABLE_OWNER_PID);
+            pids.extend(rows.iter().filter(|r| row_port(r.dwLocalPort) == port && blocks_loopback6(r.ucLocalAddr)).map(|r| r.dwOwningPid));
+        }
+        if let Some(buf) = ip_table(|buf, size| unsafe { GetExtendedTcpTable(buf, size, false, v6, TCP_TABLE_OWNER_PID_LISTENER, 0) }) {
+            let rows = table_rows!(buf, MIB_TCP6TABLE_OWNER_PID);
+            pids.extend(rows.iter().filter(|r| row_port(r.dwLocalPort) == port && blocks_loopback6(r.ucLocalAddr)).map(|r| r.dwOwningPid));
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// The programs of signed-in users (session 1 and up) that hold `port`, and with `stop` they are
+/// stopped: a student's program taking 127.0.0.1:53 while the agent restarts would otherwise keep
+/// the filter off for good. Services (session 0) are left alone, and so is this process. None when
+/// no such program holds the port.
+fn port_holder(port: u16, stop: bool) -> Option<PortHolder> {
+    let mut found = Vec::new();
+    let mut stopped = 0usize;
+    for pid in port_owners(port) {
+        if pid == std::process::id() {
+            continue;
+        }
+        let mut session = 0u32;
+        // SAFETY: plain out-parameter.
+        if unsafe { ProcessIdToSessionId(pid, &mut session) }.is_err() || session == 0 {
+            log::info!("dns: port {port} is held by process {pid}, a service; left alone");
+            continue;
+        }
+        let access = if stop { PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION } else { PROCESS_QUERY_LIMITED_INFORMATION };
+        // SAFETY: a handle we close below.
+        let Ok(process) = (unsafe { OpenProcess(access, false, pid) }) else {
+            found.push(format!("process {pid} (session {session})"));
+            continue;
+        };
+        let mut name = [0u16; 512];
+        let mut len = name.len() as u32;
+        // SAFETY: `name` holds `len` UTF-16 units.
+        let exe = match unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut len) } {
+            Ok(()) => String::from_utf16_lossy(&name[..len as usize]),
+            Err(_) => "?".into(),
+        };
+        // SAFETY: our handle, opened with PROCESS_TERMINATE when `stop`.
+        let killed = stop && unsafe { TerminateProcess(process, 1) }.is_ok();
+        if killed {
+            // The port is freed when the process is gone: wait for that (briefly).
+            // SAFETY: our handle.
+            unsafe { WaitForSingleObject(process, 2000) };
+            stopped += 1;
+        } else if stop {
+            log::warn!("dns: port {port} is held by {exe} (pid {pid}, session {session}), which couldn't be stopped");
+        }
+        // SAFETY: our handle, not used again.
+        let _ = unsafe { CloseHandle(process) };
+        found.push(format!("{exe} (pid {pid}, session {session})"));
+    }
+    (!found.is_empty()).then(|| PortHolder { what: found.join(", "), stopped: stopped > 0 && stopped == found.len() })
 }
 
 // ------------------------------------------------------------------------------ adapters

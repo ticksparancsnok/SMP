@@ -53,6 +53,11 @@ log = logging.getLogger(__name__)
 KIND = "domainjoin"
 MANAGE = "domainjoin.manage"
 NAME_HELP = "rename the PC to 15 characters or less (letters, digits, hyphens)"
+NAME_TAKEN = ("another computer already has a domain account with this name: rename this PC, or, if the other computer is gone (a replacement or reimaged PC), retire the old device and retry")
+# The domain controller refused: an account under this name exists, and nothing shows it is this PC's (service.py).
+NAME_TAKEN_DC = ("the domain already has a computer account with this name that was not made for this PC: rename this PC; or, if it "
+                 "belonged to a retired device this PC replaces, press Retry join; if no device in SMP has it (made by hand, or "
+                 "left over), delete it on the domain controller (samba-tool computer delete <name>) and press Retry join")
 _NETBIOS_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$")
 
 

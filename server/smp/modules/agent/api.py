@@ -117,7 +117,8 @@ async def _verify(request: Request, public_key_b64: str, body: bytes) -> None:
     path = request.url.path + (f"?{request.url.query}" if request.url.query else "")
     if not crypto.verify(parsed[0], sig, crypto.signed_message(request.method, path, ts, body)):
         raise _unauthorized("bad signature")
-    if not _module(request).replay.first_time(sig):
+    key = crypto.replay_key(sig)
+    if key is None or not _module(request).replay.first_time(key.hex()):  # one entry per signature, however spelled
         raise _unauthorized("replayed")
 
 

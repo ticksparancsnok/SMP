@@ -98,4 +98,5 @@ jobs:
           check -f docker-compose.yml -f docker-compose.dc-lan.yml   # the DC on the school's LAN
           check -f docker-compose.yml -f docker-compose.ext-dc.yml   # the school's own, external DC
           check -f docker-compose.dc-replica.yml                     # a second DC on another host
+          check -f docker-compose.yml -f docker-compose.dev-db.yml   # development: the database on 127.0.0.1
           exit "$fail"

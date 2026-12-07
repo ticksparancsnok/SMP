@@ -50,8 +50,9 @@ def test_two_units_make_sinkholes_for_both_and_a_dc_for_the_second():
     assert dc["secrets"] == [{"source": "ad_admin_password_b", "target": "ad_admin_password"}]
     assert doc["secrets"]["ad_admin_password_b"] == {"file": "./secrets/units/b/ad_admin_password"}
     assert doc["secrets"]["dns_sync_token_b"] == {"file": "./secrets/units/b/dns-sync-token"}
-    assert dc["volumes"] == ["sambadata-b:/var/lib/samba", "dcshare-b:/dc-share", "dcjobs-b:/dc-jobs"]
-    assert {"sambadata-b", "dcshare-b", "dcjobs-b", "dnsdata-b", "dnsdata-a"} <= set(doc["volumes"])
+    assert dc["volumes"] == ["sambadata-b:/var/lib/samba", "dcshare-b:/dc-share", "dcjobs-tmpfs-b:/dc-jobs"]
+    assert {"sambadata-b", "dcshare-b", "dcjobs-tmpfs-b", "dnsdata-b", "dnsdata-a"} <= set(doc["volumes"])
+    assert doc["volumes"]["dcjobs-tmpfs-b"]["driver_opts"]["type"] == "tmpfs"  # machine passwords stay in memory
 
     sink = doc["services"]["dns-sinkhole-b"]
     assert sink["environment"]["SINKHOLE_IP"] == "0.0.0.0" and "ports" not in sink
@@ -62,7 +63,7 @@ def test_two_units_make_sinkholes_for_both_and_a_dc_for_the_second():
     server = doc["services"]["server"]
     assert server["networks"] == ["default", "unit-a", "unit-b"]
     assert "dcshare:/dc-share" not in server["volumes"]  # the main file's read-only mount stays as it is
-    assert "dcshare-b:/dc-share-b:ro" in server["volumes"] and "dcjobs-b:/dc-jobs-b" in server["volumes"]
+    assert "dcshare-b:/dc-share-b:ro" in server["volumes"] and "dcjobs-tmpfs-b:/dc-jobs-b" in server["volumes"]
     token = next(v for v in server["volumes"] if isinstance(v, dict))
     assert next(v for v in server["volumes"] if isinstance(v, dict) and v["target"] == "/units/b/dns-sync-token")["read_only"]
     assert {v["target"] for v in server["volumes"] if isinstance(v, dict)} == {"/units/a/dns-sync-token", "/units/b/dns-sync-token"}

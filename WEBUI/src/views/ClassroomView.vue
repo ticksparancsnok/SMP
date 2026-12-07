@@ -44,6 +44,7 @@ const enlarged = ref<ScreenDevice | null>(null)
 const session = crypto.randomUUID()
 let timer: number | undefined
 let watching = '' // room id we told the server we watch
+let wanted = '' // room the current keep-alive loop is for ('' once stopped)
 let generation = 0 // bumped by every tick/stop: only the newest keep-alive loop continues
 
 function localStorageGet(key: string): string | null {
@@ -83,13 +84,22 @@ async function tick() {
   const mine = ++generation
   const room = roomId.value
   if (document.hidden || !room) return
+  wanted = room
   try {
     const out = await api.post<WatchOut>(`/classroom/rooms/${room}/watch`, {
       session,
       detail_device_id: enlarged.value?.id ?? null,
     })
+    if (mine !== generation) {
+      // Stopped, or a newer tick started, while this request was in flight. The
+      // server now has a session for `room`: if no loop watches that room any more
+      // (page left, tab hidden, other room chosen), end it instead of leaving the
+      // PCs uploading until it times out. A newer loop for the same room keeps it.
+      if (wanted === room) watching = room
+      else sendStop(room)
+      return
+    }
     watching = room
-    if (mine !== generation) return // stopped, or a newer tick started meanwhile
     status.value = out
     live.value = Object.fromEntries(out.devices.map((d) => [d.id, d]))
     error.value = ''
@@ -110,9 +120,15 @@ async function tick() {
 function stopWatching(keepalive = false) {
   window.clearTimeout(timer)
   generation++
+  wanted = ''
   if (!watching) return
-  const url = `/api/v1/classroom/rooms/${watching}/watch?session=${encodeURIComponent(session)}`
+  const room = watching
   watching = ''
+  sendStop(room, keepalive)
+}
+
+function sendStop(room: string, keepalive = false) {
+  const url = `/api/v1/classroom/rooms/${room}/watch?session=${encodeURIComponent(session)}`
   // keepalive: the request survives the page closing
   fetch(url, { method: 'DELETE', credentials: 'same-origin', keepalive }).catch(() => {})
 }

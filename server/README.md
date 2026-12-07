@@ -5,8 +5,8 @@ Python 3.15+, FastAPI, SQLAlchemy 2 (async), Alembic, Postgres 15+.
 ## Development setup
 
 ```sh
-# from the repo root: start Postgres
-docker compose up -d db
+# from the repo root: start Postgres, published on 127.0.0.1:5432 (SMP_DB_PORT)
+docker compose -f docker-compose.yml -f docker-compose.dev-db.yml up -d db
 
 cd server
 uv sync --extra dev --extra typing                 # .venv with the versions in uv.lock
@@ -25,7 +25,7 @@ Interactive API docs: http://127.0.0.1:8000/api/docs (sign in as an admin first;
 ## Tests
 
 ```sh
-pytest              # needs `docker compose up -d db`; override with SMP_TEST_DATABASE_URL
+pytest              # needs the database started as above (dev-db overlay); override with SMP_TEST_DATABASE_URL
 ruff check smp tests
 mypy ..             # the whole repository, with the typing extra
 ```

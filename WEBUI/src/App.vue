@@ -4,13 +4,13 @@
   Attribution required in modified versions: see NOTICE
 -->
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import LangSwitch from './components/LangSwitch.vue'
 import LegalNotice from './components/LegalNotice.vue'
 import { roleLabel } from './format'
 import { t } from './i18n'
-import { logout, navSections, session } from './session'
+import { loadSession, logout, navSections, session } from './session'
 
 const route = useRoute()
 const router = useRouter()
@@ -28,6 +28,33 @@ watch(
   () => route.fullPath,
   () => (navOpen.value = false),
 )
+
+// The first session load failed (server restarting, rate limit): try again every few
+// seconds and on the button; once it works, run the navigation again from the start
+// so its guards (login page, permissions) apply.
+let retryTimer = 0
+let retrying = false
+async function retryLoad() {
+  if (retrying) return
+  retrying = true
+  try {
+    await loadSession()
+  } catch {
+    /* still failing: session.failed has the new reason */
+  } finally {
+    retrying = false
+  }
+  if (!session.failed) router.replace({ path: route.path, query: route.query, hash: route.hash, force: true })
+}
+watch(
+  () => session.failed,
+  (failed) => {
+    window.clearInterval(retryTimer)
+    if (failed) retryTimer = window.setInterval(retryLoad, 5000)
+  },
+  { immediate: true },
+)
+onBeforeUnmount(() => window.clearInterval(retryTimer))
 
 async function signOut() {
   await logout()
@@ -85,5 +112,9 @@ async function signOut() {
         </Transition>
       </RouterView>
     </main>
+  </div>
+  <div v-else-if="session.failed" class="load-failed" role="alert">
+    <p>{{ t('app.load_failed', { error: session.failed }) }}</p>
+    <button @click="retryLoad">{{ t('app.retry') }}</button>
   </div>
 </template>

@@ -37,6 +37,7 @@
 //! the HTTPS client saw, see `Client::net_epoch`) and the route re-probe thread.
 
 use std::collections::HashSet;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -546,7 +547,25 @@ impl Worker {
         let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
         let backend = &self.parts.backend;
-        let (udp4, tcp4) = match backend.bind_udp(v4).and_then(|u| backend.bind_tcp(v4).map(|t| (u, t))) {
+        let bind_v4 = || backend.bind_udp(v4).and_then(|u| backend.bind_tcp(v4).map(|t| (u, t)));
+        let first = match bind_v4() {
+            // Taken (or refused: an exclusive bind against a shared holder fails with "access
+            // denied" on Windows): a signed-in user's program may hold it, to keep the filter off
+            // while the agent restarts. The policy decides: stop it and try again at once, or name
+            // it in the error the server is told, so the school's admins see who holds the port.
+            Err(e) if matches!(e.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied) => {
+                match backend.port_holder(port, l.cfg.stop_port_holders) {
+                    Some(h) if h.stopped => {
+                        log::warn!("dns: stopped {}, which held port {port} (DNS filter tampering?)", h.what);
+                        bind_v4()
+                    }
+                    Some(h) => Err(io::Error::new(e.kind(), format!("{e}; the port is held by {}", h.what))),
+                    None => Err(e),
+                }
+            }
+            other => other,
+        };
+        let (udp4, tcp4) = match first {
             Ok(pair) => pair,
             Err(e) => {
                 self.bind_failed(l, now, format!("can't listen on {v4}: {e}"));

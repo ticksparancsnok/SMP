@@ -174,6 +174,9 @@ async def test_settings_defaults_and_validation(admin):
         {"allowed_destinations": ["10.0.0.1,tcp,0"]}, {"allowed_destinations": ["10.0.0.1,icmp,8"]},
         {"allowed_destinations": ["0.0.0.0/0"]}, {"allowed_destinations": ["fd00::1"]}, {"allowed_destinations": ["dc.local"]},
         {"allowed_destinations": ["10.0.0.1,udp,53,extra"]},
+        # the whole Internet in pieces, with or without the protocol
+        {"allowed_destinations": ["0.0.0.0/1", "128.0.0.0/1"]}, {"allowed_destinations": ["0.0.0.0/1,tcp,443"]},
+        {"allowed_destinations": ["8.0.0.0/8", "9.0.0.0/8"]},
     ]
     for body in bad:
         r = await admin.put(SETTINGS, json=body)

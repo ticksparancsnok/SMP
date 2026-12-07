@@ -486,8 +486,11 @@ def render_units_compose(plans: list[UnitPlan]) -> dict:  # pyright: ignore[repo
         if not p.dc_ip:
             continue
         secrets[f"ad_admin_password_{slug}"] = {"file": f"./secrets/units/{slug}/ad_admin_password"}
-        volumes |= {f"sambadata-{slug}": {}, f"dcshare-{slug}": {}, f"dcjobs-{slug}": {}}
-        server["volumes"] += [f"dcshare-{slug}:/dc-share-{slug}:ro", f"dcjobs-{slug}:/dc-jobs-{slug}"]
+        # The join queue holds machine passwords: in memory, like the main file's dcjobs-tmpfs (docs/domainjoin.md).
+        volumes |= {f"sambadata-{slug}": {}, f"dcshare-{slug}": {},
+                    f"dcjobs-tmpfs-{slug}": {"driver": "local", "driver_opts": {
+                        "type": "tmpfs", "device": "tmpfs", "o": "size=16m,mode=0711,nodev,nosuid,noexec"}}}
+        server["volumes"] += [f"dcshare-{slug}:/dc-share-{slug}:ro", f"dcjobs-tmpfs-{slug}:/dc-jobs-{slug}"]
         services[f"samba-dc-{slug}"] = {
             "profiles": ["domain"],
             "build": "./samba-dc",
@@ -510,7 +513,7 @@ def render_units_compose(plans: list[UnitPlan]) -> dict:  # pyright: ignore[repo
             "networks": {net: {"aliases": [f"dc.{p.ad_domain}"]}},  # the name in the DC's TLS certificate: the server's LDAPS host
             "secrets": [{"source": f"ad_admin_password_{slug}", "target": "ad_admin_password"}],
             "dns": ["127.0.0.1"],
-            "volumes": [f"sambadata-{slug}:/var/lib/samba", f"dcshare-{slug}:/dc-share", f"dcjobs-{slug}:/dc-jobs"],
+            "volumes": [f"sambadata-{slug}:/var/lib/samba", f"dcshare-{slug}:/dc-share", f"dcjobs-tmpfs-{slug}:/dc-jobs"],
             "security_opt": ["no-new-privileges:true"],
             "cap_drop": ["ALL"],
             "cap_add": ["NET_ADMIN", "CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "NET_BIND_SERVICE"],

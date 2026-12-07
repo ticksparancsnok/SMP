@@ -54,6 +54,8 @@ const en = {
   // ------------------------------------------------------------ app shell & navigation
   'app.menu': 'Menu',
   'app.versions': 'Server {server} · web UI {ui}',
+  'app.load_failed': "Can't reach the server right now ({error}). Trying again…",
+  'app.retry': 'Try again',
   'nav.section.overview': 'Overview',
   'nav.section.account': 'Account',
   'nav.section.admin': 'Administration',
@@ -617,6 +619,8 @@ const en = {
   'devices.join.joined': 'In the domain',
   'devices.join.unsupported_edition': "Windows Home can't join a domain",
   'devices.join.invalid_name': 'Rename the PC',
+  'devices.join.name_taken': 'Name taken',
+  'devices.join.name_taken_help': 'Another PC already has a domain account with this name. If that PC is gone (this one replaces it or was reimaged), retire the old device (Retire, or Force retire if it no longer works), then press Retry join here. If no device in SMP has that account (made by hand, or left over from a deleted device), delete it on the domain controller (samba-tool computer delete and the name), then press Retry join. Otherwise rename this PC.',
   'devices.join.joined_other_domain': 'In another domain',
   'devices.join.trust_broken': 'Domain trust broken',
   'devices.join.failed': 'Join failed',
@@ -756,6 +760,9 @@ const en = {
   'policies.field.agentdns.failure_mode.help': "Fail open: Windows keeps a fallback DNS server on the computer, so the internet still works unfiltered. Fail closed: no fallback, so there is no internet while no route to the sinkhole works (for exams).",
   'policies.field.agentdns.failure_mode.fail_open': 'Fail open: keep a fallback DNS server',
   'policies.field.agentdns.failure_mode.fail_closed': 'Fail closed: no fallback, no internet',
+  'policies.field.agentdns.stop_port_holders': 'Stop programs that hold the DNS port',
+  'policies.field.agentdns.stop_port_holders.help':
+    "A signed-in user's program that takes the DNS port before the agent does keeps the school's filter off. On (the default): the agent closes that program, without asking, unless a staff member is signed in. Off: the program is only named in the computer's DNS status and the agent keeps trying. Services are never closed. Turn it off where users need such a program, for example developer tools that run their own DNS server.",
   'policies.field.domainjoin.enabled': 'Join approved computers to the domain',
   'policies.field.domainjoin.enabled.help':
     "Approved computers this policy is assigned to join the school's domain. Clear it to switch joining off where a broader assignment switched it on.",
@@ -1119,6 +1126,8 @@ const en = {
   'classroom.remote_reason.classroom.remote_busy': 'Someone else is controlling this computer.',
   'classroom.remote_reason.classroom.remote_taken_over': 'Remote control continues in another window.',
   'classroom.remote_reason.classroom.remote_closed': 'Remote control ended.',
+  'classroom.remote_reason.classroom.remote_signed_out': 'You were signed out: remote control ended. Sign in again.',
+  'classroom.remote_reason.classroom.remote_access_lost': 'You may no longer control this computer: remote control ended.',
   'classroom.remote_reason.lost': 'The connection to SMP was lost.',
   'classroom.lock_all': '🔒 Lock all',
   'classroom.unlock_all': 'Unlock all',

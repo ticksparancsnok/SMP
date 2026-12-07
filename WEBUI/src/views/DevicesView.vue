@@ -169,7 +169,7 @@ function dnsLabel(i: DeviceDns): string {
 const dnsBadge = (i: DeviceDns) => (i.reported ? (DNS_BADGE[i.reported.state] ?? 'warning') : 'closed')
 
 // What a retry may start over from (the server decides too: 409 domainjoin.not_retryable).
-const JOIN_RETRYABLE = ['requested', 'ready', 'failed', 'invalid_name', 'unsupported_edition', 'joined_other_domain']
+const JOIN_RETRYABLE = ['requested', 'ready', 'failed', 'invalid_name', 'name_taken', 'unsupported_edition', 'joined_other_domain']
 const JOIN_BADGE: Record<string, string> = {
   none: 'closed',
   requested: 'info',
@@ -183,6 +183,7 @@ const JOIN_BADGE: Record<string, string> = {
   leave_failed: 'danger',
   unsupported_edition: 'warning',
   invalid_name: 'warning',
+  name_taken: 'warning',
   joined_other_domain: 'warning',
   trust_broken: 'danger',
   failed: 'danger',
@@ -190,7 +191,7 @@ const JOIN_BADGE: Record<string, string> = {
   external_dc: 'closed',
 }
 // States whose server-side detail (English text) is worth a line of its own.
-const JOIN_SHOWS_ERROR = ['requested', 'failed', 'leave_failed', 'invalid_name']  // invalid_name: the badge says only "Rename the PC"
+const JOIN_SHOWS_ERROR = ['requested', 'failed', 'leave_failed', 'invalid_name', 'name_taken']  // invalid_name: the badge says only "Rename the PC"
 /** The join as the Devices page shows it; null = joining is not on for this PC (or it is not approved). */
 const LEAVE_STATES = new Set(['leaving', 'left_pending_reboot', 'left', 'leave_failed'])
 function joinOf(d: Device): { key: string; info: DeviceJoin } | null {
@@ -198,14 +199,18 @@ function joinOf(d: Device): { key: string; info: DeviceJoin } | null {
   // A PC that is leaving shows it even when the policy no longer targets it (Domain off ignores the policy).
   const leaving = !!info && (info.leave_unsupported || LEAVE_STATES.has(info.state ?? ''))
   if (!info || !(info.enabled || leaving) || d.status !== 'active') return null
-  return { key: info.state ?? 'none', info }
+  // The name is another PC's domain account: its own badge, as the way out may be retiring that PC.
+  return { key: info.name_taken ? 'name_taken' : (info.state ?? 'none'), info }
 }
 const joinLabel = (key: string) => tOr(`devices.join.${key}`, key)
+/** The line under the badge: translated where SMP knows the case, else the server's (English) detail. */
+const joinDetail = (j: { key: string; info: DeviceJoin }) => (j.key === 'name_taken' ? t('devices.join.name_taken_help') : j.info.error ?? '')
 function joinTitle(d: Device): string {
   const j = joinOf(d)
   if (!j) return ''
   const parts = [joinLabel(j.key)]
-  if (j.info.error) parts.push(j.info.error)
+  const detail = joinDetail(j)
+  if (detail) parts.push(detail)
   if (j.info.next_attempt_at) parts.push(t('devices.join_next_try', { when: fmtDate(j.info.next_attempt_at) }))
   if (j.info.domain && j.key !== 'joined') parts.push(t('devices.join_domain', { domain: j.info.domain }))
   return parts.join('\n')
@@ -700,7 +705,7 @@ async function showPolicies(d: Device) {
               <span v-if="dnsOf(d)?.enabled" class="badge" :class="dnsBadge(dnsOf(d)!)" :title="dnsOf(d)!.reported?.error ?? ''">{{ dnsLabel(dnsOf(d)!) }}</span>
               <span v-if="dnsOf(d)?.unfiltered" class="badge warning" :title="t('devices.dns_unfiltered_hint')">{{ t('devices.dns_unfiltered') }}</span>
             </div>
-            <div v-if="joinOf(d)?.info.error && JOIN_SHOWS_ERROR.includes(joinOf(d)!.key)" class="muted small">{{ joinOf(d)!.info.error }}</div>
+            <div v-if="joinOf(d) && joinDetail(joinOf(d)!) && JOIN_SHOWS_ERROR.includes(joinOf(d)!.key)" class="muted small">{{ joinDetail(joinOf(d)!) }}</div>
           </td>
           <td v-if="cols.includes('last_seen')" :data-label="t('devices.last_seen')">
             <span class="nowrap"><span class="dot" :class="{ on: isOnline(d.last_seen_at) }"></span>{{ fmtRelative(d.last_seen_at) }}</span>

@@ -63,10 +63,23 @@ server {  # everything else: blocked sites
 
 # ------------------------------------------------------------------ HTTPS (port 443)
 
+# The default server's certificate, chosen per connection. A client that asks for a name SMP
+# doesn't serve (a blocked site, a prober) gets one that names nothing of SMP's; one that asks
+# for no name (https://<address>, agents enrolled with an address) still gets SMP's own, which
+# lists its addresses. Both are kept in /run/smp-tls by entrypoint.d/17-smp-tls-files.sh.
+map $ssl_server_name $smp_default_tls {
+    ""       /run/smp-tls/smp;
+    default  /run/smp-tls/nameless;
+}
+
 server {  # blocked HTTPS sites: the browser warns about the certificate first
     listen 443 ssl default_server;
     server_name _;
-    include /etc/nginx/snippets/tls.conf;
+    ssl_certificate     $smp_default_tls/fullchain.pem;
+    ssl_certificate_key $smp_default_tls/privkey.pem;
+    ssl_certificate_cache max=4 valid=1m;  # loaded per connection otherwise
+    include /etc/nginx/snippets/tls-params.conf;
+    # No security-headers.conf here, so never HSTS: a blocked name can't have a valid certificate.
     include /etc/nginx/snippets/blockpage.conf;
 }
 

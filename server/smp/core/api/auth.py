@@ -134,6 +134,14 @@ class PasswordChangeIn(BaseModel):  # ruff: ignore[undocumented-public-class]
     new_password: str = Field(min_length=8, max_length=1024)
 
 
+def _attempted_name(user: User | None, typed: str) -> str:
+    """The name a login attempt is recorded under (audit log, server log). A name that is no account is left
+    out: people type their password into the username field, and every admin reads the failed sign-ins."""
+    if user is not None:
+        return user.username
+    return f"(no such account, {len(typed)} characters)"
+
+
 def _audit_login(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
     db: AsyncSession,
     request: Request,
@@ -148,7 +156,7 @@ def _audit_login(  # ruff: ignore[too-many-arguments, too-many-positional-argume
             org_id=org_id,
             actor_type="user" if user else "anonymous",
             actor_id=str(user.id) if user else None,
-            actor_name=username,
+            actor_name=_attempted_name(user, username),
             action="core.auth.login" if ok else "core.auth.login_failed",
             target_type="user" if user else None,
             target_id=str(user.id) if user else None,
@@ -249,7 +257,8 @@ async def login(body: LoginIn, request: Request, response: Response, db: Annotat
         except Exception:
             # Never let a DB hiccup turn a failed login into a 500 or lose the trace:
             # fall back to the server log, still answer like any failed login.
-            log.exception("could not write login_failed audit entry: user=%r ip=%s reason=%s", body.username, ip, reason)
+            log.exception("could not write login_failed audit entry: user=%r ip=%s reason=%s",
+                          _attempted_name(user, body.username), ip, reason)
             await db.rollback()
         await asyncio.sleep(deadline - time.perf_counter())
         raise refused or bad

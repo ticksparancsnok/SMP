@@ -113,6 +113,27 @@ has "v2 LAN: masquerade on the default gateway" "$tmp/lan2.nft" 'ip saddr @peers
 lacks "LAN NAT off when unset" "$tmp/two.nft" 'chain lan_snat'
 if SMP_WG_LAN_VIA=bogus sh "$gen" --units "$tmp/two.spec" > /dev/null 2>&1; then bad "bad SMP_WG_LAN_VIA accepted"; else ok "bad SMP_WG_LAN_VIA refused"; fi
 
+# Never reachable (SMP_WG_DENY: the Docker host's addresses and the other DCs): one drop before the
+# allow entries, after the DNS accept, without the unit's own DC address; off when unset
+deny='172.31.0.1,192.168.1.20,192.168.1.30,10.77.1.2,192.168.1.20'
+SMP_WG_DENY=$deny SMP_DC_IP=192.168.1.30 sh "$gen" 10.77.0.1 "$fx/v1-peers" "$fx/v1-allow" 172.31.0.9:1053 > "$tmp/deny1.nft" 2> /dev/null
+has "v1 deny: one drop, no duplicates, own DC left out" "$tmp/deny1.nft" 'iifname "wg0" ip daddr { 172.31.0.1, 192.168.1.20, 10.77.1.2 } drop'
+d_line=$(grep -nF 'ip daddr { 172.31.0.1, 192.168.1.20, 10.77.1.2 } drop' "$tmp/deny1.nft" | cut -d: -f1)
+dns_line=$(grep -nF 'ct status dnat accept' "$tmp/deny1.nft" | grep -v masquerade | tail -1 | cut -d: -f1)
+first_allow=$(grep -nF 'ip daddr 172.31.255.10 tcp dport 389 accept' "$tmp/deny1.nft" | cut -d: -f1)  # the fixture's first allow entry
+[ -n "$d_line" ] && [ -n "$dns_line" ] && [ -n "$first_allow" ] && [ "$dns_line" -lt "$d_line" ] && [ "$d_line" -lt "$first_allow" ] \
+    && ok "v1 deny: after the DNS accept, before the allow entries" || bad "v1 deny: wrong place ($dns_line $d_line $first_allow)"
+SMP_WG_DENY=$deny sh "$gen" --units "$tmp/two.spec" > "$tmp/deny2.nft" 2> /dev/null
+has "v2 deny: unit a without its own DC" "$tmp/deny2.nft" 'iifname "wg0" ip saddr @peers_1 ip daddr { 172.31.0.1, 192.168.1.20, 192.168.1.30 } drop'
+has "v2 deny: unit b keeps a's DC in it" "$tmp/deny2.nft" 'iifname "wg0" ip saddr @peers_2 ip daddr { 172.31.0.1, 192.168.1.20, 192.168.1.30, 10.77.1.2 } drop'
+lacks "deny off when unset" "$tmp/two.nft" '192.168.1.20'
+printf '0.0.0.0/1,any,any\n128.0.0.0/1,tcp,443\n10.0.0.0/8,any,any\n' > "$tmp/wide-allow"
+sh "$gen" 10.77.0.1 "$fx/v1-peers" "$tmp/wide-allow" > "$tmp/wide.nft" 2> "$tmp/wide.err"
+lacks "allow shorter than /8 skipped" "$tmp/wide.nft" '0.0.0/1'
+has "allow shorter than /8 reported" "$tmp/wide.err" 'bad allow entry: 128.0.0.0/1,tcp,443'
+has "a /8 is still fine" "$tmp/wide.nft" 'ip daddr 10.0.0.0/8 accept'
+if SMP_WG_DENY=10.0.0.0/8 sh "$gen" --units "$tmp/two.spec" > /dev/null 2>&1; then bad "bad SMP_WG_DENY accepted"; else ok "bad SMP_WG_DENY refused"; fi
+
 # ---- 3. refused input --------------------------------------------------------------
 
 refuse() { # NAME SPECFILE
@@ -141,7 +162,7 @@ nft_check() { # FILE
     if [ "$(id -u)" = 0 ]; then nft -c -f "$1"; else unshare -rn nft -c -f "$1"; fi
 }
 if command -v nft > /dev/null 2>&1 && nft_check "$golden/v1-nodns.nft" > /dev/null 2>&1; then
-    for f in "$tmp/two.nft" "$tmp/lan1.nft" "$tmp/lan2.nft" "$tmp/nodns.nft" "$tmp/one.nft" "$tmp/none.nft"; do
+    for f in "$tmp/two.nft" "$tmp/lan1.nft" "$tmp/lan2.nft" "$tmp/deny1.nft" "$tmp/deny2.nft" "$tmp/nodns.nft" "$tmp/one.nft" "$tmp/none.nft"; do
         if nft_check "$f" 2> "$tmp/nft.err"; then ok "nft -c accepts $(basename "$f")"; else bad "nft -c rejects $(basename "$f")"; cat "$tmp/nft.err"; fi
     done
 else

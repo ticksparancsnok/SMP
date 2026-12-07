@@ -22,7 +22,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 
 from smp.core import db
 from smp.core.config import get_settings
@@ -32,10 +32,13 @@ from smp.core.events import Event
 from smp.core.models import Device, DeviceStatus, Organization, Policy, PolicyAssignment
 from smp.core.security import decrypt_secret
 from smp.modules.agent.api import _audit, authenticate_agent
+from smp.modules.directory.models import KIND_COMPUTER, DirectoryObject
 from smp.modules.domainjoin import (
     KIND,
     MANAGE,
     NAME_HELP,
+    NAME_TAKEN,
+    NAME_TAKEN_DC,
     DomainJoinModule,
     agentdns_applies,
     domainjoin_policy,
@@ -203,6 +206,8 @@ class DeviceJoin(BaseModel):
     # It has to leave the domain (Domain off, or being retired), is joined or on its way out, and its agent has no
     # "domain_leave" capability: it is too old and stays joined.
     leave_unsupported: bool = False
+    # Rename the PC: its name is that of another PC's domain account. A dead or replaced PC frees it once retired.
+    name_taken: bool = False
 
 
 async def _entry(s, device: Device, row: DomainJoin | None, enabled: bool, org: Organization) -> DeviceJoin:
@@ -218,7 +223,7 @@ async def _entry(s, device: Device, row: DomainJoin | None, enabled: bool, org: 
                    and "domain_leave" not in (device.agent_capabilities or []))
     return DeviceJoin(
         device_id=device.id, enabled=enabled, state=state, machine_name=row.machine_name or None, error=row.last_error,
-        leave_unsupported=unsupported,
+        leave_unsupported=unsupported, name_taken=state == m.INVALID_NAME and row.last_error in (NAME_TAKEN, NAME_TAKEN_DC),
         attempts=row.attempts, next_attempt_at=row.next_attempt_at, blob_waiting=row.blob_enc is not None,
         delivered_at=row.delivered_at, reported_at=row.reported_at, domain=row.reported_domain, edition=row.edition,
     )
@@ -264,16 +269,47 @@ async def retry(device_id: uuid.UUID, ctx: Ctx = Depends(require(MANAGE, any_roo
     if row is None:
         row = DomainJoin(org_id=ctx.org_id, device_id=device.id)
         ctx.db.add(row)
+    details: dict[str, str | None] = {"hostname": device.hostname, "from": old_state}
+    if old_state == m.INVALID_NAME and row.last_error in (NAME_TAKEN, NAME_TAKEN_DC) and valid_netbios_name(device.hostname):
+        if (old := await _retired_holder(ctx, device, row)) is not None:
+            row.computer_dn, row.computer_sid = old.computer_dn, old.computer_sid
+            details["takes_over"] = str(old.device_id)
+            # The account is this PC's now: the retired device lets go of it, in this module and in the directory's
+            # mapping (else that device, deleted later, would have the directory sync disable the account in use).
+            old.computer_dn, old.computer_sid = None, None
+            await ctx.db.execute(delete(DirectoryObject).where(
+                DirectoryObject.org_id == device.org_id, DirectoryObject.kind == KIND_COMPUTER,
+                DirectoryObject.smp_key == str(old.device_id)))
     row.machine_name, row.blob_enc, row.blob_created_at, row.delivered_at = device.hostname, None, None, None
     row.attempts, row.next_attempt_at, row.reuse = 0, None, True
     if valid_netbios_name(device.hostname):
         row.state, row.last_error = m.REQUESTED, None
     else:
         row.state, row.last_error = m.INVALID_NAME, NAME_HELP
-    ctx.audit("domainjoin.retry", device, {"hostname": device.hostname, "from": old_state, "to": row.state})
+    details["to"] = row.state
+    ctx.audit("domainjoin.retry", device, details)
     await ctx.commit()
     _service_of(ctx).kick_background()
     return await _entry(ctx.db, device, row, True, await ctx.get_org())
+
+
+async def _retired_holder(ctx: Ctx, device: Device, row: DomainJoin) -> DomainJoin | None:
+    """The join of a RETIRED device whose domain account has this PC's name, when the person retrying may manage that
+    device too: the PC replaces it (or is it, reimaged), and gets its account. Its SID goes into this row, so the DC
+    reuses the account: without it the DC never hands an account it did not make for this PC (NAME_TAKEN_DC). Taking it
+    over needs both a retire and this retry, by someone allowed both: a PC renamed to a retired PC's name gets nothing.
+    None when this PC already has an account under the name, or there is no such device."""
+    if DomainJoinService._expected_sid(row, device.hostname) is not None:
+        return None
+    name = device.hostname.upper()  # a NetBIOS name (checked by the caller): no LIKE wildcards
+    found = (await ctx.db.execute(
+        ctx.select(DomainJoin, Device).join(Device, Device.id == DomainJoin.device_id).where(
+            DomainJoin.device_id != device.id, Device.status == DeviceStatus.RETIRED, DomainJoin.computer_sid.is_not(None),
+            func.upper(DomainJoin.computer_dn).like(f"CN={name},%"))
+        .order_by(DomainJoin.updated_at.desc()).limit(1))).first()
+    if found is None or not ctx.principal.can(MANAGE, room_id=found[1].room_id):
+        return None
+    return found[0]
 
 
 def _service_of(ctx: Ctx) -> DomainJoinService:

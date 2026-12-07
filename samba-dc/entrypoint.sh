@@ -50,7 +50,7 @@
 # samba-tool through the environment of one python process, never as a command-line
 # argument, and is never printed.
 #
-# The offline-join queue is a second shared volume, /dc-jobs (dcjobs): the server writes
+# The offline-join queue is a second shared volume, /dc-jobs (dcjobs-tmpfs): the server writes
 # request files, dc-jobs.py (started below, before Samba) answers them. It never sees a
 # password on a command line either: the sync account's password reaches `net` through the
 # environment.
@@ -751,7 +751,7 @@ sleep 1
 
 # The provisioning queue (offline domain join, Phase 9): dc-jobs.py polls /dc-jobs/requests
 # every 2 seconds and runs `net offlinejoin provision` as smp-sync for each valid request. It
-# waits for Samba itself. Only when the dcjobs volume is mounted (docker-compose.yml). If it
+# waits for Samba itself. Only when the dcjobs-tmpfs volume is mounted (docker-compose.yml). If it
 # stops (it should not), it is started again after a minute. See "The provisioning queue" in
 # docs/domain-controller.md.
 jobs=/dc-jobs
@@ -765,7 +765,7 @@ elif [ -d "$jobs" ]; then
         done
     ) &
 else
-    warn "$jobs is missing (docker-compose.yml mounts the dcjobs volume there): offline domain joins are not served"
+    warn "$jobs is missing (docker-compose.yml mounts the dcjobs-tmpfs volume there): offline domain joins are not served"
 fi
 
 # The baseline Group Policy, until it is complete (gpo.py settle says 0): every 30 seconds at

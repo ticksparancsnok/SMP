@@ -272,6 +272,20 @@ load_rules "$cur_gw" "$run/peers.addr" "$run/allow.lst" \
 SMP_WG_LAN_VIA=$(ip -4 route show default | awk '$2 == "via" { print $3; exit }')
 export SMP_WG_LAN_VIA
 [ -z "$SMP_WG_LAN_VIA" ] || say "LAN destinations are masqueraded (next hop $SMP_WG_LAN_VIA)"
+# ...and so they come from the Docker host's own address, which the host itself and the other
+# domain controllers trust (a replica DC accepts every port from it). Those addresses are never
+# reachable through the tunnel, whatever `allow` says (nft-ruleset.sh, SMP_WG_DENY): the host's
+# bridge address (the default gateway), its LAN address (SMP_SINKHOLE_IP) and SMP_DC_PEERS.
+SMP_WG_DENY=''
+for a in $SMP_WG_LAN_VIA $(printf '%s' "${SMP_SINKHOLE_IP:-},${SMP_DC_PEERS:-}" | tr -d ' \t' | tr ',' ' '); do
+    if v4 "$a"; then
+        SMP_WG_DENY="${SMP_WG_DENY:+$SMP_WG_DENY,}$a"
+    else
+        warn "'$a' (SMP_SINKHOLE_IP or SMP_DC_PEERS) is not an IPv4 address: it is not protected from the tunnel PCs"
+    fi
+done
+export SMP_WG_DENY
+[ -z "$SMP_WG_DENY" ] || say "never reachable through the tunnel: $SMP_WG_DENY"
 
 cleanup() {
     say "stopping"

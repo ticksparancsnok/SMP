@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Annotated, Literal, TypedDict
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -119,6 +121,13 @@ def create_app(  # ruff: ignore[complex-structure, undocumented-public-function]
     async def app_error(request: Request, exc: AppError) -> JSONResponse:  # ruff: ignore[unused-async, unused-function-argument]
         # English `detail` plus a `code` the UI translates (see smp/core/errors.py).  # ruff: ignore[line-too-long]
         return JSONResponse(exc.body(), status_code=exc.status_code, headers=exc.headers)  # ruff: ignore[line-too-long]
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:  # ruff: ignore[unused-async, unused-function-argument]
+        # FastAPI's own 422, without the `input` it echoes by default: that would send a rejected password (too
+        # short, too long) back in the response, where browser tools, proxies and error reporters can keep it.
+        errors = [{k: v for k, v in e.items() if k != "input"} for e in exc.errors()]
+        return JSONResponse({"detail": jsonable_encoder(errors)}, status_code=422)
 
     @app.exception_handler(IntegrityError)
     async def integrity_error(request: Request, exc: IntegrityError) -> JSONResponse:  # ruff: ignore[line-too-long, unused-async, unused-function-argument]

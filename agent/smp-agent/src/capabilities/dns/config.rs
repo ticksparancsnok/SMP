@@ -107,6 +107,8 @@ pub struct DnsConfig {
     pub browser_list_problem: Option<String>,
     /// The server lets this PC's lookups through unfiltered (a teacher is logged on).
     pub unfiltered: bool,
+    /// Stop a signed-in user's program that holds the resolver's port (else it is only reported).
+    pub stop_port_holders: bool,
     /// Changes whenever the school's block/allow lists are edited ("" = the server doesn't
     /// send it). It only has to make the config differ, so the resolver is rebuilt and the
     /// Windows DNS cache flushed.
@@ -199,13 +201,14 @@ fn parse_enabled(section: &Value) -> Result<DnsConfig, String> {
     };
     let browser_blocklist_truncated = section.get("browser_blocklist_truncated").and_then(Value::as_bool) == Some(true);
     let unfiltered = section.get("unfiltered").and_then(Value::as_bool) == Some(true);
+    let stop_port_holders = section.get("stop_port_holders").and_then(Value::as_bool) == Some(true);
     // anything but text counts as "not sent": a new key must never make the section invalid
     let lists_version = section.get("lists_version").and_then(Value::as_str).unwrap_or("").to_string();
     let session_user = session_guard::session_user_of(Some(section));
     let mut config = DnsConfig {
         failure_mode, lan, tunnel, doh_path, block_ip, block_ttl, listen_port, rules,
         browser_blocklist, browser_blocklist_truncated, browser_list_problem,
-        unfiltered, lists_version, session_user, version: String::new(),
+        unfiltered, stop_port_holders, lists_version, session_user, version: String::new(),
     };
     // of what was understood, so that keys we ignore don't make a new version
     config.version = hex(&Sha256::digest(format!("{config:?}").as_bytes())[..8]);

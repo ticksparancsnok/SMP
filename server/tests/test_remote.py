@@ -199,6 +199,41 @@ async def test_who_may_control_what(app, admin):
     assert await remote_of(pc) is None
 
 
+async def test_control_ends_when_the_right_to_it_does(app, admin, monkeypatch):
+    """Access is checked again while control lasts, not only when the view opens: a teacher who is
+    moved to another room, disabled, or whose PC is moved away loses control within seconds."""
+    from smp.modules.classroom import api as classroom_api
+
+    monkeypatch.setattr(classroom_api, "REMOTE_RECHECK_S", 0.05)
+    room, (pc,), (device_id,) = await setup(app, admin)
+    path = f"/api/v1/classroom/devices/{device_id}/remote"
+    other = (await admin.post("/api/v1/rooms", json={"name": "Lab Y"})).json()
+
+    async with login_as(app, admin, "teacher.m", [{"role": "teacher", "room_id": room["id"]}]) as t:
+        me = (await t.get("/api/v1/auth/me")).json()["id"]
+        ws = await WsClient(app, path, cookie_of(t)).connect()
+        assert (await ws.json())["type"] == "ready"
+        r = await admin.put(f"/api/v1/users/{me}/roles", json=[{"role": "teacher", "room_id": other["id"]}])
+        assert r.status_code == 200, r.text
+        assert await ws.close_code() == (4000, "classroom.remote_access_lost")
+        assert await remote_of(pc) is None
+
+    async with login_as(app, admin, "teacher.d", [{"role": "teacher", "room_id": room["id"]}]) as t:
+        me = (await t.get("/api/v1/auth/me")).json()["id"]
+        ws = await WsClient(app, path, cookie_of(t)).connect()
+        assert (await ws.json())["type"] == "ready"
+        assert (await admin.patch(f"/api/v1/users/{me}", json={"disabled": True})).status_code == 200
+        assert await ws.close_code() == (4000, "classroom.remote_signed_out")
+
+    ws = await WsClient(app, path, cookie_of(admin)).connect()
+    assert (await ws.json())["type"] == "ready"
+    await admin.patch(f"/api/v1/devices/{device_id}", json={"room_id": other["id"]})
+    assert await ws.close_code() == (4000, "classroom.remote_access_lost")
+
+    reasons = [e["details"]["reason"] for e in (await admin.get("/api/v1/audit", params={"action": "classroom.remote.stop"})).json()]
+    assert sorted(reasons) == ["access lost", "access lost", "signed out"]
+
+
 async def test_old_agents_cant_be_controlled(app, admin):
     room, (pc,), (device_id,) = await setup(app, admin, capable=False)
     assert not (await admin.get(f"/api/v1/classroom/rooms/{room['id']}")).json()["devices"][0]["can_remote"]

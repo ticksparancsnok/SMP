@@ -12,6 +12,7 @@ school at a time."""
 
 import asyncio
 import json
+import logging
 import re
 import uuid
 from dataclasses import dataclass
@@ -48,6 +49,8 @@ from smp.modules.dns.domains import (
     public_suffix_source,
 )
 from smp.modules.dns.models import DnsAllowlistEntry, DnsBlocklistEntry
+
+log = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -315,6 +318,40 @@ async def sinkhole_answers(target: SinkholeTarget) -> bool:
     async with httpx.AsyncClient(timeout=3.0) as client:
         response = await client.get(target.url.rstrip("/") + "/api/blocklist/status", headers=headers)
     return response.status_code == 200
+
+
+async def sinkhole_load_error(target: SinkholeTarget) -> str | None:
+    """The sinkhole's `loadError`: it started with a blocklist.json it could not load, so it runs with empty
+    lists (filtering off) until a sync replaces them. None when it loaded fine or doesn't say (an older one).
+    Raises httpx.HTTPError when it can't be reached or refuses the token."""
+    headers = {"Authorization": f"Bearer {target.token}"} if target.token else {}
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        response = await client.get(target.url.rstrip("/") + "/api/blocklist/status", headers=headers)
+    response.raise_for_status()
+    body = response.json()
+    error = body.get("loadError") if isinstance(body, dict) else None
+    return error if isinstance(error, str) and error else None
+
+
+async def heal_sinkholes(registry) -> list[uuid.UUID]:
+    """Push the lists again to every unit (DNS on) whose sinkhole reports a load error. Returns those units.
+    One unit's trouble (unreachable, a failed push) doesn't stop the others; it is retried next round."""
+    from smp.core.orgs import feature_enabled, iter_orgs  # ruff: ignore[import-outside-top-level]
+
+    async with db.sessionmaker()() as s:
+        units = [(o.id, await sinkhole_target(s, o.id)) for o in await iter_orgs(s) if feature_enabled(registry, o, "dns")]
+    healed = []
+    for org_id, target in units:
+        try:
+            error = await sinkhole_load_error(target)
+            if error is None:
+                continue
+            log.warning("the DNS sinkhole of unit %s could not load its saved lists (%s), so it is not filtering: sending them again", org_id, error)
+            await sync_org(org_id)
+            healed.append(org_id)
+        except Exception as e:  # noqa: BLE001 - next round
+            log.debug("DNS sinkhole check for unit %s: %s", org_id, e)
+    return healed
 
 
 _sync_locks: dict[uuid.UUID, asyncio.Lock] = {}

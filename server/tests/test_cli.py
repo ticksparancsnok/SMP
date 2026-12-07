@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 import httpx
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.engine import make_url
 
 from smp.core import db
@@ -174,3 +174,67 @@ async def test_modules_switches_a_feature_off_and_on(org):
     on = smp("modules", "--enable", "shortlinks")
     assert on.returncode == 0, on.stderr
     assert "shortlinks=on" in on.stdout
+
+
+async def test_create_token_prints_it_once_and_stores_only_a_hash(app, org, anon):
+    from smp.core.models import ApiToken, AuditLog
+
+    r = smp("create-token", "--name", "monitor", "--perm", "core.nope")
+    assert r.returncode != 0 and "unknown permissions" in r.stderr and "core.nope" in r.stderr
+
+    r = smp("create-token", "--name", "monitor", "--perm", "core.devices.read", "--perm", "core.devices.read")
+    assert r.returncode == 0, r.stderr
+    plain = r.stdout.strip()
+    assert plain.startswith("smpt") and "\n" not in plain
+
+    hdr = {"authorization": f"Bearer {plain}"}
+    assert (await anon.get("/api/v1/devices", headers=hdr)).status_code == 200
+    assert (await anon.get("/api/v1/users", headers=hdr)).status_code == 403  # only what it was given
+
+    async with db.sessionmaker()() as s:
+        token = (await s.execute(select(ApiToken))).scalar_one()
+        audit = (await s.execute(select(AuditLog).where(AuditLog.action == "core.token.create"))).scalar_one()
+    assert token.permissions == ["core.devices.read"] and token.prefix == plain[:12]
+    assert plain not in token.token_hash and plain not in str(audit.details)  # the token itself is kept nowhere
+    assert audit.actor_name == "cli" and audit.details == {"name": "monitor", "permissions": ["core.devices.read"]}
+
+
+async def test_reencrypt_otps_moves_stored_passwords_to_the_new_key(org):
+    from cryptography.fernet import Fernet
+
+    from smp.core.config import get_settings
+    from smp.core.models import User
+    from smp.core.security import _derive, encrypt_secret
+
+    old_key = get_settings().secret_key
+    new_key = "rotated-secret-key-0123456789-abcdefghijklm"
+    lost = Fernet(Fernet.generate_key()).encrypt(b"made with a key nobody kept").decode()
+    async with db.sessionmaker()() as s:
+        s.add_all([
+            User(org_id=org.id, username="otp-user", otp_secret=encrypt_secret("Otp-1234")),
+            User(org_id=org.id, username="guest-user", guest_password=encrypt_secret("Guest-5678")),
+            User(org_id=org.id, username="lost-user", otp_secret=lost),
+        ])
+        await s.commit()
+
+    # Without the old key the stored values can't be read: nothing is written, the admin is told.
+    r = smp("reencrypt-otps", SMP_SECRET_KEY=new_key, SMP_SECRET_KEY_PREVIOUS="")
+    assert r.returncode == 0, r.stderr
+    assert "re-encrypted 0 " in r.stdout and "3 could not be decrypted" in r.stdout
+
+    r = smp("reencrypt-otps", SMP_SECRET_KEY=new_key, SMP_SECRET_KEY_PREVIOUS=old_key)
+    assert r.returncode == 0, r.stderr
+    assert "re-encrypted 2 " in r.stdout and "1 could not be decrypted" in r.stdout
+    assert "SMP_SECRET_KEY_PREVIOUS" not in r.stdout  # one is still unreadable: no "you can now remove" yet
+    assert "Otp-1234" not in r.stdout + r.stderr and "Guest-5678" not in r.stdout + r.stderr
+
+    new_only = _derive(new_key)
+    async with db.sessionmaker()() as s:
+        users = {u.username: u for u in (await s.execute(select(User).where(User.username.like("%-user")))).scalars()}
+    otp, guest = users["otp-user"].otp_secret, users["guest-user"].guest_password
+    assert otp is not None and guest is not None
+    assert new_only.decrypt(otp.encode()) == b"Otp-1234" and new_only.decrypt(guest.encode()) == b"Guest-5678"
+    assert users["lost-user"].otp_secret == lost  # left alone
+
+    r = smp("reencrypt-otps", SMP_SECRET_KEY="", SMP_SECRET_KEY_FILE="")
+    assert r.returncode != 0 and "SMP_SECRET_KEY" in r.stderr

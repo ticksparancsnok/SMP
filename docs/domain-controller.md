@@ -178,7 +178,7 @@ Phase 9. To join a PC to the domain without any connection to the DC at join tim
 
 A PC is only provisioned (and only offered its blob) while an Agent DNS policy applies to it: without the agent's resolver Windows asks the LAN sinkhole, which has no AD zone, so no domain user could log on. Until then the join shows `needs_agent_dns`, and it goes on by itself once the policy is assigned. A PC that is already joined is not touched.
 
-**The volume `dcjobs`** is mounted **read-write** at **`/dc-jobs`** in `samba-dc` and in `server` (`SMP_AD_JOBS_DIR=/dc-jobs`). The DC creates, at every start:
+**The volume `dcjobs-tmpfs`** (in memory, see [domainjoin.md](domainjoin.md)) is mounted **read-write** at **`/dc-jobs`** in `samba-dc` and in `server` (`SMP_AD_JOBS_DIR=/dc-jobs`). The DC creates, at every start:
 
 | Path | Owner, mode | Who writes | Content |
 |---|---|---|---|
@@ -226,7 +226,7 @@ A PC is only provisioned (and only offered its blob) while an Agent DNS policy a
 **Logging.** One line per request: `smp-dc: jobs: <id> <machine name> ok` or `... error: <reason>` (`-` instead of the name when the request was not valid enough to have one). Never the savefile, the password or the request's content.
 
 **Why this is safe**
-- Only `samba-dc` and `server` mount `dcjobs`. A docker named volume is not reachable from the host network, the LAN or the tunnel; nothing else can place a request or read a result.
+- Only `samba-dc` and `server` mount `dcjobs-tmpfs`. A docker named volume is not reachable from the host network, the LAN or the tunnel; nothing else can place a request or read a result.
 - A compromised server can at worst ask for computer accounts in OUs below `OU=Computers,OU=SMP`: the DC validates every request itself, and `smp-sync`'s rights (full control of `OU=SMP` below the OU itself, nothing elsewhere, see "Service account") limit it again at the domain, whatever the DC's code does. Tested: `net offlinejoin provision` as `smp-sync` into `CN=Computers` or `OU=Domain Controllers` is refused by the domain; into a room OU works.
 - The DC (root) opens request files without following symlinks and only regular files, and writes results through directory file descriptors with exclusive creation, so a file or link the server places cannot make the DC read or write elsewhere.
 - **The result holds a machine password until the server reads it**: the blob is as good as the account until the PC has joined with it or the password is reset again. Hence mode 600, 15-minute expiry, and the server deleting the file on read. The volume needs **no backup** and holds nothing worth keeping.

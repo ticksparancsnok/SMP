@@ -4,6 +4,7 @@
 
 """DNS sinkhole control-plane module."""
 
+import asyncio
 import logging
 from typing import Literal
 
@@ -103,6 +104,27 @@ class DnsModule(Module):
                 log.warning("DNS switched, but the sinkhole couldn't be updated yet: %s", e)
 
         bus.subscribe("core.modules.changed", modules_changed)
+
+    # A sinkhole that started with a blocklist.json it couldn't load filters nothing until it gets a sync.
+    HEAL_INTERVAL = 60.0
+
+    async def startup(self) -> None:
+        from smp.modules.dns import api
+
+        async def loop() -> None:
+            while True:
+                await asyncio.sleep(self.HEAL_INTERVAL)
+                try:
+                    await api.heal_sinkholes(self.registry)
+                except Exception:  # noqa: BLE001 - keep checking whatever happens
+                    log.exception("DNS sinkhole check")
+
+        self._healer = asyncio.get_running_loop().create_task(loop())
+
+    async def shutdown(self) -> None:
+        healer = getattr(self, "_healer", None)
+        if healer is not None:
+            healer.cancel()
 
     async def toggle_check(self, db, org, enabled: bool) -> dict:
         """Switching DNS on is refused while the unit's sinkhole doesn't answer (PCs set to fail closed would lose DNS).

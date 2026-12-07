@@ -32,7 +32,9 @@ fingerprint() { sha256sum "$crt" 2>/dev/null | cut -d' ' -f1; }
         now=$(fingerprint)
         # an empty value means the file is missing/being replaced: look again next time
         [ -n "$now" ] && [ "$now" != "$last" ] || continue
-        if nginx -t >/dev/null 2>&1 && nginx -s reload; then
+        # nginx -t also checks that the new certificate and key belong together; then the
+        # copies in /run/smp-tls and the HSTS decision follow the new certificate.
+        if nginx -t >/dev/null 2>&1 && /docker-entrypoint.d/17-smp-tls-files.sh && nginx -s reload; then
             echo "smp: certificate changed, nginx reloaded"
             last=$now
         else

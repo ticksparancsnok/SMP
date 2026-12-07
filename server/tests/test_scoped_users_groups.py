@@ -202,6 +202,64 @@ async def test_manager_edits_only_what_is_wholly_theirs(app, admin):
     assert await audit_buildings("core.user.roles") == [[A]]  # the manager's one change
 
 
+async def test_class_teacher_route_does_not_reach_beyond_own_buildings(app, admin):
+    """A manager of A can't reset a student who is also in B (above). Naming themselves,
+    or a teacher they made, class teacher of an A group holding that student must not
+    open the same door (security review 2026-12-07, finding 3). A student wholly in A
+    stays resettable that way, and so does every student for an org-wide teacher."""
+    A, B, a1, _, users = await school(admin)
+    both, s_a = users["both"]["id"], users["sA"]["id"]
+    async with login_scoped(app, "mgrA", [{"role": "manager", "building_id": A}]) as m:
+        me = next(u for u in (await m.get(U)).json()["items"] if u["username"] == "mgrA")
+        g = (await m.post(G, json={"name": "classA", "kind": "class"})).json()
+        assert (await m.put(f"{G}/{g['id']}/members", json=[both, s_a])).status_code == 200
+        # the manager's stand-ins: a building teacher and a room teacher of A, made by the manager
+        stand_ins = [
+            (await m.post(U, json={"username": "puppetB", "roles": [{"role": "teacher", "building_id": A}]})).json(),
+            (await m.post(U, json={"username": "puppetR", "roles": [{"role": "teacher", "room_id": a1}]})).json(),
+        ]
+        assert all("id" in t for t in stand_ins), stand_ins
+        r = await m.put(f"{G}/{g['id']}/teachers", json=[me["id"], *(t["id"] for t in stand_ins)])
+        assert r.status_code == 200, r.text
+        assert (await m.post(f"{U}/{both}/password", json={})).status_code == 403
+        assert (await m.post(f"{U}/{s_a}/password", json={})).status_code == 200
+    for t in stand_ins:
+        r = await admin.post(f"{U}/{t['id']}/password", json={"password": PW})
+        assert r.status_code == 200, r.text
+        async with make_client(app) as c:
+            r = await c.post("/api/v1/auth/login", json={"username": t["username"], "password": PW})
+            assert r.status_code == 200, r.text
+            r = await c.post("/api/v1/auth/password", json={"current_password": PW, "new_password": PW + "-own"})
+            assert r.status_code == 204, r.text  # admin-set passwords are replaced at first login
+            assert (await c.post(f"{U}/{both}/password", json={})).status_code in (403, 404), t["username"]
+            assert (await c.post(f"{U}/{s_a}/password", json={})).status_code == 200, t["username"]
+    # an org-wide class teacher keeps the route for a student in two buildings
+    gw = (await admin.post(G, json={"name": "wide-class", "kind": "class", "building_ids": [A, B]})).json()
+    await admin.put(f"{G}/{gw['id']}/members", json=[both])
+    async with login_scoped(app, "tOrg", [{"role": "teacher"}]) as t:
+        me = next(u for u in (await admin.get(U)).json()["items"] if u["username"] == "tOrg")
+        assert (await admin.put(f"{G}/{gw['id']}/teachers", json=[me["id"]])).status_code == 200
+        assert (await t.post(f"{U}/{both}/password", json={})).status_code == 200
+
+
+async def test_room_teacher_resets_school_wide_students_of_their_class(app, admin):
+    """The everyday case the check above must not break: students imported without a
+    building (school-wide) in a class whose teacher has a room in a building. The class
+    teacher resets them; only an assignment in another building puts a student out of
+    reach (review of the finding-3 fix, 2026-12-07)."""
+    A, B, a1, _, users = await school(admin)
+    org, s_a, both = users["org"]["id"], users["sA"]["id"], users["both"]["id"]
+    g = (await admin.post(G, json={"name": "7b", "kind": "class"})).json()
+    assert (await admin.put(f"{G}/{g['id']}/members", json=[org, s_a, both])).status_code == 200
+    async with login_scoped(app, "tRoomA", [{"role": "teacher", "room_id": a1}]) as t:
+        me = next(u for u in (await admin.get(U)).json()["items"] if u["username"] == "tRoomA")
+        assert (await admin.put(f"{G}/{g['id']}/teachers", json=[me["id"]])).status_code == 200
+        r = await t.post(f"{U}/{org}/password", json={})
+        assert r.status_code == 200, r.text
+        assert (await t.post(f"{U}/{s_a}/password", json={})).status_code == 200
+        assert (await t.post(f"{U}/{both}/password", json={})).status_code in (403, 404)
+
+
 async def test_manager_credentials_slips_cover_only_own_building(app, admin):
     A, B, *_ = await school(admin)  # every user made by the admin has a one-time password
     async with login_scoped(app, "mgrA", [{"role": "manager", "building_id": A}]) as m:

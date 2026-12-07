@@ -18,6 +18,15 @@ log = logging.getLogger(__name__)
 
 PROTOCOLS = ("any", "tcp", "udp", "icmp")
 
+# Address space that is never the public Internet: what a school network can be made of.
+LOCAL_NETWORKS = tuple(
+    ipaddress.IPv4Network(n)
+    for n in ("10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16")
+)
+# How much of the public address space the list may cover in all: a /8's worth, far more than
+# any school owns, far less than "the Internet" split into pieces (0.0.0.0/1 + 128.0.0.0/1).
+MAX_PUBLIC_ADDRESSES = 1 << 24
+
 
 @dataclass(frozen=True)
 class Destination:
@@ -59,12 +68,29 @@ def parse(entry: str) -> Destination:
     return Destination(net, proto, port if port == "any" else str(int(port)))
 
 
+def public_addresses(networks: list[ipaddress.IPv4Network]) -> int:
+    """How many addresses outside LOCAL_NETWORKS the networks cover together (overlaps once)."""
+    total = 0
+    for net in ipaddress.collapse_addresses(networks):
+        # CIDR blocks either nest or don't touch, so the overlap is the smaller block or nothing
+        local = sum(min(net.num_addresses, n.num_addresses) for n in LOCAL_NETWORKS if net.overlaps(n))
+        total += net.num_addresses - local
+    return total
+
+
 def parse_all(entries: list[str]) -> list[Destination]:
-    """The destinations without duplicates, in the order given."""
+    """The destinations without duplicates, in the order given. ValueError when one entry is bad,
+    or when together they cover more of the public Internet than a school network can be (the
+    whole Internet split into pieces would get past the check in `parse`)."""
     seen: dict[str, Destination] = {}
     for entry in entries:
         d = parse(entry)
         seen.setdefault(d.rule(), d)
+    if public_addresses([d.network for d in seen.values()]) > MAX_PUBLIC_ADDRESSES:
+        raise ValueError(
+            "together the destinations cover too much of the Internet (more than 16 million public addresses); "
+            "web traffic must not use the tunnel"
+        )
     return list(seen.values())
 
 

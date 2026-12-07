@@ -68,6 +68,8 @@ async def test_staff_config_is_doh_only_and_students_see_the_same_as_before(app,
     assert teacher["unfiltered"] is True and teacher["session_user"] == "staff.teacher"
     assert "lan" not in teacher and "tunnel" not in teacher and teacher["doh"] == student["doh"]
     assert teacher["block_ip"] == student["block_ip"]  # the rest (rules) stays
+    # a student's program holding the DNS port is stopped; a teacher's never is (nothing to protect)
+    assert student["stop_port_holders"] is True and "stop_port_holders" not in teacher
     assert (await status_of(admin))[device_id]["unfiltered"] is True
 
 

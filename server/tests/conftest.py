@@ -5,7 +5,7 @@
 """Integration tests run against a real Postgres (the schema relies on JSONB, NULLS NOT
 DISTINCT and a plpgsql trigger). Start one with:
 
-    docker compose up -d db          # from the repo root
+    docker compose -f docker-compose.yml -f docker-compose.dev-db.yml up -d db   # from the repo root
     pytest                           # uses 127.0.0.1:5432 by default
 
 Override with SMP_TEST_DATABASE_URL. Only the separate smp_test database is touched.

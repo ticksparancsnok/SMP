@@ -249,9 +249,10 @@ for ((n = 21000; n < 29000; n += 10)); do
 done
 [ $base != 0 ] || die "no free block of 5 host ports between 21000 and 29000"
 http_port=$base https_port=$((base + 1)) dns_port=$((base + 2)) wg_port=$((base + 3)) db_port=$((base + 4))
-# The database port: until docker-compose.yml reads SMP_DB_PORT it is a fixed 127.0.0.1:5432, so a second stack can't start.
+# The database port: an old docker-compose.yml publishes a fixed 127.0.0.1:5432, so a second stack can't start
+# (later ones read SMP_DB_PORT, and the current one doesn't publish the database at all).
 compose_db_note=""
-if ! grep -q 'SMP_DB_PORT' "$here/docker-compose.yml"; then
+if grep -q '127.0.0.1:5432:5432' "$here/docker-compose.yml"; then
     compose_db_note="this SMP's docker-compose.yml publishes the database on a fixed 127.0.0.1:5432 and does not read SMP_DB_PORT / SMP_BIND_ADDR yet (see docs/hosting.md, \"Several stacks on one host\")"
     if listening 5432; then die "port 5432 is already in use on this host and $compose_db_note: only one stack can run until that is changed"; fi
 fi

@@ -572,6 +572,7 @@ async def agent_lock_logo(request: Request):
 # Close codes the web UI shows a message for (WebSocket codes 4000-4999 are ours).
 WS_NOT_SIGNED_IN, WS_FORBIDDEN, WS_NOT_FOUND, WS_CONFLICT, WS_UNSUPPORTED, WS_ENDED = 4401, 4403, 4404, 4409, 4426, 4000
 MAX_INPUT_MESSAGE = 64 * 1024
+REMOTE_RECHECK_S = 5.0  # how soon control ends once the teacher may no longer have it
 
 
 async def _refuse(websocket: WebSocket, code: int, reason: str) -> None:
@@ -623,6 +624,7 @@ async def remote_control(websocket: WebSocket, device_id: uuid.UUID):
     await websocket.send_json({"type": "ready", "hostname": hostname, "user": user})
     tasks = [asyncio.create_task(_forward_frames(websocket, session)),
              asyncio.create_task(_receive_input(websocket, session)),
+             asyncio.create_task(_recheck(websocket, session)),
              asyncio.create_task(session.ended.wait())]
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -641,6 +643,38 @@ async def remote_control(websocket: WebSocket, device_id: uuid.UUID):
                                                                     "seconds": session.seconds()}))
             await s.commit()
         await _remote_config_changed(websocket, session.org_id, "remote control ended")
+
+
+async def _recheck(websocket: WebSocket, session: RemoteSession) -> None:
+    """Control lasts only as long as the right to it: every REMOTE_RECHECK_S the checks made when the view
+    opened are made again, so a teacher who is signed out, disabled or moved to another room, or whose PC
+    is moved to another room, loses control at once rather than when the tab closes. A check that can't be
+    made (the database unreachable) ends control too."""
+    while True:
+        await asyncio.sleep(REMOTE_RECHECK_S)
+        try:
+            reason = await _remote_denied(websocket, session)
+        except Exception:
+            log.warning("remote control of %s: access could not be checked; ending it", session.hostname, exc_info=True)
+            reason = "access lost"
+        if reason is not None:
+            session.end(reason)
+            return
+
+
+async def _remote_denied(websocket: WebSocket, session: RemoteSession) -> str | None:
+    """Why the session's teacher may no longer control its PC (an end reason), or None."""
+    async with db.sessionmaker()() as s:
+        ctx = await websocket_ctx(websocket, s)  # the session cookie again: expired, signed out, disabled
+        if ctx is None or ctx.principal.id != session.user_id or ctx.org_id != session.org_id:
+            return "signed out"
+        device = await s.get(Device, session.device_id)
+        if (device is None or device.org_id != session.org_id or device.room_id is None
+                or device.room_id != session.room_id or not ctx.principal.can(CONTROL, device.room_id)):
+            return "access lost"
+        if is_staff(device, await staff_exemption_enabled(s, session.org_id)):
+            return "staff session"
+    return None
 
 
 async def _remote_config_changed(websocket: WebSocket, org_id: uuid.UUID, reason: str) -> None:

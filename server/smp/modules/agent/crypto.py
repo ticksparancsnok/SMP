@@ -27,6 +27,7 @@ from `server_time` in every response), and the same signature wasn't seen before
 import base64
 import binascii
 import hashlib
+import re
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
@@ -76,12 +77,37 @@ def signed_message(method: str, path_and_query: str, timestamp: str, body: bytes
     )
 
 
+_SIGNATURE = re.compile(r"[A-Za-z0-9_-]{86}")  # 64 bytes, unpadded base64url: what the agent sends
+P256_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+
+
+def _signature_bytes(signature_b64: str) -> bytes | None:
+    """r || s of a signature header in its one accepted spelling, else None. The decoder alone would also
+    take padding, characters outside the alphabet (skipped) and the last character's unused bits set: other
+    header texts for the same signature, which the replay guard would see as new ones."""
+    if not _SIGNATURE.fullmatch(signature_b64):
+        return None
+    sig = b64url_decode(signature_b64)
+    return sig if b64url_encode(sig) == signature_b64 else None
+
+
+def replay_key(signature_b64: str) -> bytes | None:
+    """What the replay guard remembers a signature by. (r, s) and (r, n - s) are both valid ECDSA
+    signatures of one message, and the agent's p256 crate does not normalise s, so neither can be refused:
+    they get one key, the low-s form."""
+    sig = _signature_bytes(signature_b64)
+    if sig is None:
+        return None
+    s = int.from_bytes(sig[32:], "big")
+    return sig[:32] + min(s, P256_ORDER - s).to_bytes(32, "big")
+
+
 def verify(public_key: ec.EllipticCurvePublicKey, signature_b64: str, message: bytes) -> bool:
     try:
-        sig = b64url_decode(signature_b64)
+        sig = _signature_bytes(signature_b64)
     except (binascii.Error, ValueError):
         return False
-    if len(sig) != 64:
+    if sig is None:
         return False
     der = encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big"))
     try:

@@ -220,6 +220,7 @@ fn base_config() -> DnsConfig {
         browser_blocklist_truncated: false,
         browser_list_problem: None,
         unfiltered: false,
+        stop_port_holders: false,
         lists_version: String::new(),
         session_user: None,
         version: "v".into(),
@@ -1381,6 +1382,57 @@ fn a_bind_failure_leaves_the_adapters_alone_and_is_retried() {
     rig.fake.with(|s| s.busy_ports.clear());
     rig.wait_state(State::Active);
     assert!(loopback_first(&rig.fake.servers()));
+    rig.dns.stop();
+}
+
+fn squatted_rig(port: u16) -> Rig {
+    Rig::in_dir(tempfile::tempdir().unwrap(), port, |fake| {
+        fake.with(|s| {
+            s.busy_ports.push(port);
+            s.squatted_ports.push(port);
+        })
+    })
+}
+
+#[test]
+fn a_users_program_on_the_port_is_stopped_when_the_policy_says_so() {
+    let port = free_port();
+    let mut rig = squatted_rig(port);
+    let mut cfg = section(port, "fail_open");
+    cfg["stop_port_holders"] = json!(true);
+    rig.dns.apply_config(Some(&cfg));
+    // without waiting for bind_retry (60 s by default)
+    rig.wait_state(State::Active);
+    assert!(rig.fake.calls().contains(&Call::PortHolder(port, true)));
+    assert!(loopback_first(&rig.fake.servers()));
+    rig.dns.stop();
+}
+
+#[test]
+fn by_default_a_users_program_on_the_port_is_only_named_in_the_report() {
+    let port = free_port();
+    let mut rig = squatted_rig(port);
+    rig.dns.apply_config(Some(&section(port, "fail_open")));
+    rig.wait_state(State::BindFailed);
+    assert!(rig.fake.calls().contains(&Call::PortHolder(port, false)));
+    assert!(!rig.fake.calls().contains(&Call::PortHolder(port, true)), "never stopped without the policy");
+    let error = rig.status.lock().unwrap().last_error.clone().unwrap_or_default();
+    assert!(error.contains("held by squatter.exe (pid 4242, session 1)"), "{error}");
+    assert_eq!(rig.points(), 0);
+    rig.dns.stop();
+}
+
+#[test]
+fn a_port_held_by_a_service_is_left_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let mut rig = Rig::in_dir(dir, port, |fake| fake.with(|s| s.busy_ports.push(port)));
+    let mut cfg = section(port, "fail_open");
+    cfg["stop_port_holders"] = json!(true);
+    rig.dns.apply_config(Some(&cfg));
+    rig.wait_state(State::BindFailed);
+    assert!(rig.fake.calls().contains(&Call::PortHolder(port, true)), "it asked");
+    assert_eq!(rig.points(), 0);
     rig.dns.stop();
 }
 

@@ -2093,6 +2093,11 @@ export interface components {
              * @default false
              */
             leave_unsupported: boolean;
+            /**
+             * Name Taken
+             * @default false
+             */
+            name_taken: boolean;
         };
         /** DeviceOut */
         DeviceOut: {

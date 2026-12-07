@@ -10,7 +10,7 @@
 //!   2. it is exactly the certificate pinned earlier (SHA-256 of its DER bytes), or
 //!   3. nothing is pinned yet and this is the first contact (trust on first use).
 //!
-//! The certificate seen on each connection is reported back (`last_seen`) so the
+//! The certificate accepted on each connection is reported back (`last_seen`) so the
 //! caller can pin it once the server answered, and update the pin when the school
 //! later installs a real certificate (rule 1). Anything else is refused: an
 //! impostor server can't take over an installed agent.
@@ -160,13 +160,16 @@ impl ServerCertVerifier for PinningVerifier {
         }
 
         let seen = hex(&Sha256::digest(end_entity.as_ref()));
-        *self.last_seen.lock().unwrap() = Some(seen.clone());
         let pin = match self.pinned.lock().unwrap().as_deref() {
             Some(pin) if pin == seen => Pin::Match,
             Some(_) => Pin::Mismatch,
             None => Pin::None,
         };
         if accepts(false, os_trusted, pin) {
+            // Only an accepted certificate is recorded. A refused one must never reach
+            // `last_seen`: the next successful request may run on an older, pooled
+            // connection to the real server, and the caller would then pin the refused one.
+            *self.last_seen.lock().unwrap() = Some(seen);
             Ok(ServerCertVerified::assertion())
         } else {
             Err(TlsError::General(
@@ -390,12 +393,39 @@ mod tests {
         assert!(!handshake(strict.clone(), SELF_CERT, SELF_KEY, "localhost"));
         assert_eq!(verifier.last_seen(), None, "a refused LAN certificate isn't \"seen\"");
 
-        // the public route saw (and refused) something; a good LAN handshake must not leave it to be pinned
-        verifier.pin(Some("0".repeat(64)));
-        assert!(!handshake(verifier.clone(), SELF_CERT, SELF_KEY, "localhost"));
+        // the public route accepted a certificate; a good LAN handshake still clears it
+        assert!(handshake(verifier.clone(), SELF_CERT, SELF_KEY, "localhost"), "first use");
         assert!(verifier.last_seen().is_some());
         assert!(handshake(strict, GOOD_CERT, GOOD_KEY, "localhost"));
         assert_eq!(verifier.last_seen(), None);
+    }
+
+    /// An impostor's certificate is refused, then a request succeeds on a connection
+    /// opened earlier (no new handshake). Pinning `last_seen` at that point must not
+    /// pick up the refused certificate.
+    #[test]
+    fn a_refused_certificate_is_never_recorded() {
+        use testpki::*;
+        let verifier = PinningVerifier::with_roots(None, roots());
+        let fingerprint = |b64: &str| hex(&Sha256::digest(der(b64)));
+
+        // pinned to the real (self-signed) server certificate, as after first contact
+        verifier.pin(Some(fingerprint(SELF_CERT)));
+        assert!(handshake(verifier.clone(), SELF_CERT, SELF_KEY, "localhost"));
+        assert_eq!(verifier.last_seen(), Some(fingerprint(SELF_CERT)));
+
+        // an impostor: trusted CA, wrong name, not the pin; refused and not recorded
+        assert!(!handshake(verifier.clone(), OTHER_CERT, OTHER_KEY, "localhost"));
+        assert_eq!(verifier.last_seen(), Some(fingerprint(SELF_CERT)), "still the accepted one");
+
+        // with nothing accepted yet, a refusal leaves nothing behind either
+        let fresh = PinningVerifier::with_roots(Some("0".repeat(64)), roots());
+        assert!(!handshake(fresh.clone(), SELF_CERT, SELF_KEY, "localhost"));
+        assert_eq!(fresh.last_seen(), None);
+
+        // a certificate the OS trusts is still recorded, so the pin can follow it (rule 1)
+        assert!(handshake(fresh.clone(), GOOD_CERT, GOOD_KEY, "localhost"));
+        assert_eq!(fresh.last_seen(), Some(fingerprint(GOOD_CERT)));
     }
 
     #[test]
