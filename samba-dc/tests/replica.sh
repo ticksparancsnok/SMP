@@ -185,6 +185,10 @@ if until_ok 80 3 log_has "$dc2" "SYSVOL updated from the primary"; then
 else
     bad "the replica pulls SYSVOL from the primary" "$(docker logs "$dc2" 2>&1 | grep -i sysvol)"
 fi
+# The primary stamps again when its SYSVOL changes (its GPOs are still being made and linked), and the
+# replica pulls every 60 s: wait until it has caught up with the latest stamp.
+same_stamp() { local s; s=$(stamp_of "$dc1") && [ -n "$s" ] && [ "$(stamp_of "$dc2")" = "$s" ]; }
+until_ok 60 3 same_stamp || true
 expect_eq "...it applied the primary's stamp" "$(stamp_of "$dc2")" "$(stamp_of "$dc1")"
 expect_eq "...and its SYSVOL is the primary's" "$(sysvol_digest "$dc2")" "$(sysvol_digest "$dc1")"
 printf 'username = Administrator\npassword = %s\ndomain = %s\n' "$admin_pw" "$netbios" | x2 sh -c 'cat > /tmp/auth'
