@@ -27,7 +27,10 @@ Interactive API docs: http://127.0.0.1:8000/api/docs (sign in as an admin first;
 ```sh
 pytest              # needs `docker compose up -d db`; override with SMP_TEST_DATABASE_URL
 ruff check smp tests
+mypy ..             # the whole repository, with the typing extra
 ```
+
+GitHub Actions runs the same three (`.github/workflows/server.yml`) on every push to `main` and the version branches, and on every pull request.
 
 The test database is dropped and recreated each run, and the migrations are applied to it, so the migrations get tested too.
 
