@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+# Tests for the domain controller image (samba-dc/): builds it, checks that wrong settings stop
+# it, then provisions a real domain in a throwaway docker network, run as docker-compose.yml runs
+# it (the same capabilities, secret, volumes and network alias), and checks it from the outside:
+# LDAPS with the published CA, the smp-sync account and its limits, Kerberos, DNS, SMB, the
+# password policy and the firewall, the offline-join queue, the Group Policy baseline, and a
+# backup restored into the volume. Takes a few minutes (the build and the provisioning).
+#
+#   samba-dc/tests/run.sh     needs docker (and nf_tables on the host, like the service itself);
+#                             leaves nothing behind but the image it builds
+#
+# CI: .github/workflows/samba-dc.yml
+set -euo pipefail
+
+. "$(dirname "$0")/lib.sh"
+
+dc_ip=10.77.0.2
+dc=""  # the domain controller under test
+
+# ------------------------------------------------------------------ containers
+
+# The service as docker-compose.yml runs it: the same capabilities, no-new-privileges, init, the
+# network alias dc.<domain>, Samba's DNS behind docker's, and the three volumes. VOLS names a set
+# of volumes (made on first use); PWFILE is the Administrator password secret ("" = none).
+dc_args() {  # dc_args VOLS PWFILE: prints nothing, fills the array dc_opts
+    local vols=$1 pwfile=$2
+    dc_opts=(--label "$label" --hostname dc "${dc_security[@]}" --network "$run" --network-alias "dc.$domain"
+        -v "$(volume "$vols-samba"):/var/lib/samba" -v "$(volume "$vols-share"):/dc-share" -v "$(volume "$vols-jobs"):/dc-jobs"
+        -e "SMP_AD_DOMAIN=$domain" -e "SMP_AD_NETBIOS=$netbios" -e "SMP_DC_IP=$dc_ip"
+        -e "SMP_DOCKER_SUBNET=$subnet" -e SMP_WG_SUBNET=10.77.0.0/16)
+    [ -z "$pwfile" ] || dc_opts+=(-v "$pwfile:/run/secrets/ad_admin_password:ro")
+}
+
+start_dc() {  # start_dc NAME VOLS [VAR=VALUE...]: start the DC and wait until its healthcheck passes
+    local name=$run-$1 vols=$2
+    shift 2
+    dc_args "$vols" "$work/admin-password"
+    envs "$@"
+    docker run -d --name "$name" "${dc_opts[@]}" "${env_opts[@]}" "$image" >/dev/null
+    dc=$name
+    wait_healthy "$dc" 120 || exit 1  # the first start provisions (about a minute); every check after this would fail too
+}
+
+stop_dc() {
+    docker rm -f "$dc" >/dev/null
+    dc=""
+}
+
+dc_exec() { docker exec -i "$dc" "$@"; }
+
+# refused NAME NEEDLE [VAR=VALUE...]: the settings must stop the container (SMP_DC_DRY_RUN=1: exit 1)
+# before it touches anything: no capabilities, no network, an empty volume.
+refused() {
+    local name=$1 needle=$2 out code
+    shift 2
+    envs SMP_DC_DRY_RUN=1 "SMP_AD_DOMAIN=$domain" "SMP_AD_NETBIOS=$netbios" "SMP_DC_IP=$dc_ip" "$@"
+    out=$(timeout 60 docker run --rm --label "$label" --cap-drop ALL "${env_opts[@]}" "$image" 2>&1) && code=0 || code=$?
+    if [ "$code" != 1 ]; then
+        bad "$name" "expected exit code 1, got $code:"$'\n'"$out"
+    else
+        expect_contains "$name" "$out" "NOT STARTED" "$needle"
+    fi
+}
+
+# refused_full NAME NEEDLE VOLS PWFILE [VAR=VALUE...]: as refused, but run like the service (for
+# what is checked after the address and the firewall are set up)
+refused_full() {
+    local name=$1 needle=$2 vols=$3 pwfile=$4 out code
+    shift 4
+    dc_args "$vols" "$pwfile"
+    envs SMP_DC_DRY_RUN=1 "$@"
+    out=$(timeout 120 docker run --rm "${dc_opts[@]}" "${env_opts[@]}" "$image" 2>&1) && code=0 || code=$?
+    if [ "$code" != 1 ]; then
+        bad "$name" "expected exit code 1, got $code:"$'\n'"$out"
+    else
+        expect_contains "$name" "$out" "NOT STARTED" "$needle"
+    fi
+}
+
+# ------------------------------------------------------------------ requests from another container
+
+# A client on the docker network, as the SMP server is: it sees the shared volume read-only.
+ldaps() {  # ldaps TOOL [ARGS...]: an OpenLDAP tool over LDAPS as smp-sync, trusting only /dc-share/ca.pem
+    local tool=$1
+    shift
+    docker exec -i -e LDAPTLS_CACERT=/dc-share/ca.pem -e LDAPTLS_REQCERT=demand "$client" \
+        "$tool" -x -H "ldaps://dc.$domain" -D "smp-sync@$domain" -y /dc-share/sync-password "$@"
+}
+
+# ------------------------------------------------------------------ setup
+
+build_image
+
+docker network create --label "$label" "$run" >/dev/null
+subnet=$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$run")
+ok "docker network $subnet"
+
+section "offline self-tests of the tools"
+for tool in dc-jobs.py gpo.py sysvol_sync.py; do
+    expect_ok "$tool selftest" docker run --rm --label "$label" --entrypoint python3 "$image" -I "/smp/$tool" selftest
+done
+
+# ------------------------------------------------------------------ settings
+
+section "wrong settings stop the container (NOT STARTED)"
+refused "SMP_AD_DOMAIN empty" "SMP_AD_DOMAIN is empty" SMP_AD_DOMAIN=
+refused "SMP_AD_DOMAIN of one label" "is not a DNS name" SMP_AD_DOMAIN=school
+refused "SMP_AD_DOMAIN with a bad character" "is not a DNS name" SMP_AD_DOMAIN=ad.sch_ool.hu
+refused "SMP_AD_DOMAIN in .local" "ends in .local" SMP_AD_DOMAIN=ad.school.local
+refused "SMP_AD_NETBIOS empty" "SMP_AD_NETBIOS is empty" SMP_AD_NETBIOS=
+refused "SMP_AD_NETBIOS with a bad character" "may only contain" SMP_AD_NETBIOS=SMP_TEST
+refused "SMP_AD_NETBIOS over 15 characters" "longer than 15" SMP_AD_NETBIOS=ABCDEFGHIJKLMNOP
+refused "SMP_AD_NETBIOS equal to the DC's name" "name of the domain controller itself" SMP_AD_NETBIOS=dc
+refused "SMP_DC_IP not an address" "is not an IPv4 address" SMP_DC_IP=010.77.0.2
+refused "SMP_DC_IP loopback" "not a usable unicast address" SMP_DC_IP=127.0.0.5
+refused "SMP_DC_IP the tunnel gateway's" "tunnel gateway's own address" SMP_DC_IP=10.77.0.1
+refused "SMP_DC_IP the tunnel network's" "network address" SMP_DC_IP=10.77.0.0
+refused "SMP_DC_IP inside the docker network" "inside SMP_DOCKER_SUBNET" SMP_DC_IP=172.31.255.9
+refused "SMP_WG_SUBNET with host bits" "did you mean 10.77.0.0/16" SMP_WG_SUBNET=10.77.0.1/16
+refused "SMP_WG_SUBNET overlapping docker's" "overlaps SMP_DOCKER_SUBNET" SMP_WG_SUBNET=172.31.0.0/16
+refused "SMP_DOCKER_SUBNET prefix too long" "prefix length 8 to 30" SMP_DOCKER_SUBNET=172.31.255.0/31
+refused "SMP_DC_LAN_ACCESS unknown" "not one of: off, allowlist, on" SMP_DC_LAN_ACCESS=yes
+refused "SMP_DC_LAN_ALLOW with host bits" "did you mean 192.168.1.0/24" SMP_DC_LAN_ACCESS=allowlist \
+    SMP_DC_LAN_ALLOW=192.168.1.0/24,192.168.1.1/24
+refused "SMP_DC_LAN_ALLOW not an address" "is not an IPv4 address" SMP_DC_LAN_ACCESS=allowlist SMP_DC_LAN_ALLOW=192.168.1.300
+refused "SMP_DC_PEERS naming this DC" "list the OTHER controllers" "SMP_DC_PEERS=192.168.1.20, $dc_ip"
+refused "SMP_DC_ROLE unknown" "not one of: primary, replica" SMP_DC_ROLE=backup
+refused "primary with another name" "always called 'dc'" SMP_DC_NAME=dc2
+refused "replica named like the primary" "needs SMP_DC_NAME of its own" SMP_DC_ROLE=replica
+refused "replica without SMP_DC_PRIMARY_IP" "SMP_DC_PRIMARY_IP is empty" SMP_DC_ROLE=replica SMP_DC_NAME=dc2
+refused "replica's primary inside the docker network" "inside SMP_DOCKER_SUBNET" SMP_DC_ROLE=replica \
+    SMP_DC_NAME=dc2 SMP_DC_PRIMARY_IP=172.31.255.7
+refused "SMP_AD_LOCKOUT_THRESHOLD over 999" "more than 999" SMP_AD_LOCKOUT_THRESHOLD=1000
+refused "SMP_AD_LOCKOUT_MINUTES 0" "1 or more" SMP_AD_LOCKOUT_MINUTES=0
+refused "valid settings get as far as the address (needs NET_ADMIN)" "NET_ADMIN"
+
+section "the Administrator password secret (first start)"
+refused_full "missing" "password file /run/secrets/ad_admin_password is missing" nopw ""
+refused_full "too weak" "does not meet the AD password rules" weakpw "$work/weak-password"
+expect_eq "...and the volume stays empty, so the next start provisions" \
+    "$(docker run --rm --label "$label" -v "$run-weakpw-samba:/v" --entrypoint sh "$image" -c 'ls /v/private 2>/dev/null | wc -l')" 0
+
+# ------------------------------------------------------------------ a provisioned domain
+
+section "first start: provisioning"
+start_dc main main SMP_AD_LOCKOUT_THRESHOLD=7 SMP_AD_LOCKOUT_MINUTES=3
+log=$(docker logs "$dc" 2>&1)
+expect_contains "the domain is provisioned" "$log" "domain $realm provisioned"
+expect_contains "the LDAPS certificate is made" "$log" "LDAPS certificate for dc.$domain: made"
+expect_contains "the directory-sync account is set up" "$log" "smp-sync is ready"
+expect_lacks "no password in the log" "$log" "$admin_pw"
+expect_ok "the certificate is good for 180 days more (tls-cert.py check)" \
+    dc_exec python3 -I /smp/tls-cert.py check /var/lib/samba/private/tls "$domain" 180
+
+client=$run-client
+docker run -d --name "$client" --label "$label" --network "$run" -v "$run-main-share:/dc-share:ro" \
+    --entrypoint sleep "$image" infinity >/dev/null
+
+section "what the SMP server gets in /dc-share"
+expect_contains "info.json names the domain" "$(dc_exec cat /dc-share/info.json)" \
+    "\"domain\": \"$domain\"" "\"base_dn\": \"$base_dn\"" "\"netbios\": \"$netbios\"" \
+    "\"smp_ou\": \"$smp_ou\"" "\"ldap_url\": \"ldaps://dc.$domain:636\""
+expect_eq "sync-password belongs to the server's user, mode 600" "$(dc_exec stat -c '%u %a' /dc-share/sync-password)" "10001 600"
+expect_eq "...and is a 40-character password" "$(dc_exec sh -c 'wc -c < /dc-share/sync-password')" 40
+expect_ok "ca.pem is the CA of the LDAPS certificate" \
+    dc_exec sh -c 'cmp /dc-share/ca.pem /var/lib/samba/private/tls/ca.pem'
+
+section "LDAP"
+expect_contains "LDAPS to dc.<domain>, verified with ca.pem only, as smp-sync" "$(ldaps ldapwhoami 2>&1)" "smp-sync"
+expect_fails "LDAPS by IP address fails the host name check" "Can't contact LDAP server" \
+    docker exec -e LDAPTLS_CACERT=/dc-share/ca.pem -e LDAPTLS_REQCERT=demand "$client" \
+    ldapwhoami -x -H "ldaps://$dc_ip" -D "smp-sync@$domain" -y /dc-share/sync-password
+expect_fails "a wrong password is refused" "Invalid credentials" \
+    docker exec -e LDAPTLS_CACERT=/dc-share/ca.pem "$client" \
+    ldapwhoami -x -H "ldaps://dc.$domain" -D "smp-sync@$domain" -w 'Wrong-Password-1'
+expect_fails "a simple bind over plain LDAP (389) is refused" "Strong" \
+    docker exec "$client" ldapwhoami -x -H "ldap://dc.$domain" -D "smp-sync@$domain" -y /dc-share/sync-password
+
+expect_ok "smp-sync may create inside OU=SMP" ldaps ldapadd <<EOF
+dn: OU=Rights test,$smp_ou
+objectClass: organizationalUnit
+EOF
+expect_fails "smp-sync may not change Administrator" "Insufficient access" ldaps ldapmodify <<EOF
+dn: CN=Administrator,CN=Users,$base_dn
+changetype: modify
+replace: description
+description: changed by smp-sync
+EOF
+expect_fails "smp-sync may not add itself to Domain Admins" "Insufficient access" ldaps ldapmodify <<EOF
+dn: CN=Domain Admins,CN=Users,$base_dn
+changetype: modify
+add: member
+member: CN=smp-sync,CN=Users,$base_dn
+EOF
+expect_fails "smp-sync may not create outside OU=SMP" "Insufficient access" ldaps ldapadd <<EOF
+dn: OU=Outside,$base_dn
+objectClass: organizationalUnit
+EOF
+
+section "Kerberos, DNS, SMB, time"
+expect_ok "kinit Administrator" dc_exec sh -c "printf '%s\n' '$admin_pw' | kinit Administrator@$realm >/dev/null"
+expect_contains "DNS: the LDAP SRV record names dc.<domain>" \
+    "$(dc_exec host -t SRV "_ldap._tcp.$domain" 127.0.0.1 2>&1)" "dc.$domain."
+expect_contains "DNS: dc.<domain> is SMP_DC_IP, and only that" "$(dc_exec host -t A "dc.$domain" 127.0.0.1 2>&1)" \
+    "has address $dc_ip"
+expect_lacks "...not the docker address" "$(dc_exec host -t A "dc.$domain" 127.0.0.1 2>&1)" "has address 172."
+printf 'username = Administrator\npassword = %s\ndomain = %s\n' "$admin_pw" "$netbios" | dc_exec sh -c 'cat > /tmp/auth'
+expect_contains "SMB: the netlogon and sysvol shares are there" \
+    "$(dc_exec smbclient -L //127.0.0.1 -A /tmp/auth 2>&1)" "netlogon" "sysvol"
+expect_fails "SMB1 is refused" "NT_STATUS" dc_exec smbclient -L //127.0.0.1 -A /tmp/auth -m NT1 --option='client min protocol=NT1'
+expect_ok "chrony serves time" dc_exec pidof chronyd
+
+section "policy and firewall"
+policy=$(dc_exec samba-tool domain passwordsettings show 2>&1)
+expect_contains "password policy from the settings" "$policy" \
+    "Password complexity: off" "Minimum password length: 8" "Password history length: 0" \
+    "Account lockout threshold (attempts): 7" "Account lockout duration (mins): 3"
+expect_contains "smp-sync can't be locked out (its own policy)" \
+    "$(dc_exec samba-tool domain passwordsettings pso show-user smp-sync 2>&1)" "smp-sync-pso"
+fw=$(dc_exec nft list table inet smp_dc 2>&1)
+expect_contains "firewall: default drop, the docker network and the tunnel to SMP_DC_IP only" "$fw" \
+    "policy drop" "ip saddr $subnet accept" "ip saddr 10.77.0.0/16 ip daddr $dc_ip accept"
+expect_lacks "firewall: nothing from the LAN (SMP_DC_LAN_ACCESS=off)" "$fw" "lan_allow"
+
+# ------------------------------------------------------------------ what the SMP server's directory sync makes
+
+section "the offline-join queue and the Group Policy baseline"
+# What the directory sync makes: the OUs and the role groups. From here the entrypoint's background
+# loop finishes the Group Policy baseline (checked below, after the join requests).
+for ou in "OU=Users,$smp_ou" "OU=Students,OU=Users,$smp_ou" "OU=Guests,OU=Users,$smp_ou" "OU=Staff,OU=Users,$smp_ou" \
+    "OU=Computers,$smp_ou" "OU=Room 101,OU=Computers,$smp_ou" "OU=Roles,$smp_ou"; do
+    dc_exec samba-tool ou create "$ou" >/dev/null
+done
+for g in SMP-Admins SMP-UnitManagers; do dc_exec samba-tool group add "$g" --groupou="OU=Roles,OU=SMP" >/dev/null; done
+ok "OUs and role groups made, as the directory sync would"
+
+# request ID JSON: written as the server writes it (a dot file, then renamed)
+request() {
+    dc_exec python3 -I -c 'import os, sys
+d = "/dc-jobs/requests/"
+open(d + "." + sys.argv[1], "w").write(sys.argv[2])
+os.rename(d + "." + sys.argv[1], d + sys.argv[1] + ".json")' "$1" "$2"
+}
+result() {  # result ID: waits for the answer, prints ok, dn, sid prefix, whether a savefile came, error
+    local i
+    for i in $(seq 60); do
+        if dc_exec test -f "/dc-jobs/results/$1.json" 2>/dev/null; then
+            dc_exec python3 -I -c 'import json, sys
+r = json.load(open("/dc-jobs/results/" + sys.argv[1] + ".json"))
+print(r["ok"], r.get("dn"), r.get("sid", "")[:9], len(r.get("savefile_b64", "")) > 100, r.get("error"))' "$1"
+            return
+        fi
+        sleep 2
+    done
+    echo "no result after 120s"
+}
+for i in $(seq 30); do dc_exec test -d /dc-jobs/requests 2>/dev/null && break; sleep 1; done
+good=$(printf 'a%031d' 1)
+wrong=$(printf 'b%031d' 2)
+request "$good" "{\"machine_name\": \"TESTPC01\", \"ou_dn\": \"OU=Room 101,OU=Computers,$smp_ou\", \"reuse\": false}"
+request "$wrong" "{\"machine_name\": \"TESTPC02\", \"ou_dn\": \"CN=Computers,$base_dn\", \"reuse\": false}"
+expect_eq "a join request below OU=Computers,OU=SMP gets the offline-join file" \
+    "$(result "$good")" "True CN=TESTPC01,OU=Room 101,OU=Computers,$smp_ou S-1-5-21- True None"
+expect_contains "...the computer account is in the domain" "$(dc_exec samba-tool computer show TESTPC01 2>&1)" \
+    "sAMAccountName: TESTPC01\$"
+expect_contains "a request for another OU is refused" "$(result "$wrong")" "False None"
+expect_eq "...and no account is made for it" "$(dc_exec samba-tool computer show TESTPC02 >/dev/null 2>&1 && echo made || echo none)" none
+expect_eq "the requests are deleted" "$(dc_exec ls -A /dc-jobs/requests)" ""
+
+gpos=""
+for i in $(seq 100); do  # the loop tries every 30 seconds at first
+    gpos=$(dc_exec samba-tool gpo listall 2>/dev/null | grep -c 'SMP Baseline - ' || true)
+    [ "$gpos" != 4 ] || break
+    sleep 3
+done
+expect_eq "the four baseline GPOs appear once the OUs and groups exist" "$gpos" 4
+for pair in "Students:OU=Students,OU=Users" "Guests:OU=Guests,OU=Users" "Staff:OU=Staff,OU=Users" "Computers:OU=Computers"; do
+    expect_contains "SMP Baseline - ${pair%%:*} is linked to ${pair#*:},OU=SMP" \
+        "$(dc_exec samba-tool gpo getlink "${pair#*:},$smp_ou" 2>&1)" "SMP Baseline - ${pair%%:*}"
+done
+sleep 5  # let the background loop's last run finish writing
+before=$(dc_exec sh -c 'cd /var/lib/samba/sysvol && find . -type f | sort | xargs -d "\n" sha256sum')
+expect_ok "gpo.py settle has nothing left to do (exit 0)" dc_exec python3 -I /smp/gpo.py settle "$domain"
+expect_eq "...and changes nothing in SYSVOL" \
+    "$(dc_exec sh -c 'cd /var/lib/samba/sysvol && find . -type f | sort | xargs -d "\n" sha256sum')" "$before"
+# (not `ntacl sysvolcheck`: it reads security.NTACL, this DC keeps them in user.NTACL; see the docs.
+# aclcheck fails with "Invalid GPO ACL" when a GPO folder's permissions are wrong.)
+expect_ok "SYSVOL's permissions match the GPOs (samba-tool gpo aclcheck)" dc_exec samba-tool gpo aclcheck -A /tmp/auth
+
+# ------------------------------------------------------------------ backup and restore
+
+section "backup and restore"
+dc_exec samba-tool user create before-backup 'Before-Backup-1' >/dev/null
+if dc_exec /smp/dc-backup >"$work/dc.tar.bz2" 2>"$work/backup.log"; then
+    ok "dc-backup of the running DC"
+else
+    bad "dc-backup of the running DC" "$(cat "$work/backup.log")"
+fi
+expect_contains "...stdout is the archive alone" "$(tar -tf "$work/dc.tar.bz2" 2>&1)" "backup.txt" "private/sam.ldb"
+dc_exec samba-tool user create after-backup 'After-Backup-1' >/dev/null
+stop_dc
+
+refused_full "the volume's domain can't be renamed" "A domain cannot be renamed" main "" SMP_AD_DOMAIN=other.example.test
+restore() {  # restore [ARGS]: dc-restore into the main volume, the backup on stdin
+    dc_args main ""
+    docker run --rm -i "${dc_opts[@]}" --entrypoint /smp/dc-restore "$image" "$@"
+}
+expect_fails "dc-restore refuses what is not a backup" "not a valid domain backup" restore <<<"not a backup"
+expect_fails "dc-restore --rebuild refuses a volume that holds a domain" "needs a volume without a domain" \
+    restore --rebuild <"$work/dc.tar.bz2"
+if out=$(restore <"$work/dc.tar.bz2" 2>&1); then
+    expect_contains "dc-restore puts the backup back" "$out" "restored domain $realm"
+else
+    bad "dc-restore puts the backup back" "$out"
+fi
+
+section "the restored DC starts (a later start: no provisioning)"
+start_dc restored main SMP_DC_LAN_ACCESS=allowlist 'SMP_DC_LAN_ALLOW=192.168.1.0/24, 192.168.2.5'
+log=$(docker logs "$dc" 2>&1)
+expect_lacks "it does not provision again" "$log" "provisioning"
+expect_contains "the account made before the backup is there" "$(dc_exec samba-tool user show before-backup 2>&1)" \
+    "sAMAccountName: before-backup"
+expect_fails "the account made after the backup is not" "Unable to find user" dc_exec samba-tool user show after-backup
+expect_contains "smp-sync still works over LDAPS" "$(ldaps ldapwhoami 2>&1)" "smp-sync"
+expect_eq "the baseline GPOs came back with the backup" "$(dc_exec samba-tool gpo listall 2>/dev/null | grep -c 'SMP Baseline - ' || true)" 4
+expect_contains "firewall: the LAN allow list is loaded" "$(dc_exec nft list table inet smp_dc 2>&1)" \
+    "set lan_allow" "192.168.1.0/24" "192.168.2.5" "ip saddr @lan_allow accept"
+expect_contains "...and said in the log" "$log" "from the LAN only 192.168.1.0/24, 192.168.2.5"
+stop_dc
+
+# ------------------------------------------------------------------ result
+
+finish
