@@ -163,6 +163,7 @@ WEBSOCKETS = {"/api/v1/classroom/devices/{device_id}/remote"}  # tested in test_
 # Signed by the device's key: tested in test_a_device_of_one_unit_is_refused_on_the_others_host.
 AGENT_ROUTES = {
     ("POST", "/api/v1/agent/join"), ("POST", "/api/v1/agent/join/status"), ("POST", "/api/v1/agent/heartbeat"),
+    ("POST", "/api/v1/agent/uninstalled"),
     ("PUT", "/api/v1/classroom/frames"), ("GET", "/api/v1/classroom/agent/lock-logo"),
     ("PUT", "/api/v1/classroom/agent/remote/frame"), ("GET", "/api/v1/classroom/agent/remote/input"),
     ("GET", "/api/v1/software/agent/packages/{package_id}"), ("POST", "/api/v1/software/agent/status"),

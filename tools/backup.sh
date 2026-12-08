@@ -19,6 +19,9 @@
 #                                   stderr (the journal), when anything failed.
 #                                   With SMP_BACKUP_REMOTE set it then copies them to that rclone remote
 #                                   and deletes the copies there older than SMP_BACKUP_REMOTE_KEEP_DAYS (below).
+#                                   Every run (and --install-timer, for the interval) also tells the server how it went
+#                                   (smp backup report): the administrators' home page card. Best effort: that never
+#                                   changes the exit code.
 #   tools/backup.sh --list          the scheduled backups
 #   tools/backup.sh --restore DIR [--yes]
 #                                   puts one scheduled backup back (the database, and the domain
@@ -58,7 +61,7 @@ if [ -t 1 ]; then B=$'\e[1m' R=$'\e[31m' Y=$'\e[33m' N=$'\e[0m'; else B="" R="" 
 say()  { printf '%s\n' "$*"; }
 step() { printf '\n%s==> %s%s\n' "$B" "$*" "$N"; }
 warn() { printf '%s%s%s\n' "$Y" "$*" "$N"; }
-die()  { printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+die()  { LAST_ERROR=$*; printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
 yesno() {  # yesno "question" y|n   -> exit status 0 for yes
     local reply="" hint="y/N"
     [ "$2" = y ] && hint="Y/n"
@@ -67,6 +70,32 @@ yesno() {  # yesno "question" y|n   -> exit status 0 for yes
     [[ $reply =~ ^[Yy] ]]
 }
 env_get() { sed -n "s/^$1=//p" .env | tail -n 1; }  # never `source` .env
+
+# What a run did goes to the server (smp backup report, a one-off server container) for the administrators' home
+# page card: best effort, it never changes a run's exit code. SMP_BACKUP_NO_REPORT=1 (tests): not at all.
+LAST_ERROR="" BACKUP_DONE=no REMOTE_STATE=off
+report_to_server() {  # report_to_server ARGS...
+    [ -z "${SMP_BACKUP_NO_REPORT:-}" ] || return 0
+    docker compose run --rm --no-deps -T server smp backup report "$@" </dev/null >/dev/null ||
+        warn "can't tell SMP how the backup went (the home page card): $* (see above)"
+    return 0
+}
+report_interval() {  # the configured interval only (--install-timer): "off" is told too, a card needs to know it was chosen
+    [ -f .env ] && command -v docker >/dev/null 2>&1 || return 0
+    report_to_server --interval="$1" 2>/dev/null || true
+}
+report_outcome() {  # the EXIT trap of a run: report_outcome EXIT_STATUS
+    local rc=$1 interval args
+    interval=$(backup_interval 2>/dev/null) || interval=""
+    args=()
+    [ -z "$interval" ] || args=(--interval="$interval")
+    if [ "$BACKUP_DONE" = yes ]; then  # the backup itself is made and kept; what failed after it is the copy (or the pruning)
+        [ "$REMOTE_STATE" != pending ] || REMOTE_STATE=failed
+        report_to_server ${args[@]+"${args[@]}"} --result=ok --remote="$REMOTE_STATE" --message="${LAST_ERROR:-}"
+    elif [ "$rc" != 0 ]; then
+        report_to_server ${args[@]+"${args[@]}"} --result=failed --message="${LAST_ERROR:-stopped before it finished (see the journal: journalctl -u 'smp-backup-*')}"
+    fi
+}
 
 # ------------------------------------------------------------------ settings and names
 backup_interval() {  # the SMP_BACKUP_INTERVAL setting (default daily); dies for an unknown value
@@ -150,6 +179,7 @@ install_timer() {
     interval=$(backup_interval)
     keep=$(backup_keep_days)
     name=$(backup_unit_name "$here")
+    report_interval "$interval"  # (a best-effort note for the home page card)
     if [ "$interval" = off ]; then
         remove_timer
         say "SMP_BACKUP_INTERVAL=off: scheduled backups are off (tools/backup.sh run still makes one by hand)"
@@ -255,14 +285,17 @@ remote_ready() {  # remote_ready -> sets $remote; dies unless a remote, its conf
 remote_push() {  # the copy after a scheduled backup; returns 1 when it failed (the backup is not touched)
     local remote keep
     remote=$(backup_remote)
-    [ -n "$remote" ] || return 0
+    [ -n "$remote" ] || { REMOTE_STATE=off; return 0; }
+    REMOTE_STATE=pending
     keep=$(backup_remote_keep_days)
     exec 9>&-  # an upload can take long: let an upgrade, which waits for the lock, go on
     if (remote_ready) && rclone_run copy /data "$remote" "${RCLONE_FILTER[@]}" --max-age "${keep}d" -v --stats 0 \
         && rclone_run delete "$remote" "${RCLONE_FILTER[@]}" --min-age "${keep}d" -v --stats 0 \
         && rclone_run rmdirs "$remote" --leave-root </dev/null; then
         say "copied to $remote (kept there $keep days)"
+        REMOTE_STATE=ok
     else
+        LAST_ERROR="the copy to $remote failed"
         printf '%serror:%s the copy to %s failed (see above). The backup is kept here; the next run tries again. Check it with: tools/backup.sh --remote-test\n' "$R" "$N" "$remote" >&2
         return 1
     fi
@@ -350,6 +383,7 @@ prune() {  # prune KEEP_DAYS: old scheduled backups, the newest finished one alw
 
 run_backup() {
     local keep ts dir installed dc_state=0 db_size dc_size="" unit_n="" start=$SECONDS  # (part is global: the EXIT trap reads it)
+    trap 'rc=$?; [ -z "${part:-}" ] || rm -rf -- "$part"; report_outcome "$rc"' EXIT  # (a run that finds the lock taken exits 0 and reports nothing)
     [ -f .env ] || die "no .env in $here"
     keep=$(backup_keep_days)
     [ -n "$(env_get SMP_BACKUP_KEY)" ] || die "SMP_BACKUP_KEY is missing in .env (./install.sh --local creates one)"
@@ -367,8 +401,7 @@ run_backup() {
     [ ! -e "$dir" ] || die "$dir exists already"
     rm -rf -- "$part"
     mkdir "$part"
-    # Whatever goes wrong, no half-made backup stays (a killed run leaves a hidden .part folder: the next prune removes it).
-    trap 'rm -rf -- "$part"' EXIT
+    # Whatever goes wrong, no half-made backup stays (the EXIT trap above; a killed run leaves a hidden .part folder: the next prune removes it).
     trap 'exit 1' INT TERM HUP
 
     # shellcheck source=tools/db-backup.sh
@@ -388,7 +421,7 @@ run_backup() {
     unit_n=$(find "$part" -maxdepth 1 -name 'domain-*.smpbackup' | wc -l)
     [ "$unit_n" != 0 ] || unit_n=""
     mv -- "$part" "$dir" || die "can't finish $dir"
-    trap - EXIT
+    BACKUP_DONE=yes REMOTE_STATE=pending  # (until remote_push says otherwise)
     say "backup $dir: database $db_size${dc_size:+, domain $dc_size}${unit_n:+, $unit_n unit domain(s)}, SMP $installed, $((SECONDS - start)) s"
     prune "$keep"
     remote_push

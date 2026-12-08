@@ -14,7 +14,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from pydantic import BaseModel, Field, IPvAnyAddress, field_validator
 from sqlalchemy import func, or_
 
@@ -73,6 +73,8 @@ class DeviceOut(ORMModel):
     room_id: uuid.UUID | None
     status: str
     retiring_at: datetime | None = None  # set while a retire waits for a module (the PC leaving the domain); status stays active
+    uninstall_requested_at: datetime | None = None  # set while its agent is asked to uninstall itself; the device is then deleted
+    agent_capabilities: list[str] | None = None  # what its agent reports it can do (None: no heartbeat since approval)
     agent_id: str | None  # the agent key's SHA-256 fingerprint (null: no enrolled agent)
     agent_version: str | None
     os_name: str | None
@@ -240,16 +242,42 @@ async def reactivate_device(device_id: uuid.UUID, ctx: Ctx = Depends(require("co
     return d
 
 
-@router.delete("/{device_id}", status_code=204)
-async def delete_device(device_id: uuid.UUID, ctx: Ctx = Depends(require("core.devices.write", any_room=True))):
-    d = await ctx.get(Device, device_id)
-    _check_write_in(ctx, d.room_id)
+async def remove_device(ctx: Ctx, d: Device, details: dict | None = None, actor: tuple[str, str] | None = None) -> None:
+    """Delete a device with its assignments, audited and announced (shared with the agent's "I was uninstalled")."""
     removed = await remove_assignments_for(ctx, TargetType.DEVICE, d.id)
-    ctx.audit("core.device.delete", d, {"hostname": d.hostname, "removed_assignments": removed})
+    ctx.audit("core.device.delete", d, {"hostname": d.hostname, "removed_assignments": removed, **(details or {})}, actor=actor)
     ctx.emit("core.device.deleted", _event(d))
     emit_policy_changed(ctx, device_id=d.id)
     await ctx.db.delete(d)
     await ctx.commit()
+
+
+@router.delete("/{device_id}", status_code=204, response_model=None, responses={202: {"model": DeviceOut}})
+async def delete_device(
+    device_id: uuid.UUID, response: Response, uninstall_agent: bool = False,
+    ctx: Ctx = Depends(require("core.devices.write", any_room=True)),
+) -> DeviceOut | None:
+    """Delete a device (204). With `uninstall_agent=true` the PC's agent is asked to uninstall itself first (202,
+    the device): it stays, with `uninstall_requested_at` set, until the agent confirms, which deletes it. Only an
+    active device whose agent reports the "uninstall" capability may be asked (else 409). A plain DELETE always
+    deletes at once, also while an uninstall is pending (the way out when the PC never comes back)."""
+    d = await ctx.get(Device, device_id)
+    _check_write_in(ctx, d.room_id)
+    if not uninstall_agent:
+        await remove_device(ctx, d)
+        return None
+    if d.status != DeviceStatus.ACTIVE:
+        raise AppError(status.HTTP_409_CONFLICT, "core.device.not_active", "only an active device's agent can be uninstalled", status=d.status)
+    if "uninstall" not in (d.agent_capabilities or []):
+        raise AppError(status.HTTP_409_CONFLICT, "core.device.uninstall_unsupported",
+                       "this device's agent is too old to uninstall itself: update it first, or remove the device without it")
+    if d.uninstall_requested_at is None:
+        d.uninstall_requested_at = datetime.now(UTC)
+        ctx.audit("core.device.uninstall_request", d, {"hostname": d.hostname})
+        ctx.emit("core.device.updated", _event(d))  # wakes the PC's long-polling heartbeat
+        await ctx.commit()
+    response.status_code = status.HTTP_202_ACCEPTED
+    return DeviceOut.model_validate(d)
 
 
 @router.get("/{device_id}/effective-policies")

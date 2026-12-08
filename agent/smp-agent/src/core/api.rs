@@ -345,6 +345,15 @@ impl Client {
         self.post("/api/v1/agent/join/status", &serde_json::json!({}), Duration::from_secs(30))
     }
 
+    /// `smp-agent uninstall` telling the server this PC no longer runs the agent (signed like
+    /// a heartbeat, answered 204). Best effort: the caller ignores a failure, so the wait is short.
+    /// An older server answers 404 (the caller doesn't care).
+    #[cfg_attr(not(windows), allow(dead_code))] // only `smp-agent uninstall` (Windows) calls it
+    pub fn uninstalled(&self) -> Result<(), ApiError> {
+        self.send("POST", "/api/v1/agent/uninstalled", "application/json", &[], b"{}", Duration::from_secs(8))?;
+        Ok(())
+    }
+
     /// With `wait`, the server may hold the answer up to its long-poll time (~25 s).
     /// The timeout is a little longer than that: a connection that died meanwhile
     /// (network change) is given up after 40 s, not hung on.
@@ -928,6 +937,14 @@ mod tests {
         assert_eq!(server.answered(), 1);
         let raw: serde_json::Value = client.post_json("/x", &serde_json::json!({}), Duration::from_secs(10)).unwrap();
         assert_eq!(raw["address"], "10.77.0.20");
+    }
+
+    #[test]
+    fn uninstalled_posts_a_signed_empty_object() {
+        let server = serve(testpki::GOOD_CERT, testpki::GOOD_KEY, "{}");
+        let client = hybrid_client(&server);
+        client.uninstalled().unwrap();
+        assert_eq!(*server.paths.lock().unwrap(), ["/api/v1/agent/uninstalled"]);
     }
 
     #[test]

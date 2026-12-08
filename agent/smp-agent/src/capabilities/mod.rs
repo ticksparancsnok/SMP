@@ -12,6 +12,7 @@ pub mod remote;
 pub mod screen;
 pub mod software;
 pub mod tunnel;
+pub mod uninstall;
 pub mod update;
 
 use std::path::PathBuf;
@@ -31,6 +32,7 @@ pub fn all(client: Arc<Client>, state_dir: PathBuf) -> Vec<Box<dyn Capability>> 
         Box::new(dns::Dns::new(client.clone(), &state_dir, crate::platform::dns_backend(state_dir.clone()))),
         Box::new(domain::Domain::new(client.clone(), &state_dir, domain_backend())),
         Box::new(guest::Guest::new(state_dir.clone())),
+        Box::new(uninstall::Uninstall::new(uninstall::launch)),
         Box::new(update::Updater::new(client, state_dir)),
     ]
 }

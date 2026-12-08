@@ -8,6 +8,7 @@ For agents (signed requests, see crypto.py; no user session involved):
     POST /join            "manage me": creates/refreshes a join request
     POST /join/status     pending | approved | retired | unknown (rejected/expired: join again)
     POST /heartbeat       report state, get the config; long-polls while unchanged
+    POST /uninstalled     "I was uninstalled": deletes the device (an uninstall was requested) or retires it
 
 For admins and managers (core.devices.write; a manager only inside their buildings):
     GET  /join-requests                       pending machines
@@ -32,6 +33,11 @@ size, SHA-256, download path of the build for the agent's platform) unless the s
 turned them off (agent settings). The agent installs it when the version differs
 from its own: the server is the source of truth, also after it went back to an older
 version. See agent/smp-agent/src/capabilities/update.rs.
+
+Uninstall: while an admin's "remove this device and uninstall the agent" is pending (Device.uninstall_requested_at),
+the config's "agent" section carries "uninstall": true. The agent (capability "uninstall") then removes itself and
+calls POST /uninstalled: that deletes the device if the uninstall was requested, else retires it (the PC's owner
+uninstalled the agent by hand).
 """
 
 from __future__ import annotations
@@ -54,6 +60,7 @@ from sqlalchemy import Table, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core import db
+from smp.core.api.devices import remove_device
 from smp.core.config import get_settings
 from smp.core.context import Ctx, client_ip, require
 from smp.core.dashboard import ONLINE_WINDOW
@@ -467,7 +474,9 @@ async def agent_config(registry, s: AsyncSession, device: Device, platform: str 
     """Every module's section of this device's config, and its version (a hash)."""
     settings = await agent_settings(s, device.org_id)
     config: dict[str, Any] = {"agent": {"heartbeat_wait_s": get_settings().agent_longpoll_seconds}}
-    if (offer := await update_offer(settings, platform, device, await rollout_settings(s, device.org_id))) is not None:
+    if device.uninstall_requested_at is not None:  # also changes the version, which wakes the agent's long poll
+        config["agent"]["uninstall"] = True  # and no update offer: an update mid-uninstall would restart the service
+    elif (offer := await update_offer(settings, platform, device, await rollout_settings(s, device.org_id))) is not None:
         config["agent"]["update"] = offer
     if settings.lan_address:  # hybrid HTTPS: the agent tries this first (Phase 3); no key = public route only
         config["agent"]["routes"] = {"lan": {"host": settings.lan_address, "port": settings.lan_port}}
@@ -555,6 +564,26 @@ async def heartbeat(request: Request):
             config, version = await agent_config(registry, s, device, body.platform)
 
     return HeartbeatOut(device_id=str(device_id), config=config, config_version=version, server_time=_server_time())
+
+
+@router.post("/uninstalled", status_code=204)
+async def uninstalled(request: Request) -> None:
+    """The agent has uninstalled itself (body ignored). An uninstall the admin asked for deletes the device; one
+    nobody asked for (the PC's owner removed the agent) retires it, keeping it and its history."""
+    found, _ = await authenticate_agent(request)
+    async with db.sessionmaker()() as s:
+        d = await s.get(Device, found.id)
+        if d is None or d.status == DeviceStatus.RETIRED:
+            raise _unauthorized("unknown device")  # deleted or retired since the signature was checked
+        ctx = Ctx(request, s, None, d.org_id)
+        actor = ("agent", d.hostname)
+        if d.uninstall_requested_at is not None:
+            await remove_device(ctx, d, {"by": "agent_uninstall"}, actor)
+        else:
+            d.status, d.retiring_at = DeviceStatus.RETIRED, None  # the agent is gone: no module can be waited for
+            ctx.audit("core.device.retire", d, {"hostname": d.hostname, "by": "agent_uninstall"}, actor=actor)
+            ctx.emit("core.device.updated", {"id": str(d.id), "hostname": d.hostname, "room_id": str(d.room_id) if d.room_id else None})
+            await ctx.commit()
 
 
 # --------------------------------------------------------------------------- admin: approvals

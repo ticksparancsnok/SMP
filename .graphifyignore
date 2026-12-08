@@ -1,0 +1,8 @@
+# graphify: files left out of the knowledge graph (see graphify-out/)
+# 83k-line DNS blocklist: data, not documentation
+Site-blocker/hosts.txt
+# UI assets and diagrams: image extraction costs a subagent per file
+*.png
+*.svg
+*.jpg
+*.ico

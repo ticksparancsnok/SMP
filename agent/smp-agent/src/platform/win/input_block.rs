@@ -64,13 +64,23 @@ pub enum Mode {
 /// A static because the hook procedures are plain functions without any context.
 static LET_THROUGH: AtomicUsize = AtomicUsize::new(0);
 
+fn random_stamp() -> usize {
+    use rand_core::{OsRng, RngCore};
+    (OsRng.next_u64() as usize).max(1)
+}
+
 /// This process's random stamp for the teacher's input (never 0), made once.
 pub fn teacher_stamp() -> usize {
     static STAMP: OnceLock<usize> = OnceLock::new();
-    *STAMP.get_or_init(|| {
-        use rand_core::{OsRng, RngCore};
-        (OsRng.next_u64() as usize).max(1)
-    })
+    *STAMP.get_or_init(random_stamp)
+}
+
+/// The stamp of the lock's own keys (lock_window.rs closes a Start menu with Esc):
+/// they pass in every mode, the teacher's stamp only in `Mode::OnlyTeacher`. Another
+/// number than the teacher's, so a locked PC still takes no remote input.
+pub fn lock_stamp() -> usize {
+    static STAMP: OnceLock<usize> = OnceLock::new();
+    *STAMP.get_or_init(random_stamp)
 }
 
 /// Switch what gets through (takes effect with the next key or mouse event).
@@ -90,6 +100,7 @@ pub struct InputBlock {
 
 impl InputBlock {
     pub fn start() -> Result<Self> {
+        lock_stamp(); // made now, not inside a hook procedure (which must answer fast)
         let (started, result) = mpsc::channel();
         let thread = std::thread::Builder::new().name("input-block".into()).spawn(move || {
             let mut hooks = match Hooks::install() {
@@ -201,10 +212,11 @@ fn install(id: WINDOWS_HOOK_ID) -> Result<HHOOK> {
 }
 
 /// Does an event with these properties get through? Only the teacher's: injected, and
-/// carrying this process's stamp, while that is allowed (LET_THROUGH not 0).
+/// carrying this process's stamp, while that is allowed (LET_THROUGH not 0), or the
+/// lock's own.
 fn lets_through(injected: bool, extra_info: usize) -> bool {
     let stamp = LET_THROUGH.load(Ordering::Relaxed);
-    stamp != 0 && injected && extra_info == stamp
+    injected && ((stamp != 0 && extra_info == stamp) || extra_info == lock_stamp())
 }
 
 /// The keyboard hook: every key ends here. `code` < 0 means "not for you, pass it on"

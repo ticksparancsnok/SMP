@@ -81,6 +81,9 @@ enum Command {
         /// Also delete this computer's identity and logs (C:\ProgramData\SMP)
         #[arg(long)]
         purge: bool,
+        /// (a remote uninstall, started by the service: afterwards delete C:\Program Files\SMP too)
+        #[arg(long, hide = true)]
+        remove_files: bool,
     },
     /// Put the PC's DNS settings back as they were before SMP's DNS resolver changed them, and
     /// remove the browser policy values SMP set (a repair; run as administrator)
@@ -203,7 +206,7 @@ fn real_main(cli: Cli) -> Result<()> {
         #[cfg(windows)]
         Command::Install { server, building } => platform::service::install(server, building)?,
         #[cfg(windows)]
-        Command::Uninstall { purge } => platform::service::uninstall(purge)?,
+        Command::Uninstall { purge, remove_files } => platform::service::uninstall(purge, remove_files)?,
         #[cfg(windows)]
         Command::DnsRestore => {
             let dir = state_path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();

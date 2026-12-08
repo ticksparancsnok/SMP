@@ -71,6 +71,15 @@ A backup only opens with the `SMP_BACKUP_KEY` in `.env`: keep `.env` and `secret
 Administrator's password) safe **away from this server**, or the backups are no use after a disk
 failure. The backups also stay on this server; to keep a copy off it too, set up a remote (below).
 
+**Backup status on the home page.** After every scheduled run, and when `./install.sh` (or
+`tools/backup.sh --install-timer`) sets the schedule, `tools/backup.sh` tells the server how it went (`smp backup report`, a
+one-off server container); administrators see a **Backups** card on the home page: when the last good backup was made, whether
+the last run failed (with the reason), whether the copy off the server worked, and a warning when the last good backup is older
+than twice the interval (the timer stopped or runs keep failing) or none was ever recorded. With `SMP_BACKUP_INTERVAL=off` the
+card only says the schedule is off. Reporting is best effort: if the database is down the run still keeps its exit code, and
+the journal says `can't tell SMP how the backup went`. A run that is killed outright reports nothing; the card then turns to
+the warning once the interval has passed twice.
+
 **Copy to another place (rclone).** After each scheduled backup SMP can copy it to any storage rclone
 supports (Backblaze B2, S3, SFTP, Google Drive, ...) and delete the copies there once they are older than
 `SMP_BACKUP_REMOTE_KEEP_DAYS` (default: the same as `SMP_BACKUP_KEEP_DAYS`). rclone runs from its Docker

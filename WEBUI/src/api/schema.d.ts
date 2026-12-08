@@ -495,7 +495,13 @@ export interface paths {
         get: operations["get_device_api_v1_devices__device_id__get"];
         put?: never;
         post?: never;
-        /** Delete Device */
+        /**
+         * Delete Device
+         * @description Delete a device (204). With `uninstall_agent=true` the PC's agent is asked to uninstall itself first (202,
+         *     the device): it stays, with `uninstall_requested_at` set, until the agent confirms, which deletes it. Only an
+         *     active device whose agent reports the "uninstall" capability may be asked (else 409). A plain DELETE always
+         *     deletes at once, also while an uninstall is pending (the way out when the PC never comes back).
+         */
         delete: operations["delete_device_api_v1_devices__device_id__delete"];
         options?: never;
         head?: never;
@@ -1147,6 +1153,27 @@ export interface paths {
          *     runs out. No database connection is held while waiting.
          */
         post: operations["heartbeat_api_v1_agent_heartbeat_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent/uninstalled": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Uninstalled
+         * @description The agent has uninstalled itself (body ignored). An uninstall the admin asked for deletes the device; one
+         *     nobody asked for (the PC's owner removed the agent) retires it, keeping it and its history.
+         */
+        post: operations["uninstalled_api_v1_agent_uninstalled_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2182,6 +2209,10 @@ export interface components {
             status: string;
             /** Retiring At */
             retiring_at?: string | null;
+            /** Uninstall Requested At */
+            uninstall_requested_at?: string | null;
+            /** Agent Capabilities */
+            agent_capabilities?: string[] | null;
             /** Agent Id */
             agent_id: string | null;
             /** Agent Version */
@@ -5324,7 +5355,9 @@ export interface operations {
     };
     delete_device_api_v1_devices__device_id__delete: {
         parameters: {
-            query?: never;
+            query?: {
+                uninstall_agent?: boolean;
+            };
             header?: never;
             path: {
                 device_id: string;
@@ -5333,6 +5366,15 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceOut"];
+                };
+            };
             /** @description Successful Response */
             204: {
                 headers: {
@@ -6779,6 +6821,24 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HeartbeatOut"];
                 };
+            };
+        };
+    };
+    uninstalled_api_v1_agent_uninstalled_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

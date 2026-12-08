@@ -234,9 +234,11 @@ class Ctx:
         target_type: str | None = None,
         target_id: Any = None,
         building_ids: list[uuid.UUID] | None = None,
+        actor: tuple[str, str] | None = None,
     ) -> None:
         """Record an audit entry in the current transaction (committed with the change).
-        `target` may be an ORM object; its class name and id are recorded.
+        `target` may be an ORM object; its class name and id are recorded. `actor` (type, name) names who
+        acted when no user is behind the request (an agent's signed request).
 
         building_ids says which buildings the entry is about (their managers may read
         it); NULL means an org-level entry. Without it they come from the target: a
@@ -251,9 +253,9 @@ class Ctx:
         self.db.add(
             AuditLog(
                 org_id=self.org_id,
-                actor_type=p.kind if p else "anonymous",
-                actor_id=str(p.id) if p else None,
-                actor_name=p.name if p else "",
+                actor_type=actor[0] if actor else p.kind if p else "anonymous",
+                actor_id=str(p.id) if p and not actor else None,
+                actor_name=actor[1] if actor else p.name if p else "",
                 action=action,
                 target_type=target_type,
                 target_id=str(target_id) if target_id is not None else None,
