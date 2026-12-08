@@ -173,6 +173,8 @@ fn real_main(cli: Cli) -> Result<()> {
                 let r = agent.client.join(&core::sysinfo::SysInfo::collect())?;
                 if r.status == "rejected" {
                     println!("{REJECTED_NOTE}");
+                } else if r.status == "retired" {
+                    println!("{RETIRED_NOTE}");
                 } else {
                     show_fingerprint(&r.fingerprint_display);
                 }
@@ -220,6 +222,10 @@ fn real_main(cli: Cli) -> Result<()> {
 /// What to tell an admin installing on a machine SMP was told to reject.
 pub const REJECTED_NOTE: &str = "SMP rejected this computer earlier, so no new request appears. \
 An admin can allow it again in SMP: Devices -> Rejected computers -> Allow again.";
+
+/// What to tell an admin installing on a machine whose device SMP retired.
+pub const RETIRED_NOTE: &str = "SMP retired this computer's device, so no new request appears. \
+To manage it again, reactivate the device in SMP (Devices).";
 
 pub fn show_fingerprint(fp: &str) {
     println!();

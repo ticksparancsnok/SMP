@@ -119,6 +119,11 @@ pub fn console_account() -> (Option<String>, Option<String>) {
     (user, sid)
 }
 
+/// No local accounts to tell apart here: unknown.
+pub fn console_user_local_admin() -> Option<bool> {
+    None
+}
+
 /// There are no logon tokens here: nobody is in the staff group (the session guard's offline check).
 pub fn console_user_in_group(_group_sid: &str) -> bool {
     false

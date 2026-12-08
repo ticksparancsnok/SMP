@@ -46,6 +46,7 @@ from smp.core.events import Event
 from smp.core.models import Device, DeviceStatus
 from smp.core.orgs import host_name, resolve_org
 from smp.modules.agent import crypto
+from smp.modules.agentdns import BLOCK_TTL
 
 log = logging.getLogger(__name__)
 
@@ -62,6 +63,7 @@ class DeviceEntry:
     enabled: bool
     upstream: tuple[str, int]
     unfiltered: tuple[str, int] | None = None  # a staff PC's queries go here instead (agentdns.unfiltered_target)
+    extra_block: frozenset[str] = frozenset()  # the building/room/device's own blocked domains (dns policy, DnsListPolicy)
 
 
 def unauthorized(why: str) -> AppError:
@@ -97,6 +99,41 @@ def query_name(wire: bytes) -> str:
     return ".".join(labels) or "."
 
 
+_TYPE_A, _TYPE_AAAA, _TYPE_SVCB, _TYPE_HTTPS = 1, 28, 64, 65
+
+
+def blocked_answer(wire: bytes, blocked: frozenset[str]) -> bytes | None:
+    """The sinkhole's answer for a blocked name (schoolfilter.go ServeDNS), or None when the query is not for a
+    blocked name (the name or a parent domain in `blocked`) or not of a type the sinkhole answers itself (A, AAAA,
+    HTTPS, SVCB; any other type goes on to the real resolver there too). A: 0.0.0.0 and AAAA: :: with BLOCK_TTL,
+    which is what the agent turns the sinkhole's block page address and ::1 into on the DoH route; HTTPS/SVCB:
+    an empty NOERROR. Authoritative, recursion available, the question copied.
+    shortcut: no EDNS OPT record in the answer (the sinkhole's server adds one), the agent does not need it."""
+    name = query_name(wire).lower()
+    if name in ("?", "."):
+        return None
+    labels = name.split(".")
+    if not any(".".join(labels[i:]) in blocked for i in range(len(labels))):
+        return None
+    try:
+        end = 12
+        while wire[end]:
+            end += 1 + wire[end]
+        qtype = int.from_bytes(wire[end + 1 : end + 3], "big")
+        question = wire[12 : end + 5]
+    except IndexError:
+        return None
+    if len(question) != end + 5 - 12 or qtype not in (_TYPE_A, _TYPE_AAAA, _TYPE_SVCB, _TYPE_HTTPS):
+        return None
+    rd = wire[2] & 0x01  # RD is copied from the query
+    answer = bytes(wire[0:2]) + bytes([0x84 | rd, 0x80]) + b"\x00\x01"  # QR AA RD / RA, NOERROR; one question
+    if qtype in (_TYPE_SVCB, _TYPE_HTTPS):
+        return answer + b"\x00\x00\x00\x00\x00\x00" + question
+    rdata = bytes(4) if qtype == _TYPE_A else bytes(16)
+    return (answer + b"\x00\x01\x00\x00\x00\x00" + question + b"\xc0\x0c" + qtype.to_bytes(2, "big")
+            + b"\x00\x01" + BLOCK_TTL.to_bytes(4, "big") + len(rdata).to_bytes(2, "big") + rdata)
+
+
 class _UdpQuery(asyncio.DatagramProtocol):
     def __init__(self, query: bytes, answer: asyncio.Future[bytes]) -> None:
         self.query, self.answer = query, answer
@@ -128,6 +165,9 @@ class DohProxy:
         self.udp_timeout = 3.0  # per attempt; two UDP attempts and a TCP one stay below nginx's 10 s
         self.tcp_timeout = 3.0
         self.retries = 1
+        self.unfiltered_timeout = 1.0  # the whole unfiltered try, its name lookup included: then the filtered try still fits nginx's 10 s
+        self.dead_ttl = 20.0  # an unfiltered upstream that failed is not tried again for this long (the filtered path at once)
+        self._dead: dict[tuple[str, int], float] = {}
         self.max_inflight = 256
         self.inflight = 0
         self._devices: dict[str, tuple[float, DeviceEntry | None]] = {}
@@ -160,7 +200,7 @@ class DohProxy:
 
     async def _load(self, fingerprint: str) -> DeviceEntry | None:
         """The one database lookup per device per ttl."""
-        from smp.modules.agentdns import agentdns_enabled, load_settings, unfiltered_target, upstream_of
+        from smp.modules.agentdns import agentdns_enabled, extra_blocked, load_settings, unfiltered_target, upstream_of
 
         async with db.sessionmaker()() as s:
             rows = (await s.execute(
@@ -174,6 +214,7 @@ class DohProxy:
                 return None
             policy = await agentdns_enabled(s, device)
             enabled, unfiltered = policy is not None, None
+            extra = await extra_blocked(s, device) if policy is not None else frozenset()
             try:
                 settings = await load_settings(s, device.org_id)
                 upstream = upstream_of(settings)
@@ -183,7 +224,7 @@ class DohProxy:
                 log.warning("agentdns: SMP_DNS_UPSTREAM is not host:port")
                 enabled = False
                 upstream = ("", 0)
-            return DeviceEntry(device.id, device.org_id, parsed[0], enabled, upstream, unfiltered)
+            return DeviceEntry(device.id, device.org_id, parsed[0], enabled, upstream, unfiltered, extra)
 
     async def device(self, fingerprint: str) -> DeviceEntry | None:
         now = self.clock()
@@ -256,6 +297,23 @@ class DohProxy:
         if len(answer) < MIN_QUERY or answer[:2] != query[:2] or not answer[2] & 0x80:
             raise OSError("the upstream's answer does not match the query")
         return answer
+
+    async def resolve_unfiltered(self, upstream: tuple[str, int], query: bytes) -> bytes | None:
+        """The unfiltered upstream's answer, or None when the query must take the filtered path (it is dead, slow or
+        failed). A failure marks it dead for dead_ttl, so a down resolver costs the first query one unfiltered_timeout
+        and the rest nothing, and the two tries together stay below nginx's 10 s."""
+        now = self.clock()
+        if self._dead.get(upstream, 0.0) > now:
+            return None
+        try:
+            async with asyncio.timeout(self.unfiltered_timeout):
+                return await self.resolve(upstream, query)
+        except AppError as e:
+            if e.status_code != status.HTTP_503_SERVICE_UNAVAILABLE:  # busy says nothing about the upstream
+                self._dead[upstream] = now + self.dead_ttl
+        except TimeoutError:
+            self._dead[upstream] = now + self.dead_ttl
+        return None
 
     async def resolve(self, upstream: tuple[str, int], query: bytes) -> bytes:
         """Forward one query and return the answer unchanged. 503 over the in-flight cap,

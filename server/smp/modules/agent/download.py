@@ -58,6 +58,13 @@ def url_path(platform: Platform) -> str:
     return f"/downloads/{platform.file}"
 
 
+def platform_of_os(os_name: str | None) -> str:
+    """The platform of a device from the OS name its agent reported (the device doesn't store the
+    platform it sends in the heartbeat). shortcut: Windows or not; add a case when a platform
+    other than windows-x86_64 and linux-x86_64 ships."""
+    return DEFAULT_PLATFORM if not os_name or os_name.startswith("Windows") else "linux-x86_64"
+
+
 def platform_for_file(file_name: str) -> Platform | None:
     return next((p for p in PLATFORMS.values() if p.file == file_name), None)
 

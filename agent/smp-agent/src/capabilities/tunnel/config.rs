@@ -10,6 +10,7 @@
 //!  "endpoints": [{"kind": "lan", "host": "192.168.1.10", "port": 51820},
 //!                {"kind": "public", "host": "smp.example.org", "port": 51820}],
 //!  "address": "10.77.0.20",            <- absent until this PC registered its key
+//!  "peer_public_key": "<base64>",      <- the key the server holds for this PC (with "address"); absent from older servers
 //!  "allowed_ips": ["10.77.0.1/32", "172.31.255.10/32"], "keepalive": 25}
 //! ```
 //!
@@ -115,6 +116,9 @@ pub struct TunnelConfig {
     /// This PC's tunnel address: None until it registered its key (and the next config
     /// version carries it).
     pub address: Option<Ipv4Addr>,
+    /// The public key the server holds for this PC (None: an older server, or none registered).
+    /// A different one from ours means the server lost our registration: register again.
+    pub peer_public_key: Option<[u8; 32]>,
     pub allowed_ips: Vec<Cidr4>,
     pub keepalive: u16,
 }
@@ -122,10 +126,15 @@ pub struct TunnelConfig {
 impl TunnelConfig {
     /// Can `self` (a new config) replace `other` (the one running) without a restart? Same
     /// settings, and the address may only be added or repeated: one that is gone means the
-    /// server dropped this PC's peer (a new subnet, say), which needs a new registration.
+    /// server dropped this PC's peer (a new subnet, say), which needs a new registration. The
+    /// peer key: the running config holds this PC's own key (worker.rs), so a different one in the
+    /// new config means the server lost our registration (a restored backup) and needs the same;
+    /// no key on either side (an older server) says nothing.
     pub fn compatible_with(&self, other: &TunnelConfig) -> bool {
         let same_address = other.address.is_none() || self.address == other.address;
-        same_address && Self { address: None, ..self.clone() } == Self { address: None, ..other.clone() }
+        let same_peer = self.peer_public_key.is_none() || other.peer_public_key.is_none() || self.peer_public_key == other.peer_public_key;
+        let plain = |c: &Self| Self { address: None, peer_public_key: None, ..c.clone() };
+        same_address && same_peer && plain(self) == plain(other)
     }
 
     pub fn endpoint(&self, kind: Kind) -> Option<&Endpoint> {
@@ -184,6 +193,9 @@ fn parse_enabled(section: &Value) -> Result<TunnelConfig, String> {
     // A malformed address counts as "not given": registering again fixes it.
     let address = section.get("address").and_then(Value::as_str).and_then(|a| a.trim().parse::<Ipv4Addr>().ok());
 
+    // Same for the peer key: malformed or absent counts as "not given" (today's behaviour).
+    let peer_public_key = section.get("peer_public_key").and_then(Value::as_str).and_then(decode_key);
+
     let mut allowed_ips: Vec<Cidr4> = Vec::new();
     for item in section.get("allowed_ips").and_then(Value::as_array).ok_or("no allowed_ips")? {
         let text = item.as_str().ok_or("allowed_ips: not a text")?;
@@ -207,7 +219,7 @@ fn parse_enabled(section: &Value) -> Result<TunnelConfig, String> {
         .and_then(Value::as_u64)
         .map_or(DEFAULT_KEEPALIVE, |k| k.clamp(5, 600) as u16);
 
-    Ok(TunnelConfig { gateway_public_key, lan, public, address, allowed_ips, keepalive })
+    Ok(TunnelConfig { gateway_public_key, lan, public, address, peer_public_key, allowed_ips, keepalive })
 }
 
 /// A host name or an IP address: no scheme, port, path or spaces.
@@ -348,6 +360,23 @@ mod tests {
         assert!(!without.compatible_with(&with), "the server forgot this PC");
         assert!(!other.compatible_with(&with), "readdressed");
         assert!(without.compatible_with(&without));
+    }
+
+    #[test]
+    fn the_peer_key_is_optional_and_only_a_different_one_is_news() {
+        let mut s = full();
+        assert_eq!(on(&s).peer_public_key, None, "an older server sends none");
+        s["peer_public_key"] = json!(STANDARD.encode([5u8; 32]));
+        let ours = on(&s);
+        assert_eq!(ours.peer_public_key, Some([5u8; 32]));
+        s["peer_public_key"] = json!("not a key");
+        assert_eq!(on(&s).peer_public_key, None, "malformed counts as not given");
+        let mut stale = ours.clone();
+        stale.peer_public_key = Some([6u8; 32]);
+        let mut none = ours.clone();
+        none.peer_public_key = None;
+        assert!(ours.compatible_with(&ours) && none.compatible_with(&ours) && ours.compatible_with(&none), "same, or no key on one side");
+        assert!(!stale.compatible_with(&ours), "the server holds another key than the running (our) one: register again");
     }
 
     #[test]

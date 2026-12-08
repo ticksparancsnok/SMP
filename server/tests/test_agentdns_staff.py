@@ -5,11 +5,14 @@
 """Staff exempt from DNS filtering: the dns switch `staff_unfiltered` (D-L4), the setting `unfiltered_upstream`, the permission
 agentdns.unfiltered, the PC's config, the proxy's choice of upstream and the audit entry."""
 
+import socket
+import time
+
 import pytest
 from sqlalchemy import select
 
 from smp.core import db
-from smp.core.models import AuditLog
+from smp.core.models import AuditLog, Organization
 from tests.conftest import make_building
 from tests.test_agentdns import (  # noqa: F401
     FakeDns,
@@ -84,6 +87,31 @@ async def test_a_staff_session_lifts_the_browsers_block_list(app, admin, monkeyp
     assert (await config(app, agent))["agentdns"]["browser_blocklist"] == ["friv.com"]
 
 
+async def test_a_local_administrator_counted_as_staff_resolves_unfiltered(app, admin, monkeypatch):
+    """directory setting local_admins_are_staff: no SMP user behind the session, so the staff flag alone decides
+    (the dns switch and the unfiltered upstream still have to be on)."""
+    agent, device_id = await staff_school(app, admin, monkeypatch)
+    local_sid = "S-1-5-21-9-8-7-1001"
+    r = await admin.put("/api/v1/modules/directory/settings", json={"local_admins_are_staff": True})
+    assert r.status_code == 200, r.text
+    await settle(app)
+
+    async def local_login(**kw) -> dict:
+        return (await agent.heartbeat(user="pcadmin", user_sid=local_sid, **kw)).json()["config"]["agentdns"]
+
+    cfg = await local_login(user_local_admin=True)
+    assert cfg["unfiltered"] is True and "lan" not in cfg and "browser_blocklist" not in cfg
+    assert (await status_of(admin))[device_id]["unfiltered"] is True
+    assert "unfiltered" not in await local_login(user_local_admin=False)  # a plain local account: filtered
+    assert (await status_of(admin))[device_id]["unfiltered"] is False
+
+    await local_login(user_local_admin=True)
+    r = await admin.put("/api/v1/modules/dns/settings", json={"staff_unfiltered": False})  # the switch still decides
+    assert r.status_code == 200, r.text
+    await settle(app)
+    assert "unfiltered" not in await local_login(user_local_admin=True)
+
+
 async def test_the_switch_is_off_by_default(app, admin, monkeypatch):
     assert (await admin.get("/api/v1/modules/dns/settings")).json()["staff_unfiltered"] is False
     agent, device_id = await staff_school(app, admin, monkeypatch, switch=False)
@@ -110,7 +138,7 @@ async def test_setting_validation(admin):
     ok = await configure(admin, unfiltered_upstream=" 10.0.0.53 ")
     assert ok["unfiltered_upstream"] == "10.0.0.53:53"
     assert (await configure(admin, unfiltered_upstream="10.0.0.53:5353"))["unfiltered_upstream"] == "10.0.0.53:5353"
-    for bad in ("resolver.local", "resolver.local:53", "10.0.0.53:0", "10.0.0.53:99999", "224.0.0.1", "1.2.3"):
+    for bad in ("resolver.local:0", "resolver.local:99999", "10.0.0.53:0", "10.0.0.53:99999", "224.0.0.1", "1.2.3"):
         r = await admin.put("/api/v1/modules/agentdns/settings", json={"unfiltered_upstream": bad})
         assert r.status_code == 422, bad  # never a 500
     assert (await configure(admin, unfiltered_upstream=""))["unfiltered_upstream"] == ""
@@ -143,6 +171,93 @@ async def test_proxy_flips_upstream_with_the_staff_session_and_falls_back(app, a
         assert await ask() == (3, 2)
     finally:
         host.stop()
+
+
+async def test_a_dead_unfiltered_upstream_costs_one_short_try_then_nothing(app, admin, monkeypatch, dns):  # noqa: F811
+    host = await FakeDns().start()
+    try:
+        agent, _ = await staff_school(app, admin, monkeypatch)
+        await configure(admin, lan_address="10.1.2.3", upstream=f"127.0.0.1:{dns.port}", unfiltered_upstream=f"127.0.0.1:{host.port}")
+        await settle(app)
+        proxy = app.state.registry.get("agentdns").proxy  # udp_timeout stays 3 s: the unfiltered try must be cut short by itself
+        proxy.unfiltered_timeout, proxy.dead_ttl = 0.3, 20.0
+        now = [1000.0]
+        proxy.clock = lambda: now[0]
+        await login(agent, "teacher")
+        await settle(app)
+        host.mode = "silent"
+
+        started = time.monotonic()
+        assert (await doh(agent, make_query())).status_code == 200  # the filtered answer
+        assert time.monotonic() - started < 1.5 and (len(dns.udp), len(host.udp)) == (1, 1)
+        assert (await doh(agent, make_query())).status_code == 200
+        assert (len(dns.udp), len(host.udp)) == (2, 1)  # marked dead: not asked again, filtered at once
+
+        now[0] += 21  # the mark expires; a resolver that is back is used again
+        host.mode = "answer"
+        assert (await doh(agent, make_query())).status_code == 200
+        assert (len(dns.udp), len(host.udp)) == (2, 2)
+    finally:
+        host.stop()
+
+
+async def test_the_unfiltered_upstream_may_be_a_host_name(app, admin, monkeypatch, dns):  # noqa: F811
+    host = await FakeDns().start()
+    real = socket.getaddrinfo
+    broken = [False]
+
+    def getaddrinfo(name, port, *a, **kw):  # the system resolver: resolver.test is the fake host's resolver
+        if name == "resolver.test":
+            if broken[0]:
+                raise socket.gaierror(socket.EAI_NONAME, "unknown")
+            return [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("127.0.0.1", port))]
+        return real(name, port, *a, **kw)
+
+    try:
+        agent, device_id = await staff_school(app, admin, monkeypatch)
+        cfg = await configure(admin, lan_address="10.1.2.3", upstream=f"127.0.0.1:{dns.port}", unfiltered_upstream=f"Resolver.Test:{host.port}")
+        assert cfg["unfiltered_upstream"] == f"resolver.test:{host.port}"
+        await settle(app)
+        monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+        await login(agent, "teacher")
+        await settle(app)
+        assert (await doh(agent, make_query())).status_code == 200
+        assert (len(dns.udp), len(host.udp)) == (0, 1)  # forwarded to what the name resolves to
+        assert (await status_of(admin))[device_id]["unfiltered"] is True
+
+        broken[0] = True  # the name no longer resolves: filtered, once, then not tried again for a while
+        proxy = app.state.registry.get("agentdns").proxy
+        proxy._addresses.clear()
+        assert (await doh(agent, make_query())).status_code == 200
+        assert (len(dns.udp), len(host.udp)) == (1, 1)
+        assert any(t > proxy.clock() for t in proxy._dead.values())
+    finally:
+        host.stop()
+
+
+@pytest.mark.usefixtures("no_sinkhole_sync")
+async def test_switching_dns_off_clears_what_the_module_remembers_for_the_unit(app, admin, monkeypatch):
+    agent, device_id = await staff_school(app, admin, monkeypatch)
+    module = app.state.registry.get("agentdns")
+    module._unfiltered.clear()  # the module outlives the tests: what earlier ones left is another unit's
+    module.reports.clear()
+    await login(agent, "teacher")
+    assert (await agent.post("/api/v1/agentdns/agent/state", {"state": "active", "route": "doh"})).status_code == 204
+    await module.browser_lists.get(await _org_id())
+    assert [str(d) for d in module._unfiltered] == [device_id] and module.reports and module.browser_lists._cached
+
+    await switch(admin, "dns", False)
+    await settle(app)
+    assert not module._unfiltered and not module.reports and not module.browser_lists._cached
+    async with db.sessionmaker()() as s:  # the unfiltered period ends in the audit log, as a logoff would
+        actions = (await s.execute(select(AuditLog.action).where(
+            AuditLog.target_id == device_id, AuditLog.action.like("agentdns.unfiltered.%")).order_by(AuditLog.id))).scalars().all()
+    assert actions == ["agentdns.unfiltered.start", "agentdns.unfiltered.stop"]
+
+
+async def _org_id():
+    async with db.sessionmaker()() as s:
+        return await s.scalar(select(Organization.id).limit(1))
 
 
 async def test_audit_entry_when_a_pc_switches_to_or_from_unfiltered(app, admin, monkeypatch):

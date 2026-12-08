@@ -114,7 +114,7 @@ tmp=$(mktemp -d /tmp/dc-restore.XXXXXX)
 trap 'rm -rf "$tmp" "$stage"' EXIT
 
 say "reading the backup ..."
-cat > "$tmp/in" || die "could not read stdin"
+cat > "$tmp/in" || die "could not read stdin (is $tmp, the container's /tmp, full?)"
 [ -s "$tmp/in" ] || die "the backup on stdin is empty"
 
 # Room in the volume: the unpacked backup (staging) has to fit next to the files in use and
@@ -122,6 +122,18 @@ cat > "$tmp/in" || die "could not read stdin"
 # 10 percent and 64 MB for rounding and what the rebuild of SYSVOL's permissions adds.
 need=$(python3 -I /smp/backup-tool.py size "$tmp/in") || die "the input is not a valid domain backup; the volume was not changed"
 case $need in '' | *[!0-9]*) die "could not size the backup; the volume was not changed" ;; esac
+# Room in $tmp (the container's /tmp, usually small): the copy of stdin is there already; --rebuild adds
+# prep.tar (a plain tar of the whole backup: about the unpacked size) and, while it is written, a copy of
+# sam.ldb (at most that again), so 2 x the unpacked size. This is taken from the archive's contents, not a
+# multiple of the .tar.bz2 (3 x its size would be too little for a database that compresses well). The normal
+# restore keeps only small logs and smb.conf in $tmp. Plus 10 percent and 64 MB, as for the volume below.
+tneed=0
+[ "$rebuild" = 0 ] || tneed=$((need * 2))
+tneed=$((tneed + tneed / 10 + 64 * 1024 * 1024))
+tfree=$(df -Pk "$tmp" | awk 'NR == 2 { print $4 * 1024 }')
+case $tfree in '' | *[!0-9]*) die "could not read the free space of $tmp; the volume was not changed" ;; esac
+[ "$tfree" -ge "$tneed" ] \
+    || die "not enough free space in $tmp (the container's /tmp): the restore needs about $((tneed / 1048576)) MB free there, $((tfree / 1048576)) MB are. Nothing was changed. Free space there, or give the container a larger /tmp (a tmpfs or a volume mounted at /tmp)"
 [ "$rebuild" = 0 ] || need=$((need * 2))   # shortcut: a guess (samba-tool unpacks the archive, then SYSVOL once more), upgrade if a rebuild runs out of space
 need=$((need + need / 10 + 64 * 1024 * 1024))
 free=$(df -Pk "$data" | awk 'NR == 2 { print $4 * 1024 }')

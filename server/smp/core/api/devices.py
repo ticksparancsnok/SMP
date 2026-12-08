@@ -170,6 +170,9 @@ async def update_device(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "core.device.use_retire_actions",
             "use POST /devices/{id}/retire to retire a device and POST /devices/{id}/reactivate to bring it back",
         )
+    if d.retiring_at is not None and changes.get("status", d.status) != d.status:
+        # Refused, not cleared: clearing would silently cancel a leave that is under way (the PC would rejoin).
+        raise AppError(status.HTTP_409_CONFLICT, "core.device.retiring", "this device is being retired: cancel the retire first")
     old_room = d.room_id
     for k, v in changes.items():
         setattr(d, k, v)
@@ -195,9 +198,10 @@ async def retire_device(
     waiting = False
     if not force:
         org = await ctx.get_org()
-        for mod in ctx.registry:  # every on module is asked, so each one starts what it must
-            if module_on(ctx.registry, org, mod.name) and await mod.device_retiring(ctx.db, d):
-                waiting = True
+        async with ctx.db.begin_nested():  # all or nothing: a hook that raises leaves no earlier hook's change behind
+            for mod in ctx.registry:  # every on module is asked, so each one starts what it must
+                if module_on(ctx.registry, org, mod.name) and await mod.device_retiring(ctx.db, d):
+                    waiting = True
     if waiting:
         d.retiring_at = datetime.now(UTC)
     else:

@@ -1823,6 +1823,51 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/domainjoin/devices/{device_id}/repair": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Repair
+         * @description Repair the broken trust of a computer (`trust_broken`): it is told to leave the domain (the account is kept), and
+         *     once it has left (service.py) it joins again, reusing the account. Two restarts, and domain logons fail until it is
+         *     back. Needs the permission for the computer's room, like Retry join.
+         */
+        post: operations["repair_api_v1_domainjoin_devices__device_id__repair_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/domainjoin/devices/{device_id}/retry-leave": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Retry Leave
+         * @description A PC whose leave failed (`leave_failed`) is told to leave again: the row is `leaving` again, without the error, and
+         *     the agent is woken. Not the join retry: that one needs the policy and `domainjoin.manage`, both gone while Domain is
+         *     off, which is when most leaves happen; whoever may retire the computer may retry its leave. The agent paces its own
+         *     attempts (its back-off grows to 30 minutes), so the PC may take a while to report.
+         */
+        post: operations["retry_leave_api_v1_domainjoin_devices__device_id__retry_leave_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -2052,6 +2097,11 @@ export interface components {
              */
             unfiltered: boolean;
             reported?: components["schemas"]["Reported"] | null;
+            /**
+             * Awaiting Report
+             * @default false
+             */
+            awaiting_report: boolean;
         };
         /** DeviceJoin */
         DeviceJoin: {
@@ -2098,6 +2148,16 @@ export interface components {
              * @default false
              */
             name_taken: boolean;
+            /**
+             * Leave Capable
+             * @default true
+             */
+            leave_capable: boolean;
+            /**
+             * Repairing
+             * @default false
+             */
+            repairing: boolean;
         };
         /** DeviceOut */
         DeviceOut: {
@@ -2564,7 +2624,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "approved" | "rejected" | "unknown";
+            status: "pending" | "approved" | "retired" | "rejected" | "unknown";
             /** Fingerprint */
             fingerprint: string;
             /** Fingerprint Display */
@@ -7853,6 +7913,68 @@ export interface operations {
         };
     };
     retry_api_v1_domainjoin_devices__device_id__retry_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceJoin"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    repair_api_v1_domainjoin_devices__device_id__repair_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeviceJoin"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retry_leave_api_v1_domainjoin_devices__device_id__retry_leave_post: {
         parameters: {
             query?: never;
             header?: never;

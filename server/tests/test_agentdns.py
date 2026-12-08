@@ -120,6 +120,8 @@ def fresh_proxy(app, monkeypatch):
     proxy.ttl, proxy.negative_ttl, proxy.max_entries = 60.0, 10.0, 8192
     proxy.udp_timeout, proxy.tcp_timeout, proxy.retries, proxy.max_inflight = 3.0, 3.0, 1, 256
     proxy.inflight = 0
+    proxy.unfiltered_timeout, proxy.dead_ttl = 1.0, 20.0
+    proxy._dead.clear()
     proxy.clock = time.monotonic
     app.state.registry.get("agentdns").browser_lists.invalidate()
     settings = get_settings()

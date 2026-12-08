@@ -268,13 +268,23 @@ async def _unit_add(args) -> None:
     print(f"next: smp bootstrap --org-slug {slug} --org-name {name!r} ...  (its first admin)")  # ruff: ignore[print]
 
 
+def _confirm(question: str) -> bool:
+    """Ask on the terminal; no terminal (a script) counts as no."""
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
 async def _modules(args) -> None:
     """`smp modules`: which features each unit has on; `--enable/--disable FEATURE` switches one for a unit
     (the same column and audit entry as the Modules page; agents pick it up at their next heartbeat)."""
     from smp.core import db  # ruff: ignore[import-outside-top-level]
     from smp.core.config import get_settings  # ruff: ignore[import-outside-top-level]
+    from smp.core.errors import AppError  # ruff: ignore[import-outside-top-level]
+    from smp.core.features import check_toggle  # ruff: ignore[import-outside-top-level]
     from smp.core.models import AuditLog, Organization  # ruff: ignore[import-outside-top-level]
-    from smp.core.orgs import feature_enabled, iter_orgs, missing_requirements, required_by, set_feature  # ruff: ignore[import-outside-top-level]
+    from smp.core.orgs import feature_enabled, iter_orgs, set_feature  # ruff: ignore[import-outside-top-level]
     from smp.modules import build_registry  # ruff: ignore[import-outside-top-level]
 
     registry = build_registry(get_settings().enabled_module_names())
@@ -289,10 +299,15 @@ async def _modules(args) -> None:
                 org = (await s.execute(select(Organization).where(Organization.slug == await _org_slug(s, args.org_slug)))).scalar_one_or_none()
                 if org is None:
                     sys.exit("no such unit")
-                if args.enable and (missing := missing_requirements(registry, org, change)):
-                    sys.exit(f"{change} needs {', '.join(missing)}")
-                if args.disable and (rb := await required_by(registry, s, org, change)):
-                    sys.exit(f"{change} is needed by {', '.join(rb)}: switch that off first")
+                try:
+                    details = await check_toggle(registry, s, org, change, bool(args.enable))
+                except AppError as e:
+                    sys.exit(str(e.detail))
+                for key, counts in details.items():  # the Domain switch: how many PCs it moves
+                    print(f"{key}: " + ", ".join(f"{k}={v}" for k, v in counts.items()))  # ruff: ignore[print]
+                if details:
+                    if not args.yes and not _confirm(f"switch {change} {'on' if args.enable else 'off'} for {org.slug}?"):
+                        sys.exit("not switched (answer y, or pass --yes)")
                 set_feature(registry, org, change, bool(args.enable))
                 s.add(AuditLog(org_id=org.id, actor_type="system", actor_name="cli", action="core.modules.toggle",
                                target_type="organization", target_id=str(org.id),
@@ -923,6 +938,7 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     mg = mo.add_mutually_exclusive_group()
     mg.add_argument("--enable", metavar="FEATURE", default=None)
     mg.add_argument("--disable", metavar="FEATURE", default=None)
+    mo.add_argument("--yes", "-y", action="store_true", help="don't ask before a switch that moves PCs (Domain)")
     mo.set_defaults(func=lambda a: asyncio.run(_modules(a)))
 
     st = sub.add_parser("status", help="database reachable? school set up? (KEY=value lines)")  # ruff: ignore[line-too-long]

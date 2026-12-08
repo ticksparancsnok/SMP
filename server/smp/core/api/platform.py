@@ -17,6 +17,7 @@ from smp.core.context import Ctx, get_ctx, module_disabled, require
 from smp.core.dashboard import audit_in_scope
 from smp.core.db import utcnow
 from smp.core.errors import AppError
+from smp.core.features import check_toggle, note_switch
 from smp.core.models import ApiToken, AuditLog, ModuleSetting
 from smp.core.module import Widget
 from smp.core.orgs import feature_enabled, missing_requirements, module_on, required_by, set_feature
@@ -109,32 +110,14 @@ async def toggle_feature(name: str, body: FeatureToggleIn, ctx: Ctx = Depends(re
     """Switch a feature on or off for the caller's own unit. Off: its modules look absent (routes 404
     `module.disabled`, no permissions, nav, policies or agent config); the data stays."""
     feature = name
-    mods = ctx.registry.feature_modules(feature)
-    if not mods:
-        raise AppError(status.HTTP_404_NOT_FOUND, "module.unknown_feature", f"no such feature: {feature}", feature=feature)
     org = await ctx.get_org()
-    if body.enabled:
-        if missing := missing_requirements(ctx.registry, org, feature):
-            raise AppError(
-                status.HTTP_422_UNPROCESSABLE_CONTENT, "module.requires", f"{feature} needs {', '.join(missing)}",
-                feature=feature, requires=missing,
-            )
-        for m in mods:
-            if reason := await m.feature_available(ctx.db, org):
-                raise AppError(status.HTTP_409_CONFLICT, "module.unavailable", reason, feature=feature)
-    elif rb := await required_by(ctx.registry, ctx.db, org, feature):
-        raise AppError(
-            status.HTTP_409_CONFLICT, "module.required_by", f"{feature} is needed by {', '.join(rb)}",
-            feature=feature, required_by=rb,
-        )
-    details: dict[str, Any] = {}
-    for m in mods:
-        details.update(await m.toggle_check(ctx.db, org, body.enabled))
+    details = await check_toggle(ctx.registry, ctx.db, org, feature, body.enabled)
     if not body.dry_run:
         set_feature(ctx.registry, org, feature, body.enabled)
         ctx.audit("core.modules.toggle", org, {"feature": feature, "enabled": body.enabled})
         ctx.emit("core.modules.changed", {"org_id": str(org.id), "feature": feature})
         await ctx.commit()
+        note_switch(org.id, feature, body.enabled)  # the watcher mustn't announce it a second time
     return FeatureToggleOut(**(await _feature_out(ctx, feature)).model_dump(), details=details)
 
 

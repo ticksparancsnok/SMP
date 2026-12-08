@@ -90,7 +90,7 @@ async def test_off_module_leaves_dashboard_policies_and_agent_config(app, org, a
     assert "classroom" not in config and "agent" in config
     assert not any(w["id"].startswith("classroom.") for w in (await admin.get("/api/v1/dashboard")).json())
     r = await admin.post("/api/v1/policies", json={"kind": "classroom", "name": "mon2", "data": {}})
-    assert r.status_code == 422
+    assert r.status_code == 422 and r.json()["code"] == "module.disabled" and r.json()["params"] == {"module": "classroom"}
     assert (await admin.patch(f"/api/v1/policies/{pol.json()['id']}", json={"name": "renamed"})).status_code == 422
     assert pol.json()["id"] not in [p["id"] for p in (await admin.get("/api/v1/policies")).json()]
     assert (await admin.get("/api/v1/classroom/rooms")).status_code == 404

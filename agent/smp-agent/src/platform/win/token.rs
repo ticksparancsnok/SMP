@@ -24,6 +24,17 @@ pub fn session_user_in_group(session: u32, group_sid: &str) -> Option<bool> {
 
 /// `session_user_in_group`, with the user's own SID read from the same token (so the two belong together).
 pub fn session_user_sid_in_group(session: u32, group_sid: &str) -> Option<(String, bool)> {
+    user_sid_in_group(session, group_sid, false)
+}
+
+/// Is the user a member of `group_sid`, filtered or not? Under UAC the token WTSQueryUserToken gives for an
+/// administrator is the filtered one, where Administrators is "deny only": the user is still a member of the group
+/// (what we ask here), just not elevated. None: couldn't tell.
+pub fn session_user_is_member(session: u32, group_sid: &str) -> Option<bool> {
+    user_sid_in_group(session, group_sid, true).map(|(_, found)| found)
+}
+
+fn user_sid_in_group(session: u32, group_sid: &str, deny_only_counts: bool) -> Option<(String, bool)> {
     // SAFETY: every handle and allocation made here is released before returning; the buffer is
     // 8-byte aligned and sized by the first GetTokenInformation call, and `GroupCount` entries of
     // TOKEN_GROUPS.Groups lie inside it (that is how Windows lays the variable-length struct out).
@@ -42,7 +53,9 @@ pub fn session_user_sid_in_group(session: u32, group_sid: &str) -> Option<(Strin
         ConvertStringSidToSidW(&HSTRING::from(group_sid), &mut wanted).ok()?;
         let groups = &*(buf.as_ptr() as *const TOKEN_GROUPS);
         let found = std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize).iter().any(|g| {
-            g.Attributes & ENABLED != 0 && g.Attributes & DENY_ONLY == 0 && EqualSid(g.Sid, wanted).is_ok()
+            (g.Attributes & ENABLED != 0 && (deny_only_counts || g.Attributes & DENY_ONLY == 0)
+                || deny_only_counts && g.Attributes & DENY_ONLY != 0)
+                && EqualSid(g.Sid, wanted).is_ok()
         });
         let _ = LocalFree(Some(HLOCAL(wanted.0)));
         Some((user_sid, found))

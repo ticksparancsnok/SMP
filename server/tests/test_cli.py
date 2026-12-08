@@ -238,3 +238,14 @@ async def test_reencrypt_otps_moves_stored_passwords_to_the_new_key(org):
 
     r = smp("reencrypt-otps", SMP_SECRET_KEY="", SMP_SECRET_KEY_FILE="")
     assert r.returncode != 0 and "SMP_SECRET_KEY" in r.stderr
+
+
+async def test_modules_runs_the_toggle_checks(org):
+    """`smp modules --enable dns` refuses like the web route while the unit's sinkhole doesn't answer."""
+    domain = smp("modules", "--enable", "domain")  # no domain controller here: the module's own check refuses
+    assert domain.returncode != 0 and "domain controller" in domain.stderr
+    assert smp("modules", "--disable", "dns").returncode == 0
+    on = smp("modules", "--enable", "dns")
+    assert on.returncode != 0 and "sinkhole" in on.stderr
+    assert "dns=off" in smp("modules").stdout
+    assert smp("modules", "--enable", "nosuch").returncode != 0

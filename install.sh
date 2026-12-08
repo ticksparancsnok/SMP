@@ -205,7 +205,7 @@ access_ask() {
     say "The public route: how $ACC_HOST reaches this server."
     say "  frp     through a VPS running frps (this server needs no public address; docs/frps-vps.md)"
     say "  direct  this server is reachable itself: a public address of its own, or the router forwards"
-    say "          TCP 443 (and the WireGuard UDP port for the device tunnel) to it"
+    say "          TCP 443 (or another port: SMP_PUBLIC_PORT in .env) and the WireGuard UDP port for the device tunnel to it"
     while :; do
         ask ACC_ROUTE "Public route (frp or direct)" frp
         ACC_ROUTE=${ACC_ROUTE,,}
@@ -215,6 +215,7 @@ access_ask() {
     if [ "$ACC_ROUTE" = direct ]; then
         say "Point $ACC_HOST's DNS at that public address and forward ONLY TCP 443 -> this host's HTTPS port and"
         say "the WireGuard UDP port (SMP_WG_PORT, default 51820; only for the device tunnel). Never forward 53 or 80."
+        say "If the router forwards another public port instead of 443, set SMP_PUBLIC_PORT=<that port> in .env: PCs then use $ACC_HOST:<port>."
     else
         while :; do
             ask ACC_FRP_ADDR "frp server address (the VPS: its hostname or IP address)"
@@ -1449,16 +1450,18 @@ fi
 cert_mode=$(env_get SMP_CERT_MODE)
 if [ "$access_mode" = hybrid ] || [ "$access_mode" = online ]; then
     say ""
+    public_port=$(env_get SMP_PUBLIC_PORT)
     say "Public route ($access_mode): https://$public_host$(public_port_suffix)/"
     say "             online PCs: smp-agent.exe install --server $public_host$(public_port_suffix)"
     if [ "$(env_get SMP_PUBLIC_ROUTE)" = direct ]; then
         say "             direct (no frp): the DNS name $public_host points to this server's public address, which"
-        say "             forwards TCP 443 here (and UDP $(env_get SMP_WG_PORT | grep . || echo 51820) for the device tunnel); nothing else"
+        say "             forwards TCP ${public_port:-443} here (and UDP $(env_get SMP_WG_PORT | grep . || echo 51820) for the device tunnel); nothing else"
     else
         say "             frpc (container) connects this server to frps at $(env_get SMP_FRP_SERVER_ADDR):$(env_get SMP_FRP_SERVER_PORT)"
         say "             check there: docker compose logs frpc   (\"login to server success\" / \"start proxy success\")"
-        say "             on the VPS: frps is running with the same token, its port $(env_get SMP_FRP_SERVER_PORT) and TCP 443 are open"
+        say "             on the VPS: frps is running with the same token, its port $(env_get SMP_FRP_SERVER_PORT) and TCP ${public_port:-443} are open"
         say "             in the firewall, and the DNS name $public_host points to the VPS"
+        [ -z "$public_port" ] || [ "$public_port" = 443 ] || say "             (${public_port}: frps.toml's vhostHTTPSPort on the VPS must be $public_port; frpc itself doesn't use SMP_PUBLIC_PORT)"
     fi
     if [ "$cert_mode" = letsencrypt-cloudflare ]; then
         say "             the certificate is issued and renewed by the acme container (a minute or two after the start);"

@@ -111,6 +111,11 @@ async function tick() {
       return
     }
     error.value = errorText(e)
+    if (e instanceof ApiError && e.code === 'module.disabled') {
+      live.value = {} // Monitoring was switched off: no stale thumbnails, no "Live"
+      status.value = null
+      return
+    }
   }
   // Fast while a screen is enlarged; at most 5 s so the server keeps the session.
   const every = enlarged.value ? (status.value?.detail_interval_s ?? 2) : (status.value?.interval_s ?? 5)

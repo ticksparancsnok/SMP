@@ -17,6 +17,8 @@
 #                                   but never the newest one, and never upgrade backups
 #                                   (backups/<time>-from-*). Exits non-zero, with the reason on
 #                                   stderr (the journal), when anything failed.
+#                                   With SMP_BACKUP_REMOTE set it then copies them to that rclone remote
+#                                   and deletes the copies there older than SMP_BACKUP_REMOTE_KEEP_DAYS (below).
 #   tools/backup.sh --list          the scheduled backups
 #   tools/backup.sh --restore DIR [--yes]
 #                                   puts one scheduled backup back (the database, and the domain
@@ -24,6 +26,10 @@
 #                                   the replaced database stays as smp_before_restore. Only for a
 #                                   backup of the version that is installed now: for an older one
 #                                   use ./upgrade.sh --rollback.
+#   tools/backup.sh --remote-config makes/edits the rclone config (secrets/rclone/rclone.conf: the remote's name
+#                                   and login) with rclone's own questions; --remote-test checks the remote works
+#                                   (writable); --remote-list lists the backups on it; --remote-fetch <time> copies
+#                                   one back into backups/scheduled/ for --restore.
 #   tools/backup.sh --install-timer installs (or refreshes) the schedule from .env; --remove-timer
 #                                   removes it. Needs root. ./install.sh does the first, ./uninstall.sh
 #                                   the second.
@@ -31,13 +37,20 @@
 # Settings in .env (./install.sh asks on a new install; without them: daily, 14 days):
 #   SMP_BACKUP_INTERVAL=off|hourly|daily|weekly     SMP_BACKUP_KEEP_DAYS=<days, at least 1>
 # After editing them run ./install.sh (or tools/backup.sh --install-timer) to apply the interval.
+# The copy off the server (rclone, from the pinned rclone/rclone image: nothing is installed on the host):
+#   SMP_BACKUP_REMOTE=<rclone remote>:<folder>   e.g. b2:my-bucket/smp; empty (default): no copy
+#   SMP_BACKUP_REMOTE_KEEP_DAYS=<days, at least 1>   default: SMP_BACKUP_KEEP_DAYS
+# Only the encrypted *.smpbackup files and the two one-line files installed-version and db-revision (the SMP
+# version, the database revision: no secrets) leave the server, and only those are ever deleted there: use a
+# folder meant for SMP backups. A failed copy never touches the local backup: it is reported on stderr, the run
+# exits 1, and the next run copies what is missing (rclone copy is idempotent).
 #
 # One backup at a time: `run`, `--restore` and ./upgrade.sh share the lock backups/.lock. A scheduled
 # run that finds it taken (another backup, or an upgrade) says so and exits 0: the next run catches up.
 # The schedule is a systemd timer (smp-backup-<folder>-<hash>.timer, Persistent: a run missed while
 # the server was off happens at the next boot), or, without systemd, a file in /etc/cron.d with the
 # same name; without either it says so. Several installs on one host get separate names.
-# Test hooks: SMP_SYSTEMD_DIR, SMP_CRON_DIR (where the files go), SMP_BACKUP_NO_SYSTEMCTL=1 (no
+# Test hooks: SMP_RCLONE_DOCKER_ARGS (more `docker run` arguments for rclone, e.g. -v for a local remote), SMP_SYSTEMD_DIR, SMP_CRON_DIR (where the files go), SMP_BACKUP_NO_SYSTEMCTL=1 (no
 # systemctl calls), SMP_BACKUP_SCHEDULER=systemd|cron|none (instead of detecting).
 set -euo pipefail
 
@@ -67,6 +80,20 @@ backup_keep_days() {  # the SMP_BACKUP_KEEP_DAYS setting (default 14); dies for 
     v=$(env_get SMP_BACKUP_KEEP_DAYS)
     v=${v:-14}
     [[ $v =~ ^[1-9][0-9]{0,3}$ ]] || die "SMP_BACKUP_KEEP_DAYS in .env is \"$v\": use a whole number of days, 1 or more"
+    printf '%s' "$v"
+}
+backup_remote() {  # the SMP_BACKUP_REMOTE setting, "" when off; dies unless it is <remote name>:<folder or bucket>
+    local v
+    v=$(env_get SMP_BACKUP_REMOTE)
+    v=${v%/}
+    [ -z "$v" ] || [[ $v =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*:.+$ ]] || die "SMP_BACKUP_REMOTE in .env is \"$v\": use <rclone remote>:<folder>, e.g. b2:my-bucket/smp (tools/backup.sh --remote-config makes the remote)"
+    printf '%s' "$v"
+}
+backup_remote_keep_days() {  # SMP_BACKUP_REMOTE_KEEP_DAYS, default: the local one
+    local v
+    v=$(env_get SMP_BACKUP_REMOTE_KEEP_DAYS)
+    [ -n "$v" ] || { backup_keep_days; return; }
+    [[ $v =~ ^[1-9][0-9]{0,3}$ ]] || die "SMP_BACKUP_REMOTE_KEEP_DAYS in .env is \"$v\": use a whole number of days, 1 or more"
     printf '%s' "$v"
 }
 # backup_unit_name FOLDER -> smp-backup-<readable part of the path>-<8 hex of its hash>: one name per install
@@ -200,6 +227,90 @@ EOF
     esac
 }
 
+# ------------------------------------------------------------------ the copy off the server (rclone)
+RCLONE_IMAGE=rclone/rclone:1.76.0
+RCLONE_CONF_DIR=secrets/rclone  # a folder: rclone replaces its config file when it refreshes a token. Not in the backups: keep a copy away from this server, or run --remote-config again after a disk failure
+# Only these leave the server (and only these are deleted there): the encrypted backups and two plain one-line files.
+RCLONE_FILTER=(--filter '- /.*/**' --filter '+ /*/*.smpbackup' --filter '+ /*/installed-version' --filter '+ /*/db-revision' --filter '- **')
+
+rclone_run() {  # rclone_run ARGS...: rclone in its image, as the calling user; the config at /config/rclone, the backups at /data (read-only unless RCLONE_DATA_MODE=rw)
+    local extra=() tty=()
+    read -ra extra <<<"${SMP_RCLONE_DOCKER_ARGS:-}"
+    [ ! -t 0 ] || tty=(-t)
+    docker run --rm -i ${tty[@]+"${tty[@]}"} --user "$(id -u):$(id -g)" -e HOME=/tmp -e RCLONE_CONFIG=/config/rclone/rclone.conf \
+        -v "$here/$RCLONE_CONF_DIR:/config/rclone" -v "$here/$SCHEDULED:/data:${RCLONE_DATA_MODE:-ro}" \
+        ${extra[@]+"${extra[@]}"} "$RCLONE_IMAGE" "$@"
+}
+
+remote_ready() {  # remote_ready -> sets $remote; dies unless a remote, its config and docker are there
+    [ -f .env ] || die "no .env in $here"
+    remote=$(backup_remote)
+    [ -n "$remote" ] || die "SMP_BACKUP_REMOTE is not set in .env (see: tools/backup.sh --help)"
+    [ -f "$RCLONE_CONF_DIR/rclone.conf" ] || die "no rclone config ($RCLONE_CONF_DIR/rclone.conf): run tools/backup.sh --remote-config"
+    command -v docker >/dev/null || die "docker is not installed"
+    docker info </dev/null >/dev/null 2>&1 || die "can't talk to the docker daemon (is it running?)"
+    mkdir -p "$SCHEDULED"
+}
+
+remote_push() {  # the copy after a scheduled backup; returns 1 when it failed (the backup is not touched)
+    local remote keep
+    remote=$(backup_remote)
+    [ -n "$remote" ] || return 0
+    keep=$(backup_remote_keep_days)
+    exec 9>&-  # an upload can take long: let an upgrade, which waits for the lock, go on
+    if (remote_ready) && rclone_run copy /data "$remote" "${RCLONE_FILTER[@]}" --max-age "${keep}d" -v --stats 0 \
+        && rclone_run delete "$remote" "${RCLONE_FILTER[@]}" --min-age "${keep}d" -v --stats 0 \
+        && rclone_run rmdirs "$remote" --leave-root </dev/null; then
+        say "copied to $remote (kept there $keep days)"
+    else
+        printf '%serror:%s the copy to %s failed (see above). The backup is kept here; the next run tries again. Check it with: tools/backup.sh --remote-test\n' "$R" "$N" "$remote" >&2
+        return 1
+    fi
+}
+
+remote_test() {
+    local remote keep got
+    remote_ready
+    keep=$(backup_remote_keep_days)
+    step "Testing $remote"
+    printf 'smp remote test\n' | rclone_run rcat "$remote/.smp-remote-test" || die "can't write to $remote (see above)"
+    got=$(rclone_run cat "$remote/.smp-remote-test" </dev/null) || die "wrote to $remote, but can't read it back (see above)"
+    [ "$got" = "smp remote test" ] || die "read back something else from $remote"
+    rclone_run deletefile "$remote/.smp-remote-test" </dev/null || warn "can't delete the test file $remote/.smp-remote-test (see above): the scheduled copies would not delete old ones either"
+    say "$remote works: it can be written, read and deleted from. Backups there: $(rclone_run lsf --dirs-only "$remote" </dev/null | wc -l), kept $keep days"
+}
+
+remote_list() {
+    local remote
+    remote_ready
+    rclone_run lsf --dirs-only "$remote" </dev/null
+}
+
+remote_fetch() {  # remote_fetch TIME: <remote>/TIME -> backups/scheduled/TIME (then: tools/backup.sh --restore backups/scheduled/TIME)
+    local remote name=${1%/}
+    is_backup_dir_name "$name" || die "$1 is not a backup name like 20260101-030000 (see: tools/backup.sh --remote-list)"
+    remote_ready
+    [ ! -e "$SCHEDULED/$name" ] || die "$SCHEDULED/$name exists already"
+    rm -rf -- "${SCHEDULED:?}/.$name.part"
+    RCLONE_DATA_MODE=rw rclone_run copy "$remote/$name" "/data/.$name.part" </dev/null || die "the download failed (see above)"
+    [ -s "$SCHEDULED/.$name.part/database.smpbackup" ] || die "$remote/$name has no database.smpbackup"
+    chmod -R go-rwx -- "$SCHEDULED/.$name.part"
+    mv -- "$SCHEDULED/.$name.part" "$SCHEDULED/$name"
+    say "fetched $SCHEDULED/$name; restore it with: tools/backup.sh --restore $SCHEDULED/$name"
+}
+
+remote_config() {
+    command -v docker >/dev/null || die "docker is not installed"
+    docker info </dev/null >/dev/null 2>&1 || die "can't talk to the docker daemon (is it running?)"
+    [ -t 0 ] || die "this asks questions: run it in a terminal"
+    mkdir -p "$SCHEDULED" "$RCLONE_CONF_DIR"
+    chmod 700 secrets "$RCLONE_CONF_DIR"
+    say "rclone's own setup follows: n) New remote, give it a name, pick its type (b2, s3, sftp, drive, ...), answer, then q) Quit."
+    rclone_run config || die "rclone config failed"
+    chmod 600 "$RCLONE_CONF_DIR/rclone.conf" 2>/dev/null || true
+    say "Next: set SMP_BACKUP_REMOTE=<remote name>:<folder> in .env, then run tools/backup.sh --remote-test"
+}
+
 # ------------------------------------------------------------------ the backups
 SCHEDULED=backups/scheduled
 
@@ -280,6 +391,7 @@ run_backup() {
     trap - EXIT
     say "backup $dir: database $db_size${dc_size:+, domain $dc_size}${unit_n:+, $unit_n unit domain(s)}, SMP $installed, $((SECONDS - start)) s"
     prune "$keep"
+    remote_push
 }
 
 unit_domain_note() {  # " + N unit domain(s)" when the backup in $1 has units' domain controllers, else nothing
@@ -375,12 +487,18 @@ usage() {
 Usage: tools/backup.sh [run]                  make a backup now (what the schedule runs)
        tools/backup.sh --list                 the scheduled backups
        tools/backup.sh --restore DIR [--yes]  put a scheduled backup back
+       tools/backup.sh --remote-config        set up the rclone remote for the copy off the server (SMP_BACKUP_REMOTE)
+       tools/backup.sh --remote-test          check that the remote works (can be written to)
+       tools/backup.sh --remote-list          the backups on the remote
+       tools/backup.sh --remote-fetch TIME    copy one back from the remote into backups/scheduled/ (then --restore it)
        tools/backup.sh --install-timer        install / refresh the schedule from .env (needs root)
        tools/backup.sh --remove-timer         remove the schedule (needs root)
 
 Backups go to backups/scheduled/<time>/, encrypted with SMP_BACKUP_KEY. Settings in .env:
 SMP_BACKUP_INTERVAL (off, hourly, daily, weekly; default daily) and SMP_BACKUP_KEEP_DAYS
 (default 14). The newest backup is always kept, and upgrade backups are never removed.
+With SMP_BACKUP_REMOTE (an rclone remote like b2:my-bucket/smp) each backup is copied there too,
+and SMP_BACKUP_REMOTE_KEEP_DAYS (default: the same as SMP_BACKUP_KEEP_DAYS) is how long it is kept there.
 EOF
 }
 
@@ -390,6 +508,14 @@ main() {
         case $1 in
             run) action=run ;;
             --list) action=list ;;
+            --remote-config) action=rconfig ;;
+            --remote-test) action=rtest ;;
+            --remote-list) action=rlist ;;
+            --remote-fetch)
+                [ $# -ge 2 ] && [ -n "$2" ] || die "--remote-fetch needs a backup name (see --remote-list)"
+                action=rfetch restore_dir=$2
+                shift
+                ;;
             --install-timer) action=install ;;
             --remove-timer) action=remove ;;
             --restore)
@@ -410,6 +536,10 @@ main() {
     case $action in
         run) run_backup ;;
         list) list_backups ;;
+        rconfig) remote_config ;;
+        rtest) remote_test ;;
+        rlist) remote_list ;;
+        rfetch) remote_fetch "$restore_dir" ;;
         install) install_timer ;;
         remove) remove_timer ;;
         restore) restore_backup "$restore_dir" "$assume_yes" "$start" ;;

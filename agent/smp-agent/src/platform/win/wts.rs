@@ -21,8 +21,8 @@ use windows::Win32::Security::{
     TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
-    WTSQuerySessionInformationW, WTSQueryUserToken, WTSUserName, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
+    ProcessIdToSessionId, WTSActive, WTSDomainName, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
+    WTSQuerySessionInformationW, WTSQueryUserToken, WTSUserName, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTS_SESSION_INFOW,
 };
 use windows::Win32::System::Threading::{
     CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, CREATE_NO_WINDOW, PROCESS_INFORMATION,
@@ -62,11 +62,20 @@ fn sessions(only_active: bool) -> Vec<u32> {
 
 /// The user name logged in to a session (None: nobody, e.g. the login screen).
 pub fn session_user(session: u32) -> Option<String> {
+    session_string(session, WTSUserName)
+}
+
+/// The domain of the user logged in to a session: the PC's own name for a local account (None: nobody there).
+pub fn session_domain(session: u32) -> Option<String> {
+    session_string(session, WTSDomainName)
+}
+
+fn session_string(session: u32, class: WTS_INFO_CLASS) -> Option<String> {
     let mut buf = PWSTR::null();
     let mut bytes = 0u32;
     // SAFETY: Windows allocates the string; we copy it and free it.
     unsafe {
-        WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), session, WTSUserName, &mut buf, &mut bytes).ok()?;
+        WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), session, class, &mut buf, &mut bytes).ok()?;
         let name = buf.to_string().ok();
         WTSFreeMemory(buf.0.cast());
         name.filter(|n| !n.is_empty())

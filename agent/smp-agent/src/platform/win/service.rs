@@ -76,7 +76,7 @@ pub fn install(server: Option<String>, building: Option<String>) -> Result<()> {
         agent.set_building(building)?; // given on the command line: wins over a stored one
     }
     let reply = send_first_join(&agent, &server);
-    let waiting = reply.as_ref().is_none_or(|r| r.status != "approved" && r.status != "rejected");
+    let waiting = reply.as_ref().is_none_or(|r| !matches!(r.status.as_str(), "approved" | "rejected" | "retired"));
     if building.is_none() && agent.state.building.is_none() && agent.state.device_id.is_none() && waiting {
         if let Some(answer) = ask_building()? {
             agent.set_building(&answer)?;
@@ -128,6 +128,7 @@ fn send_first_join(agent: &Agent, server: &str) -> Option<JoinOut> {
             match reply.status.as_str() {
                 "approved" => println!("This computer is already approved in SMP."),
                 "rejected" => println!("{}", crate::REJECTED_NOTE),
+                "retired" => println!("{}", crate::RETIRED_NOTE),
                 _ => crate::show_fingerprint(&reply.fingerprint_display),
             }
             Some(reply)

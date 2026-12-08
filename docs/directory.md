@@ -34,6 +34,7 @@ Computer accounts are not made by this module: the domain join (module `domainjo
 
 - **Every SMP user gets an account**, except users flagged `local_only` (`users.local_only`). `smp bootstrap` flags the first administrator: the break-glass login that works while the DC is down. A user who becomes `local_only` later is treated as deleted (below).
 - **OU by roles**, recomputed on every sync, so a role change moves the account: Staff when any of the user's roles holds the `directory.staff_session` permission (the role table decides, so a new role needs no change here), Students when the user has any other role, Disabled (and the account disabled) when the user has none. The same definition gives the `SMP-Staff` group.
+- **External DC** (`SMP_DC_MODE=external`): the sync is read-only and runs the other way, users and roles come from the domain's student and staff groups (directory settings) and SMP writes nothing there. A user in both groups keeps both roles (student and school-wide teacher): the domain's admins own the memberships, SMP doesn't pick one.
 - **Disabled in SMP** (`users.disabled`) disables the account (it stays in its OU).
 - A new account is created in one operation with a random password nobody knows and "must change at next logon". Real passwords are Phase 8's.
 - **Activation seen at the PC:** a user who replaces a one-time (or admin-set) password at a Windows logon screen is no longer "Awaiting activation" after the next full sync (at most `reconcile_interval_minutes` later): the sync reads `pwdLastSet` and, when the domain password was set after SMP's, clears the one-time password state as a portal login would (audit `directory.user.activated`). A new one-time password issued while the sync runs is never cleared (the row is re-checked under a lock).
@@ -82,13 +83,15 @@ The mapping table `directory_objects` holds, for every SMP thing, the directory 
 
 ## When it runs
 
-- **After changes**: the `core.user.*`, `core.group.*`, `core.room.*` and `core.building.*` events, `core.device.*` and any `domainjoin.` event (only when the `domainjoin` module is enabled; a room change arrives as `core.device.updated`), a `core.policy.changed` that moves a device to another room, and a change of this module's settings. A burst collapses into one run after 2 seconds; a change during a run gets one more run.
+- **After changes**: the `core.user.*`, `core.group.*`, `core.room.*` and `core.building.*` events, `core.device.*` and any `domainjoin.` event (only when the `domainjoin` module is enabled; a room change arrives as `core.device.updated`), a `core.policy.changed` that moves a device to another room, a change of this module's settings, and the Domain feature (module `domainjoin`) being switched **on** for the unit (`core.modules.changed`), so its devices get their computer accounts at once. A burst collapses into one run after 2 seconds; a change during a run gets one more run.
 - **Every `reconcile_interval_minutes`** (events are in-process and lost on a crash or restart, and someone may have edited the directory), the first run about 5 seconds after the server starts. A failed run is tried again after 60 seconds.
 - **`POST /api/v1/directory/sync`** and **`smp directory-sync`**.
 - One run at a time per school (a lock in the process, and a Postgres advisory lock between the server and the CLI). All LDAP work runs in a thread; the event loop is never blocked.
 - A run: reads `OU=SMP` and the rest of the domain's names, computes the desired state, and writes only the differences. A second run with nothing changed writes **nothing** (and logs nothing).
 - A problem with one object (a name refused, a bug) is an error for that object; the run goes on. An error that stops the run (the DC unreachable, the sync account refused) is reported once, not once per retry.
-- After a run the event `directory.synced` is published (`ok`, `reason`, `writes`, `errors`).
+- After a run the event `directory.synced` is published (`ok`, `reason`, `writes`, `errors`). When the run changed a domain SID that the agents' config carries (the objectSid of `SMP-Staff` or `SMP-Guests`, or of a guest's account, e.g. a guest made while the DC was down), `agent.config.changed` is published too, so the agents fetch the new config at once; a run that changes none of them wakes nobody. The `SMP-Staff` / `SMP-Guests` SIDs are cached per unit and forgotten by every run.
+- Staff sessions (`staff.py`) keep, per unit, whether the staff flag is wanted at all (Monitoring's `staff_exemption`, or the DNS switch with the unfiltered server; kept up to 60 seconds, and forgotten at once when the unit's settings or modules change) and which domain user is logged in at which PC. The latter is kept only while the flag is wanted, and dropped when it no longer is.
+- Local administrators (`local_admins_are_staff`, off by default): the heartbeat's optional `user_local_admin` (sent by the Windows agent only for a local account, true when the logon token holds BUILTIN\Administrators, nested groups included; a UAC-filtered administrator counts, elevation does not matter) makes the PC staff when the setting is on, unless the SID belongs to an SMP user (a domain user is always decided by their role). `StaffTracker.local_admins` remembers those PCs (there is no SMP user behind them). The group is read once per logon: a membership changed meanwhile applies at the next logon.
 - For Phase 8, `ensure_user(session, user)` / `ensure_users(...)` in `smp.modules.directory.service` make one or a few accounts exist **now** (one directory read, only those users and the fixed OUs), seeing the caller's uncommitted changes, and return the DN.
 
 ## Settings
@@ -100,6 +103,7 @@ Module settings (`/api/v1/modules/directory/settings`, admin only):
 | `sync_enabled` | true | | Off: nothing is written to the domain, not even by "Sync now" |
 | `reconcile_interval_minutes` | 15 | 5 to 1440 | How often everything is compared with the domain |
 | `deleted_retention_days` | 30 | 1 to 3650 | Days a deleted user's disabled account is kept before it is deleted for good |
+| `local_admins_are_staff` | false | | On: a local (non-domain) Windows account in the PC's Administrators group counts as staff at that PC (the staff exemptions apply while it is logged in; see "Staff sessions" below). Off: a local account is never staff |
 
 Permission **`directory.manage`**: default role `unit_manager` (and admin). Neither room-scoped nor org-wide, like `software.packages.write`; the endpoints require it school-wide, so a building manager or teacher gets 403.
 

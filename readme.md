@@ -35,7 +35,7 @@ domain, all from one web page, running on your own server.
 | 📦 | **Software deployment** | Upload an `.msi` or `.exe` once; the PCs of a school, building or room install it by themselves. |
 | 🪟 | **Windows domain** | A built-in domain controller (Samba AD). PCs join it by themselves, and SMP keeps its accounts and groups in step. |
 | 🌍 | **Works away from school** | PCs and staff reach SMP from home through a small VPS, or through the school's own public IP. |
-| 💾 | **Safe upgrades and backups** | Encrypted scheduled backups, and upgrades that roll back by themselves if something fails. |
+| 💾 | **Safe upgrades and backups** | Encrypted scheduled backups (with an optional copy to B2, S3, SFTP, Google Drive, ... via rclone), and upgrades that roll back by themselves if something fails. |
 | 🔗 | **Link shortener** | Short links for teachers. |
 
 Everything runs on a server you control. The Windows agent is built by that server
@@ -97,7 +97,7 @@ mode. The [software chart](guides/software-chart/README.md) shows each mode in p
 | [Operations](docs/operations.md) | Installing, updating, backups, access modes, certificates, DNS, agents, software. |
 | [Security](docs/security.md) | The operator checklist and the security review decisions. |
 | [VPS for the public route](docs/frps-vps.md) | Setting up `frps` on the VPS for hybrid and online mode. |
-| [Hosting schools](docs/hosting.md) | Running many schools for others: `tools/new-school.sh`, monitoring, upgrades, limits. |
+| [Hosting schools](docs/hosting.md) | Running many schools for others: `tools/new-school.sh` (through frp or direct), monitoring, upgrades, limits. |
 | [Domain controller](docs/domain-controller.md) | The Windows domain: settings, backups, a second controller. |
 | [Directory sync](docs/directory.md) · [Domain join](docs/domainjoin.md) | How SMP fills the domain and how PCs join it. |
 | [Tunnel gateway](docs/tunnel-gateway.md) | The WireGuard tunnel that brings PCs back to school. |

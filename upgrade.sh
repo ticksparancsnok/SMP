@@ -48,7 +48,12 @@
 #
 # Two domain controllers (docs/domain-controller.md "Upgrading"): the first one's host (SMP_DC_PEERS in .env)
 # runs samba-tool dbcheck --cross-ncs at the end and says to upgrade the replica next (a failure is only
-# reported: nothing is rolled back); on a replica's host (SMP_DC_ROLE=replica) it refuses and prints the manual steps.
+# reported: nothing is rolled back). A replica's host (SMP_DC_ROLE=replica, a folder with only the replica's
+# compose file) is upgraded the same way, with a shorter job: the same download, comparison and file
+# replacement (backup of the replaced files; no database, no domain backup: a replica is re-joined, never
+# restored), then only `docker compose build` + `up -d` (the old replica runs while it builds), a wait until
+# it is healthy, and dbcheck + drs showrepl. If that fails, the old files and the old image come back
+# (install.sh --local is never run there: it would set up an SMP server). Upgrade the first DC first.
 #
 # --rollback [backups/<dir>] undoes an upgrade later: puts the backed-up files back, builds
 # the old version, then (server stopped) imports the database from the backup, so
@@ -141,8 +146,6 @@ EOF
 # Everything runs from main(): bash has read the whole function before step 5 replaces
 # this file (which is also written next to the old one and renamed, never overwritten).
 main() {
-    # A replica's folder holds only docker-compose.dc-replica.yml's DC: install.sh --local would set up a server there.
-    [ "$(env_get SMP_DC_ROLE)" != replica ] || die "this is a replica domain controller: upgrade the first DC's host first (dbcheck clean), then here: update the SMP files, docker compose build samba-dc && docker compose up -d samba-dc (docs/domain-controller.md, \"Upgrading\")"
     local fetch_args=() assume_yes=no force=no components=no db_backup=yes rollback=no rollback_dir="" net_check=yes
     while [ $# -gt 0 ]; do
         case $1 in
@@ -165,7 +168,7 @@ main() {
         esac
         shift
     done
-    local here
+    local here replica=no
     here=$(cd "$(dirname "$0")" && pwd)
     cd "$here"
 
@@ -175,15 +178,23 @@ main() {
     [ -f Version.toml ] && [ -f docker-compose.yml ] && [ -f install.sh ] && [ -f .smp-manifest ] \
         || die "no SMP installation in $here (install it with install.sh first)"
     [ -f .env ] || die "no .env in $here: restore your .env backup first"
+    # A replica's folder holds only docker-compose.dc-replica.yml's DC: install.sh --local would set up a server there,
+    # so every step below that differs asks $replica (and rollback_to asks is_replica).
+    if is_replica; then
+        replica=yes
+        [ -f docker-compose.dc-replica.yml ] || die "this is a replica domain controller (.env) but docker-compose.dc-replica.yml is missing in $here"
+        db_backup=no net_check=no  # a replica has no SMP database, and nothing of SMP builds here
+    fi
     command -v docker >/dev/null || die "docker is not installed"
     docker compose version </dev/null >/dev/null 2>&1 || die "the docker compose plugin is missing"
     docker info </dev/null >/dev/null 2>&1 || die "can't talk to the docker daemon (is it running? are you in the docker group?)"
-    if [ $db_backup = yes ] || [ $rollback = yes ]; then
+    if [ $replica = no ] && { [ $db_backup = yes ] || [ $rollback = yes ]; }; then
         [ -n "$(env_get SMP_BACKUP_KEY)" ] || die "SMP_BACKUP_KEY is missing in .env (./install.sh --local creates one); or --no-db-backup"
     fi
     local installed
     installed=$(sh tools/version.sh release) || die "can't read the installed version from Version.toml"
     say "installed: SMP $installed in $here"
+    [ $replica = no ] || say "this is a replica domain controller (the second one): only its files and its samba-dc image are upgraded"
     # One backup at a time: a scheduled backup (tools/backup.sh) holds this lock while it runs, and a
     # scheduled backup that starts during the upgrade finds it taken and skips (its next run catches up).
     if command -v flock >/dev/null; then
@@ -272,7 +283,7 @@ main() {
         say "The PC agent changes ($agent_old -> $agent_new): the PCs install it by themselves within a"
         say "few minutes after the upgrade (unless Settings -> Device agents switched that off)."
     fi
-    [ $db_backup = yes ] || warn "--no-db-backup: no database backup (and none of the domain controller, if there is one); a rollback could only put the files back."
+    [ $db_backup = yes ] || [ $replica = yes ] || warn "--no-db-backup: no database backup (and none of the domain controller, if there is one); a rollback could only put the files back."
     if [ $net_check = yes ] && [ -f "$new/tools/preflight.sh" ]; then  # (older downloads don't have it)
         # The rebuild downloads what changed (Python, npm, Rust, Go packages). Without
         # internet access it would fail halfway and roll back: find out now instead.
@@ -287,6 +298,10 @@ main() {
         say "package registries reachable"
     fi
     say ""
+    if [ $replica = yes ]; then
+        say "Upgrade the FIRST domain controller's host before this one, and check its dbcheck (docs/domain-controller.md, \"Upgrading\")."
+        say "No domain backup is made here: a replica is never restored, a broken one is re-joined."
+    fi
     if [ $assume_yes = no ]; then
         yesno "Upgrade SMP $installed to $offered now?" y || die "stopped; nothing was changed"
     fi
@@ -298,7 +313,7 @@ main() {
     mkdir -p "$backup"
     # What runs now, to come back to if the upgrade fails (rollback_to).
     printf '%s\n' "$installed" >"$backup/installed-version"
-    smp_db_revision >"$backup/db-revision" 2>/dev/null || rm -f "$backup/db-revision"
+    [ $replica = yes ] || smp_db_revision >"$backup/db-revision" 2>/dev/null || rm -f "$backup/db-revision"
     if [ $db_backup = yes ]; then
         step "Backing up the database (encrypted with SMP_BACKUP_KEY)"
         smp_db_backup "$backup/database.smpbackup" || { rm -rf -- "$backup"; die "no backup, so nothing was changed (see above; --no-db-backup skips it)"; }
@@ -338,8 +353,14 @@ main() {
     say "$(cat "$work/plan/added" "$work/plan/changed" | wc -l) files written, $(wc -l <"$work/plan/removed") removed; previous copies: $backup/"
 
     # ---------------------------------------------------------------- 6. rebuild
-    step "Rebuilding with SMP $offered's installer"
-    if ! bash ./install.sh --local; then
+    if [ $replica = yes ]; then
+        step "Rebuilding the replica's samba-dc (the old one runs while it builds)"
+    else
+        step "Rebuilding with SMP $offered's installer"
+    fi
+    local started=yes
+    if [ $replica = yes ]; then replica_up || started=no; else bash ./install.sh --local || started=no; fi
+    if [ $started = no ]; then
         printf '\n%sSMP %s did not build or start (see above): going back to %s.%s\n' "$R" "$offered" "$installed" "$N"
         if ! (rollback_to "$backup" "$offered" yes auto); then
             printf '\n%sGoing back did not finish either (see above).%s\n' "$R" "$N"
@@ -368,6 +389,52 @@ main() {
     prune_backups "$backup"
     check_certificate "$cert_before" "$cert_after"
     dc_dbcheck
+    [ $replica = no ] || replica_check
+}
+
+# A replica host (the second domain controller): COMPOSE_FILE is its own compose file alone. Read from .env of the
+# folder, which no upgrade replaces, so the answer is the same before, during and after one.
+is_replica() { [ "$(env_get SMP_DC_ROLE)" = replica ] || [ "$(env_get COMPOSE_FILE)" = docker-compose.dc-replica.yml ]; }
+
+# The replica's whole "install.sh --local": build first (the old container keeps serving the LAN), then swap, then wait
+# until it is healthy (up to 10 minutes: Samba may convert its database on this start). Returns 1 with the reason shown.
+replica_up() {
+    local cid state="" _
+    docker compose build samba-dc </dev/null || { echo "building the replica's image failed (see above); the old one still runs" >&2; return 1; }
+    docker compose up -d samba-dc </dev/null || { echo "starting the replica failed (see above)" >&2; return 1; }
+    for _ in $(seq 1 300); do
+        cid=$(docker compose ps -q samba-dc </dev/null 2>/dev/null || true)
+        state=""
+        [ -z "$cid" ] || state=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" 2>/dev/null </dev/null || true)
+        case $state in
+            "running healthy" | "running none") say "the replica is up and healthy"; return 0 ;;
+            exited* | dead*) break ;;
+        esac
+        sleep 2
+    done
+    echo "the replica did not become healthy (state: ${state:-not created}); docker compose logs samba-dc" >&2
+    docker compose logs --no-log-prefix --tail 20 samba-dc </dev/null >&2 2>&1 || true
+    return 1
+}
+
+# After a replica upgrade, like dc_dbcheck on the first DC: the result is only reported (the upgrade worked).
+replica_check() {
+    step "Checking the replica's domain database and replication"
+    local out
+    if out=$(docker compose exec -T samba-dc samba-tool dbcheck --cross-ncs </dev/null 2>&1); then
+        say "$out" | tail -n 3
+        say "${G}dbcheck is clean.${N}"
+    else
+        say "$out" | tail -n 20
+        printf '%sdbcheck reported errors (or could not run), see above.%s\n' "$R" "$N"
+        say "Nothing was rolled back. Read docs/domain-controller.md, \"Upgrading\" before leaving it like this."
+    fi
+    if out=$(docker compose exec -T samba-dc samba-tool drs showrepl </dev/null 2>&1); then
+        say "$out" | tail -n 25
+    else
+        say "$out" | tail -n 10
+        warn "drs showrepl failed (see above): check the replication by hand once the first DC is reachable."
+    fi
 }
 
 # First domain controller of a two-DC domain: its .env lists the replica in SMP_DC_PEERS (a replica's
@@ -378,7 +445,7 @@ dc_dbcheck() {
     local out
     if out=$(docker compose exec -T samba-dc samba-tool dbcheck --cross-ncs </dev/null 2>&1); then
         say "$out" | tail -n 3
-        say "${G}dbcheck is clean.${N} Now upgrade the replica host(s) (docs/domain-controller.md, \"Upgrading\")."
+        say "${G}dbcheck is clean.${N} Now upgrade the replica host(s): run ./upgrade.sh in the replica's folder (docs/domain-controller.md, \"Upgrading\")."
     else
         say "$out" | tail -n 20
         printf '%sdbcheck reported errors (or could not run), see above.%s\n' "$R" "$N"
@@ -442,7 +509,10 @@ rollback_to() {
 
     step "Going back to SMP $target_version (from $installed), using $dir/"
     say "files:     $(wc -l <"$dir/changed-files.txt") put back, $(wc -l <"$dir/removed-files.txt") restored, $(wc -l <"$dir/added-files.txt") removed"
-    if [ $keep_db = yes ]; then
+    if is_replica; then
+        say "domain:    a replica is never restored from a backup: only its files and its image go back (its volume is kept as it is)"
+        warn "If the newer Samba already converted the volume and the old image won't open it, re-join the replica (docs/domain-controller.md, \"Restore with two controllers\")."
+    elif [ $keep_db = yes ]; then
         say "database:  kept as it is (the upgrade hadn't changed its layout yet: nothing is lost)"
     elif [ $have_db = yes ]; then
         say "database:  back to the backup of $(date -r "$dir/database.smpbackup" '+%Y-%m-%d %H:%M')"
@@ -455,7 +525,7 @@ rollback_to() {
     if [ $have_dc = yes ]; then
         say "domain:    the domain controller goes back to the backup of $(date -r "$dir/domain.smpbackup" '+%Y-%m-%d %H:%M')"
         warn "Domain changes since then are lost (accounts, passwords, joined PCs); the current state is kept as .before-restore.sock in the DC's volume until the next restore."
-    elif smp_dc_enabled 2>/dev/null; then
+    elif ! is_replica && smp_dc_enabled 2>/dev/null; then
         say "domain:    this backup has no domain controller backup: the domain controller is left as it is"
     fi
     if [ ${#unit_files[@]} -gt 0 ]; then
@@ -515,7 +585,11 @@ rollback_to() {
     fi
 
     step "Starting SMP $target_version"
-    bash ./install.sh --local || die "SMP $target_version did not start (see above)"
+    if is_replica; then
+        replica_up || die "the replica $target_version did not start (see above)"
+    else
+        bash ./install.sh --local || die "SMP $target_version did not start (see above)"
+    fi
     date '+%Y-%m-%d %H:%M:%S' >"$dir/ROLLED-BACK"
     step "Back at SMP $target_version"
     check_certificate "$cert_before" "$(sha256sum nginx/certs/fullchain.pem 2>/dev/null | cut -d' ' -f1 || true)"

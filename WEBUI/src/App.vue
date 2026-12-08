@@ -4,13 +4,13 @@
   Attribution required in modified versions: see NOTICE
 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import LangSwitch from './components/LangSwitch.vue'
 import LegalNotice from './components/LegalNotice.vue'
 import { roleLabel } from './format'
 import { t } from './i18n'
-import { loadSession, logout, navSections, session } from './session'
+import { canAnywhere, loadSession, logout, navSections, session } from './session'
 
 const route = useRoute()
 const router = useRouter()
@@ -55,6 +55,36 @@ watch(
   { immediate: true },
 )
 onBeforeUnmount(() => window.clearInterval(retryTimer))
+
+// A feature switched on/off (Modules page) in another tab or by another admin: refetch the manifest and
+// permissions when this tab gets focus again, and every minute while it is visible. A page whose permission is
+// gone is left (its live view and thumbnails stop with it).
+const REFRESH_MS = 60_000
+const COALESCE_MS = 2_000 // a tab switch fires visibilitychange and focus together: one request
+let lastRefresh = 0
+async function refreshSession() {
+  if (document.hidden || !session.me) return
+  if (Date.now() - lastRefresh < COALESCE_MS) return
+  lastRefresh = Date.now()
+  try {
+    await loadSession()
+  } catch {
+    return // offline or server restarting: try again next time
+  }
+  const perm = route.meta.perm as string | undefined
+  if (session.me && perm && !canAnywhere(perm)) router.replace('/')
+}
+let refreshTimer: number | undefined
+onMounted(() => {
+  document.addEventListener('visibilitychange', refreshSession)
+  window.addEventListener('focus', refreshSession)
+  refreshTimer = window.setInterval(refreshSession, REFRESH_MS)
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', refreshSession)
+  window.removeEventListener('focus', refreshSession)
+  window.clearInterval(refreshTimer)
+})
 
 async function signOut() {
   await logout()

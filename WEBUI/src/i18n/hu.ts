@@ -110,14 +110,13 @@ const hu: Dictionary = {
   'perm.dns.settings.manage': 'A Webszűrő beállításainak módosítása',
   'perm.dns.blocklist.read': 'DNS blokk- és engedélylista megtekintése',
   'perm.dns.blocklist.write': 'DNS blokk- és engedélylista módosítása',
-  'perm.dns.review.manage': 'DNS AI felülvizsgálati sor kezelése',
   'perm.classroom.screens.view': 'A terem gépeinek képernyőit nézheti (teremhez kötött)',
   'perm.classroom.layout.edit': 'A terem gépeinek elrendezése a monitorozás oldalon (teremhez kötött)',
   'perm.classroom.screens.lock': 'A terem gépeinek zárolása: képernyő, billentyűzet, egér (teremhez kötött)',
   'perm.classroom.screens.control': 'A terem gépeinek távvezérlése: képernyő, egér, billentyűzet (teremhez kötött)',
   'perm.directory.staff_session': 'Dolgozónak számít a közös gépeken: bejelentkezve nincs rajta képernyőzár, megfigyelés és távvezérlés',
   'perm.directory.manage': 'A tartományi címtár-szinkron állapotának megtekintése és futtatása',
-  'perm.domainjoin.manage': 'A számítógépek tartományba léptetésének újrapróbálása',
+  'perm.domainjoin.manage': 'A számítógépek tartományba léptetésének újrapróbálása és a tartományi bizalom javítása',
   'perm.agentdns.unfiltered': 'Az iskola DNS-szűrésének kihagyása, amíg közös számítógépen van bejelentkezve',
   'perm.agentdns.settings.manage': 'Az Ügynök DNS beállításainak módosítása (az iskola webszűrője által megkérdezett DNS-kiszolgálók)',
   'perm.agent.rollout.manage': 'Az ügynökfrissítések pilot számítógépeinek kijelölése, és egy kiadás élesítése az összes gépen',
@@ -268,6 +267,7 @@ const hu: Dictionary = {
   'code.tunnel.subnet_overlap': 'A(z) {subnet} alagúthálózat átfedésben van a(z) „{unit}” iskola hálózatával ({other}). Válassz másikat.',
   'code.domainjoin.not_enabled': 'Ennél a számítógépnél nincs bekapcsolva a tartományba léptetés (rendelj hozzá „Tartományba léptetés” szabályt a Szabályok oldalon).',
   'code.domainjoin.not_retryable': 'Ennek a számítógépnek a tartományba léptetése a mostani állapotában nem próbálható újra.',
+  'code.domainjoin.not_repairable': 'Ennek a számítógépnek a tartományi bizalma a mostani állapotában nem javítható.',
   'code.software.no_storage': 'Ennek az SMP szervernek nincs mappája a telepítőkhöz (SMP_SOFTWARE_DIR).',
   'code.software.bad_file': 'Csak Windows Installer csomag (.msi) és program (.exe) tölthető fel.',
   'code.software.too_large': 'A fájl túl nagy (legfeljebb {max_mb} MB).',
@@ -625,9 +625,15 @@ const hu: Dictionary = {
   'devices.join_leave_unsupported': 'Az ügynök túl régi a tartomány elhagyásához',
   'devices.join_leave_unsupported_title': 'Ennek a gépnek el kellene hagynia a tartományt, de az ügynöke túl régi hozzá, ezért tartományban marad. Frissítsd az ügynököt, vagy használd a Kényszerített kivezetést.',
   'devices.join_retry': 'Csatlakozás újra',
+  'devices.leave_retry': 'Kilépés újra',
+  'devices.join_repair': 'Bizalom javítása',
+  'devices.join_repairing': '(bizalom javítása)',
+  'devices.join_repair_confirm': '{hostname} kilép a tartományból, majd újra belép, közben kétszer újraindul (amikor ez biztonságos). Amíg nem lesz újra a tartományban, a tartományi bejelentkezés nem működik rajta, ez akár egy óráig is eltarthat. Óraidőn kívül csináld.',
+  'devices.join_guard_hint': 'A gép az utolsó csatlakozás vagy kilépés után legfeljebb 30 percet vár, mielőtt újra csatlakozna.',
   'devices.dns': 'Ügynök DNS',
   'devices.dns_state': 'DNS: {state}{route}',
   'devices.dns_unreported': 'DNS: még nincs jelentés',
+  'devices.dns_awaiting_report': 'DNS: a szerver újraindítása óta a gép első jelentésére vár',
   'devices.dns.active': 'aktív',
   'devices.dns.bind_failed': 'a port foglalt',
   'devices.dns.adapter_failed': 'adapterhiba',
@@ -703,6 +709,8 @@ const hu: Dictionary = {
   'policies.data': 'Beállítások (JSON – a modul ellenőrzi)',
   'policies.kind_help.tunnel':
     'Bekapcsolja a gépalagutat a célnál. Jelöld be a „Bekapcsolva” mezőt a bekapcsoláshoz, vagy töröld a jelölést, ha ki kell kapcsolni ott, ahol egy tágabb hozzárendelés bekapcsolta. Amelyik gépnek nincs alagút-hozzárendelése, annak nincs alagútja.',
+  'policies.kind_help.dns':
+    'További tiltott domainek egy épületre, teremre vagy gépre, az iskola DNS-tiltólistáján felül. A legszűkebb hozzárendelés érvényes: a terem listája leváltja az épületét, nem adódnak össze.',
   'policies.kind_help.agentdns':
     'A számítógépen futó ügynök az iskola sinkhole-ján keresztül oldja fel a neveket, így a weboldal-tiltás követi a gépet. Jelöld be a „Bekapcsolva” mezőt a bekapcsoláshoz, vagy töröld a jelölést, ha ki kell kapcsolni ott, ahol egy másik hozzárendelés bekapcsolta. Válaszd ki, mi történjen, ha a sinkhole-hoz egyik útvonal sem működik. Amelyik gépnek nincs Ügynök DNS-hozzárendelése, az a saját DNS-ét használja.',
   'policies.assign_help.tunnel':
@@ -745,6 +753,9 @@ const hu: Dictionary = {
   'policies.field.dns.sinkhole_ipv4.help': 'A tiltott nevek erre a címre oldódnak fel.',
   'policies.field.tunnel.enabled': 'Bekapcsolva',
   'policies.field.tunnel.enabled.help': 'A gépalagút be van kapcsolva azokon a gépeken, amelyekhez ezt a szabályzatot hozzárendelték. Kikapcsolva ott is kikapcsolja az alagutat, ahol egy tágabb hozzárendelés bekapcsolta.',
+  'policies.field.dns.blocked': 'További tiltott domainek',
+  'policies.field.dns.blocked.help':
+    'Az iskola listáján felül tiltva azokon a gépeken, amelyekre a szabály vonatkozik: mindegyik domain az aldomainjeivel együtt, soronként egy, legfeljebb 500. A gépen Agent DNS kell. A munkatársak szűrés nélküli munkamenetére nem hat, és az iskola engedélylistája nem oldja fel ezeket a tiltásokat.',
   'policies.field.agentdns.enabled': 'Bekapcsolva',
   'policies.field.agentdns.enabled.help':
     'A gép az iskola sinkhole-ján keresztül oldja fel a neveket. Töröld a jelölést, ha ki kell kapcsolni ott, ahol egy másik hozzárendelés bekapcsolta.',
@@ -903,6 +914,9 @@ const hu: Dictionary = {
   'settings.lock_logo.saved': 'Mentve. A zárolt gépek néhány másodpercen belül az új logót mutatják.',
   'settings.lock_logo.bad_image': 'Ez a fájl nem olvasható be képként.',
   'settings.lock_logo.size': '{width}×{height} pixel, {kb} KB',
+  'settings.agent.repair_agent_at_boot': 'Az ügynök javítása indításkor',
+  'settings.agent.repair_agent_at_boot.help':
+    'A tartományvezérlő csoportházirendje minden tartományi gépen indítási szkriptet futtat, amely újratelepíti az ügynököt, ha hiányzik vagy hibás. Kikapcsolva a szkript kimarad a házirendből. Saját tartományvezérlővel rendelkező egységre vonatkozik; a változás körülbelül egy percen belül eljut a házirendbe.',
   'settings.agent.auto_update': 'Ügynökök automatikus frissítése',
   'settings.agent.auto_update.help':
     'A gépek maguktól telepítik az ügynöknek azt a verzióját, amelyet ez az SMP kínál (az SMP frissítéseivel érkezik). Kikapcsolva: kézzel kell telepíteni.',
@@ -963,6 +977,9 @@ const hu: Dictionary = {
     'Ennek az iskolának az alagúthálózata átfedésben van egy másik iskoláéval. Amíg valamelyiket nem módosítod, az átjáró géplistája egyik iskolánál sem frissül.',
   'settings.tunnel.problem.unit_id':
     'Az iskola rövid neve nem használható átjáró-egységnévnek (kisbetűk, számjegyek és kötőjel, legfeljebb 32 karakter), ezért nincs alagútja.',
+  'settings.directory.local_admins_are_staff': 'A helyi rendszergazdák munkatársnak számítanak',
+  'settings.directory.local_admins_are_staff.help':
+    'Az a helyi (nem tartományi) Windows-fiók, amely a gép Rendszergazdák csoportjának tagja, azon a gépen munkatársnak számít: rá is vonatkoznak a munkatársak kivételei (képernyőzár, megfigyelés, távvezérlés, DNS-szűrés). Kikapcsolva helyi fiók soha nem munkatárs.',
   'settings.directory.sync_enabled': 'A tartomány szinkronban tartása az SMP-vel',
   'settings.directory.sync_enabled.help':
     'Kikapcsolva semmi sem íródik a tartományba, a „Szinkron most” gomb sem ír. A tartomány fiókjai és csoportjai úgy maradnak, ahogy vannak.',
@@ -1251,7 +1268,7 @@ const hu: Dictionary = {
   'modules.domain.unknown': 'ismeretlen',
   'code.module.unknown_feature': 'Nincs ilyen funkció.',
   'code.module.required_by': (p) => `Ez a funkció nem kapcsolható ki, amíg be van kapcsolva: ${String(p.required_by).split(',').join(', ')}.`,
-  'code.module.requires': 'Ehhez a funkcióhoz előbb be kell kapcsolni egy másikat: {requires}.',
+  'code.module.requires': (p) => `Ehhez a funkcióhoz előbb be kell kapcsolni egy másikat: ${String(p.requires).split(',').join(', ')}.`,
   'code.module.unavailable': 'Ez a funkció jelenleg nem érhető el.',
   'code.module.disabled': 'Ez a funkció ki van kapcsolva az egységedben.',
   'code.dns.sinkhole_unreachable': 'A DNS-szűrés nem kapcsolható be: az egységed DNS-szűrője nem válaszol.',
@@ -1347,6 +1364,7 @@ const hu: Dictionary = {
   'audit.action.domainjoin.provisioned': 'Tartomány: számítógépfiók létrehozva',
   'audit.action.domainjoin.delivered': 'Tartomány: csatlakozás elküldve a gépnek',
   'audit.action.domainjoin.retry': 'Tartomány: csatlakozás újrapróbálva',
+  'audit.action.domainjoin.repair': 'Tartomány: bizalom javítása elindítva',
   'audit.action.domainjoin.expired': 'Tartomány: csatlakozás lejárt',
   'audit.action.software.package.update': 'Szoftvercsomag módosítva',
   'audit.action.software.assignment.update': 'Szoftver-hozzárendelés módosítva',

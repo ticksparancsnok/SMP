@@ -110,3 +110,30 @@ async def test_a_building_manager_sees_only_their_buildings_computers(app, admin
         assert {mine_id, theirs_id, loose_id} <= {d["id"] for d in everything["pilot_devices"]}
     finally:
         await put(admin, False)
+
+
+async def test_on_current_build_compares_with_the_build_of_the_devices_own_platform(app, admin, version, tmp_path):
+    from smp.core import db
+    from smp.core.models import Device
+
+    (tmp_path / "smp-agent-linux-x86_64").write_bytes(b"\x7fELF" + b"\x00" * 100)
+    linux_version = f"8.{next(_n)}.0 A"
+    (tmp_path / "smp-agent-linux-x86_64.version").write_text(linux_version + "\n")
+    _, win_id = await pc(app, admin, None)
+    _, lin_id = await pc(app, admin, None)
+    _, stale_id = await pc(app, admin, None)
+    _, none_id = await pc(app, admin, None)
+    async with db.sessionmaker()() as s:
+        for dev_id, os_name, agent_version in ((win_id, "Windows 11 Pro", version), (lin_id, "Ubuntu 24.04", linux_version),
+                                               (stale_id, "Ubuntu 24.04", version), (none_id, "Windows 10 Pro", None)):
+            device = await s.get(Device, uuid.UUID(dev_id))
+            assert device is not None
+            device.os_name, device.agent_version = os_name, agent_version
+        await s.commit()
+    assert (await put(admin, True, [], [win_id, lin_id, stale_id, none_id])).status_code == 200
+    try:
+        seen = {d["id"]: d["on_current_build"] for d in (await admin.get(ROLLOUT)).json()["pilot_devices"]}
+        # the Windows build's version on a Linux PC is not current for it, and a PC without a version never is
+        assert (seen[win_id], seen[lin_id], seen[stale_id], seen[none_id]) == (True, True, False, False)
+    finally:
+        await put(admin, False)

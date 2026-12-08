@@ -2,6 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
+import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -18,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
 
 from smp import __version__
-from smp.core import db
+from smp.core import db, features
 from smp.core.config import get_settings
 from smp.core.context import Ctx, get_ctx, module_gate
 from smp.core.errors import AppError
@@ -63,11 +64,15 @@ def create_app(  # ruff: ignore[complex-structure, undocumented-public-function]
 
         for m in registry:
             await m.startup()
+        # The CLI switches features from another process: this one announces those on its bus.
+        switch_watch = asyncio.create_task(features.watch(registry, bus), name="feature-switch-watch")
         logger.info("SMP %s started with modules: %s", __version__, ", ".join(m.name for m in registry))  # ruff: ignore[line-too-long]
 
         try:
             yield
         finally:
+            switch_watch.cancel()
+            await asyncio.gather(switch_watch, return_exceptions=True)
             for m in reversed(list(registry)):
                 await m.shutdown()
             if isinstance(bus, InProcessEventBus):

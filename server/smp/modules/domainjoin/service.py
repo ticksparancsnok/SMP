@@ -217,8 +217,18 @@ class DomainJoinService:
                 .with_for_update(of=DomainJoin))).all()
             for row, device in rows:
                 before = row.state
-                if leave_wanted_for(org, device):
-                    begin_leave(row)
+                if row.repairing and (device.retiring_at is not None or domain_off(org)
+                                      or row.state not in (*m.LEAVE_IN_PROGRESS, m.LEFT)):
+                    row.repairing = False  # a retire or Domain off wins over a repair; a row that moved on has nothing to repair
+                if row.repairing and row.state == m.LEFT:
+                    # The repair's second half: the PC is in a workgroup; join again with its account (the trust is new).
+                    row.repairing, row.state, row.reuse, row.attempts, row.next_attempt_at, row.last_error = (
+                        False, m.REQUESTED, True, 0, None, None)
+                elif leave_wanted_for(org, device, row):
+                    # Domain off leaves a PC that never joined as it is (Domain on carries on from that state instead of
+                    # provisioning it again from `left`); only a retire settles it as left.
+                    if device.retiring_at is not None or row.state in m.NEEDS_LEAVE:
+                        begin_leave(row)
                 else:
                     cancel_leave(row)
                 if row.state != before:

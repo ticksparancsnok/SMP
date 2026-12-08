@@ -14,6 +14,7 @@ For people:
 
 from __future__ import annotations
 
+import time
 import uuid
 from datetime import UTC, datetime
 
@@ -26,7 +27,7 @@ from smp.core.errors import AppError
 from smp.core.models import Device, Policy, PolicyAssignment
 from smp.modules.agent.api import _json
 from smp.modules.agentdns import KIND, AgentDnsModule, effective_policy, load_settings, unfiltered_target
-from smp.modules.agentdns.proxy import MAX_QUERY, DohProxy, check_query
+from smp.modules.agentdns.proxy import MAX_QUERY, DohProxy, blocked_answer, check_query
 
 router = APIRouter()
 
@@ -36,6 +37,7 @@ READ_DEVICES = "core.devices.read"
 CONTENT_TYPE = "application/dns-message"
 MAX_STATE = 4096  # bytes: the report is a few short fields
 MAX_REPORTS = 20_000  # devices kept in memory (AgentDnsModule.reports)
+REPORT_GRACE = 11 * 60.0  # seconds after the server's start: the agents' 10-minute report interval and a minute more
 
 
 def _module(request: Request) -> AgentDnsModule:
@@ -58,7 +60,8 @@ async def _read_body(request: Request, limit: int = MAX_QUERY) -> bytes:
 
 @router.post("/agent/query", include_in_schema=False)
 async def query(request: Request) -> Response:
-    """Answer is the sinkhole's, byte for byte. Errors: 401 not a known, signed device; 403 the
+    """Answer is the sinkhole's, byte for byte (but for a name on the computer's own extra block list, answered here
+    like the sinkhole answers a blocked name). Errors: 401 not a known, signed device; 403 the
     resolver is off for it; 400 not a single plain query; 415 wrong content type; 502/504 the
     sinkhole is unreachable / silent; 503 too many queries at once."""
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != CONTENT_TYPE:
@@ -75,10 +78,9 @@ async def query(request: Request) -> Response:
         raise AppError(status.HTTP_400_BAD_REQUEST, "agentdns.bad_query", str(e)) from None
     answer = None
     if entry.unfiltered is not None:  # a staff PC: the unfiltered upstream, the filtered path when that fails
-        try:
-            answer = await proxy.resolve(entry.unfiltered, body)
-        except AppError:  # shortcut: a dead upstream costs its timeouts before the filtered try; add a breaker if that hurts
-            pass
+        answer = await proxy.resolve_unfiltered(entry.unfiltered, body)
+    if answer is None:  # not unfiltered (or the unfiltered path failed): the extra block list of its place, then the sinkhole
+        answer = blocked_answer(body, entry.extra_block) if entry.extra_block else None
     if answer is None:
         answer = await proxy.resolve(entry.upstream, body)
     return Response(answer, media_type=CONTENT_TYPE, headers={"Cache-Control": "no-store"})
@@ -94,6 +96,7 @@ class StateIn(BaseModel):
 
 class Reported(StateIn):
     received_at: datetime
+    org_id: uuid.UUID | None = Field(None, exclude=True)  # kept for AgentDnsModule._modules_changed, never sent out
 
 
 @router.post("/agent/state", status_code=status.HTTP_204_NO_CONTENT, include_in_schema=False)
@@ -105,7 +108,7 @@ async def report_state(request: Request) -> Response:
     entry = await proxy.authenticate(request.method, request.url.path, request.headers, body)
     reports = _module(request).reports
     reports.pop(entry.device_id, None)  # re-inserted last: the oldest go first when full
-    reports[entry.device_id] = Reported(**_json(body, StateIn).model_dump(), received_at=datetime.now(UTC))
+    reports[entry.device_id] = Reported(**_json(body, StateIn).model_dump(), received_at=datetime.now(UTC), org_id=entry.org_id)
     while len(reports) > MAX_REPORTS:
         del reports[next(iter(reports))]
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -120,6 +123,9 @@ class DeviceDns(BaseModel):
     failure_mode: str | None = None  # fail_open / fail_closed while it is on
     unfiltered: bool = False  # a staff member is logged in and their queries skip the filter now
     reported: Reported | None = None  # the agent's own report, if it sent one since the server started
+    # No report yet, and the server started less than REPORT_GRACE ago: the agents re-send every 10 minutes, so
+    # this one has not had its turn (an absent report is no sign of an old agent or a broken resolver yet).
+    awaiting_report: bool = False
 
 
 @router.get("/status", response_model=list[DeviceDns])
@@ -134,7 +140,9 @@ async def dns_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))) -
         .where(PolicyAssignment.org_id == ctx.org_id, Policy.kind == KIND).limit(1)
     ) is not None
     settings = await load_settings(ctx.db, ctx.org_id) if any_policy else None
-    reports = _module(ctx.request).reports
+    module = _module(ctx.request)
+    reports = module.reports
+    grace = time.monotonic() - module.started < REPORT_GRACE
     out: list[DeviceDns] = []
     for d in devices:
         policy = await effective_policy(ctx.db, d) if any_policy else None
@@ -142,5 +150,6 @@ async def dns_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))) -
         unfiltered = (policy is not None and on and settings is not None
                       and await unfiltered_target(ctx.db, ctx.registry, d, settings) is not None)
         out.append(DeviceDns(device_id=d.id, enabled=on, failure_mode=policy.failure_mode if on and policy else None,
-                             unfiltered=unfiltered, reported=reports.get(d.id)))
+                             unfiltered=unfiltered, reported=reports.get(d.id),
+                             awaiting_report=grace and on and d.id not in reports))
     return out

@@ -343,6 +343,51 @@ fn a_peer_the_server_dropped_is_registered_again_while_running() {
 }
 
 #[test]
+fn a_server_holding_another_key_for_this_pc_is_told_ours_again_and_the_right_one_is_left_alone() {
+    let (dir, agent_public) = registered_state();
+    let gateway = Gateway::start(agent_public);
+    let backend = FakeBackend::recording();
+    let registrar = FakeRegistrar::new(vec![Ok(address())]);
+    let mut tunnel = tunnel(&registrar, Box::new(backend.clone()), dir.path(), None);
+    // the server has an older key for us (a restored backup): register although we think we are
+    let mut stale = section(&gateway, Some("10.77.0.20"));
+    stale["peer_public_key"] = json!(STANDARD.encode([3u8; 32]));
+    tunnel.apply_config(Some(&stale));
+    let (spec, _os) = open_adapter(&backend);
+    assert_eq!((spec.address, registrar.calls()), (address(), 1));
+    assert_eq!(STANDARD.decode(&registrar.keys_seen.lock().unwrap()[0]).unwrap(), agent_public);
+
+    // the next config carries the corrected key: nothing restarts, nothing is asked again
+    let mut fixed = section(&gateway, Some("10.77.0.20"));
+    fixed["peer_public_key"] = json!(STANDARD.encode(agent_public));
+    tunnel.apply_config(Some(&fixed));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(backend.take_os().is_none(), "no second adapter");
+    assert_eq!(registrar.calls(), 1);
+
+    // a server restored from an older backup names another key while the tunnel runs: registered again
+    tunnel.apply_config(Some(&stale));
+    let (spec, _os2) = open_adapter(&backend);
+    assert_eq!((spec.address, registrar.calls()), (address(), 2));
+    tunnel.stop();
+
+    // a server that names our key (or none, an older one) means no request after a restart
+    for peer in [Some(agent_public), None] {
+        let registrar = FakeRegistrar::new(vec![Err(RegisterFailure::Busy)]);
+        let backend = FakeBackend::recording();
+        let mut again = Tunnel::with_parts(Arc::new(registrar.clone()), Box::new(backend.clone()), dir.path(), DEVICE.into(), Arc::new(|| None), fast());
+        let mut s = section(&gateway, Some("10.77.0.20"));
+        if let Some(k) = peer {
+            s["peer_public_key"] = json!(STANDARD.encode(k));
+        }
+        again.apply_config(Some(&s));
+        let _ = open_adapter(&backend);
+        assert_eq!(registrar.calls(), 0);
+        again.stop();
+    }
+}
+
+#[test]
 fn a_key_another_pc_uses_is_replaced_and_registered_again() {
     let dir = tempfile::tempdir().unwrap();
     let gateway = Gateway::start([9u8; 32]);

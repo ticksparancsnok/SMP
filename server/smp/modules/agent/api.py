@@ -6,7 +6,7 @@
 
 For agents (signed requests, see crypto.py; no user session involved):
     POST /join            "manage me": creates/refreshes a join request
-    POST /join/status     pending | approved | unknown (rejected/expired: join again)
+    POST /join/status     pending | approved | retired | unknown (rejected/expired: join again)
     POST /heartbeat       report state, get the config; long-polls while unchanged
 
 For admins and managers (core.devices.write; a manager only inside their buildings):
@@ -241,7 +241,9 @@ class JoinIn(BaseModel):
 
 class JoinOut(BaseModel):
     # rejected: an admin said no; the agent waits (asking again changes nothing)
-    status: Literal["pending", "approved", "rejected", "unknown"]
+    # retired: this key's device was retired; the agent waits long (it would never be accepted).
+    # Older agents take any other value as "not approved yet" and ask again every few seconds.
+    status: Literal["pending", "approved", "retired", "rejected", "unknown"]
     fingerprint: str
     fingerprint_display: str
     server_time: str
@@ -284,12 +286,13 @@ async def join(request: Request):
         org = await _host_org(s, request)
         if body.org and body.org != org.slug:  # no longer how the school is chosen; if sent, it must be this host's
             raise unknown_unit()
-        owner = (await s.execute(select(Device.org_id).where(Device.agent_id == fp))).scalar_one_or_none()
-        if owner is not None and owner != org.id:  # this PC is enrolled in another unit (a key belongs to one)
+        owner_row = (await s.execute(select(Device.org_id, Device.status).where(Device.agent_id == fp))).one_or_none()
+        if owner_row is not None and owner_row.org_id != org.id:  # this PC is enrolled in another unit (a key belongs to one)
             return JoinOut(status="rejected", fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp),
                            server_time=_server_time())
-        if owner is not None:
-            return JoinOut(status="approved", fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp), server_time=_server_time())
+        if owner_row is not None:
+            state = "retired" if owner_row.status == DeviceStatus.RETIRED else "approved"
+            return JoinOut(status=state, fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp), server_time=_server_time())
         await s.execute(_join_table().delete().where(AgentJoinRequest.expires_at <= now))
         mac = normalize_mac(body.mac)
         req = (
@@ -356,7 +359,10 @@ async def join_status(request: Request):
         # Expired, forgotten ("allow again") or never asked: the agent should join (again).
         return JoinOut(status="unknown", fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp), server_time=_server_time())
     await _verify(request, key, raw)
-    state = "approved" if device else ("rejected" if req is not None and req.rejected_at is not None else "pending")
+    if device is not None:
+        state = "retired" if device.status == DeviceStatus.RETIRED else "approved"
+    else:
+        state = "rejected" if req is not None and req.rejected_at is not None else "pending"
     return JoinOut(status=state, fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp), server_time=_server_time())
 
 
@@ -411,6 +417,9 @@ class HeartbeatIn(BaseModel):
     # the device: it is decided on again at every heartbeat, and the directory module keeps the
     # last one in memory for the re-check after a role change.
     user_sid: str | None = Field(default=None, max_length=256)
+    # True: the console user is a local (non-domain) account in the PC's Administrators group. Absent from agents
+    # that don't report it and for domain accounts; only used when the directory setting `local_admins_are_staff` is on.
+    user_local_admin: bool | None = None
     # Hybrid HTTPS: which route the agent used for this request, "lan" or "public"; absent
     # while it has no LAN address. Anything else is ignored (see ROUTES), not rejected.
     route: str | None = None
@@ -502,7 +511,8 @@ async def heartbeat(request: Request):
         # Phase S: is the user a staff member (directory module; skipped when it isn't installed)? Computed only
         # while Monitoring or DNS wants it for the unit.
         if (directory := registry.get("directory")) is not None:
-            staff_changed = await directory.staff.update(s, registry, device, device.logged_in_user, body.user_sid)
+            staff_changed = await directory.staff.update(
+                s, registry, device, device.logged_in_user, body.user_sid, body.user_local_admin)
         if body.capabilities is not None:
             device.agent_capabilities = sorted(set(body.capabilities))
         route = body.route if body.route in ROUTES else None
@@ -874,9 +884,11 @@ async def _rollout_out(ctx: Ctx) -> RolloutOut:
         staged_rollout=cfg.staged_rollout, builds=builds, promoted_version=cfg.promoted_version,
         pilot_room_ids=[r for r in cfg.pilot_room_ids if scope is None or r in scope],
         pilot_device_ids=[d for d in cfg.pilot_device_ids if scope is None or d in seen],
-        # shortcut: a device doesn't store its platform, so "current" is any platform's build; per platform when Linux agents ship
+        # the device's platform comes from its os_name (download.platform_of_os); no build for it: not current
         pilot_devices=[PilotDevice(id=d.id, hostname=d.hostname, room_id=d.room_id, agent_version=d.agent_version,
-                                   last_seen_at=d.last_seen_at, on_current_build=d.agent_version in builds.values()) for d in pilots],
+                                   last_seen_at=d.last_seen_at,
+                                   on_current_build=d.agent_version is not None and d.agent_version == builds.get(download.platform_of_os(d.os_name)))
+                       for d in pilots],
         fleet=[FleetVersion(agent_version=v, devices=n) for v, n in versions],
     )
 

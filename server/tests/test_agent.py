@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import time
+import uuid
 
 import httpx
 import pytest
@@ -70,13 +71,14 @@ class FakeAgent:
 
     async def heartbeat(self, user: str | None = "diak01", wait: bool = False, platform: str | None = None,
                         capabilities: list[str] | None = None, user_sid: str | None = None,
-                        route: str | None = None) -> httpx.Response:
+                        route: str | None = None, user_local_admin: bool | None = None) -> httpx.Response:
         r = await self.post("/api/v1/agent/heartbeat", {
             "hostname": self.hostname, "user": user, "agent_version": "0.1.0",
             "config_version": self.config_version, "wait": wait, "platform": platform,
             **({"address": self.address} if self.address else {}),
             **({"capabilities": capabilities} if capabilities is not None else {}),
             **({"user_sid": user_sid} if user_sid is not None else {}),  # absent from agents before Phase S
+            **({"user_local_admin": user_local_admin} if user_local_admin is not None else {}),  # absent from older agents
             **({"route": route} if route is not None else {}),  # absent while the agent has no LAN address
         })
         if r.status_code == 200:
@@ -293,6 +295,27 @@ async def test_reset_identity_and_rejoin_as_the_same_device(app, admin):
     assert (await old.heartbeat()).status_code == 401
     d = (await admin.get(f"/api/v1/devices/{device_id}")).json()
     assert d["agent_id"] == new.fingerprint and d["status"] == "active"
+
+
+async def test_a_retired_devices_agent_is_told_so_and_an_active_one_is_not(app, admin):
+    from smp.core import db
+    from smp.core.models import Device
+
+    agent = FakeAgent(app, hostname="LAB1-PC06", mac="aa:bb:cc:00:00:06")
+    await agent.join()
+    device_id = await approve(admin, agent)
+    assert (await agent.join()).json()["status"] == "approved"
+    assert (await agent.status()) == "approved"
+    async with db.sessionmaker()() as s:
+        device = await s.get(Device, uuid.UUID(device_id))
+        assert device is not None
+        device.status = "retired"
+        await s.commit()
+    # both answers say "retired" (older agents take it as "not approved yet" and ask again every few seconds)
+    assert (await agent.join()).json()["status"] == "retired"
+    assert (await agent.status()) == "retired"
+    assert (await agent.heartbeat()).status_code == 401
+    assert await pending(admin) == [], "a retired device's agent makes no join request"
 
 
 async def test_a_key_belongs_to_one_device(app, admin):

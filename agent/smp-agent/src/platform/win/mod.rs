@@ -190,6 +190,31 @@ pub fn console_user_in_group(group_sid: &str) -> bool {
     answer.unwrap_or(false)
 }
 
+/// Is the user at the computer a local account (not a domain one) that is a member of the PC's Administrators group
+/// (S-1-5-32-544, nested groups included: the logon token has them all; UAC's filtering doesn't matter, see
+/// token::session_user_is_member)? None: a domain account (the directory decides those), nobody there, or couldn't
+/// tell. Remembered per (session, user) like `console_user_in_group`; a failed lookup isn't.
+pub fn console_user_local_admin() -> Option<bool> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(u32, String, Option<bool>)>> = Mutex::new(None);
+
+    let session = wts::interactive_session()?;
+    let name = wts::session_user(session)?;
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((s, u, answer)) = cache.as_ref() {
+        if *s == session && *u == name {
+            return *answer;
+        }
+    }
+    // A local account's domain is the PC's name.
+    let local = wts::session_domain(session)
+        .zip(std::env::var("COMPUTERNAME").ok())
+        .map(|(domain, pc)| domain.eq_ignore_ascii_case(&pc))?;
+    let answer = if local { Some(token::session_user_is_member(session, "S-1-5-32-544")?) } else { None };
+    *cache = Some((session, name, answer));
+    answer
+}
+
 /// The SID of the user at the computer if their logon token holds the guest group `group_sid`
 /// (capabilities/guest); None: not a guest, nobody there, or couldn't tell. Remembered per (session, user,
 /// group) like `console_user_in_group`; the SID and the group come from the same token.

@@ -13,8 +13,17 @@
 //!     one after the other (1.5 s each), cached without a TTL floor, never failure-cached;
 //!     when none answers, SERVFAIL at once (and a server that failed is skipped for 2 s,
 //!     so a name in the zone fails fast while the tunnel to the domain controller is down).
-//!  3. The **cache** (cache.rs), TTLs counted down.
-//!  4. The **routes**, in the order LAN, tunnel, DNS over HTTPS (those the config has):
+//!  3. The **block list** (`browser_blocklist` in the config: the unit's blocked names plus the
+//!     extras of this PC's building/room/device): a name on it is answered here, on every
+//!     route, as the sinkhole answers a blocked name (A = `block_ip`, AAAA = ::1, HTTPS/SVCB
+//!     empty; made 0.0.0.0 / :: away from the LAN, like `rewrite_blocked` does), never asked
+//!     of a route and never cached. Other query types go on to the routes as before. Same
+//!     matching as the browsers: "example.com" = the name and its subdomains, ".example.com"
+//!     that name only. The list is empty when the server sends none (old server, a teacher's
+//!     unfiltered session): then nothing happens here. (The resolver is rebuilt, with an empty
+//!     cache, whenever the config changes, `lists_version` included.)
+//!  4. The **cache** (cache.rs), TTLs counted down.
+//!  5. The **routes**, in the order LAN, tunnel, DNS over HTTPS (those the config has):
 //!     * sticky: the route that last answered goes first; if it fails (timeout, error, a
 //!       broken answer) the others are tried at once, in their order. An answer of SERVFAIL
 //!       or REFUSED is not an answer: the next route is asked, and if none does better that
@@ -27,7 +36,7 @@
 //!       becomes sticky.
 //!     * timeouts: 1.5 s per LAN/tunnel route, 3 s for DoH (its first connection includes a
 //!       TLS handshake through the frp relay): at most 6 s for a name no route answers.
-//!  5. All routes failed: SERVFAIL, kept 5 s (so a dead network costs one wait per name
+//!  6. All routes failed: SERVFAIL, kept 5 s (so a dead network costs one wait per name
 //!     per 5 s). The name of the SMP server itself is the exception: DoH is not asked for
 //!     it (it would need that very name), and when no route answers it is answered from the
 //!     addresses the agent last connected to (TTL 60, not cached; `PublicHost`).
@@ -97,6 +106,8 @@ pub enum Transport {
     Tcp,
 }
 
+const TYPE_SVCB: u16 = 64;
+const TYPE_HTTPS: u16 = 65;
 /// TTL of the synthesized answers for the SMP server's name.
 const PUBLIC_HOST_TTL: u32 = 60;
 /// A name nobody can resolve (`.test` is reserved): what the probe asks.
@@ -119,6 +130,8 @@ pub struct Resolver {
     rules: Vec<RuleEntry>,
     block_ip: Option<std::net::Ipv4Addr>,
     block_ttl: u32,
+    /// The wire form of each blocked host -> true when only that exact name is blocked.
+    blocked: HashMap<Vec<u8>, bool>,
     public: Arc<dyn PublicHost>,
     clock: Clock,
     timing: Timing,
@@ -150,12 +163,19 @@ impl Resolver {
             .iter()
             .map(|rule| RuleEntry { zone: rule.zone.clone(), servers: rule.servers.iter().map(|s| (*s, (connector.dns)(*s))).collect() })
             .collect();
+        // a teacher's unfiltered session gets no list from the server; this makes sure of it
+        let blocked = if config.unfiltered {
+            HashMap::new()
+        } else {
+            config.browser_blocklist.iter().filter_map(|b| Some((Name::from_text(&b.host)?.wire().to_vec(), b.exact))).collect()
+        };
         let now = clock();
         Self {
             routes,
             rules,
             block_ip: config.block_ip,
             block_ttl: config.block_ttl,
+            blocked,
             public,
             clock,
             timing,
@@ -201,6 +221,9 @@ impl Resolver {
         if let Some(rule) = self.rule_for(name) {
             return self.resolve_rule(rule, q, &key, transport, abort);
         }
+        if let Some(answer) = self.block_answer(q) {
+            return answer;
+        }
         if let Some(hit) = self.cached(&key) {
             return hit;
         }
@@ -224,6 +247,41 @@ impl Resolver {
                 failure
             }
         }
+    }
+
+    // ---- the block list -------------------------------------------------------------------
+
+    /// Is `name` on the block list: an entry equal to it, or (not an `exact` one) to a parent.
+    fn is_blocked(&self, name: &Name) -> bool {
+        let wire = name.wire();
+        let mut pos = 0;
+        while let Some(&len) = wire.get(pos).filter(|len| **len != 0) {
+            if self.blocked.get(&wire[pos..]).is_some_and(|exact| !exact || pos == 0) {
+                return true;
+            }
+            pos += 1 + len as usize;
+        }
+        false
+    }
+
+    /// The sinkhole's answer for a blocked name (None: not on the list, or a query type the
+    /// sinkhole forwards: then the routes are asked as for any name).
+    fn block_answer(&self, q: &Query) -> Option<Vec<u8>> {
+        if self.blocked.is_empty() || !matches!(q.question.qtype, TYPE_A | TYPE_AAAA | TYPE_HTTPS | TYPE_SVCB) || !self.is_blocked(&q.question.name) {
+            return None;
+        }
+        // the SMP server's own name is never blocked here: the agent itself needs it
+        if self.public.name().is_some_and(|public| public == q.question.name) {
+            return None;
+        }
+        // the block page only on the LAN; elsewhere it isn't reachable and 0.0.0.0 fails at once
+        let lan = self.serving_lan();
+        let answers = match q.question.qtype {
+            TYPE_A => vec![(TYPE_A, self.block_ttl, self.block_ip.filter(|_| lan).unwrap_or(std::net::Ipv4Addr::UNSPECIFIED).octets().to_vec())],
+            TYPE_AAAA => vec![(TYPE_AAAA, self.block_ttl, if lan { std::net::Ipv6Addr::LOCALHOST } else { std::net::Ipv6Addr::UNSPECIFIED }.octets().to_vec())],
+            _ => Vec::new(),
+        };
+        Some(packet::reply_for(q, RCODE_NOERROR, &answers))
     }
 
     // ---- the cache ------------------------------------------------------------------------

@@ -8,11 +8,13 @@ import asyncio
 import logging
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from pydantic_core import PydanticCustomError
 
 from smp.core.errors import AppError
 from smp.core.module import EventSubject, Module, Permission, UiRoute, Widget
 from smp.core.roles import UNIT_MANAGER
+from smp.modules.dns.domains import is_public_suffix, normalize_domain
 
 log = logging.getLogger(__name__)
 
@@ -29,15 +31,32 @@ class DnsSettings(BaseModel):
     )
 
 
-class DnsPolicy(BaseModel):
-    """Policy schema exposed to the shared policy framework."""
+MAX_EXTRA_BLOCKED = 500  # per policy; the browsers take 1000 entries in all (browser.BROWSER_LIST_MAX), the unit's own list comes after
 
-    blocked_domains: list[str] = []
-    blocked_categories: list[str] = []
-    include_subdomains: bool = True
-    whitelist_mode: bool = False
-    force_safe_search: bool = False
-    sinkhole_ipv4: str = "127.0.0.1"
+
+class DnsListPolicy(BaseModel):
+    """Extra blocked domains for a building, room or device, on top of the unit's block list (which stays as it is).
+    Each domain blocks itself and its subdomains, like a unit list entry with "include subdomains". Applied on the
+    computers whose agent resolves through the server (agentdns: the policy of that kind must be on for them too).
+    Several assignments do not add up: the winning policy of a computer (core/policy.py) is the whole list, so a
+    room's list replaces the building's. Staff sessions resolving unfiltered skip it."""
+
+    blocked: list[str] = Field(
+        default_factory=list,
+        max_length=MAX_EXTRA_BLOCKED,
+        description="Domains blocked on top of the school's list (each with its subdomains)",
+    )
+
+    @field_validator("blocked")
+    @classmethod
+    def _v_blocked(cls, v: list[str]) -> list[str]:
+        out: dict[str, None] = {}  # normalised, without duplicates, in the order given
+        for raw in v:
+            domain = normalize_domain(raw)
+            if domain is None or is_public_suffix(domain):
+                raise PydanticCustomError("dns_domain", "'{domain}' is not a blockable domain name", {"domain": raw})
+            out[domain] = None
+        return list(out)
 
 
 class DnsModule(Module):
@@ -50,13 +69,12 @@ class DnsModule(Module):
         # any scope. The admin wildcard covers admins.
         Permission("dns.blocklist.read", "View the DNS blocklist and allowlist", ("teacher",), org_wide=True),
         Permission("dns.blocklist.write", "Edit the DNS blocklist and allowlist", ("teacher",), org_wide=True),
-        Permission("dns.review.manage", "Manage the DNS AI review queue", ("admin", "teacher")),
         Permission("dns.settings.manage", "Change the DNS settings of the unit (block page language)", (UNIT_MANAGER,)),
     )
     settings_permission = "dns.settings.manage"
     ui_routes = (UiRoute("/dns", "Site blocker", "🌐", "dns.blocklist.read", "services"),)
-    policy_model = DnsPolicy
     settings_model = DnsSettings
+    policy_model = DnsListPolicy
     events = (
         EventSubject("dns.blocklist.updated", "The DNS blocklist changed"),
         EventSubject("dns.allowlist.updated", "The DNS allowlist changed"),
@@ -68,6 +86,19 @@ class DnsModule(Module):
         from smp.modules.dns.imports import ImportJobs
 
         self.imports = ImportJobs()  # hosts-file imports in progress (imports.py)
+        self._resync: asyncio.Task[None] | None = None
+
+    async def _resync_loop(self) -> None:
+        """A failed push (the sinkhole was down), a sinkhole that restarted empty and a server restart all end
+        with the sinkhole holding the right lists within a minute, without anybody editing a list."""
+        from smp.modules.dns import api
+
+        while True:
+            await asyncio.sleep(api.RESYNC_S)
+            try:
+                await api.resync_all()
+            except Exception:
+                log.exception("dns: periodic sinkhole resync failed")
 
     def router(self):
         from smp.modules.dns.api import router
@@ -120,11 +151,14 @@ class DnsModule(Module):
                     log.exception("DNS sinkhole check")
 
         self._healer = asyncio.get_running_loop().create_task(loop())
+        self._resync = asyncio.create_task(self._resync_loop(), name="dns-sinkhole-resync")
 
     async def shutdown(self) -> None:
-        healer = getattr(self, "_healer", None)
-        if healer is not None:
-            healer.cancel()
+        tasks = [t for t in (getattr(self, "_healer", None), self._resync) if t is not None]
+        self._resync = None
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def toggle_check(self, db, org, enabled: bool) -> dict:
         """Switching DNS on is refused while the unit's sinkhole doesn't answer (PCs set to fail closed would lose DNS).

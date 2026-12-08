@@ -12,6 +12,7 @@ This page is for the people who **run SMP for other schools** (goal 3 of the roa
 - **One school = one SMP stack** (decision D9): its own folder, compose project, volumes (database, domain controller, tunnel key), `.env`, secrets and backups. Nothing is shared between schools except the host's kernel and docker daemon, and the VPS.
 - **The VPS** runs only `frps`. HTTPS (443) is shared by name (SNI, TLS passed through: the VPS can't read it). Each school needs **its own public UDP port** for the WireGuard device tunnel. Set it up once: [frps-vps.md](frps-vps.md).
 - **The hosting host** runs the stacks. Their `frpc` containers connect out to the VPS, so the host opens no inbound port.
+- A school whose public address reaches its stack itself (a public address of its own, or a router that forwards ports to the host) doesn't use the VPS at all: `new-school.sh --route direct` (section 2).
 
 ## 1. Once: the VPS and the host
 
@@ -57,6 +58,20 @@ If the install stops half way, the folder stays: fix the cause and run `./instal
 3. DNS: `<hostname>  A  <VPS public IPv4>`, **DNS only** (not proxied: a proxy would end TLS at Cloudflare). Nothing is needed for the `ad.` name.
 4. `curl -sS --resolve <hostname>:443:<VPS IP> https://<hostname>/healthz` answers `{"status":"ok",...}` once the certificate is there (Let's Encrypt: a minute or two after the start, `docker compose logs -f acme`). More checks: [frps-vps.md](frps-vps.md) "Verify it end to end".
 5. Add the school to the monitoring (section 4).
+
+### A school without the VPS (`--route direct`)
+
+```sh
+tools/new-school.sh iskola --route direct --base-domain smp.tools --bind-addr 203.0.113.7 --dry-run
+```
+
+`--route direct` (`SMP_PUBLIC_ROUTE=direct`, the same as `./install.sh` asks) is for a school whose public name reaches this host without frp: no `frpc`, no frps entry, no token, no public UDP port on a VPS (`--frp-server`, `--frp-token-file`, `--frp-ca-file`, `--frp-tls-name`, `--udp-port` and `--udp-range` are refused with it). Differences from the frp route:
+
+- The stack's HTTP, HTTPS and WireGuard ports bind to `--bind-addr` (default every address), not to `127.0.0.1`: give the school's public address when the host has several. The database stays on `127.0.0.1`, the DNS sinkhole on `--sinkhole-ip`. Never forward 53 or 80 from the internet (the block page is on the HTTP port).
+- The script ends with a different list: DNS `<hostname> A <the school's public IPv4>` (DNS only), forward TCP 443 (or the `--public-port`) to the stack's HTTPS port, and the WireGuard UDP port. The device tunnel's endpoint is the public name with the stack's own WireGuard port (printed in the plan); change it under Settings -> Device tunnel if the router maps it to another public port.
+- Several direct stacks on one host need an address (or router mapping) each for TCP 443; the script gives them different host ports, but the public side is yours to arrange. Not tested here with a real router.
+
+`--public-port N` (`SMP_PUBLIC_PORT`, either route) is for a public HTTPS port other than 443: PCs then use `<hostname>:N`. With frp that is the VPS's port (`frps.toml` `vhostHTTPSPort`, one port for all the schools on that frps, and its firewalls); with `direct` the port the school's address forwards. `frpc` doesn't use it.
 
 If **several hosting hosts share one VPS**, give each host its own disjoint `--udp-range` (or `SMP_HOSTING_UDP_RANGE`): the script only sees its own host, and the UDP port is unique per VPS.
 

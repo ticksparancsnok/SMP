@@ -4,9 +4,12 @@
 
 """Agent DNS state reporting: POST /api/v1/agentdns/agent/state (signed, answer 204) and its place in GET /status."""
 
+import time
+
 import httpx
 
-from tests.test_agentdns import fresh_proxy, pc, status_of  # noqa: F401  (fresh_proxy: an autouse fixture)
+from smp.modules.agentdns.api import REPORT_GRACE
+from tests.test_agentdns import dns, fresh_proxy, pc, ready, status_of  # noqa: F401  (fresh_proxy: an autouse fixture, dns: a fixture)
 
 STATE = "/api/v1/agentdns/agent/state"
 
@@ -38,3 +41,17 @@ async def test_unsigned_and_malformed_reports_are_refused(app, admin):
         assert (await agent.post(STATE, body)).status_code == 422, body
     assert (await agent.post(STATE, {"state": "active", "error": "x" * 5000})).status_code == 400  # over the size limit
     assert (await status_of(admin))[device_id]["reported"] is None  # none of it was stored
+
+
+async def test_a_missing_report_is_awaited_only_while_it_could_still_come(app, admin, dns):  # noqa: F811
+    agent, device_id = await ready(app, admin, dns)
+    module = app.state.registry.get("agentdns")
+    assert (await status_of(admin))[device_id]["awaiting_report"] is True  # the server has just started: none could have come yet
+
+    assert (await agent.post(STATE, {"state": "active"})).status_code == 204
+    assert (await status_of(admin))[device_id]["awaiting_report"] is False
+
+    module.reports.clear()  # the same, after the report's turn has passed: now it is a PC that does not report
+    module.started = time.monotonic() - REPORT_GRACE - 1
+    assert (await status_of(admin))[device_id]["awaiting_report"] is False
+

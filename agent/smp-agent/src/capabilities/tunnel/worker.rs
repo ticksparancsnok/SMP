@@ -20,7 +20,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::config::{Kind, Parsed, TunnelConfig};
+use super::config::{decode_key, Kind, Parsed, TunnelConfig};
 use super::keys::{KeyStore, Loaded};
 use super::register::{RegisterFailure, Registrar};
 use super::session::{self, End, SessionParams};
@@ -182,7 +182,13 @@ impl Worker {
             }
         };
 
-        let address = match config.address.filter(|_| loaded.registered) {
+        // The server holds another key for us (a backup restored from before a key rotation, say):
+        // register again, which replaces it. An older server names no key: as before.
+        let server_has_ours = config.peer_public_key.is_none_or(|k| decode_key(&loaded.key.public_b64()) == Some(k));
+        if !server_has_ours {
+            log::info!("tunnel: the server holds another WireGuard key for this computer; registering ours again");
+        }
+        let address = match config.address.filter(|_| loaded.registered && server_has_ours) {
             Some(address) => address,
             None => match self.register(config, &mut loaded, &mut ctl) {
                 Registered::Address(address) => address,
@@ -190,7 +196,10 @@ impl Worker {
                 Registered::Failed(next) => return next,
             },
         };
-        let running = TunnelConfig { address: Some(address), ..config.clone() };
+        // From here on the server has our key (it said so, or we just registered it): what the running
+        // config holds, so that a later config naming another key is news (config.rs, compatible_with).
+        let ours = decode_key(&loaded.key.public_b64());
+        let running = TunnelConfig { address: Some(address), peer_public_key: ours, ..config.clone() };
 
         let spec = TunSpec { address, routes: config.allowed_ips.clone(), mtu: TUN_MTU };
         let tun = match self.backend.open(&spec) {

@@ -61,6 +61,11 @@ class DirectorySettings(BaseModel):
         description="Only with an external domain controller: the group (sAMAccountName or full DN) whose members, nested "
         "groups included, become SMP teachers (school-wide). Empty: no staff mapping",
     )
+    local_admins_are_staff: bool = Field(
+        False, description="A local (non-domain) Windows account that is a member of the PC's Administrators group counts "
+        "as staff at that PC: the staff exemptions (screen lock, monitoring, remote control, unfiltered DNS) apply while "
+        "it is logged in. Off: a local account is never staff",
+    )
 
 
 class DirectoryModule(Module):
@@ -117,6 +122,14 @@ class DirectoryModule(Module):
             bus.subscribe(subject, on_event)
         bus.subscribe("core.policy.changed", on_policy_changed)
         bus.subscribe("core.settings.changed", on_settings_changed)
+
+        async def on_modules_changed(event) -> None:
+            await self.service.on_modules_changed(event, bus)
+
+        bus.subscribe("core.modules.changed", on_modules_changed)
+        # What staff.py remembers per unit (wanted() answers, domain sessions) follows the unit's switches and settings.
+        for subject in ("core.settings.changed", "core.modules.changed"):
+            bus.subscribe(subject, self.staff.config_changed)
 
         async def user_changed(event) -> None:
             await self.staff.recheck(bus, event)

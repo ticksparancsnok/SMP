@@ -106,7 +106,8 @@ struct JoinIn<'a> {
 
 #[derive(Debug, Deserialize)]
 pub struct JoinOut {
-    /// "pending" | "approved" | "unknown" (rejected/expired: join again)
+    /// "pending" | "approved" | "retired" | "unknown" (rejected/expired: join again). Older
+    /// servers never say "retired".
     pub status: String,
     pub fingerprint_display: String,
 }
@@ -135,6 +136,11 @@ pub struct HeartbeatIn {
     /// (and by an agent without it): older servers don't know the field and ignore it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_sid: Option<String>,
+    /// The logged-in user is a local account that is a member of the PC's Administrators group (the server's setting
+    /// `local_admins_are_staff` decides whether that counts). Left out when unknown or for a domain account; older
+    /// servers ignore it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_local_admin: Option<bool>,
     /// Which route this agent reaches the server over: "lan" or "public" ([`Route::label`]).
     /// Left out when there is no hybrid (the server named no LAN address): unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -751,6 +757,15 @@ mod tests {
         assert_eq!(json["building"], "Main building");
     }
 
+    #[test]
+    fn a_join_answer_of_a_newer_server_is_read() {
+        let out: JoinOut = serde_json::from_str(
+            r#"{"status": "retired", "fingerprint": "ab", "fingerprint_display": "AB:CD", "server_time": "t", "more": 1}"#,
+        )
+        .unwrap();
+        assert_eq!((out.status.as_str(), out.fingerprint_display.as_str()), ("retired", "AB:CD"));
+    }
+
     fn heartbeat(user_sid: Option<&str>) -> HeartbeatIn {
         HeartbeatIn {
             hostname: "pc-1".into(),
@@ -764,6 +779,7 @@ mod tests {
             address: None,
             capabilities: vec!["screen"],
             user_sid: user_sid.map(str::to_string),
+            user_local_admin: None,
             route: None,
         }
     }
@@ -777,6 +793,16 @@ mod tests {
 
         let json = serde_json::to_value(heartbeat(Some("S-1-5-21-1-2-3-1001"))).unwrap();
         assert_eq!(json["user_sid"], "S-1-5-21-1-2-3-1001");
+    }
+
+    #[test]
+    fn the_heartbeat_carries_the_local_admin_flag_only_when_known() {
+        let mut body = heartbeat(None);
+        assert!(serde_json::to_value(&body).unwrap().get("user_local_admin").is_none(), "unknown: omitted, not null");
+        body.user_local_admin = Some(true);
+        assert_eq!(serde_json::to_value(&body).unwrap()["user_local_admin"], true);
+        body.user_local_admin = Some(false);
+        assert_eq!(serde_json::to_value(&body).unwrap()["user_local_admin"], false);
     }
 
     #[test]

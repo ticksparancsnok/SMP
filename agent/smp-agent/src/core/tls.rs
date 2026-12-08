@@ -226,7 +226,7 @@ pub(crate) mod testpki {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
@@ -259,11 +259,14 @@ pub(crate) mod testpki {
         roots
     }
 
-    /// An HTTPS server on 127.0.0.1 that answers every GET with `body` (JSON) and counts
-    /// the requests it answered (handshakes that failed don't count).
+    /// An HTTPS server on 127.0.0.1 that answers every request with `body` (JSON; `body` can be changed
+    /// meanwhile) and counts the requests it answered (handshakes that failed don't count).
     pub struct TestServer {
         pub addr: SocketAddr,
         pub answered: Arc<AtomicUsize>,
+        pub body: Arc<Mutex<String>>,
+        /// The request path of every request read, in order.
+        pub paths: Arc<Mutex<Vec<String>>>,
     }
 
     impl TestServer {
@@ -288,9 +291,13 @@ pub(crate) mod testpki {
         let addr = listener.local_addr().unwrap();
         let answered = Arc::new(AtomicUsize::new(0));
         let count = answered.clone();
+        let body = Arc::new(Mutex::new(body.to_string()));
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let (body_for_thread, paths_for_thread) = (body.clone(), paths.clone());
         std::thread::spawn(move || {
             for tcp in listener.incoming().flatten() {
                 let (config, count) = (config.clone(), count.clone());
+                let (body, paths) = (body_for_thread.clone(), paths_for_thread.clone());
                 std::thread::spawn(move || {
                     let Ok(conn) = rustls::ServerConnection::new(config) else { return };
                     let mut tls = rustls::StreamOwned::new(conn, tcp);
@@ -302,6 +309,9 @@ pub(crate) mod testpki {
                             Ok(n) => request.extend_from_slice(&buf[..n]),
                         }
                     }
+                    let head = String::from_utf8_lossy(&request);
+                    paths.lock().unwrap().push(head.split_whitespace().nth(1).unwrap_or("").to_string());
+                    let body = body.lock().unwrap().clone();
                     let answer = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
@@ -314,7 +324,7 @@ pub(crate) mod testpki {
                 });
             }
         });
-        TestServer { addr, answered }
+        TestServer { addr, answered, body, paths }
     }
 }
 
