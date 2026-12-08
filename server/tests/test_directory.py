@@ -207,6 +207,14 @@ def test_placement_staff_students_disabled():
     assert where["n"].disabled and not where["s"].disabled and not where["t"].disabled
 
 
+def test_a_user_named_like_a_builtin_account_is_skipped_with_a_warning():
+    guest, ok = su("Guest", "teacher"), su("anna", "teacher")
+    d = build(Snapshot([guest, ok], [], [], []))
+    assert [u.username for u in d.users] == ["anna"]
+    assert d.skipped[str(guest.id)] and str(guest.id) in d.present_users
+    assert any("'Guest'" in w and "built-in" in w for w in d.warnings)
+
+
 def test_local_only_is_excluded_and_a_disabled_user_has_a_disabled_account():
     keep, local, off = su("keep", "teacher"), su("admin", "admin", local_only=True), su("off", "teacher", disabled=True)
     d = build(Snapshot([keep, local, off], [], [], []))

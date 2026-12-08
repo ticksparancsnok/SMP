@@ -204,7 +204,7 @@ const en = {
   'code.password.too_common': 'This password is too common and easy to guess. Choose another one.',
   'code.password.contains_username': 'The password must not contain the username.',
   'code.users.invalid_username':
-    "Invalid username: '{username}'. Use 1-64 characters: letters, digits and . _ - without accents (no @, no spaces); it must not start or end with a dot or contain two dots in a row.",
+    "Invalid username: '{username}'. Use 1-64 characters: letters, digits and . _ - without accents (no @, no spaces); it must not start or end with a dot or contain two dots in a row. The names administrator, guest, krbtgt and defaultaccount are reserved (built-in domain accounts).",
   'code.users.email_taken': 'This e-mail address already belongs to another user.',
   'code.users.admin_not_room_scoped': 'The administrator role cannot be limited to a room.',
   'code.users.cannot_disable_self': 'You cannot disable yourself.',
@@ -292,7 +292,7 @@ const en = {
   'code.import.too_many_rows': 'at most {max} rows can be imported at once',
   'code.import.missing_username': 'the username is missing',
   'code.import.invalid_username':
-    "invalid username: '{username}' (1-64 characters: letters, digits and . _ - without accents; no @; must not start or end with a dot or contain two dots in a row)",
+    "invalid username: '{username}' (1-64 characters: letters, digits and . _ - without accents; no @; must not start or end with a dot or contain two dots in a row; not administrator, guest, krbtgt or defaultaccount)",
   'code.import.duplicate_username': "the username '{username}' already appears in row {row}",
   'code.import.name_too_long': 'the name can be at most {max} characters',
   'code.import.class_too_long': 'a class name can be at most {max} characters',

@@ -52,7 +52,7 @@ from smp.core.events import Event
 from smp.core.models import AuditLog, Device, Room
 from smp.core.uploads import read_limited
 from smp.modules.agent.api import authenticate_agent
-from smp.modules.classroom import ClassroomSettings, lock_default_text, screen_params, staff_exemption_enabled
+from smp.modules.classroom import ClassroomSettings, lock_default_text, room_building_ids, screen_params, staff_exemption_enabled
 from smp.modules.classroom.models import ClassroomLayout, ClassroomLock, ClassroomLockLogo
 from smp.modules.classroom.remote import RemoteFrame, RemoteSession, RemoteSessions, clean_events
 from smp.modules.classroom.staff_session import device_in_staff_session, is_staff
@@ -106,7 +106,7 @@ def _ensure_pruner(request: Request) -> None:
                     for room_id, v in gone:
                         s.add(AuditLog(org_id=v.org_id, actor_type="user", actor_id=str(v.user_id), actor_name=v.user_name,
                                        action="classroom.watch.stop", target_type="room", target_id=str(room_id),
-                                       details={"reason": "timeout"}))
+                                       details={"reason": "timeout"}, building_ids=room_building_ids(room_id)))
                     await s.commit()
                 for org_id in {v.org_id for _, v in gone}:
                     await bus.publish(Event(subject="agent.config.changed", org_id=org_id, payload={"reason": "viewer timed out"}))
@@ -640,7 +640,8 @@ async def remote_control(websocket: WebSocket, device_id: uuid.UUID):
                            actor_name=session.user_name, action="classroom.remote.stop", target_type="room",
                            target_id=str(session.room_id), details={"device_id": str(session.device_id),
                                                                     "hostname": session.hostname, "reason": reason,
-                                                                    "seconds": session.seconds()}))
+                                                                    "seconds": session.seconds()},
+                           building_ids=room_building_ids(session.room_id)))
             await s.commit()
         await _remote_config_changed(websocket, session.org_id, "remote control ended")
 
@@ -726,7 +727,8 @@ async def _set_block_input(websocket: WebSocket, session: RemoteSession, on: boo
             s.add(AuditLog(org_id=session.org_id, actor_type="user", actor_id=str(session.user_id),
                            actor_name=session.user_name, action="classroom.remote.block_input", target_type="room",
                            target_id=str(session.room_id),
-                           details={"device_id": str(session.device_id), "hostname": session.hostname, "on": on}))
+                           details={"device_id": str(session.device_id), "hostname": session.hostname, "on": on},
+                           building_ids=room_building_ids(session.room_id)))
             await s.commit()
         await _remote_config_changed(websocket, session.org_id, "student input blocked" if on else "student input allowed")
     await websocket.send_json({"type": "block_input", "on": session.block_local})

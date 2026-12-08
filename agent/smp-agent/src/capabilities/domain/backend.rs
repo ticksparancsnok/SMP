@@ -102,6 +102,25 @@ pub fn trust_from_status(status: u32) -> Trust {
     }
 }
 
+/// The answer of NETLOGON_CONTROL_TC_VERIFY (NETLOGON_INFO_2). Per Microsoft's
+/// I_NetLogonControl2 / NETLOGON_INFO_2 docs, when `flags` has NETLOGON_VERIFY_STATUS_RETURNED
+/// (0x80), `pdc_status` (netlog2_pdc_connection_status) holds the result of the verification
+/// against a DC and `tc_status` (netlog2_tc_connection_status) the status of the secure
+/// channel. A set flag: the verification decides; only if it is fine is the channel status
+/// looked at as well. No flag: the verification did not run, so only the channel's cached
+/// status is left (as with TC_QUERY). The same conservative classification applies to both.
+#[cfg(any(windows, test))]
+pub fn trust_from_verify(flags: u32, pdc_status: u32, tc_status: u32) -> Trust {
+    const NETLOGON_VERIFY_STATUS_RETURNED: u32 = 0x80;
+    if flags & NETLOGON_VERIFY_STATUS_RETURNED == 0 {
+        return trust_from_status(tc_status);
+    }
+    match trust_from_status(pdc_status) {
+        Trust::Ok => trust_from_status(tc_status),
+        other => other,
+    }
+}
+
 /// Systems without domains (Linux development machines): the capability is idle.
 #[cfg(any(not(windows), test))]
 pub struct Unsupported;

@@ -126,6 +126,8 @@ async def test_doh_relay_turns_a_device_of_an_off_unit_away(app, org, admin, sin
 
 async def test_monitoring_off_closes_the_live_sessions(app, org, admin):
     room, (pc,), (device_id,) = await setup(app, admin)
+    building = (await admin.post("/api/v1/buildings", json={"name": "Main"})).json()
+    assert (await admin.patch(f"/api/v1/rooms/{room['id']}", json={"building_id": building["id"]})).status_code == 200
     mod = app.state.registry.get("classroom")
     assert (await admin.post(f"/api/v1/classroom/rooms/{room['id']}/watch", json={"session": session()})).status_code == 200
     room_id = uuid.UUID(room["id"])
@@ -142,6 +144,7 @@ async def test_monitoring_off_closes_the_live_sessions(app, org, admin):
     stops = [e for e in (await admin.get("/api/v1/audit", params={"action": "classroom."})).json()
              if e["action"] in ("classroom.watch.stop", "classroom.remote.stop")]
     assert {e["action"] for e in stops} == {"classroom.watch.stop", "classroom.remote.stop"}
+    assert [e["building_ids"] for e in stops] == [[building["id"]]] * 2  # their building's manager sees them
 
 
 async def test_monitoring_off_drops_the_saved_locks(app, org, admin):

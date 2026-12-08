@@ -21,6 +21,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
+from smp.core.usernames import BUILTIN_ACCOUNTS
 from smp.modules.directory.ldapclient import (
     MODIFY_ADD,
     MODIFY_DELETE,
@@ -48,8 +49,6 @@ UAC_PASSWD_CANT_CHANGE = 0x40
 UAC_NORMAL = 0x200
 GROUP_TYPE_GLOBAL_SECURITY = -2147483646  # 0x80000002
 
-# Accounts of a domain that SMP never manages and does not list as "not managed by SMP".
-BUILTIN_ACCOUNTS = frozenset({"administrator", "guest", "krbtgt", "defaultaccount"})
 
 
 class LdapOpError(Exception):

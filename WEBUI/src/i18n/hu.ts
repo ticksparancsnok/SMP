@@ -199,7 +199,7 @@ const hu: Dictionary = {
   'code.password.too_common': 'Ez a jelszó túl gyakori, könnyen kitalálható. Válassz másikat.',
   'code.password.contains_username': 'A jelszó nem tartalmazhatja a felhasználónevet.',
   'code.users.invalid_username':
-    "Érvénytelen felhasználónév: '{username}'. 1-64 karakter lehet: ékezet nélküli betű, szám és . _ - (nincs @, nincs szóköz); nem kezdődhet és nem végződhet ponttal, és nem lehet benne két egymás melletti pont.",
+    "Érvénytelen felhasználónév: '{username}'. 1-64 karakter lehet: ékezet nélküli betű, szám és . _ - (nincs @, nincs szóköz); nem kezdődhet és nem végződhet ponttal, és nem lehet benne két egymás melletti pont. Az administrator, guest, krbtgt és defaultaccount nevek foglaltak (beépített tartományi fiókok).",
   'code.users.email_taken': 'Ez az e-mail cím már egy másik felhasználóhoz tartozik.',
   'code.users.admin_not_room_scoped': 'Az adminisztrátor szerepkör nem köthető teremhez.',
   'code.users.cannot_disable_self': 'Saját magadat nem tilthatod le.',
@@ -286,7 +286,7 @@ const hu: Dictionary = {
   'code.import.too_many_rows': 'legfeljebb {max} sor importálható egyszerre',
   'code.import.missing_username': 'hiányzik a felhasználónév',
   'code.import.invalid_username':
-    "érvénytelen felhasználónév: '{username}' (1-64 karakter: ékezet nélküli betű, szám és . _ - ; nem lehet benne @; nem kezdődhet és nem végződhet ponttal, és nem lehet benne két egymás melletti pont)",
+    "érvénytelen felhasználónév: '{username}' (1-64 karakter: ékezet nélküli betű, szám és . _ - ; nem lehet benne @; nem kezdődhet és nem végződhet ponttal, és nem lehet benne két egymás melletti pont; nem administrator, guest, krbtgt vagy defaultaccount)",
   'code.import.duplicate_username': "a(z) '{username}' felhasználónév már szerepel a {row}. sorban",
   'code.import.name_too_long': 'a név legfeljebb {max} karakter lehet',
   'code.import.class_too_long': 'az osztály neve legfeljebb {max} karakter lehet',

@@ -256,3 +256,28 @@ async def test_the_pcs_extra_domains_join_its_browser_list(app, admin):
     assert other_cfg["agentdns"]["browser_blocklist"] == ["school.example"]
     assert cfg["agentdns"]["lists_version"] != other_cfg["agentdns"]["lists_version"]
     assert len(cfg["agentdns"]["browser_blocklist"]) <= BROWSER_LIST_MAX
+
+
+@pytest.mark.usefixtures("no_sinkhole_sync")
+async def test_a_rooms_policy_changes_only_that_rooms_lists_version(app, admin):
+    await configure(admin, lan_address="10.1.2.3")
+    await switch(admin, "org")
+    _, (lab, other) = await make_building("B5", ["Lab", "Other"])
+    in_lab, _ = await pc(app, admin, lab)
+    in_other, _ = await pc(app, admin, other)
+
+    async def versions() -> tuple[str, str]:
+        a = (await config(app, in_lab))["agentdns"]["lists_version"]
+        b = (await config(app, in_other))["agentdns"]["lists_version"]
+        return a, b
+
+    lab0, other0 = await versions()
+    policy_id, assignment_id = await extra(admin, "room", lab, "example-blocked-test.com")
+    await settle(app)
+    lab1, other1 = await versions()
+    assert lab1 != lab0 and other1 == other0, "only the room's PC sees a new version"
+
+    assert (await admin.delete(f"/api/v1/policy-assignments/{assignment_id}")).status_code == 204
+    assert (await admin.delete(f"/api/v1/policies/{policy_id}")).status_code == 204
+    await settle(app)
+    assert await versions() == (lab0, other0), "deleting it restores both"

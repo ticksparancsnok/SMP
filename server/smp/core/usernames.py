@@ -18,6 +18,8 @@ their name, and logging in never checks it.
 import re
 
 USERNAME_MAX_LENGTH = 64
+# Accounts every Samba/Windows domain already has: an SMP user of that name could never get a domain account.
+BUILTIN_ACCOUNTS = frozenset({"administrator", "guest", "krbtgt", "defaultaccount"})
 USERNAME_RE = re.compile(rf"[A-Za-z0-9._-]{{1,{USERNAME_MAX_LENGTH}}}")
 
 
@@ -33,3 +35,5 @@ def check_username(name: str) -> None:
         raise ValueError("must not start or end with a dot")
     if ".." in name:
         raise ValueError("must not contain two dots in a row")
+    if name.lower() in BUILTIN_ACCOUNTS:
+        raise ValueError("reserved: it is a built-in Windows domain account")

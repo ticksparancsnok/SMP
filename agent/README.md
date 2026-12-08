@@ -579,9 +579,10 @@ within 30 minutes of the last one; a PC whose sessions can't be read is not rest
 restart that was asked for but didn't happen (cancelled, or blocked by an app with unsaved
 work) is not asked for again: restart the PC by hand.
 
-`trust_broken` is detection only (repair comes later): every 30 minutes the agent reads the
-secure channel's last status (`I_NetLogonControl2`, `NETLOGON_CONTROL_TC_QUERY`) and reports
-it only for "access denied" / "no trust account" codes, never for "no DC reachable".
+`trust_broken` is detection only (repair comes later): every 30 minutes the agent verifies the
+secure channel against a DC (`I_NetLogonControl2`, `NETLOGON_CONTROL_TC_VERIFY`, like
+`nltest /sc_verify`; the cached status of `TC_QUERY` would not notice a reset password) and
+reports it only for "access denied" / "no trust account" codes, never for "no DC reachable".
 
 The code: `src/capabilities/domain/` (decisions in `engine.rs` and `rules.rs`, tested on
 Linux with a fake PC and a fake server) and `src/platform/win/domain.rs` (the Windows calls).

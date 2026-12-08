@@ -12,7 +12,7 @@ use base64::Engine as _;
 use serde_json::json;
 
 use super::api::ApiFailure;
-use super::backend::{Membership, Trust};
+use super::backend::{trust_from_verify, Membership, Trust};
 use super::config::{self, Parsed};
 use super::engine::{Engine, FAIL_MIN, JOIN_GUARD};
 use super::fake::{FakeApi, FakeOs};
@@ -311,7 +311,10 @@ fn already_joined_is_joined_and_a_broken_trust_is_shown_then_recovers() {
     assert_eq!(rig.api.states(), ["joined", "trust_broken"], "stays shown between checks");
     rig.os.with(|o| o.trust = Trust::Unknown);
     rig.step(30 * 60);
-    assert_eq!(rig.api.states(), ["joined", "trust_broken", "joined"], "unknown is not broken");
+    assert_eq!(rig.api.states(), ["joined", "trust_broken"], "no DC answered (off-site): the last real answer stays");
+    rig.os.with(|o| o.trust = Trust::Ok);
+    rig.step(30 * 60);
+    assert_eq!(rig.api.states(), ["joined", "trust_broken", "joined"], "a good verification clears it");
     assert_eq!((rig.api.with(|a| a.fetches), rig.restarts()), (0, 0), "repair is for later");
 }
 
@@ -642,4 +645,21 @@ fn a_join_waiting_for_its_restart_finishes_before_the_leave() {
     rig.os.reboot();
     rig.step(30);
     assert_eq!(rig.api.states().last().map(String::as_str), Some("left"));
+}
+
+#[test]
+fn trust_from_verify_classifies_conservatively() {
+    const VERIFIED: u32 = 0x80;
+    let (ok, denied, no_dc) = (0, 5, 1311);
+    // flag set: the verification decides; the channel status counts only when it is fine
+    assert_eq!(trust_from_verify(VERIFIED, ok, ok), Trust::Ok);
+    assert_eq!(trust_from_verify(VERIFIED, denied, ok), Trust::Broken);
+    assert_eq!(trust_from_verify(VERIFIED, 0xC000_018B, ok), Trust::Broken);
+    assert_eq!(trust_from_verify(VERIFIED, no_dc, denied), Trust::Unknown, "off-site is never broken");
+    assert_eq!(trust_from_verify(VERIFIED, ok, denied), Trust::Broken);
+    assert_eq!(trust_from_verify(VERIFIED, ok, no_dc), Trust::Unknown);
+    // flag missing: the verification did not run, its field is ignored
+    assert_eq!(trust_from_verify(0, denied, ok), Trust::Ok);
+    assert_eq!(trust_from_verify(0, ok, denied), Trust::Broken);
+    assert_eq!(trust_from_verify(0, ok, no_dc), Trust::Unknown);
 }

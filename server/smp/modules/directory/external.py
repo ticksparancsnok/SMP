@@ -36,7 +36,7 @@ from smp.core.identity import LDAP_SOURCE
 from smp.core.models import AuditLog, AuthSession, ModuleSetting, RoleAssignment, User
 from smp.core.orgs import Unit
 from smp.core.roles import STUDENT, TEACHER
-from smp.core.usernames import check_username
+from smp.core.usernames import BUILTIN_ACCOUNTS, check_username
 from smp.modules.directory import DirectorySettings, ldapconn, lookup
 from smp.modules.directory.desired import STAFF_GROUP_KEY
 from smp.modules.directory.ldapclient import escape_filter
@@ -263,6 +263,9 @@ async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read)
             if u is None:
                 if ad_off:
                     counts["skipped"] += 1  # nothing to disable, and no reason to add it
+                    continue
+                if sam in BUILTIN_ACCOUNTS:  # the external domain's own accounts: never SMP users, nothing to report
+                    counts["skipped"] += 1
                     continue
                 try:
                     check_username(sam)
