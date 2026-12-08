@@ -2,6 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
+import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -9,6 +10,8 @@ from pathlib import Path
 from typing import Annotated, Literal, TypedDict
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -16,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
 
 from smp import __version__
-from smp.core import db
+from smp.core import db, features
 from smp.core.config import get_settings
 from smp.core.context import Ctx, get_ctx, module_gate
 from smp.core.errors import AppError
@@ -61,11 +64,15 @@ def create_app(  # ruff: ignore[complex-structure, undocumented-public-function]
 
         for m in registry:
             await m.startup()
+        # The CLI switches features from another process: this one announces those on its bus.
+        switch_watch = asyncio.create_task(features.watch(registry, bus), name="feature-switch-watch")
         logger.info("SMP %s started with modules: %s", __version__, ", ".join(m.name for m in registry))  # ruff: ignore[line-too-long]
 
         try:
             yield
         finally:
+            switch_watch.cancel()
+            await asyncio.gather(switch_watch, return_exceptions=True)
             for m in reversed(list(registry)):
                 await m.shutdown()
             if isinstance(bus, InProcessEventBus):
@@ -119,6 +126,13 @@ def create_app(  # ruff: ignore[complex-structure, undocumented-public-function]
     async def app_error(request: Request, exc: AppError) -> JSONResponse:  # ruff: ignore[unused-async, unused-function-argument]
         # English `detail` plus a `code` the UI translates (see smp/core/errors.py).  # ruff: ignore[line-too-long]
         return JSONResponse(exc.body(), status_code=exc.status_code, headers=exc.headers)  # ruff: ignore[line-too-long]
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:  # ruff: ignore[unused-async, unused-function-argument]
+        # FastAPI's own 422, without the `input` it echoes by default: that would send a rejected password (too
+        # short, too long) back in the response, where browser tools, proxies and error reporters can keep it.
+        errors = [{k: v for k, v in e.items() if k != "input"} for e in exc.errors()]
+        return JSONResponse({"detail": jsonable_encoder(errors)}, status_code=422)
 
     @app.exception_handler(IntegrityError)
     async def integrity_error(request: Request, exc: IntegrityError) -> JSONResponse:  # ruff: ignore[line-too-long, unused-async, unused-function-argument]

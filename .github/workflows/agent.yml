@@ -1,0 +1,75 @@
+name: Agent checks
+
+# The device agent (agent/, Rust): its unit tests and clippy, for Linux and for the Windows .exe.
+# Runs in the build image of agent/Dockerfile.build, so CI uses the same pinned toolchain as the
+# release build and as `cargo-docker` in agent/README.md. No formatting check.
+on:
+  push:
+    branches: [main, "v*"]
+    paths:
+      - agent/**
+      - Version.toml  # build.rs reads [agent] version from it
+      - tools/fetch-wintun.sh
+      - .github/workflows/agent.yml
+  pull_request:
+    paths:
+      - agent/**
+      - Version.toml
+      - tools/fetch-wintun.sh
+      - .github/workflows/agent.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:  # a newer push to the same branch or PR cancels the run still going
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  agent:
+    name: cargo test + clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build image (agent/Dockerfile.build)
+        run: docker build -t smp-agent-build -f agent/Dockerfile.build agent
+
+      # Downloaded crates and build output, kept between runs until Cargo.lock or the toolchain changes
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ${{ runner.temp }}/cargo
+            ${{ runner.temp }}/target
+          key: agent-${{ hashFiles('agent/Cargo.lock', 'agent/Dockerfile.build') }}
+
+      # `cargo` = cargo inside the build image, like agent/README.md's cargo-docker alias. The
+      # repository root is mounted (build.rs reads ../Version.toml); crates and build output go
+      # to the cached folders above.
+      - name: Set up cargo
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/target" "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/cargo" <<EOF
+          #!/bin/sh
+          exec docker run --rm --user $(id -u):$(id -g) -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+            -e CARGO_TERM_COLOR -v "$RUNNER_TEMP/cargo":/cargo -v "$RUNNER_TEMP/target":/target \
+            -v "$GITHUB_WORKSPACE":/src -w /src/agent smp-agent-build cargo "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/bin/cargo"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # Pinned and hash-checked; with it the Windows check also covers the tunnel adapter
+      # (platform/win/tunnel.rs, cfg smp_wintun), as in the release build.
+      - name: Fetch wintun.dll
+        run: tools/fetch-wintun.sh
+
+      - name: cargo test
+        run: cargo test --locked
+      - name: clippy (Linux, with the tests)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: clippy (Windows)
+        run: cargo clippy --locked --target x86_64-pc-windows-gnu -- -D warnings

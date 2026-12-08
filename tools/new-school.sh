@@ -8,6 +8,12 @@
 # one SMP stack: its own folder, so its own compose project, volumes, secrets and backups.
 #
 #   tools/new-school.sh SLUG --frp-server VPS[:PORT] --frp-token-file FILE (--base-domain D | --hostname H) [options]
+#   tools/new-school.sh SLUG --route direct (--base-domain D | --hostname H) [options]    no frps, no token
+#
+# --route direct (SMP_PUBLIC_ROUTE=direct): a school whose public address reaches this host itself (a public
+# address of its own, or a router that forwards TCP 443 and the WireGuard UDP port here): no frpc, no frps entry,
+# no token, no public UDP port on the VPS. The stack's published ports then bind to --bind-addr (default every
+# address), not to 127.0.0.1.
 #
 # It works out what must be unique on this host (folder, compose project, docker subnet, the school's public UDP
 # port on the VPS for WireGuard, the host ports), refuses anything already taken, writes the answers for
@@ -32,10 +38,20 @@ SLUG        the school's short name: a-z, 0-9 and -, 1-30 characters (e.g. iskol
 Required (the flags, or the environment variable in brackets):
   --frp-server ADDR[:PORT]    the VPS running frps [SMP_HOSTING_FRP_SERVER], port default 7000
   --frp-token-file FILE       a file holding frps's auth.token [SMP_HOSTING_FRP_TOKEN_FILE]
+                              (both only for --route frp, the default)
   --base-domain DOMAIN        the school's public hostname is SLUG.DOMAIN [SMP_HOSTING_BASE_DOMAIN]
   --hostname HOST             ... or give the whole public hostname instead of --base-domain
 
 Options:
+  --route frp|direct          how the public name reaches this host [SMP_HOSTING_ROUTE]. frp (default): through
+                              frps on the VPS. direct: the school's own public address reaches this host (no
+                              frpc, no frps entry, no token; the --frp-*, --udp-port and --udp-range flags are
+                              refused with it)
+  --bind-addr IP              direct only: the host address the stack's HTTP, HTTPS and WireGuard ports bind to
+                              (default 0.0.0.0, every address: give the school's public address if the host has more;
+                              the database stays on 127.0.0.1, DNS on --sinkhole-ip)
+  --public-port N             the HTTPS port the PCs use on the public name, when it isn't 443 (SMP_PUBLIC_PORT).
+                              frp: the VPS's frps.toml vhostHTTPSPort must be it; direct: the port the internet reaches
   --dir DIR                   the school's folder (default: /opt/smp-SLUG; its name must not be "smp")
   --udp-port N                the school's public UDP port on the VPS (WireGuard). Default: the first free
   --udp-range A-B             one of these (default 7002-7099); if several hosting hosts share one VPS,
@@ -66,13 +82,15 @@ slug="" dir="" hostname="" base_domain=${SMP_HOSTING_BASE_DOMAIN:-} frp_server=$
 token_file=${SMP_HOSTING_FRP_TOKEN_FILE:-} udp_port="" udp_range=${SMP_HOSTING_UDP_RANGE:-7002-7099} subnet=""
 school_name="" admin=admin cf_file=${SMP_HOSTING_CLOUDFLARE_TOKEN_FILE:-} acme_email=${SMP_HOSTING_ACME_EMAIL:-}
 ca_file="" tls_name="" backup=daily backup_keep=14 sinkhole=127.0.0.1 dry=no
+route=${SMP_HOSTING_ROUTE:-frp} bind_addr="" public_port="" frp_flags=""  # frp_flags: the first frp-only flag given
 inst_args=()
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help) usage; exit 0 ;;
         --dry-run) dry=yes ;;
         --dir | --hostname | --base-domain | --frp-server | --frp-token-file | --udp-port | --udp-range | --subnet | --school-name | --admin \
-            | --cloudflare-token-file | --acme-email | --frp-ca-file | --frp-tls-name | --backup | --backup-keep | --sinkhole-ip | --ref | --download-url | --sha256)
+            | --cloudflare-token-file | --acme-email | --frp-ca-file | --frp-tls-name | --backup | --backup-keep | --sinkhole-ip | --ref | --download-url | --sha256 \
+            | --route | --bind-addr | --public-port)
             [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value (see --help)"
             case $1 in
                 --dir) dir=$2 ;;
@@ -92,8 +110,12 @@ while [ $# -gt 0 ]; do
                 --backup) backup=$2 ;;
                 --backup-keep) backup_keep=$2 ;;
                 --sinkhole-ip) sinkhole=$2 ;;
+                --route) route=$2 ;;
+                --bind-addr) bind_addr=$2 ;;
+                --public-port) public_port=$2 ;;
                 --ref | --download-url | --sha256) inst_args+=("$1" "$2") ;;
             esac
+            case $1 in --frp-server | --frp-token-file | --udp-port | --udp-range | --frp-ca-file | --frp-tls-name) frp_flags=${frp_flags:-$1} ;; esac
             shift
             ;;
         -*) die "unknown option: $1 (see --help)" ;;
@@ -113,19 +135,28 @@ ad_domain=ad.$hostname
 is_ad_domain "$ad_domain" || die "the AD domain \"$ad_domain\" (ad.<public hostname>) is not valid (labels of a-z 0-9 -, each up to 63 characters, 253 in all, not .local)"
 netbios=$(netbios_from "$ad_domain")
 is_netbios "$netbios" || die "can't derive a valid NetBIOS name from $ad_domain (got \"$netbios\")"
-[ -n "$frp_server" ] || die "give --frp-server (the VPS running frps)"
-frp_addr=${frp_server%:*} frp_port=7000
-[ "$frp_addr" = "$frp_server" ] || frp_port=${frp_server##*:}
-is_name "$frp_addr" || die "--frp-server \"$frp_server\": not a host name or address"
-is_port "$frp_port" || die "--frp-server \"$frp_server\": not a port number"
-[ -n "$token_file" ] || die "give --frp-token-file (a file holding frps's auth.token; never on the command line)"
-[ -f "$token_file" ] && [ -r "$token_file" ] || die "can't read the token file $token_file"
-frp_token=$(trim "$(head -n 1 "$token_file")")
-is_secret "$frp_token" || die "the token in $token_file is empty or has characters .env can't hold (use letters, digits and . _ ~ : @ / + = -)"
-[[ $udp_range =~ ^([0-9]+)-([0-9]+)$ ]] || die "--udp-range must look like 7002-7099"
-range_lo=${BASH_REMATCH[1]} range_hi=${BASH_REMATCH[2]}
-is_port "$range_lo" && is_port "$range_hi" && [ "$range_lo" -le "$range_hi" ] || die "--udp-range $udp_range is not a range of ports"
-[ -z "$udp_port" ] || is_port "$udp_port" || die "--udp-port \"$udp_port\" is not a port number"
+case $route in frp | direct) ;; *) die "--route: frp or direct (got \"$route\")" ;; esac
+frp_addr="" frp_port="" frp_token="" range_lo="" range_hi=""
+if [ "$route" = direct ]; then
+    [ -z "$frp_flags" ] || die "$frp_flags is for --route frp: a direct school has no frps entry, token or public UDP port on a VPS"
+    [ -z "$bind_addr" ] || is_ipv4 "$bind_addr" || die "--bind-addr \"$bind_addr\" is not an IPv4 address"
+else
+    [ -z "$bind_addr" ] || die "--bind-addr is for --route direct (a frp stack binds to 127.0.0.1: only frpc reaches it)"
+    [ -n "$frp_server" ] || die "give --frp-server (the VPS running frps)"
+    frp_addr=${frp_server%:*} frp_port=7000
+    [ "$frp_addr" = "$frp_server" ] || frp_port=${frp_server##*:}
+    is_name "$frp_addr" || die "--frp-server \"$frp_server\": not a host name or address"
+    is_port "$frp_port" || die "--frp-server \"$frp_server\": not a port number"
+    [ -n "$token_file" ] || die "give --frp-token-file (a file holding frps's auth.token; never on the command line)"
+    [ -f "$token_file" ] && [ -r "$token_file" ] || die "can't read the token file $token_file"
+    frp_token=$(trim "$(head -n 1 "$token_file")")
+    is_secret "$frp_token" || die "the token in $token_file is empty or has characters .env can't hold (use letters, digits and . _ ~ : @ / + = -)"
+    [[ $udp_range =~ ^([0-9]+)-([0-9]+)$ ]] || die "--udp-range must look like 7002-7099"
+    range_lo=${BASH_REMATCH[1]} range_hi=${BASH_REMATCH[2]}
+    is_port "$range_lo" && is_port "$range_hi" && [ "$range_lo" -le "$range_hi" ] || die "--udp-range $udp_range is not a range of ports"
+    [ -z "$udp_port" ] || is_port "$udp_port" || die "--udp-port \"$udp_port\" is not a port number"
+fi
+[ -z "$public_port" ] || is_port "$public_port" || die "--public-port \"$public_port\" is not a port number"
 [ -z "$subnet" ] || { is_cidr "$subnet" && [ "${subnet#*/}" -le 29 ] || die "--subnet \"$subnet\" is not an IPv4 range like 172.31.7.0/24"; }
 [ -n "$school_name" ] || school_name=$slug
 is_backup_interval "$backup" || die "--backup: off, hourly, daily or weekly"
@@ -198,7 +229,7 @@ if command -v ip >/dev/null 2>&1; then
 fi
 listening() {  # listening PORT: something on this host listens on it (TCP or UDP)
     command -v ss >/dev/null 2>&1 || return 1
-    ss -H -ln -t -u 2>/dev/null | awk '{print $5}' | grep -qE "[:.]$1\$"
+    grep -qE "[:.]$1\$" < <(ss -H -ln -t -u 2>/dev/null | awk '{print $5}')
 }
 overlap() {  # overlap CIDR CIDR
     ip_in_cidr "${1%/*}" "$2" || ip_in_cidr "${2%/*}" "$1"
@@ -223,7 +254,9 @@ if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$project" </
     || [ -n "$(docker network ls -q --filter "label=com.docker.compose.project=$project" </dev/null)" ]; then
     die "docker already has containers, volumes or a network of a compose project named \"$project\" (a school removed without ./uninstall.sh?)"
 fi
-if [ -n "$udp_port" ]; then
+if [ "$route" = direct ]; then
+    udp_port=""  # nothing is allocated on a VPS: PCs reach this host's own WireGuard port (wg_port below)
+elif [ -n "$udp_port" ]; then
     [ -z "${T_UDP[$udp_port]:-}" ] || die "the public UDP port $udp_port is already the WireGuard port of the stack ${T_UDP[$udp_port]}"
 else
     for ((p = range_lo; p <= range_hi; p++)); do
@@ -249,9 +282,10 @@ for ((n = 21000; n < 29000; n += 10)); do
 done
 [ $base != 0 ] || die "no free block of 5 host ports between 21000 and 29000"
 http_port=$base https_port=$((base + 1)) dns_port=$((base + 2)) wg_port=$((base + 3)) db_port=$((base + 4))
-# The database port: until docker-compose.yml reads SMP_DB_PORT it is a fixed 127.0.0.1:5432, so a second stack can't start.
+# The database port: an old docker-compose.yml publishes a fixed 127.0.0.1:5432, so a second stack can't start
+# (later ones read SMP_DB_PORT, and the current one doesn't publish the database at all).
 compose_db_note=""
-if ! grep -q 'SMP_DB_PORT' "$here/docker-compose.yml"; then
+if grep -q '127.0.0.1:5432:5432' "$here/docker-compose.yml"; then
     compose_db_note="this SMP's docker-compose.yml publishes the database on a fixed 127.0.0.1:5432 and does not read SMP_DB_PORT / SMP_BIND_ADDR yet (see docs/hosting.md, \"Several stacks on one host\")"
     if listening 5432; then die "port 5432 is already in use on this host and $compose_db_note: only one stack can run until that is changed"; fi
 fi
@@ -260,25 +294,52 @@ fi
 step "The school $slug"
 say "folder:             $dir (compose project $project)"
 say "public hostname:    $hostname   (AD domain $ad_domain, NetBIOS $netbios)"
-say "frps:               $frp_addr:$frp_port   public UDP port for WireGuard: $udp_port"
+if [ "$route" = direct ]; then
+    say "public route:       direct (no frps, no token): $hostname reaches this host itself${public_port:+, HTTPS on port $public_port}"
+else
+    say "frps:               $frp_addr:$frp_port   public UDP port for WireGuard: $udp_port${public_port:+   HTTPS port on the VPS: $public_port}"
+fi
 say "docker subnet:      $subnet"
-say "host ports:         web $http_port/$https_port, DNS $sinkhole:$dns_port, WireGuard $wg_port/udp, database 127.0.0.1:$db_port (bound to 127.0.0.1)"
+if [ "$route" = direct ]; then
+    say "host ports:         web $http_port/$https_port and WireGuard $wg_port/udp on ${bind_addr:-every address}, DNS $sinkhole:$dns_port, database 127.0.0.1:$db_port"
+else
+    say "host ports:         web $http_port/$https_port, DNS $sinkhole:$dns_port, WireGuard $wg_port/udp, database 127.0.0.1:$db_port (bound to 127.0.0.1)"
+fi
 say "certificate:        $([ "$cert_mode" = manual ] && echo "manual (you put a trusted certificate into $dir/nginx/certs/)" || echo "Let's Encrypt through Cloudflare ($acme_email)")"
 say "backups:            $backup, kept $backup_keep days"
 [ -z "$compose_db_note" ] || warn "note: $compose_db_note"
 say "other stacks seen:  ${#stacks[@]}"
 
+print_direct_notes() {
+    step "For whoever runs the school's public address (direct route: no VPS, no frps)"
+    say "1. DNS (the zone of ${hostname#*.}): $hostname  A  <the school's public IPv4>   DNS only (NOT proxied through Cloudflare)"
+    say "2. the public address reaches this host: forward TCP ${public_port:-443} -> this host's port $https_port"
+    say "   and UDP $wg_port -> this host's port $wg_port (the device tunnel: PCs use $hostname:$wg_port; change it under Settings -> Device tunnel)"
+    say "   Never forward 53 or 80 (the DNS filter and the block page are for the school's network only); the host's firewall"
+    say "   must allow those two ports in. Behind a router that maps ports, keep the port numbers above or adjust the settings."
+    say "3. nothing is needed on any VPS; this school has no entry in frps and uses no token"
+    say ""
+    say "Check from outside:  curl -sS https://$hostname$([ -z "$public_port" ] || [ "$public_port" = 443 ] || printf ':%s' "$public_port")/healthz   (once the certificate is in place)"
+    say "Monitoring (tools/monitor.conf.example), add on the monitoring host:"
+    say "   url  school-$slug  https://$hostname$([ -z "$public_port" ] || [ "$public_port" = 443 ] || printf ':%s' "$public_port")/healthz"
+    say "and on this host:"
+    say "   stack  school-$slug  $dir"
+}
+
 print_operator_notes() {
+    if [ "$route" = direct ]; then print_direct_notes; return; fi
     step "For the VPS operator (frps host $frp_addr)"
     say "1. frps.toml, allowPorts: make sure this port is allowed (add { single = $udp_port }, or a range that holds it), then: systemctl restart frps"
     say "2. firewall (the cloud one AND the instance's): allow $udp_port/udp   e.g. ufw allow $udp_port/udp"
     say "3. DNS (the zone of ${hostname#*.}): $hostname  A  <the VPS's public IPv4>   DNS only (NOT proxied through Cloudflare)"
     say "   nothing is needed for $ad_domain: the PCs get it from the domain controller through the tunnel"
-    say "4. nothing else changes on the VPS: HTTPS 443 is shared by name (SNI), frpc registers $hostname by itself"
+    say "4. nothing else changes on the VPS: HTTPS ${public_port:-443} is shared by name (SNI), frpc registers $hostname by itself"
+    [ -z "$public_port" ] || [ "$public_port" = 443 ] || say "   ($public_port: frps.toml's vhostHTTPSPort must be $public_port, and the firewalls must allow $public_port/tcp; one frps serves one port for all its schools)"
     say ""
-    say "Check from outside:  curl -sS --resolve $hostname:443:<VPS IP> https://$hostname/healthz   (once the certificate is in place)"
+    ppsuffix=$([ -z "$public_port" ] || [ "$public_port" = 443 ] || printf ':%s' "$public_port")
+    say "Check from outside:  curl -sS --resolve $hostname:${public_port:-443}:<VPS IP> https://$hostname$ppsuffix/healthz   (once the certificate is in place)"
     say "Monitoring (tools/monitor.conf.example), add on the VPS / the monitoring host:"
-    say "   url  school-$slug  https://$hostname/healthz"
+    say "   url  school-$slug  https://$hostname$ppsuffix/healthz"
     say "and on this host:"
     say "   stack  school-$slug  $dir"
 }
@@ -298,15 +359,18 @@ trap 'rm -f -- "$answers"' EXIT
     echo "# written by tools/new-school.sh for $slug"
     echo "SMP_ACCESS_MODE=online"
     echo "SMP_PUBLIC_HOSTNAME=$hostname"
-    echo "SMP_FRP_SERVER_ADDR=$frp_addr"
-    echo "SMP_FRP_SERVER_PORT=$frp_port"
-    echo "SMP_FRP_TOKEN=$frp_token"
-    if [ -n "$ca_file" ]; then
-        echo "SMP_FRP_TLS_VERIFY=yes"
-        echo "SMP_FRP_CA_FILE=$ca_file"
-        [ -z "$tls_name" ] || echo "SMP_FRP_TLS_SERVER_NAME=$tls_name"
-    else
-        echo "SMP_FRP_TLS_VERIFY=no"
+    echo "SMP_PUBLIC_ROUTE=$route"
+    if [ "$route" = frp ]; then
+        echo "SMP_FRP_SERVER_ADDR=$frp_addr"
+        echo "SMP_FRP_SERVER_PORT=$frp_port"
+        echo "SMP_FRP_TOKEN=$frp_token"
+        if [ -n "$ca_file" ]; then
+            echo "SMP_FRP_TLS_VERIFY=yes"
+            echo "SMP_FRP_CA_FILE=$ca_file"
+            [ -z "$tls_name" ] || echo "SMP_FRP_TLS_SERVER_NAME=$tls_name"
+        else
+            echo "SMP_FRP_TLS_VERIFY=no"
+        fi
     fi
     echo "SMP_CERT_MODE=$([ "$cert_mode" = manual ] && echo manual || echo letsencrypt)"
     if [ "$cert_mode" != manual ]; then
@@ -326,9 +390,10 @@ trap 'rm -f -- "$answers"' EXIT
     echo "SMP_HTTPS_PORT=$https_port"
     echo "SMP_DNS_PORT=$dns_port"
     echo "SMP_WG_PORT=$wg_port"
-    echo "SMP_WG_PUBLIC_UDP_PORT=$udp_port"
+    [ "$route" = direct ] || echo "SMP_WG_PUBLIC_UDP_PORT=$udp_port"
+    [ -z "$public_port" ] || echo "SMP_PUBLIC_PORT=$public_port"
     echo "SMP_DB_PORT=$db_port"
-    echo "SMP_BIND_ADDR=127.0.0.1"
+    if [ "$route" = frp ]; then echo "SMP_BIND_ADDR=127.0.0.1"; else [ -z "$bind_addr" ] || echo "SMP_BIND_ADDR=$bind_addr"; fi
 } >"$answers"
 
 step "Installing SMP for $slug (this builds the containers: allow 5-10 minutes)"

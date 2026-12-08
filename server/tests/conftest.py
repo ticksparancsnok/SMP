@@ -5,7 +5,7 @@
 """Integration tests run against a real Postgres (the schema relies on JSONB, NULLS NOT
 DISTINCT and a plpgsql trigger). Start one with:
 
-    docker compose up -d db          # from the repo root
+    docker compose -f docker-compose.yml -f docker-compose.dev-db.yml up -d db   # from the repo root
     pytest                           # uses 127.0.0.1:5432 by default
 
 Override with SMP_TEST_DATABASE_URL. Only the separate smp_test database is touched.
@@ -18,6 +18,7 @@ after it (smp_test_gw0, smp_test_gw1, ...), because the tests empty theirs betwe
 """
 
 import asyncio
+import importlib
 import os
 import threading
 import uuid
@@ -52,6 +53,7 @@ from smp.core.module import EventSubject, Module, ModuleRegistry  # noqa: E402
 from smp.core.security import hash_password  # noqa: E402
 from smp.main import create_app  # noqa: E402
 from smp.modules import all_modules  # noqa: E402
+from smp.modules.directory import service as dirservice  # noqa: E402
 
 get_settings.cache_clear()
 
@@ -129,6 +131,20 @@ def testpol() -> PolicyTestModule:
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def app(migrated_db, testpol):
+    # The app lives for the whole run, so its timers would write while the next test's `org` fixture empties the
+    # tables (a lock cycle with the TRUNCATE). Each one still runs its first pass at startup; tests call the passes
+    # themselves (service.tick(), resync_all(), ...), so none of them needs the timer.
+    for mod, attr in (
+        ("smp.core.features", "WATCH_S"),
+        ("smp.modules.agent.dcsettings", "EVERY_S"),
+        ("smp.modules.dns.api", "RESYNC_S"),
+        ("smp.modules.directory.service", "TICK_S"),
+        ("smp.modules.directory.service", "STARTUP_DELAY_S"),
+        ("smp.modules.domainjoin.service", "TICK_S"),
+        ("smp.modules.tunnel.service", "TICK_S"),
+    ):
+        setattr(importlib.import_module(mod), attr, 3600.0)
+    importlib.import_module("smp.modules.dns").DnsModule.HEAL_INTERVAL = 3600.0  # the sinkhole heal loop (tests call heal_sinkholes())
     application = create_app(registry=ModuleRegistry([*all_modules(), testpol]), bus=InProcessEventBus())
     async with application.router.lifespan_context(application):
         yield application
@@ -136,16 +152,18 @@ async def app(migrated_db, testpol):
 
 async def _empty_tables() -> None:
     """TRUNCATE locks its tables one by one, so a timer of the session-wide app (directory sync, domainjoin
-    tick, tunnel sync, ...) writing at that moment can deadlock with it. Postgres then aborts one side: when
-    that is the TRUNCATE, try it again."""
+    tick, tunnel sync, ...) writing at that moment can deadlock with it, or hold a lock it waits for. Postgres
+    then aborts one side (deadlock) or the lock_timeout does: when that is the TRUNCATE, try it again."""
     for attempt in range(5):
         try:
             async with db.sessionmaker()() as s:
+                await s.execute(text("SET LOCAL lock_timeout = '3s'"))
                 await s.execute(text("TRUNCATE organizations CASCADE"))
                 await s.commit()
             return
         except DBAPIError as e:
-            if attempt == 4 or getattr(e.orig, "sqlstate", None) != "40P01":  # 40P01: deadlock_detected
+            # 40P01: deadlock_detected, 55P03: lock_not_available (the lock_timeout)
+            if attempt == 4 or getattr(e.orig, "sqlstate", None) not in ("40P01", "55P03"):
                 raise
             await asyncio.sleep(0.05)
 
@@ -154,6 +172,13 @@ async def _empty_tables() -> None:
 async def org(app, testpol):
     """Fresh data for every test: one org with an admin user."""
     await app.state.bus.drain()  # handlers the previous test left running would write while the tables are emptied
+    # So would directory syncs the previous test started (events, the timer): a run for its school, once its rows
+    # are gone, still writes to the domain controller of this test, where the same accounts sit at the same places.
+    await dirservice.service.wait_idle()
+    for lock in list(dirservice.service._locks.values()):  # a timer run holds its school's lock until it is done
+        async with lock:
+            pass
+    await app.state.registry.get("domainjoin").service.idle()  # likewise the passes a request kicked off
     await _empty_tables()
     async with db.sessionmaker()() as s:
         o = Organization(slug="default", name="Test School")

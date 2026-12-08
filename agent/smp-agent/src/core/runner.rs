@@ -33,7 +33,7 @@ use crate::core::identity::Identity;
 use crate::core::state::{normalize_building, State};
 use crate::core::presence::{Presence, PresenceProbe};
 use crate::core::route;
-use crate::core::sysinfo::SysInfo;
+use crate::core::sysinfo::{console_user_local_admin, SysInfo};
 use crate::core::update;
 use crate::core::watchdog::Contact;
 
@@ -41,6 +41,8 @@ use crate::core::watchdog::Contact;
 const MAX_RETRY_DELAY_S: u64 = 30;
 /// How often a rejected computer checks whether it was allowed again (seconds).
 const REJECTED_CHECK_EVERY_S: u64 = 600;
+/// How often a retired computer asks again (seconds): a Reactivate brings it back within this.
+const RETIRED_CHECK_EVERY_S: u64 = 600;
 /// A heartbeat's answer is given up on after this (its own timeout is 40 s).
 const ANSWER_DEADLINE: Duration = Duration::from_secs(60);
 
@@ -51,6 +53,8 @@ pub struct Agent {
     state_path: PathBuf,
     /// When the server last answered (the watchdog reads it).
     pub contact: Contact,
+    /// How long a retired computer waits between asks (a field only so that a test needn't wait 10 minutes).
+    retired_check_every_s: u64,
 }
 
 impl Agent {
@@ -86,7 +90,7 @@ impl Agent {
         // config arrives (it is replaced or cleared by every config, see `apply_routes`).
         client.set_lan_route(state.lan());
         client.routes().set_known_ips(state.public_addrs());
-        Ok(Self { client, state, state_path: state_path.to_path_buf(), contact: Contact::new() })
+        Ok(Self { client, state, state_path: state_path.to_path_buf(), contact: Contact::new(), retired_check_every_s: RETIRED_CHECK_EVERY_S })
     }
 
     /// After a successful request: pin the server's certificate (first contact), or
@@ -192,6 +196,14 @@ impl Agent {
                     }
                     delay = REJECTED_CHECK_EVERY_S;
                 }
+                Ok(s) if s.status == "retired" => {
+                    // The device was retired in SMP: its heartbeats would be refused. Don't join
+                    // or heartbeat in a loop; look again in 10 minutes (an older server never says this).
+                    if delay != self.retired_check_every_s {
+                        log::warn!("this computer was retired in SMP (Devices); checking again every 10 minutes");
+                    }
+                    delay = self.retired_check_every_s;
+                }
                 Ok(_) | Err(ApiError::Unauthorized) => {
                     // Never asked, expired, forgotten or reset: (re)send the join request.
                     match self.client.join(&SysInfo::collect()) {
@@ -200,6 +212,11 @@ impl Agent {
                             self.remember_certificate();
                             log::warn!("an admin rejected this computer in SMP (Devices); waiting");
                             delay = REJECTED_CHECK_EVERY_S;
+                        }
+                        Ok(r) if r.status == "retired" => {
+                            self.remember_certificate();
+                            log::warn!("this computer was retired in SMP (Devices); checking again every 10 minutes");
+                            delay = self.retired_check_every_s;
                         }
                         Ok(r) => {
                             self.remember_certificate();
@@ -263,6 +280,7 @@ impl Agent {
                 address: presence.address.map(|a| a.to_string()),
                 capabilities: registry.names(),
                 user_sid: presence.sid.clone(),
+                user_local_admin: presence.user.as_ref().and_then(|_| console_user_local_admin()),
                 route: self.client.route_label(),
             };
             sent += 1;
@@ -414,6 +432,40 @@ mod tests {
         agent.client.test_set_route(Route::Public);
         agent.remember_certificate();
         assert_eq!(agent.state.server_cert_sha256.as_deref(), Some("abc"), "the public route pins as before");
+    }
+
+    #[test]
+    fn a_retired_computer_asks_again_slowly_without_joining_and_is_let_back_in() {
+        use crate::core::tls::{testpki, PinningVerifier};
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = open(dir.path());
+        let server = testpki::serve(testpki::GOOD_CERT, testpki::GOOD_KEY, r#"{"status":"retired","fingerprint_display":"AA"}"#);
+        let verifier = PinningVerifier::with_roots(None, testpki::roots());
+        let url = format!("https://localhost:{}", server.addr.port());
+        agent.client = Arc::new(Client::test_with_verifier(&url, Identity::generate(), verifier));
+        agent.retired_check_every_s = 1;
+        let status_asks = || server.paths.lock().unwrap().iter().filter(|p| p.contains("/join/status")).count();
+        let stop = AtomicBool::new(false);
+        // nothing asserts inside the scope and `stop` is set on a timeout, so a failure fails instead of hanging
+        let (asked_again, still_waiting, approved) = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| agent.wait_until_approved(&stop, |_| {}));
+            let wait_for = |what: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !what() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            };
+            wait_for(&|| status_asks() >= 2);
+            let (asked_again, still_waiting) = (status_asks() >= 2, !waiting.is_finished());
+            *server.body.lock().unwrap() = r#"{"status":"approved","fingerprint_display":"AA"}"#.into();
+            wait_for(&|| waiting.is_finished());
+            stop.store(true, Ordering::Relaxed);
+            (asked_again, still_waiting, waiting.join().unwrap().unwrap())
+        });
+        assert!(asked_again, "it asks again after the retired delay");
+        assert!(still_waiting, "retired: it keeps waiting");
+        assert!(approved, "approved again: it goes on");
+        assert!(!server.paths.lock().unwrap().iter().any(|p| p.ends_with("/join")), "a retired computer sends no join request");
     }
 
     #[test]

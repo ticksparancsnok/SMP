@@ -11,10 +11,12 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -49,6 +51,7 @@ func validLanguage(lang string) bool { return lang == "hu" || lang == "en" }
 // control plane (server/smp/modules/dns/domains.py).
 type Blocklist struct {
 	mu        sync.RWMutex
+	saveMu    sync.Mutex // one Save at a time (see Save)
 	entries   map[string]Entry
 	allow     map[string]Entry
 	language  string // the block page's default language
@@ -209,17 +212,139 @@ func (b *Blocklist) AllowCount() int {
 	return len(b.allow)
 }
 
+// Save writes the lists to path. Saves (a sync, a teacher's entry, an import) run one at a time and
+// each takes its snapshot when its turn comes, so the last file written holds the newest state. The
+// file is replaced atomically (a temporary file in the same directory, synced, renamed over it): a
+// crash or a full disk leaves the previous file whole, never half of one. A file that LoadBlocklist
+// would refuse is never written (validateFile), so what is saved always loads at the next start.
 func (b *Blocklist) Save(path string) error {
+	b.saveMu.Lock()
+	defer b.saveMu.Unlock()
 	file := b.Snapshot()
+	if err := validateFile(file); err != nil {
+		return fmt.Errorf("not saving a blocklist that would not load: %w", err)
+	}
 	data, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal blocklist: %w", err)
 	}
 	data = append(data, '\n')
-	if err := os.WriteFile(path, data, 0644); err != nil {
+	if err := writeFileAtomic(path, data, 0644); err != nil {
 		return fmt.Errorf("write blocklist: %w", err)
 	}
 	return nil
+}
+
+// writeFileAtomic replaces path with data: written to a temporary file next to it, synced, renamed
+// over path, then the directory synced, so after a crash path is the old file or the new one. The new
+// file keeps the old one's permissions; a new one gets perm (the owner is this process's user, as with
+// os.WriteFile on a new file).
+func writeFileAtomic(path string, data []byte, perm fs.FileMode) (err error) {
+	if info, statErr := os.Stat(path); statErr == nil {
+		perm = info.Mode().Perm()
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = tmp.Close() // a second Close only returns an error
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	if _, err = tmp.Write(data); err != nil {
+		return err
+	}
+	if err = tmp.Chmod(perm); err != nil {
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	// The rename itself is only durable once the directory is. (A file system that can't sync a
+	// directory has the new file in place all the same.)
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	if err = d.Sync(); errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.EINVAL) {
+		err = nil
+	}
+	return err
+}
+
+// validateEntry: what every list entry must be for LoadBlocklist to load it.
+func validateEntry(entry Entry) error {
+	if _, err := normalizeDomain(entry.Domain); err != nil {
+		return err
+	}
+	if entry.AddedBy == "" {
+		return errors.New("addedBy is required")
+	}
+	if _, err := time.Parse(time.RFC3339, entry.AddedAt); err != nil {
+		return fmt.Errorf("addedAt must be RFC3339: %w", err)
+	}
+	return nil
+}
+
+// validateFile is the one set of rules for the lists: LoadBlocklist checks a file with it, a sync is
+// checked with it before anything changes, and Save checks with it before writing. So nothing is
+// saved that the next start would refuse to load.
+func validateFile(file blocklistFile) error {
+	for _, list := range []struct {
+		name    string
+		entries []Entry
+	}{{"blocklist", file.Entries}, {"allowlist", file.Allowlist}} {
+		for i, entry := range list.entries {
+			if err := validateEntry(entry); err != nil {
+				return fmt.Errorf("%s entry %d: %w", list.name, i, err)
+			}
+		}
+	}
+	if file.BlockPageLanguage != "" && !validLanguage(file.BlockPageLanguage) {
+		return fmt.Errorf("blockPageLanguage must be \"hu\" or \"en\", not %q", file.BlockPageLanguage)
+	}
+	return validUpstreams(file.Upstreams)
+}
+
+// apply validates file (validateFile) and, only if all of it is valid, puts it in place at once:
+// both lists, the block page language and the upstreams.
+func (b *Blocklist) apply(file blocklistFile) error {
+	if err := validateFile(file); err != nil {
+		return err
+	}
+	blocked, err := toMap(file.Entries, "blocklist")
+	if err != nil {
+		return err
+	}
+	allowed, err := toMap(file.Allowlist, "allowlist")
+	if err != nil {
+		return err
+	}
+	lang := file.BlockPageLanguage
+	if lang == "" {
+		lang = DefaultLanguage
+	}
+	b.mu.Lock()
+	b.entries, b.allow = blocked, allowed
+	b.language = lang
+	b.upstreams = append([]string(nil), file.Upstreams...)
+	b.mu.Unlock()
+	return nil
+}
+
+// NewBlocklist: empty lists (only the built-in private DNS blocks apply).
+func NewBlocklist() *Blocklist {
+	return &Blocklist{entries: map[string]Entry{}, allow: map[string]Entry{}}
 }
 
 // LoadBlocklist reads the persisted lists. A missing file means "nothing synced
@@ -228,7 +353,7 @@ func (b *Blocklist) Save(path string) error {
 func LoadBlocklist(path string) (*Blocklist, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return &Blocklist{entries: map[string]Entry{}, allow: map[string]Entry{}}, nil
+		return NewBlocklist(), nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read blocklist: %w", err)
@@ -238,25 +363,8 @@ func LoadBlocklist(path string) (*Blocklist, error) {
 	if err := json.Unmarshal(data, &file); err != nil {
 		return nil, fmt.Errorf("parse blocklist: %w", err)
 	}
-
-	for list, entries := range map[string][]Entry{"blocklist": file.Entries, "allowlist": file.Allowlist} {
-		for i, entry := range entries {
-			if entry.AddedBy == "" {
-				return nil, fmt.Errorf("%s entry %d: addedBy is required", list, i)
-			}
-			if _, err := time.Parse(time.RFC3339, entry.AddedAt); err != nil {
-				return nil, fmt.Errorf("%s entry %d: addedAt must be RFC3339: %w", list, i, err)
-			}
-		}
-	}
-	blocklist := &Blocklist{}
-	if err := blocklist.Replace(file.Entries, file.Allowlist); err != nil {
-		return nil, err
-	}
-	if err := blocklist.SetLanguage(file.BlockPageLanguage); err != nil {
-		return nil, err
-	}
-	if err := blocklist.SetUpstreams(file.Upstreams); err != nil {
+	blocklist := NewBlocklist()
+	if err := blocklist.apply(file); err != nil {
 		return nil, err
 	}
 	return blocklist, nil

@@ -27,6 +27,14 @@
 # Destinations inside the Docker networks and the own DC's /32 route keep the tunnel address.
 # Unset or empty: no such rule (the output is as before).
 #
+# SMP_WG_DENY (environment, optional): comma separated IPv4 addresses no peer may reach,
+# whatever the allow list says (entrypoint.sh sets it: the Docker host's own addresses and the
+# other domain controllers, SMP_DC_PEERS). Masqueraded traffic arrives there with the Docker
+# host's own LAN address, which those hosts trust (a replica DC accepts every port from it).
+# Dropped after the DNS accept (a DNATed DNS flow may still go to such an address) and before
+# the allow entries; the unit's own DC address (SMP_DC_IP in v1, DC_IP in v2) is never denied.
+# Unset or empty: no such rule (the output is as before). A bad entry is a usage error (exit 2).
+#
 # An invalid allow entry is skipped (fewer rights is the safe side) and reported on
 # stderr as "bad allow entry: ..."; the rest is still produced. Only text that passed the
 # strict checks below ever reaches the ruleset.
@@ -95,6 +103,29 @@ lan_via=${SMP_WG_LAN_VIA:-}
     exit 2
 }
 
+# deny: the SMP_WG_DENY addresses, checked and without duplicates, space separated
+deny=''
+for a in $(printf '%s' "${SMP_WG_DENY:-}" | tr ',' ' '); do
+    v4 "$a" || {
+        echo "bad SMP_WG_DENY entry '$a'" >&2
+        exit 2
+    }
+    case " $deny " in *" $a "*) ;; *) deny="${deny:+$deny }$a" ;; esac
+done
+
+# deny_rule SRC OWN_DC: sets $deny_r to the drop rule for the deny list without OWN_DC
+# (empty when nothing is left). SRC as in allow_rules.
+deny_rule() {
+    deny_r=''
+    d_set=''
+    for a in $deny; do
+        [ "$a" != "$2" ] || continue
+        d_set="${d_set:+$d_set, }$a"
+    done
+    [ -z "$d_set" ] || deny_r="        iifname \"wg0\" ${1}ip daddr { $d_set } drop
+"
+}
+
 # lan_nat: the chain that masquerades peer traffic leaving the Docker host (empty: none)
 lan_nat=''
 [ -z "$lan_via" ] || lan_nat="
@@ -160,10 +191,12 @@ allow_rules() {
         proto=${rest%%,*}
         port=${rest#*,}
 
-        # destination: an address, or a network (host bits are cleared so nft can't refuse it)
+        # destination: an address, or a network (host bits are cleared so nft can't refuse it).
+        # Nothing shorter than a /8: no school network is that big, the Internet in pieces is
+        # (0.0.0.0/1 ...; the server refuses such a list, this is the second lock).
         case $dst in
             */*)
-                parse_cidr "$dst" 0 32 || { bad; continue; }
+                parse_cidr "$dst" 8 32 || { bad; continue; }
                 n=$(( $(ip2int "$cidr_ip") & $(prefix_mask "$cidr_len") ))
                 if [ "$cidr_len" -eq 32 ]; then dst=$(int2ip "$n"); else dst="$(int2ip "$n")/$cidr_len"; fi
                 ;;
@@ -203,6 +236,8 @@ if [ -z "$units" ]; then
     check_dns "$dns"
     read_peers "$peers"
     allow_rules "$allow" ''
+    deny_rule '' "${SMP_DC_IP:-}"
+    rules="$deny_r$rules"
 
     # the DNS exception: the pieces that exist only when a DNS target is given
     dns_nat=''
@@ -365,9 +400,10 @@ EOF
 "
     [ -z "$f_addrs" ] || fwd_rules="$fwd_rules        iifname \"wg0\" ip saddr @peers_$N ip daddr { $f_addrs } drop
 "
+    deny_rule "ip saddr @peers_$N " "$u_dc"
     rules=''
     allow_rules "$u_allow" "ip saddr @peers_$N "
-    fwd_rules="$fwd_rules$rules"
+    fwd_rules="$fwd_rules$deny_r$rules"
 done <<EOF
 $unit_list
 EOF

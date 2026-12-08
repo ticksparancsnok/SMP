@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import time
+import uuid
 
 import httpx
 import pytest
@@ -21,7 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from smp.core.config import get_settings
-from smp.modules.agent.crypto import signed_message
+from smp.modules.agent.crypto import b64url_decode, signed_message
 from tests.conftest import login_as, login_scoped, make_building
 
 
@@ -70,13 +71,14 @@ class FakeAgent:
 
     async def heartbeat(self, user: str | None = "diak01", wait: bool = False, platform: str | None = None,
                         capabilities: list[str] | None = None, user_sid: str | None = None,
-                        route: str | None = None) -> httpx.Response:
+                        route: str | None = None, user_local_admin: bool | None = None) -> httpx.Response:
         r = await self.post("/api/v1/agent/heartbeat", {
             "hostname": self.hostname, "user": user, "agent_version": "0.1.0",
             "config_version": self.config_version, "wait": wait, "platform": platform,
             **({"address": self.address} if self.address else {}),
             **({"capabilities": capabilities} if capabilities is not None else {}),
             **({"user_sid": user_sid} if user_sid is not None else {}),  # absent from agents before Phase S
+            **({"user_local_admin": user_local_admin} if user_local_admin is not None else {}),  # absent from older agents
             **({"route": route} if route is not None else {}),  # absent while the agent has no LAN address
         })
         if r.status_code == 200:
@@ -208,6 +210,13 @@ async def test_signatures_are_enforced(app, admin):
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         assert (await c.post(path, content=raw, headers=good)).status_code == 200
         assert (await c.post(path, content=raw, headers=good)).status_code == 401  # replay
+        # ...also of the same signature in another form: (r, n - s), or spelled with padding
+        sig = b64url_decode(good["x-smp-signature"])
+        n = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+        twin = b64url(sig[:32] + (n - int.from_bytes(sig[32:], "big")).to_bytes(32, "big"))
+        assert (await c.post(path, content=raw, headers={**good, "x-smp-signature": twin})).status_code == 401
+        padded = good["x-smp-signature"] + "=="
+        assert (await c.post(path, content=raw, headers={**good, "x-smp-signature": padded})).status_code == 401
 
     old = agent.headers(path, raw, ts=int(time.time()) - 600)  # outside the allowed clock skew
     assert (await agent.post(path, {"user": "x"}, headers=old)).status_code == 401
@@ -286,6 +295,27 @@ async def test_reset_identity_and_rejoin_as_the_same_device(app, admin):
     assert (await old.heartbeat()).status_code == 401
     d = (await admin.get(f"/api/v1/devices/{device_id}")).json()
     assert d["agent_id"] == new.fingerprint and d["status"] == "active"
+
+
+async def test_a_retired_devices_agent_is_told_so_and_an_active_one_is_not(app, admin):
+    from smp.core import db
+    from smp.core.models import Device
+
+    agent = FakeAgent(app, hostname="LAB1-PC06", mac="aa:bb:cc:00:00:06")
+    await agent.join()
+    device_id = await approve(admin, agent)
+    assert (await agent.join()).json()["status"] == "approved"
+    assert (await agent.status()) == "approved"
+    async with db.sessionmaker()() as s:
+        device = await s.get(Device, uuid.UUID(device_id))
+        assert device is not None
+        device.status = "retired"
+        await s.commit()
+    # both answers say "retired" (older agents take it as "not approved yet" and ask again every few seconds)
+    assert (await agent.join()).json()["status"] == "retired"
+    assert (await agent.status()) == "retired"
+    assert (await agent.heartbeat()).status_code == 401
+    assert await pending(admin) == [], "a retired device's agent makes no join request"
 
 
 async def test_a_key_belongs_to_one_device(app, admin):

@@ -516,3 +516,12 @@ tbody tr,
     scroll-behavior: auto !important;
   }
 }
+
+/* App.vue: the first session load failed (server restarting); retried on its own */
+.load-failed {
+  max-width: 32rem;
+  margin: 20vh auto 0;
+  padding: 0 1rem;
+  text-align: center;
+  color: var(--muted);
+}

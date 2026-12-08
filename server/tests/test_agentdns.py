@@ -120,6 +120,8 @@ def fresh_proxy(app, monkeypatch):
     proxy.ttl, proxy.negative_ttl, proxy.max_entries = 60.0, 10.0, 8192
     proxy.udp_timeout, proxy.tcp_timeout, proxy.retries, proxy.max_inflight = 3.0, 3.0, 1, 256
     proxy.inflight = 0
+    proxy.unfiltered_timeout, proxy.dead_ttl = 1.0, 20.0
+    proxy._dead.clear()
     proxy.clock = time.monotonic
     app.state.registry.get("agentdns").browser_lists.invalidate()
     settings = get_settings()
@@ -152,8 +154,8 @@ async def configure(admin, **kw) -> dict:
 
 
 async def switch(admin, target_type: str, target_id: str | None = None, enabled: bool = True, priority: int = 0,
-                 failure_mode: str | None = None, kind: str = "agentdns") -> str:
-    data: dict = {"enabled": enabled}
+                 failure_mode: str | None = None, kind: str = "agentdns", **more) -> str:
+    data: dict = {"enabled": enabled, **more}
     if failure_mode:
         data["failure_mode"] = failure_mode
     pol = await admin.post("/api/v1/policies", json={"kind": kind, "name": f"d-{uuid.uuid4().hex[:8]}", "data": data})
@@ -296,7 +298,7 @@ async def test_agent_config_shapes(app, admin, monkeypatch):
     # on, but the sinkhole's address is known nowhere: no lan route, no block address
     s0 = await section_of(app, agent)
     assert await section(app, agent) == {
-        "enabled": True, "failure_mode": "fail_open", "doh": {"path": "/api/v1/agentdns/agent/query"},
+        "enabled": True, "failure_mode": "fail_open", "stop_port_holders": True, "doh": {"path": "/api/v1/agentdns/agent/query"},
         "block_ip": "", "block_ttl": 10, "lists_version": s0["lists_version"],
     }
 
@@ -331,7 +333,11 @@ async def test_agent_config_shapes(app, admin, monkeypatch):
     assert first == second
     a, b = (await agent.heartbeat()).json(), (await agent.heartbeat()).json()
     assert a["config_version"] == b["config_version"] and a["config"]["agentdns"] == first
-    assert list(first) == ["enabled", "failure_mode", "lan", "doh", "block_ip", "block_ttl", "lists_version"]
+    assert list(first) == ["enabled", "failure_mode", "stop_port_holders", "lan", "doh", "block_ip", "block_ttl", "lists_version"]
+
+    # stopping programs that hold the agent's DNS port is on unless the policy turns it off (then it isn't sent)
+    await switch(admin, "device", device_id, stop_port_holders=False)
+    assert "stop_port_holders" not in await section_of(app, agent)
 
     # switched off for this one computer: the section goes
     await switch(admin, "device", device_id, enabled=False)

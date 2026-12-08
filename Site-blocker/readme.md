@@ -63,7 +63,15 @@ The synced lists are saved to `/app/data/blocklist.json` on the `dnsdata` volume
 (`BLOCKLIST_PATH` overrides the Corefile's path), so a rebuilt or restarted container
 keeps filtering without the server. With no file yet (a new volume) it starts with
 empty lists, never the demo entries; `smp dns-sync` (run by `./install.sh`) pushes the
-database's lists.
+database's lists. The file is replaced atomically (a temporary file, fsynced and renamed
+over it), and the API refuses lists the next start couldn't load. If the file still
+can't be loaded (damaged by hand or by the disk), CoreDNS starts anyway, with empty
+lists and the Corefile's `forward`, so the school keeps DNS. Only the built-in
+private DNS blocks then apply: the log says `DNS FILTERING IS OFF` and the status shows
+`loadError` until the next sync (any list change, or `smp dns-sync`) repairs it.
+API bodies are limited (sync 512 MiB, import 64 MiB, one entry 64 KiB; `413` past
+that). When the lists set `upstreams`, their answers are cached for at most a minute.
+Block decisions are never cached, so a newly blocked site is blocked at once.
 
 Port 8080 isn't published either: nginx forwards every request
 for a name that isn't SMP's own (`SMP_SERVER_NAMES`) to it, on ports 80 and 443, so

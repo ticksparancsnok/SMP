@@ -48,6 +48,7 @@ stopped (the start) and running (the retries, until the directory sync has made 
   only after the directory sync's first run, so `settle` reports 3 until both are there.
 """
 
+import json
 import os
 import re
 import struct
@@ -61,6 +62,8 @@ SAM_LDB = os.environ.get("SMP_DC_SAM_LDB", "/var/lib/samba/private/sam.ldb")
 SMB_CONF = "/etc/samba/smb.conf"
 SYSVOL = "/var/lib/samba/sysvol"
 TEMPLATES = os.environ.get("SMP_GPO_TEMPLATES", "/smp/gpo")
+# Written by the SMP server (server/smp/modules/agent/dcsettings.py): {"repair_agent": false} = leave the agent repair script out.
+SETTINGS_FILE = os.environ.get("SMP_GPO_SETTINGS_FILE", "/dc-jobs/settings/gpo.json")
 NTACL_XATTR = "user.NTACL"   # smb.conf: acl_xattr:security_acl_name (entrypoint.sh); same for the life of the volume
 
 EXIT_DONE, EXIT_FAILED, EXIT_CONFIG, EXIT_PENDING = 0, 1, 2, 3
@@ -97,6 +100,7 @@ class Settings(TypedDict):
     cached_logons: int
     profile_max_age_days: int
     public_host: str
+    repair_agent: bool
     notes: list[str]
 
 
@@ -180,6 +184,16 @@ def _int_setting(env: Mapping[str, str], name: str, default: int, lo: int, hi: i
     return int(raw)
 
 
+def repair_agent_wanted(path: str) -> bool:
+    """The server's "Repair the agent at boot" setting. A missing or unreadable file (an old server, no queue folder)
+    means on: the baseline as it always was."""
+    try:
+        with open(path, "rb") as f:
+            return json.loads(f.read(4096)).get("repair_agent") is not False
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
 def read_settings(env: Mapping[str, str]) -> Settings:
     """The knobs (docker-compose.yml passes them with defaults). Raises ConfigError for a bad one."""
     cfg: Settings = {
@@ -187,6 +201,7 @@ def read_settings(env: Mapping[str, str]) -> Settings:
         "cached_logons": _int_setting(env, "SMP_GPO_CACHED_LOGONS", 50, 0, 50, "logons Windows remembers per PC; Windows allows at most 50"),
         "profile_max_age_days": _int_setting(env, "SMP_GPO_PROFILE_MAX_AGE_DAYS", 30, 0, 3650, "days a student profile may stay unused; 0 = off (guest profiles are cleaned regardless)"),
         "public_host": "",
+        "repair_agent": repair_agent_wanted(env.get("SMP_GPO_SETTINGS_FILE") or SETTINGS_FILE),
         "notes": [],
     }
     host = (env.get("SMP_PUBLIC_HOSTNAME") or "").strip().lower().rstrip(".")
@@ -357,7 +372,7 @@ def wanted_computers(cfg: Settings, ctx: Context) -> Built:
     name = "smp-profile-cleanup.ps1"
     files[GPT_PATH_SCRIPTS + name] = template(name)
     commands.append((ps, '{}"{}{}" -MaxAgeDays {} -StudentsOu "{}" -GuestsOu "{}"'.format(ps_args, unc, name, cfg["profile_max_age_days"], ctx["students_ou"], ctx["guests_ou"])))
-    if cfg["public_host"]:
+    if cfg["public_host"] and cfg["repair_agent"]:
         name = "smp-agent-repair.ps1"
         files[GPT_PATH_SCRIPTS + name] = template(name)
         commands.append((ps, '{}"{}{}" -Server "https://{}"'.format(ps_args, unc, name, cfg["public_host"])))
@@ -731,8 +746,16 @@ def selftest() -> None:
     check("*S-1-5-21-1-2-3-1111__Memberof = *S-1-5-32-544\r\n" in inf and inf.startswith("[Unicode]"), "GptTmpl.inf")
     check(parse_gplink("[LDAP://cn={A},cn=policies,cn=system,DC=x;0][LDAP://cn={B},cn=policies,cn=system,DC=x;2]") == [("cn={A},cn=policies,cn=system,DC=x", "0"), ("cn={B},cn=policies,cn=system,DC=x", "2")], "gPLink parsing")
 
-    cfg = read_settings({})
-    check(cfg["staff_lock_minutes"] == 10 and cfg["cached_logons"] == 50 and cfg["profile_max_age_days"] == 30 and cfg["public_host"] == "", "defaults")
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "gpo.json")
+        env = {"SMP_GPO_SETTINGS_FILE": f}
+        check(read_settings(env)["repair_agent"] is True, "no settings file = repair on")
+        for body, want in ((b'{"repair_agent": false}', False), (b'{"repair_agent": true}', True), (b"{}", True), (b"not json", True), (b"[1]", True), (b'{"repair_agent": 0}', True)):
+            with open(f, "wb") as fh:
+                fh.write(body)
+            check(read_settings(env)["repair_agent"] is want, f"settings file {body!r}")
+    cfg = read_settings({"SMP_GPO_SETTINGS_FILE": "/nonexistent/gpo.json"})
+    check(cfg["staff_lock_minutes"] == 10 and cfg["cached_logons"] == 50 and cfg["profile_max_age_days"] == 30 and cfg["public_host"] == "" and cfg["repair_agent"], "defaults")
     for bad in ({"SMP_GPO_CACHED_LOGONS": "51"}, {"SMP_GPO_STAFF_LOCK_MINUTES": "-1"}, {"SMP_GPO_PROFILE_MAX_AGE_DAYS": "x"}, {"SMP_GPO_STAFF_LOCK_MINUTES": "99999999"}):
         try:
             read_settings(bad)
@@ -747,6 +770,8 @@ def selftest() -> None:
     check(sorted(files) == sorted([GPT_PATH_TMPL, GPT_PATH_SCRIPTS + "smp-agent-repair.ps1", GPT_PATH_SCRIPTS + "smp-profile-cleanup.ps1", GPT_PATH_SCRIPTS_INI, "Machine/Registry.pol"]), f"computer files: {sorted(files)!r}")
     ini = files[GPT_PATH_SCRIPTS_INI].decode("utf-16")
     check('-MaxAgeDays 30 -StudentsOu "OU=Students' in ini and '-GuestsOu "OU=Guests,OU=Users,OU=SMP' in ini and "-Server \"https://smp.x.hu\"" in ini and "\\\\ad.x.lan\\SysVol\\ad.x.lan\\Policies\\{G}\\Machine\\Scripts\\Startup\\" in ini, "scripts.ini")
+    files, _, _ = wanted_computers({**cfg, "public_host": "smp.x.hu", "repair_agent": False}, ctx)
+    check(GPT_PATH_SCRIPTS + "smp-agent-repair.ps1" not in files and "smp-agent-repair" not in files[GPT_PATH_SCRIPTS_INI].decode("utf-16") and GPT_PATH_SCRIPTS + "smp-profile-cleanup.ps1" in files, "repair off leaves only the repair script out")
     files, mext, _ = wanted_computers({**cfg, "profile_max_age_days": 0}, {**ctx, "admin_sids": []})
     check(sorted(files) == sorted(["Machine/Registry.pol", GPT_PATH_SCRIPTS + "smp-profile-cleanup.ps1", GPT_PATH_SCRIPTS_INI]) and mext == [CSE_REGISTRY_MACHINE, CSE_SCRIPTS], "guest cleanup stays when the student one is off")
     check("-MaxAgeDays 0 -StudentsOu" in files[GPT_PATH_SCRIPTS_INI].decode("utf-16") and "-GuestsOu" in files[GPT_PATH_SCRIPTS_INI].decode("utf-16"), "students off = -MaxAgeDays 0, guests still passed")

@@ -216,7 +216,7 @@ school's Windows domain (for example `ad.iskola.hu`).
 **Domain join** (the PC joins the domain by itself). It needs the *Domain join* policy,
 and the PC also needs the *Agent DNS* policy:
 
-1. The server asks the DC, through a queue of files in a shared volume (`dcjobs`), to
+1. The server asks the DC, through a queue of files in a shared in-memory volume (`dcjobs-tmpfs`), to
    create the PC's computer account in its room's OU and to prepare an offline-join file.
 2. The server keeps that file encrypted.
 3. The agent fetches it over its signed connection and joins the PC to the domain in

@@ -220,6 +220,7 @@ fn base_config() -> DnsConfig {
         browser_blocklist_truncated: false,
         browser_list_problem: None,
         unfiltered: false,
+        stop_port_holders: false,
         lists_version: String::new(),
         session_user: None,
         version: "v".into(),
@@ -701,6 +702,101 @@ fn changing_between_the_lan_and_another_route_empties_the_cache() {
     assert_eq!(env.resolver.current_route(), Some(Route::Tunnel));
     // ...and the LAN-form answer is not served any more: the tunnel's rewritten one is
     assert_eq!(env.ask("bad.example.org", A).rdata(A)[0], vec![0, 0, 0, 0]);
+}
+
+// ---- the block list answered here, on every route ---------------------------------------------
+
+fn listed(entries: &[&str]) -> DnsConfig {
+    let mut config = base_config();
+    config.browser_blocklist = entries
+        .iter()
+        .map(|e| match e.strip_prefix('.') {
+            Some(host) => config::BrowserBlock { host: host.into(), exact: true },
+            None => config::BrowserBlock { host: (*e).into(), exact: false },
+        })
+        .collect();
+    config
+}
+
+#[test]
+fn a_listed_name_and_its_subdomains_are_answered_here_with_the_block_page_on_the_lan() {
+    let env = Env::with(Fake::serving([1, 2, 3, 4]), Fake::dead(), Fake::dead(), listed(&["friv.com"]), no_public());
+    // the LAN route must be the sticky one for the block page address to be handed out
+    assert_eq!(env.ask("www.example.org", A).rdata(A), vec![vec![1, 2, 3, 4]]);
+    let before = env.lan.calls();
+    for name in ["friv.com", "Games.FRIV.com", "a.b.friv.com"] {
+        let r = env.ask(name, A);
+        assert_eq!((r.rcode(), r.rdata(A)), (packet::RCODE_NOERROR, vec![vec![10, 0, 0, 9]]), "{name}");
+        assert_eq!(r.ttls(), vec![30], "block_ttl 60, capped like every answer");
+        assert_eq!(env.ask(name, AAAA).rdata(AAAA), vec![std::net::Ipv6Addr::LOCALHOST.octets().to_vec()]);
+        let https = env.ask(name, 65);
+        assert_eq!((https.rcode(), https.parsed.header.an), (packet::RCODE_NOERROR, 0));
+    }
+    assert_eq!(env.lan.calls(), before, "nobody was asked");
+    // not a label-wise match, and a type the sinkhole forwards
+    assert_eq!(env.ask("notfriv.com", A).rdata(A), vec![vec![1, 2, 3, 4]]);
+    let mx = env.ask("friv.com", 15);
+    assert_eq!(mx.parsed.header.an, 0);
+    assert_eq!(env.lan.calls(), before + 2, "notfriv.com and the MX query went upstream");
+}
+
+#[test]
+fn off_the_lan_and_before_any_route_answered_a_listed_name_gets_the_unusable_answer() {
+    let env = Env::with(Fake::dead(), Fake::dead(), Fake::serving([6, 6, 6, 6]), listed(&["friv.com"]), no_public());
+    assert_eq!(env.ask("friv.com", A).rdata(A), vec![vec![0, 0, 0, 0]], "no route yet");
+    assert_eq!(env.ask("www.example.org", A).rdata(A), vec![vec![6, 6, 6, 6]]);
+    assert_eq!(env.resolver.current_route(), Some(Route::Doh));
+    assert_eq!(env.ask("x.friv.com", A).rdata(A), vec![vec![0, 0, 0, 0]]);
+    assert_eq!(env.ask("x.friv.com", AAAA).rdata(AAAA), vec![vec![0u8; 16]]);
+    assert_eq!(env.doh.calls(), 1, "only www.example.org was asked");
+}
+
+#[test]
+fn an_exact_entry_does_not_block_its_subdomains() {
+    let env = Env::with(Fake::serving([1, 2, 3, 4]), Fake::dead(), Fake::dead(), listed(&[".exact.example.org"]), no_public());
+    assert_eq!(env.ask("exact.example.org", A).rdata(A), vec![vec![0, 0, 0, 0]], "no route yet: unusable");
+    assert_eq!(env.lan.calls(), 0);
+    assert_eq!(env.ask("sub.exact.example.org", A).rdata(A), vec![vec![1, 2, 3, 4]], "a subdomain goes upstream");
+    assert_eq!(env.ask("exact.example.org", A).rdata(A), vec![vec![10, 0, 0, 9]], "and now the block page");
+    assert_eq!(env.ask("example.org", A).rdata(A), vec![vec![1, 2, 3, 4]], "the parent isn't blocked either");
+}
+
+#[test]
+fn an_empty_list_or_an_unfiltered_session_changes_nothing() {
+    let env = Env::with(Fake::serving([1, 2, 3, 4]), Fake::dead(), Fake::dead(), listed(&[]), no_public());
+    assert_eq!(env.ask("friv.com", A).rdata(A), vec![vec![1, 2, 3, 4]]);
+    let mut config = listed(&["friv.com"]);
+    config.unfiltered = true;
+    let env = Env::with(Fake::serving([1, 2, 3, 4]), Fake::dead(), Fake::dead(), config, no_public());
+    assert_eq!(env.ask("friv.com", A).rdata(A), vec![vec![1, 2, 3, 4]]);
+}
+
+#[test]
+fn the_servers_own_name_and_rule_zones_are_never_blocked_here() {
+    let public = Arc::new(FakePublic { name: Name::from_text("smp.example.org"), addrs: Mutex::new(vec![]) });
+    let mut config = listed(&["example.org"]);
+    config.rules = zone_config().rules;
+    let env = Env::with(Fake::serving([1, 2, 3, 4]), Fake::dead(), Fake::dead(), config, public);
+    assert_eq!(env.ask("smp.example.org", A).rdata(A), vec![vec![1, 2, 3, 4]]);
+    assert_eq!(env.ask("www.example.org", A).rdata(A), vec![vec![10, 0, 0, 9]]);
+    assert_eq!(env.ask("dc1.ad.example.org", A).rcode(), packet::RCODE_SERVFAIL, "the zone's (dead) server was asked");
+    assert!(env.zone.calls() > 0);
+}
+
+#[test]
+fn a_new_list_takes_effect_for_a_name_already_cached() {
+    let lan = Fake::serving([1, 2, 3, 4]);
+    let mut env = Env::with(lan.clone(), Fake::dead(), Fake::dead(), base_config(), no_public());
+    assert_eq!(env.ask("friv.com", A).rdata(A), vec![vec![1, 2, 3, 4]]);
+    assert_eq!(env.ask("friv.com", A).rdata(A), vec![vec![1, 2, 3, 4]]);
+    assert_eq!(lan.calls(), 1, "cached");
+    // what the worker does on a new lists_version: a new resolver (empty cache) from the new config
+    let mut config = listed(&["friv.com"]);
+    config.lists_version = "v2".into();
+    let conn = connector(vec![(LAN, lan.clone()), (TUNNEL, env.tunnel.clone()), (ZONE_SERVER, env.zone.clone())], env.doh.clone());
+    env.resolver = Resolver::new(&config, &conn, no_public(), env.clock.clock(), resolver::Timing::default());
+    assert_eq!(env.ask("friv.com", A).rdata(A), vec![vec![0, 0, 0, 0]], "no route known yet in the new resolver");
+    assert_eq!(lan.calls(), 1);
 }
 
 fn sinkhole_via_tunnel() -> Arc<Fake> {
@@ -1384,6 +1480,57 @@ fn a_bind_failure_leaves_the_adapters_alone_and_is_retried() {
     rig.dns.stop();
 }
 
+fn squatted_rig(port: u16) -> Rig {
+    Rig::in_dir(tempfile::tempdir().unwrap(), port, |fake| {
+        fake.with(|s| {
+            s.busy_ports.push(port);
+            s.squatted_ports.push(port);
+        })
+    })
+}
+
+#[test]
+fn a_users_program_on_the_port_is_stopped_when_the_policy_says_so() {
+    let port = free_port();
+    let mut rig = squatted_rig(port);
+    let mut cfg = section(port, "fail_open");
+    cfg["stop_port_holders"] = json!(true);
+    rig.dns.apply_config(Some(&cfg));
+    // without waiting for bind_retry (60 s by default)
+    rig.wait_state(State::Active);
+    assert!(rig.fake.calls().contains(&Call::PortHolder(port, true)));
+    assert!(loopback_first(&rig.fake.servers()));
+    rig.dns.stop();
+}
+
+#[test]
+fn by_default_a_users_program_on_the_port_is_only_named_in_the_report() {
+    let port = free_port();
+    let mut rig = squatted_rig(port);
+    rig.dns.apply_config(Some(&section(port, "fail_open")));
+    rig.wait_state(State::BindFailed);
+    assert!(rig.fake.calls().contains(&Call::PortHolder(port, false)));
+    assert!(!rig.fake.calls().contains(&Call::PortHolder(port, true)), "never stopped without the policy");
+    let error = rig.status.lock().unwrap().last_error.clone().unwrap_or_default();
+    assert!(error.contains("held by squatter.exe (pid 4242, session 1)"), "{error}");
+    assert_eq!(rig.points(), 0);
+    rig.dns.stop();
+}
+
+#[test]
+fn a_port_held_by_a_service_is_left_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let mut rig = Rig::in_dir(dir, port, |fake| fake.with(|s| s.busy_ports.push(port)));
+    let mut cfg = section(port, "fail_open");
+    cfg["stop_port_holders"] = json!(true);
+    rig.dns.apply_config(Some(&cfg));
+    rig.wait_state(State::BindFailed);
+    assert!(rig.fake.calls().contains(&Call::PortHolder(port, true)), "it asked");
+    assert_eq!(rig.points(), 0);
+    rig.dns.stop();
+}
+
 #[test]
 fn a_failing_point_is_retried_with_backoff_while_the_resolver_serves() {
     let mut rig = Rig::new();
@@ -1541,18 +1688,54 @@ fn if_the_listeners_die_fail_closed_leaves_the_adapters_as_they_are() {
 fn a_leftover_from_a_crashed_run_is_restored_when_fail_open_cannot_bind() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
-    // the adapter already points at us (a run that crashed) and the port is taken now
+    // a saved config makes the worker start with it, so the restore at start (no config) is not what restores
+    config::save(dir.path(), &section(port, "fail_open")).unwrap();
     let mut rig = Rig::in_dir(dir, port, |fake| {
         fake.with(|s| s.busy_ports.push(port));
+        use super::backend::DnsBackend;
+        let mut os = fake.clone();
+        os.point_adapters(&["127.0.0.1".parse().unwrap()], FailureMode::FailOpen).unwrap();
+        assert!(os.adapters_ok());
     });
-    let mut fake = rig.fake.clone();
-    // make the fake "ours": snapshot taken, first server loopback
-    use super::backend::DnsBackend;
-    fake.point_adapters(&["127.0.0.1".parse().unwrap()], FailureMode::FailOpen).unwrap();
-    assert!(fake.adapters_ok());
-    rig.dns.apply_config(Some(&section(port, "fail_open")));
     rig.wait_state(State::BindFailed);
     eventually("restored", Duration::from_secs(2), || (rig.fake.servers() == ORIGINAL_SERVERS.to_vec()).then_some(()));
+    rig.dns.stop();
+}
+
+/// A rig whose adapter already points at us (a run that crashed), whose port is taken, and that starts
+/// from a saved fail_closed config (without one, the leftovers are restored at start, see below).
+fn crashed_run_rig(port: u16) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    config::save(dir.path(), &section(port, "fail_closed")).unwrap();
+    Rig::in_dir(dir, port, |fake| {
+        fake.with(|s| s.busy_ports.push(port));
+        use super::backend::DnsBackend;
+        let mut os = fake.clone();
+        os.point_adapters(&["127.0.0.1".parse().unwrap()], FailureMode::FailClosed).unwrap();
+        assert!(os.adapters_ok());
+    })
+}
+
+#[test]
+fn a_leftover_from_a_crashed_run_is_restored_when_fail_closed_still_cannot_bind_one_retry_later() {
+    let port = free_port();
+    let mut rig = crashed_run_rig(port);
+    rig.wait_state(State::BindFailed);
+    assert!(loopback_first(&rig.fake.servers()), "not at the first failure: an old process may be shutting down");
+    eventually("restored", Duration::from_secs(3), || (rig.fake.servers() == ORIGINAL_SERVERS.to_vec()).then_some(()));
+    assert_eq!(rig.points(), 1, "only the leftover's own call: nothing is pointed at a resolver that isn't there");
+    rig.dns.stop();
+}
+
+#[test]
+fn an_old_process_still_holding_the_port_for_a_moment_keeps_its_adapters_with_fail_closed() {
+    let port = free_port();
+    let mut rig = crashed_run_rig(port);
+    rig.wait_state(State::BindFailed);
+    rig.fake.with(|s| s.busy_ports.clear()); // the old process let go before the retry
+    rig.wait_state(State::Active);
+    assert_eq!(rig.restores(), 0, "the adapters were never torn down");
+    assert!(loopback_first(&rig.fake.servers()));
     rig.dns.stop();
 }
 

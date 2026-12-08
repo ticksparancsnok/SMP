@@ -124,8 +124,11 @@ async def effective_policies(
     room_id: uuid.UUID | None = None,
     user_id: uuid.UUID | None = None,
     kinds: set[str] | None = None,
+    even_if_off: frozenset[str] = frozenset(),
     at: datetime | None = None,
 ) -> dict[str, EffectivePolicy]:
+    """The winning policy per kind for a target. Kinds of a module the unit switched off are skipped, unless
+    listed in `even_if_off` (the "what would happen if it were on" questions)."""
     at = at or utcnow()
     if device is not None:
         room_id = room_id or device.room_id
@@ -164,8 +167,8 @@ async def effective_policies(
     if kinds:
         q = q.where(Policy.kind.in_(kinds))
     org = await db.get(Organization, org_id)
-    if org is not None and org.disabled_modules:  # a switched-off module's policies don't apply (the rows stay)
-        q = q.where(Policy.kind.not_in(org.disabled_modules))
+    if org is not None and (off := set(org.disabled_modules or ()) - even_if_off):  # switched off: rows stay, don't apply
+        q = q.where(Policy.kind.not_in(off))
     assignments = list((await db.execute(q)).scalars().unique())
 
     schedule_ids = {a.schedule_id for a in assignments if a.schedule_id}

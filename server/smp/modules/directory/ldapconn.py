@@ -19,11 +19,11 @@ caller that has no unit and for the tests. Nothing here remembers anything per D
 files anew.
 
 The files appear only once the DC has started. Until then the module reports "DC not ready"
-and retries later. ldap3 is synchronous: everything here is called from a thread
-(asyncio.to_thread), never from the event loop; user_bind_async() is the async wrapper.
+and retries later. The LDAP client (ldapclient.py, python-ldap) is synchronous: everything here is called from a
+thread (asyncio.to_thread), never from the event loop; user_bind_async() is the async wrapper.
 
-All TLS settings are in _server(): that is the one place to change how the DC's certificate is
-verified (a pinned CA, hostname check included).
+Where to connect and which certificate to accept is decided in _endpoint(): that is the one place to change it (a
+pinned CA, hostname check included); ldapclient.py does the TLS.
 
 Plain LDAP (389) simple binds are refused by the DC: this module never uses them.
 
@@ -40,7 +40,6 @@ import json
 import logging
 import os
 import re
-import ssl
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -48,11 +47,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from ldap3 import NONE, SIMPLE, SYNC, Connection, Server, Tls
-from ldap3.core.exceptions import LDAPException, LDAPStartTLSError
-
 from smp.core.config import get_settings
 from smp.core.orgs import Unit
+from smp.modules.directory.ldapclient import Connection, Endpoint, LdapConnection, LdapError
 
 log = logging.getLogger(__name__)
 
@@ -203,46 +200,28 @@ def read_sync_password(info: DirInfo) -> str:
 # --------------------------------------------------------------------------- connections
 
 
-def _server(info: DirInfo) -> Server:
+def _endpoint(info: DirInfo) -> Endpoint:
     """The DC, reached over LDAPS and trusted only through its own CA (ca.pem). The host name in the
     URL (dc.<domain>) is checked against the certificate: the DC's certificate has to name it."""
     u = urlsplit(info.ldap_url)
     if info.external:
-        # ldaps:// = TLS from the first byte; ldap:// = StartTLS (see _StartTlsConnection). Either way the certificate must
-        # chain to the CA (the system's when none is configured) and carry the URL's host or SMP_EXT_DC_TLS_NAME (ldap3
-        # accepts either name: the tls name is for a URL that holds an IP).
+        # ldaps:// = TLS from the first byte; ldap:// = StartTLS before the bind. Either way the certificate must chain
+        # to the CA (the system's when none is configured) and carry SMP_EXT_DC_TLS_NAME when it is set (for a URL that
+        # holds an IP address), else the URL's host.
         if not u.hostname:  # ext_dc_problem() refuses such a URL, so no DirInfo should carry one
             raise DirectoryError("directory.not_configured", "SMP_EXT_DC_URL has no host", 409)
         ssl_on = u.scheme.lower() == "ldaps"
-        tls = Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=info.ca_file or None, version=ssl.PROTOCOL_TLS_CLIENT,
-                  valid_names=[info.tls_name] if info.tls_name else None)
-        return Server(u.hostname, port=u.port or (636 if ssl_on else 389), use_ssl=ssl_on, tls=tls, get_info=NONE,
-                      connect_timeout=info.connect_timeout)
-    host = u.hostname or f"dc.{info.domain}"
-    tls = Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=info.ca_file, version=ssl.PROTOCOL_TLS_CLIENT)
-    return Server(host, port=u.port or 636, use_ssl=True, tls=tls, get_info=NONE, connect_timeout=info.connect_timeout)
-
-
-class _StartTlsConnection(Connection):
-    """A connection to an ldap:// server that upgrades to TLS before the bind: a failed StartTLS (or a certificate that
-    does not verify) raises, so the credentials are never sent unencrypted."""
-
-    def bind(self, *args, **kwargs):
-        if not self.tls_started:  # start_tls() opens the socket first
-            if not self.start_tls(read_server_info=False):
-                raise LDAPStartTLSError("StartTLS was refused by the domain controller")
-        return super().bind(*args, **kwargs)
+        return Endpoint(u.hostname, u.port or (636 if ssl_on else 389), starttls=not ssl_on, ca_file=info.ca_file,
+                        tls_name=info.tls_name, connect_timeout=info.connect_timeout, timeout=RECEIVE_TIMEOUT_S)
+    return Endpoint(u.hostname or f"dc.{info.domain}", u.port or 636, starttls=False, ca_file=info.ca_file,
+                    connect_timeout=info.connect_timeout, timeout=RECEIVE_TIMEOUT_S)
 
 
 def _default_factory(info: DirInfo, user: str, password: str) -> Connection:
-    server = _server(info)
-    return (_StartTlsConnection if info.external and not server.ssl else Connection)(
-        server, user=user, password=password, authentication=SIMPLE, client_strategy=SYNC,
-        auto_bind=False, raise_exceptions=False, receive_timeout=RECEIVE_TIMEOUT_S,
-    )
+    return LdapConnection(_endpoint(info), user, password)
 
 
-# An unbound ldap3 Connection for (info, user, password). Tests replace it to inject a MOCK_SYNC one.
+# An unbound Connection for (info, user, password). Tests replace it to inject a fake one (tests/test_directory_support.py).
 ConnectionFactory = Callable[[DirInfo, str, str], Connection]
 _factory: ConnectionFactory = _default_factory
 
@@ -258,9 +237,7 @@ def set_connection_factory(factory: ConnectionFactory | None) -> ConnectionFacto
 def _bind(conn: Connection) -> bool:
     try:
         return bool(conn.bind())
-    except LDAPException as e:  # socket, TLS (incl. a certificate that does not verify), protocol errors
-        raise DirectoryError("directory.unavailable", f"cannot reach the domain controller: {e}") from e
-    except OSError as e:
+    except (LdapError, OSError) as e:  # socket, TLS (incl. a certificate that does not verify), protocol errors
         raise DirectoryError("directory.unavailable", f"cannot reach the domain controller: {e}") from e
 
 
@@ -288,7 +265,7 @@ def service_connection(unit: Unit | None = None, *, patient: bool = False) -> It
     seconds.
 
     A bind refused for its credentials is always tried once more at once: the DC may have rotated the sync password.
-    Every attempt starts from scratch: info.json, sync-password and ca.pem are read again (a new Server with a new TLS
+    Every attempt starts from scratch: info.json, sync-password and ca.pem are read again (a new connection with a new TLS
     context loads ca.pem anew), so a DC that came back with a new password or a new CA is picked up without
     restarting SMP."""
     conn: Connection | None = None

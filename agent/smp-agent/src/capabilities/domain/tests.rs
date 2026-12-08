@@ -581,6 +581,28 @@ fn an_unjoin_that_did_not_stick_is_failed_and_tried_again_later() {
 }
 
 #[test]
+fn an_admins_retry_of_a_failed_leave_cuts_the_backoff_short() {
+    let mut rig = Rig::joined_and_told_to_leave();
+    rig.os.with(|o| o.leave_result = Err("error 5: access denied".into()));
+    rig.step(1);
+    rig.step(FAIL_MIN.as_secs());
+    assert_eq!(rig.os.with(|o| o.leaves), 2);
+    let state = |s: &str| {
+        let mut section = leave_section(true);
+        section["state"] = json!(s);
+        config::parse(Some(&section))
+    };
+    // the server's own view following our report is no news ...
+    rig.engine.apply(state("leave_failed"));
+    rig.step(1);
+    assert_eq!(rig.os.with(|o| o.leaves), 2);
+    // ... a move back to "leaving" is the admin's retry: now, not after the pause
+    rig.engine.apply(state("leaving"));
+    rig.step(1);
+    assert_eq!(rig.os.with(|o| o.leaves), 3);
+}
+
+#[test]
 fn a_pc_in_another_domain_is_left_alone_when_told_to_leave() {
     let mut rig = Rig::new();
     rig.os.with(|o| o.membership = Membership::Domain("SCHOOL".into()));

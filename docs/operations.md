@@ -15,7 +15,9 @@ containers, waits until everything is up, and on first setup asks for the school
 and the administrator's username. It ends by printing the administrator's **one-time
 password**: sign in at https://localhost (or the LAN address it lists) with it, and
 SMP asks you to choose your own. Keep a backup of `.env`; without it the database can't
-be opened.
+be opened. As root it also writes `/etc/sysctl.d/90-smp.conf` with
+`net.ipv4.ip_nonlocal_bind = 1` (see "DNS filtering"); without root it warns and prints the
+command.
 
 ## Updating
 
@@ -40,6 +42,15 @@ rebuilds what's installed and never checks for or downloads anything. In a git
 checkout (development) `./install.sh` uses the checkout's files as they are, and
 `./upgrade.sh` refuses: update with git.
 
+On the host of a **second domain controller** (a folder made by `./install.sh --replica-dc`,
+`SMP_DC_ROLE=replica` in `.env`) `./upgrade.sh` does a shorter job: the same download,
+comparison and file replacement (the replaced files are kept in `backups/`), then only
+`docker compose build samba-dc` and `up -d samba-dc` (never `install.sh --local`, which would set up an SMP
+server there), a wait until the replica is healthy, and `samba-tool dbcheck --cross-ncs` and
+`drs showrepl`. No database or domain backup is made (a replica is re-joined, never restored); if the new image
+doesn't build or start, the old files and image come back. Upgrade the first domain controller's host first
+([domain-controller.md](domain-controller.md), "Upgrading").
+
 ## Backups
 
 **Backups.** Besides the backup before each upgrade, SMP backs itself up on a schedule: the
@@ -58,13 +69,46 @@ since is lost, the replaced database is kept as `smp_before_restore`). It only r
 made by the version that is installed now: for an older version use `./upgrade.sh --rollback`.
 A backup only opens with the `SMP_BACKUP_KEY` in `.env`: keep `.env` and `secrets/` (the domain
 Administrator's password) safe **away from this server**, or the backups are no use after a disk
-failure. The backups themselves stay on this server too: copying them somewhere else
-is not automated yet, copy `backups/scheduled/` yourself (e.g. rsync to a NAS).
+failure. The backups also stay on this server; to keep a copy off it too, set up a remote (below).
+
+**Copy to another place (rclone).** After each scheduled backup SMP can copy it to any storage rclone
+supports (Backblaze B2, S3, SFTP, Google Drive, ...) and delete the copies there once they are older than
+`SMP_BACKUP_REMOTE_KEEP_DAYS` (default: the same as `SMP_BACKUP_KEEP_DAYS`). rclone runs from its Docker
+image (`rclone/rclone`, pinned in `tools/backup.sh`); nothing is installed on the host.
+
+1. `tools/backup.sh --remote-config` runs rclone's own questions (`n` for a new remote, a name, the type, the
+   keys; `q` to finish). The remote's login goes into `secrets/rclone/rclone.conf` (mode 600). It is **not** in
+   the backups: keep a copy away from this server like `.env`, or run the command again after a disk failure.
+2. In `.env`: `SMP_BACKUP_REMOTE=<remote name>:<folder>`, e.g. `b2:my-bucket/smp`. Use a folder meant for
+   SMP backups only.
+3. `tools/backup.sh --remote-test` writes, reads and deletes a small file there and says if it works.
+
+A remote that needs a browser sign-in (Google Drive, OneDrive, Dropbox) can't finish step 1 on a server without a
+browser. On a computer that has one, with the same rclone version as in `tools/backup.sh` (`RCLONE_IMAGE`), run
+`rclone authorize "drive"` (or `"onedrive"`, `"dropbox"`), sign in, and copy the token it prints. In
+`tools/backup.sh --remote-config` choose that type and answer `n` to "Use web browser to automatically authenticate"
+(or "Use auto config?"), then paste the token when asked. After each copy SMP also removes the empty folders in the
+remote folder (`rclone rmdirs`), not only its own: use a folder that holds nothing else.
+
+Only the encrypted `*.smpbackup` files go out, plus `installed-version` and `db-revision` (the SMP version and
+the database revision, one line each, no secrets); only those are ever deleted on the remote. The copy comes after the local
+backup is finished. If it fails (no network, a full or wrong remote) the local backup is untouched, the run
+exits with an error (so `systemctl status` / the journal show it: `copy to ... failed`), and the next run copies
+what is missing. The backup is useless without `SMP_BACKUP_KEY`: that key must **not** only live on this server.
+
+To restore from the remote (e.g. on a new server with your `.env` and `secrets/rclone/` back in place):
+`tools/backup.sh --remote-list` shows what is there, `tools/backup.sh --remote-fetch <date-time>` downloads one
+into `backups/scheduled/`, then `tools/backup.sh --restore backups/scheduled/<date-time>` as above.
 
 ## When the server doesn't start
 
 If the server doesn't come up, `docker compose logs server` starts with a plain
 explanation (e.g. a database password that no longer matches the existing database).
+
+If after a reboot `docker compose ps` shows `dns-sinkhole` as `Exited (128)` with "cannot
+assign requested address" in its log, Docker started before the host had its LAN address and
+never retries a failed port bind. Start it with `docker compose up -d dns-sinkhole` and set
+`net.ipv4.ip_nonlocal_bind = 1` (see "DNS filtering") so it doesn't happen again.
 
 API docs: https://localhost/api/docs (administrators only).
 
@@ -86,8 +130,9 @@ HTTPS starts with a self-signed certificate (browsers warn once). For a real one
 
 - `local` (default): SMP is reachable on the school network only. Nothing else is started or opened; this is how SMP has always run.
 - `hybrid` and `online`: SMP is also reachable from the internet through a small public server (a VPS) that runs `frps`, frp's server. `frpc`, a container of the compose profile `frp`, connects out from the school to it, so the school opens no inbound port, and the traffic arrives at a separate internal HTTPS listener of nginx (`SMP_PROXY_PORT`, default 8443, never published) that is used only by `frpc`; SMP then sees the real client addresses. The LAN listener on 443 is unchanged. TLS ends in the school's own nginx, so the VPS can't read or change the traffic. `./install.sh` sets up the same route for both modes; what makes an install hybrid is **Settings → Device agents → Server address on the school network**: with it, each PC tries that LAN address first and falls back to the public route by itself (this needs a certificate the PCs' Windows trusts for the public name, e.g. Let's Encrypt). Left empty, PCs always use the public route (online). Features that work outside the school need this route; without it everything keeps working inside the school only.
+- `SMP_PUBLIC_PORT` (default 443) is the HTTPS port PCs use on the public name when it isn't 443 (e.g. a router that forwards public 8443 to this server's HTTPS port, or a VPS whose frps serves 8443). It only changes the address handed to PCs (the install command, `./install.sh`'s summary and its firewall hints: `smp.iskola.hu:8443`); it configures nothing itself. **With frp** the port is the VPS's: `frps.toml`'s `vhostHTTPSPort` and the VPS's firewalls must be that port (frpc registers the name and never sees the public port, so it doesn't use `SMP_PUBLIC_PORT`; one frps serves one port for all its schools, [frps-vps.md](frps-vps.md)). **Without frp** it is the port the router forwards to this host's HTTPS port.
 - Settings: `SMP_PUBLIC_HOSTNAME` (the public name, e.g. `smp.iskola.hu`, with a DNS record, "DNS only", pointing at the VPS), `SMP_FRP_SERVER_ADDR`, `SMP_FRP_SERVER_PORT` (default 7000) and `SMP_FRP_TOKEN` (the shared secret configured in `frps`). Setting up the VPS: [docs/frps-vps.md](frps-vps.md).
-- **Without frp** (`SMP_PUBLIC_ROUTE=direct`; `./install.sh` asks, default `frp`): for a server that the internet can reach itself (a public address of its own, or the router forwards ports to it). `frpc` is not started (leave `frp` out of `COMPOSE_PROFILES`), there is no PROXY-protocol listener, and the public traffic arrives at nginx's 443 like the LAN's. Point `SMP_PUBLIC_HOSTNAME`'s DNS record at that public address and forward **only** TCP 443 to this host's HTTPS port and, for the device tunnel, the WireGuard UDP port (`SMP_WG_PORT`, default 51820; set the tunnel's public endpoint in SMP to the public name). Never forward 53 or 80: the DNS filter and the block page are for the school network only. The `SMP_FRP_*` settings are not used.
+- **Without frp** (`SMP_PUBLIC_ROUTE=direct`; `./install.sh` asks, default `frp`): for a server that the internet can reach itself (a public address of its own, or the router forwards ports to it). `frpc` is not started (leave `frp` out of `COMPOSE_PROFILES`), there is no PROXY-protocol listener, and the public traffic arrives at nginx's 443 like the LAN's. Point `SMP_PUBLIC_HOSTNAME`'s DNS record at that public address and forward **only** TCP 443 (or the port in `SMP_PUBLIC_PORT`, if the public side isn't 443) to this host's HTTPS port and, for the device tunnel, the WireGuard UDP port (`SMP_WG_PORT`, default 51820; set the tunnel's public endpoint in SMP to the public name). Never forward 53 or 80: the DNS filter and the block page are for the school network only. The `SMP_FRP_*` settings are not used.
 
 The public name needs a certificate that browsers and the PCs already trust (a self-signed one is refused there); `SMP_CERT_MODE` picks how you get it:
 
@@ -116,8 +161,46 @@ any other port; on a test machine whose port 53 is taken, `SMP_DNS_PORT=1053` in
 Blocked names resolve to the same address, where nginx shows the block page. Blocklist
 changes made in the web UI or API are stored in PostgreSQL and synchronized to the
 sinkhole, which keeps the last synced lists on a volume and keeps filtering while the
-server is down; `./install.sh` re-syncs on every run (`smp dns-sync`). Only nginx and
-the DNS port are published.
+server is down; `./install.sh` re-syncs on every run (`smp dns-sync`). The server also checks
+the sinkhole every minute and pushes the lists again if an earlier push failed, after its own
+restart (once), or when the sinkhole lost its lists, so a sinkhole that was down during an edit
+catches up by itself. Only nginx and the DNS port are published.
+
+**Extra blocked sites per building, room or computer:** on Policies, create a policy of type
+`dns` with the extra domains and assign it to a building, room or computer. Each domain blocks its
+subdomains too. The most specific assignment wins: a room's list replaces the building's list
+(they are not added together); the school's own block list still applies everywhere, and the
+school's allowlist does not lift these blocks. It needs Agent DNS on the computer: the sinkhole
+itself can't tell computers apart, so the agent and the server's DNS-over-HTTPS route apply the
+extra list (agents older than this release only when they resolve through the server, not over
+the LAN or the tunnel; their browsers still block the sites). A staff member's unfiltered
+session skips it.
+
+The **unfiltered upstream** for staff (Agent DNS settings) may be an IP address or a host name
+(`resolver.school.local`, default port 53); a name is resolved by the SMP server itself, so it must
+resolve from inside its container. If the upstream does not answer (or the name does not
+resolve), staff PCs use the filtered path for the next 20 seconds instead of waiting for it each time.
+
+At boot Docker can start before DHCP has given the host its LAN address, and a container
+whose port bind fails (the sinkhole on `SMP_SINKHOLE_IP`:53, or a domain controller with LAN
+access on `SMP_DC_IP`) is never retried. `./install.sh` therefore writes
+`/etc/sysctl.d/90-smp.conf` with `net.ipv4.ip_nonlocal_bind = 1`, so a bind to an address the
+host doesn't have yet works. Without root it warns and prints the command:
+`echo 'net.ipv4.ip_nonlocal_bind = 1' > /etc/sysctl.d/90-smp.conf && sysctl -p /etc/sysctl.d/90-smp.conf`.
+
+DNS filtering is a per-unit feature on the **Modules** page (or `smp modules --disable dns`: see below).
+It can't be switched off while Domain is on and available, and Domain can't be switched on
+while it is off: only the agent's resolver knows the AD domain, and without it the PCs use the
+LAN's DNS and domain logons fail ([docs/architecture.md](architecture.md), "Per-unit feature switches").
+
+`smp modules [--unit SLUG]` lists each unit's features; `--enable FEATURE` / `--disable FEATURE` switches one
+(`--yes` skips the question below). It runs the same checks as the Modules page: a feature that needs one
+that is off, or is needed by one that is on, a Domain switch without a usable domain controller, or DNS on
+while the unit's sinkhole doesn't answer is refused with the reason, and nothing is changed. Switching Domain
+prints how many PCs it will move (`will_join`, `will_leave`, `too_old`) and asks `[y/N]` first (no terminal
+counts as no; `--yes` answers yes). The CLI runs in its own process, so the running server doesn't hear the
+switch at once: it reads every unit's switches every 30 seconds and then announces each change like the web
+page does (agents and modules react within about half a minute; DNS lists are pushed by the command itself).
 
 ## Computers (agent)
 

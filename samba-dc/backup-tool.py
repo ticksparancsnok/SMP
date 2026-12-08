@@ -133,10 +133,19 @@ def write_file(src: IO[bytes], dest: str, mode: int) -> None:
     os.chmod(dest, mode & 0o777)
 
 
+def dir_mode(archived: int) -> int:
+    """A directory's mode as the backup has it, never writable by group or others."""
+    return archived & 0o755
+
+
 def unpack(tar: tarfile.TarFile, mem: dict[str, tarfile.TarInfo], stage: str) -> None:
     os.makedirs(stage, mode=0o755)
+    # private/ (the databases, secrets.ldb, the TLS key) is 0700 on a running DC: every directory below it is made
+    # 0700 here and gets the mode the backup has for it at the end (its files are written first).
+    os.makedirs(os.path.join(stage, "private"), mode=0o700)
+    modes: dict[str, int] = {}
     for n, m in mem.items():
-        if n.startswith("private/"):
+        if n == "private" or n.startswith("private/"):
             dest = posixpath.join(stage, n)
         elif posixpath.dirname(n) == "state" and n.endswith(".tdb"):
             dest = posixpath.join(stage, posixpath.basename(n))   # state dir = the volume's root
@@ -145,9 +154,20 @@ def unpack(tar: tarfile.TarFile, mem: dict[str, tarfile.TarInfo], stage: str) ->
         else:
             continue
         if m.isdir():
-            os.makedirs(dest, mode=0o755, exist_ok=True)
+            os.makedirs(dest, mode=0o700, exist_ok=True)
+            modes[dest] = dir_mode(m.mode)
         else:
+            if n.startswith("private/"):
+                parent = os.path.dirname(dest)
+                old = os.umask(0o077)   # directories the archive does not list stay 0700
+                try:
+                    os.makedirs(parent, exist_ok=True)
+                finally:
+                    os.umask(old)
             write_file(extract(tar, m), dest, m.mode)
+    for dest, mode in modes.items():
+        os.chmod(dest, mode)
+    os.chmod(os.path.join(stage, "private"), modes.get(os.path.join(stage, "private"), 0o700) & 0o700)   # never more open
     # SYSVOL: the nested tar holds the files plus *.NTACL dumps of the Windows ACLs; the ACLs
     # are rebuilt from the database afterwards (samba-tool ntacl sysvolreset), so the dumps
     # are skipped.

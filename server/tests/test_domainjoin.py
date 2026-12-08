@@ -27,7 +27,8 @@ from smp.modules import agentdns
 from smp.modules.agent.api import agent_config
 from smp.modules.directory import ldapconn
 from smp.modules.directory.ldapconn import DirInfo, Readiness
-from smp.modules.domainjoin import NAME_HELP, dcqueue, service, valid_netbios_name
+from smp.modules.directory.models import KIND_COMPUTER, DirectoryObject
+from smp.modules.domainjoin import NAME_HELP, NAME_TAKEN, NAME_TAKEN_DC, dcqueue, service, valid_netbios_name
 from smp.modules.domainjoin.models import DomainJoin
 from tests.conftest import login_scoped, make_building
 from tests.test_agent import FakeAgent, approve
@@ -44,11 +45,15 @@ INFO = DirInfo(domain="ad.test", base_dn="DC=ad,DC=test", netbios="AD", sync_use
 
 
 class FakeDC:
-    """The DC's provisioning helper: takes requests/<id>.json, writes results/<id>.json. mode: ok, fail, silent."""
+    """The DC's provisioning helper: takes requests/<id>.json, writes results/<id>.json. mode: ok, fail, taken (the
+    DC's name_taken: an account under the name that is not this PC's), silent. `extra`: merged into an ok answer.
+    `seen` has the requests without their "owner" (the device id the DC tags a new account with), which is in `owners`."""
 
     def __init__(self, jobs: Path) -> None:
         self.jobs, self.mode = jobs, "ok"
         self.seen: list[dict] = []
+        self.owners: list[str | None] = []
+        self.extra: dict = {}
         self.task: asyncio.Task | None = None
         self.ou_calls: list[str] = []  # set again by the dc fixture
         self.real_agentdns = False
@@ -66,11 +71,15 @@ class FakeDC:
             for f in sorted((self.jobs / "requests").glob("*.json")):  # a dot-file is a half-written request
                 req = json.loads(f.read_text())
                 f.unlink()
+                self.owners.append(req.pop("owner", None))
                 self.seen.append(req)
                 if self.mode == "ok":
                     name = req["machine_name"]
                     result = {"ok": True, "machine_name": name, "dn": f"CN={name},{req['ou_dn']}", "sid": "S-1-5-21-1-2-3-1105",
-                              "savefile_b64": self.blob_of(name)}
+                              "savefile_b64": self.blob_of(name), **self.extra}
+                elif self.mode == "taken":
+                    result = {"ok": False, "code": "name_taken",
+                              "error": f"the computer account {req['machine_name']} belongs to another computer; it is not reused"}
                 else:
                     result = {"ok": False, "error": "machine account already exists"}
                 tmp = self.jobs / "results" / f".{f.stem}.tmp"
@@ -867,3 +876,253 @@ async def test_external_dc_shows_external_dc_instead_of_pending(app, admin, dc, 
     from types import SimpleNamespace
     monkeypatch.setattr("smp.modules.domainjoin.api.get_settings", lambda: SimpleNamespace(external_dc=True))
     assert (await status_of(admin))[device_id]["state"] == "external_dc"
+
+
+# --------------------------------------------------------------------------- one PC per account
+
+
+async def _rename(device_id: str, hostname: str) -> None:
+    async with db.sessionmaker()() as s:
+        device = await s.get(Device, uuid.UUID(device_id))
+        assert device is not None
+        device.hostname = hostname
+        await s.commit()
+
+
+async def _ask_again(device_id: str, reuse: bool = True) -> None:
+    """As after a blob nobody fetched in time (or a restart, or a manager's retry): provision again, reusing the account."""
+    async with db.sessionmaker()() as s:
+        row = (await s.execute(select(DomainJoin).where(DomainJoin.device_id == uuid.UUID(device_id)))).scalar_one()
+        row.state, row.reuse, row.blob_enc, row.blob_created_at, row.next_attempt_at = "requested", reuse, None, None, None
+        await s.commit()
+
+
+async def test_a_pc_renamed_to_anothers_name_does_not_get_its_account(app, admin, dc):
+    await switch(admin, "org")
+    _, victim = await joined_pc(app, admin, hostname="LAB-VICTIM")
+    _, attacker = await joined_pc(app, admin, hostname="LAB-ATTACK")
+    victim_before = await stored_row(victim)
+
+    await _rename(attacker, "lab-victim")  # NetBIOS names are case-insensitive
+    await _ask_again(attacker)
+    asked = len(dc.seen)
+    await settle(app)
+
+    assert len(dc.seen) == asked, "the DC is never asked to reset another PC's account"
+    row = await stored_row(attacker)
+    assert row.state == "invalid_name" and row.last_error == NAME_TAKEN and row.blob_enc is None
+    (entry,) = await audits("domainjoin.name_taken")
+    assert entry.target_id == attacker and entry.details == {"hostname": "lab-victim", "holder_device_id": victim}
+    after = await stored_row(victim)
+    assert (after.state, after.computer_sid, after.blob_enc) == (victim_before.state, victim_before.computer_sid, victim_before.blob_enc)
+
+    await settle(app)
+    assert len(dc.seen) == asked, "...nor on the next pass (until the PC is renamed or retried)"
+
+    await _ask_again(victim)  # the refused PC doesn't lock the real one out of its own account
+    await settle(app)
+    assert dc.seen[-1] == {"machine_name": "LAB-VICTIM", "ou_dn": OU, "reuse": True, "expect_sid": "S-1-5-21-1-2-3-1105"}
+    assert (await stored_row(victim)).state == "ready"
+
+    await _rename(attacker, "LAB-ATTACK2")  # renamed to a free name: joins under it
+    await settle(app)
+    assert dc.seen[-1] == {"machine_name": "LAB-ATTACK2", "ou_dn": OU, "reuse": True}  # not its old account's SID: another name
+    assert (await stored_row(attacker)).state == "ready"
+
+
+async def test_reuse_of_its_own_account_names_the_accounts_sid(app, admin, dc):
+    await switch(admin, "org")
+    _, device_id = await joined_pc(app, admin, hostname="DJ-OWN")
+    await _ask_again(device_id)
+    await settle(app)
+    assert dc.seen[-1] == {"machine_name": "DJ-OWN", "ou_dn": OU, "reuse": True, "expect_sid": "S-1-5-21-1-2-3-1105"}
+    assert (await stored_row(device_id)).state == "ready"
+
+
+async def test_a_pc_that_left_the_domain_frees_its_name(app, admin, dc):
+    await switch(admin, "org")
+    _, old = await joined_pc(app, admin, hostname="DJ-SPARE")
+    async with db.sessionmaker()() as s:
+        row = (await s.execute(select(DomainJoin).where(DomainJoin.device_id == uuid.UUID(old)))).scalar_one()
+        row.state, row.blob_enc = "left", None  # retired: the PC is in a workgroup, its account unused
+        device = await s.get(Device, uuid.UUID(old))
+        assert device is not None
+        device.retiring_at = datetime.now(UTC)
+        await s.commit()
+    _, new = await pc(app, admin, hostname="DJ-SPARE")  # its replacement, with the same name
+    await settle(app)
+    assert dc.seen[-1] == {"machine_name": "DJ-SPARE", "ou_dn": OU, "reuse": False}  # the name is not held: the DC decides
+    assert (await stored_row(new)).state == "ready"
+
+
+async def test_a_dead_pc_retired_by_force_frees_its_name(app, admin, dc):
+    """A PC that died joined never leaves the domain itself: retiring it at once (force) is how its replacement, given
+    the same name (the usual way after reimaging lab PCs), gets the account. Until then the name is taken; after the
+    retire, the manager's retry joins the replacement (review of the finding-1 fix, 2026-12-07)."""
+    await switch(admin, "org")
+    _, dead = await joined_pc(app, admin, hostname="DJ-DEAD")
+    _, new = await pc(app, admin, hostname="DJ-DEAD")
+    await settle(app)
+    row = await stored_row(new)
+    assert row.state == "invalid_name" and row.last_error == NAME_TAKEN
+    # the Devices page shows its own badge for it, with retiring the old PC as the way out
+    status = await status_of(admin)
+    assert status[new]["name_taken"] is True and status[dead]["name_taken"] is False
+
+    r = await admin.post(f"/api/v1/devices/{dead}/retire", params={"force": "true"})
+    assert r.status_code == 200, r.text
+    assert (await admin.post(f"/api/v1/domainjoin/devices/{new}/retry")).status_code == 200
+    await settle(app)
+    # the retry hands the dead PC's account over by its SID: the DC resets an account only for the PC it made it for
+    assert dc.seen[-1] == {"machine_name": "DJ-DEAD", "ou_dn": OU, "reuse": True, "expect_sid": "S-1-5-21-1-2-3-1105"}
+    assert (await stored_row(new)).state == "ready"
+    assert (await status_of(admin))[new]["name_taken"] is False
+
+
+async def test_two_pcs_with_one_name_get_one_account(app, admin, dc):
+    _, a = await pc(app, admin, hostname="DJ-TWIN")
+    _, b = await pc(app, admin, hostname="DJ-TWIN")
+    await switch(admin, "org")
+    await settle(app)
+    await settle(app)
+    assert [r["machine_name"] for r in dc.seen].count("DJ-TWIN") == 1
+    states = sorted([(await stored_row(a)).state, (await stored_row(b)).state])
+    assert states == ["invalid_name", "ready"]
+
+
+# --------------------------------------------------------------------------- the DC's own check (review, 2026-12-07)
+
+
+async def test_every_request_names_the_pc_as_the_owner(app, admin, dc):
+    """The DC tags an account it makes with the requesting device's id, and resets an existing account only for the
+    device whose id it has (or that names its SID): a timeout retry of the same PC gets its account, no other PC does."""
+    await switch(admin, "org")
+    _, device_id = await joined_pc(app, admin, hostname="DJ-OWNER")
+    await _ask_again(device_id)
+    await settle(app)
+    assert dc.owners == [device_id, device_id]
+
+
+async def test_an_account_the_dc_did_not_make_for_this_pc_waits_for_a_person(app, admin, dc):
+    """No device in SMP holds the name, but the DC has an account under it that is not this PC's (a deleted PC's
+    leftover, one made by hand): the DC refuses with name_taken; the PC waits, like for NAME_TAKEN, and is not asked
+    about again on every pass (no backoff loop against the DC)."""
+    await switch(admin, "org")
+    dc.mode = "taken"
+    agent, device_id = await pc(app, admin, hostname="DJ-LEFTOVER")
+    await settle(app)
+    row = await stored_row(device_id)
+    assert row.state == "invalid_name" and row.last_error == NAME_TAKEN_DC and row.blob_enc is None and row.next_attempt_at is None
+    assert (await status_of(admin))[device_id]["name_taken"] is True  # the Devices page's badge, with the way out
+    (entry,) = await audits("domainjoin.name_taken")
+    assert entry.target_id == device_id and entry.details["by"] == "domain_controller" and entry.details["hostname"] == "DJ-LEFTOVER"
+    assert "belongs to another computer" in entry.details["error"]
+    assert (await section_of(app, agent))["state"] == "invalid_name"
+
+    asked = len(dc.seen)
+    await settle(app)
+    assert len(dc.seen) == asked, "a refused PC is not asked about again by itself"
+
+    dc.mode = "ok"  # the account was deleted on the DC, and the manager retries
+    assert (await admin.post(f"/api/v1/domainjoin/devices/{device_id}/retry")).status_code == 200
+    await settle(app)
+    assert dc.seen[-1] == {"machine_name": "DJ-LEFTOVER", "ou_dn": OU, "reuse": True}
+    assert (await stored_row(device_id)).state == "ready"
+
+
+async def test_a_retry_hands_a_retired_pcs_account_to_its_replacement(app, admin, dc):
+    """The DC only resets an account for the PC it made it for, so the replacement of a retired PC (given its name)
+    is refused until a manager retries it: the retry names the retired PC's account (its SID), and the DC reuses it."""
+    await switch(admin, "org")
+    _, old = await joined_pc(app, admin, hostname="DJ-SWAP")
+    old_row = await stored_row(old)
+    assert (await admin.post(f"/api/v1/devices/{old}/retire", params={"force": "true"})).status_code == 200
+    dc.mode = "taken"  # the account is tagged with the old device's id
+    _, new = await pc(app, admin, hostname="DJ-SWAP")
+    await settle(app)
+    assert "expect_sid" not in dc.seen[-1], "a PC given a retired PC's name gets nothing by itself"
+    assert (await stored_row(new)).last_error == NAME_TAKEN_DC
+
+    dc.mode = "ok"
+    r = await admin.post(f"/api/v1/domainjoin/devices/{new}/retry")
+    assert r.status_code == 200, r.text
+    await settle(app)
+    assert dc.seen[-1] == {"machine_name": "DJ-SWAP", "ou_dn": OU, "reuse": True, "expect_sid": old_row.computer_sid}
+    assert dc.owners[-1] == new  # the DC tags the account with the new device from now on
+    assert (await stored_row(new)).state == "ready"
+    (entry,) = [a for a in await audits("domainjoin.retry") if a.target_id == new]
+    assert entry.details["takes_over"] == old
+
+
+async def test_a_retired_pc_lets_go_of_the_account_its_replacement_took_over(app, admin, dc):
+    """After the takeover the retired PC no longer claims the account: not in its join row, and not in the directory's
+    mapping. Else deleting the retired PC later would make the directory sync disable the account the new PC uses."""
+    await switch(admin, "org")
+    _, old = await joined_pc(app, admin, hostname="DJ-HANDOVER")
+    old_row = await stored_row(old)
+    async with db.sessionmaker()() as s:
+        old_device = await s.get(Device, uuid.UUID(old))
+        assert old_device is not None
+        org_id = old_device.org_id
+        s.add(DirectoryObject(org_id=org_id, kind=KIND_COMPUTER, smp_key=old, object_guid=str(uuid.uuid4()),
+                              sam_account_name="DJ-HANDOVER$", dn=old_row.computer_dn))
+        await s.commit()
+    assert (await admin.post(f"/api/v1/devices/{old}/retire", params={"force": "true"})).status_code == 200
+    dc.mode = "taken"
+    _, new = await pc(app, admin, hostname="DJ-HANDOVER")
+    await settle(app)
+    dc.mode = "ok"
+    assert (await admin.post(f"/api/v1/domainjoin/devices/{new}/retry")).status_code == 200
+    await settle(app)
+    assert (await stored_row(new)).computer_sid == old_row.computer_sid
+    released = await stored_row(old)
+    assert released.computer_sid is None and released.computer_dn is None
+    async with db.sessionmaker()() as s:
+        left = (await s.execute(select(DirectoryObject).where(
+            DirectoryObject.kind == KIND_COMPUTER, DirectoryObject.smp_key == old))).scalars().all()
+    assert left == [], "the retired PC's mapping would disable the account when that PC is deleted"
+
+
+async def test_a_retry_takes_over_only_a_retired_pc_the_person_may_manage(app, admin, dc):
+    await switch(admin, "org")
+    ba, (a1,) = await make_building("TA", ["TA1"])
+    bb, (b1,) = await make_building("TB", ["TB1"])
+    _, active = await joined_pc(app, admin, b1, hostname="DJ-KEEP")  # an active PC's account: never
+    _, old = await joined_pc(app, admin, b1, hostname="DJ-OTHER")  # a retired PC of another building
+    assert (await admin.post(f"/api/v1/devices/{old}/retire", params={"force": "true"})).status_code == 200
+    dc.mode = "taken"
+    _, new = await pc(app, admin, a1, hostname="DJ-OTHER")
+    await settle(app)
+    assert (await stored_row(new)).last_error == NAME_TAKEN_DC
+
+    async with login_scoped(app, "mgr-ta", [{"role": "manager", "building_id": ba}]) as mgr:
+        assert (await mgr.post(f"/api/v1/domainjoin/devices/{new}/retry")).status_code == 200
+        await settle(app)
+        assert "expect_sid" not in dc.seen[-1]  # not theirs to hand over: refused again
+        row = await stored_row(new)
+        assert row.last_error == NAME_TAKEN_DC and row.computer_sid is None
+        assert "takes_over" not in [a for a in await audits("domainjoin.retry") if a.target_id == new][-1].details
+
+        await _rename(new, "DJ-KEEP")  # an active PC's name stays NAME_TAKEN, retry or not
+        assert (await mgr.post(f"/api/v1/domainjoin/devices/{new}/retry")).status_code == 200
+        await settle(app)
+        row = await stored_row(new)
+        assert row.last_error == NAME_TAKEN and row.computer_sid is None
+        assert (await stored_row(active)).state == "ready"
+
+
+async def test_a_warning_from_the_dc_is_audited_and_the_join_file_kept(app, admin, dc):
+    """The DC hands out the join file once it has reset the password, even when the account could not be moved, or not
+    read back (no dn and sid: the ones recorded before are kept)."""
+    await switch(admin, "org")
+    _, device_id = await joined_pc(app, admin, hostname="DJ-WARN")
+    before = await stored_row(device_id)
+    dc.extra = {"warning": "the account stays in CN=DJ-WARN,OU=Computers,OU=SMP,DC=ad,DC=test: it could not be moved",
+                "dn": None, "sid": None}
+    await _ask_again(device_id)
+    await settle(app)
+    row = await stored_row(device_id)
+    assert row.state == "ready" and row.blob_enc is not None
+    assert (row.computer_dn, row.computer_sid) == (before.computer_dn, before.computer_sid)
+    entry = (await audits("domainjoin.provisioned"))[-1]
+    assert entry.target_id == device_id and "could not be moved" in entry.details["warning"]

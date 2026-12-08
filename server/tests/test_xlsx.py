@@ -212,3 +212,45 @@ async def test_import_rejects_whole_file_on_errors(admin):
 async def test_import_permissions(app, admin):
     async with login_as(app, admin, "tanar_i", [{"role": "teacher"}]) as teacher:
         assert (await post_import(teacher, xlsx([("A", "a.a", "")]))).status_code == 403
+
+
+def test_a_decompression_bomb_is_refused_unread(monkeypatch):
+    """A small upload that unpacks to far more than any user list: refused from the zip's directory, before
+    anything is unpacked."""
+    import zipfile
+
+    from openpyxl import reader
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(xlsx([("Kiss Anna", "kiss.anna", "9.A")]))) as src, \
+            zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as dst:
+        for info in src.infolist():
+            dst.writestr(info, src.read(info))
+        dst.writestr("xl/media/padding.bin", bytes(100 * 1024 * 1024))
+    data = buf.getvalue()
+    assert len(data) < 1024 * 1024  # fits the upload limit with room to spare
+
+    def unpacked(*args, **kwargs):
+        raise AssertionError("the file was opened")
+    monkeypatch.setattr(reader.excel, "load_workbook", unpacked)
+    monkeypatch.setattr("smp.core.xlsx_users.load_workbook", unpacked)
+    result = read_users(data)
+    assert result.rows == []
+    ((row, problem),) = result.errors
+    assert (row, problem.code) == (0, "import.unreadable") and "unpack" in problem.params["reason"]
+
+
+def test_blank_rows_count_towards_the_limit():
+    """A sheet whose only rows are far down: the blank ones before them are read too, and bounded."""
+    from smp.core.xlsx_users import MAX_SCANNED_ROWS
+
+    wb = Workbook()
+    ws = wb.active
+    assert isinstance(ws, Worksheet)
+    ws.append(list(HEADERS["hu"]))
+    ws.cell(row=MAX_SCANNED_ROWS + 10, column=2, value="kiss.anna")
+    buf = io.BytesIO()
+    wb.save(buf)
+    result = read_users(buf.getvalue())
+    assert result.rows == []
+    assert [p.code for _, p in result.errors] == ["import.too_many_rows"]

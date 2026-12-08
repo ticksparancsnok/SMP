@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from smp.core import db
 from smp.core.models import Organization
-from smp.modules.agentdns import AgentDnsSettings, parse_dns_server
+from smp.modules.agentdns import AgentDnsSettings, parse_dns_server, parse_dns_target
 from smp.modules.dns import api as dns_api
 
 SETTINGS = "/api/v1/modules/agentdns/settings"
@@ -68,6 +68,23 @@ def test_parse_dns_server():
             parse_dns_server(bad)
 
 
+def test_parse_dns_target_takes_names_and_addresses():
+    assert parse_dns_target("192.168.1.10:5353") == ("192.168.1.10", 5353)
+    assert parse_dns_target("[2001:db8::1]") == ("2001:db8::1", 53)
+    assert parse_dns_target("Resolver.School.Local") == ("resolver.school.local", 53)
+    assert parse_dns_target("host.docker.internal:5353") == ("host.docker.internal", 5353)
+    assert parse_dns_target("resolver") == ("resolver", 53)
+    for bad in ("", "1.2.3", "1.2.3.4:0", "resolver:99999", "resolver:", "a:b:c", "[resolver]:53", "-x.local", "x" * 64 + ".local", "ff02::1"):
+        with pytest.raises(ValueError):
+            parse_dns_target(bad)
+
+
+async def test_unfiltered_upstream_keeps_a_host_name(admin):
+    assert (await put(admin, unfiltered_upstream=" Resolver.School.Local ")).json()["unfiltered_upstream"] == "resolver.school.local:53"
+    assert (await put(admin, unfiltered_upstream="dns.lan:5353")).json()["unfiltered_upstream"] == "dns.lan:5353"
+    assert (await put(admin, unfiltered_upstream="10.0.0.53")).json()["unfiltered_upstream"] == "10.0.0.53:53"  # addresses as before
+
+
 async def test_validation_never_saves_a_bad_value(admin):
     ok = (await put(admin, dns_primary="10.0.0.5")).json()
     bad = [
@@ -78,7 +95,8 @@ async def test_validation_never_saves_a_bad_value(admin):
         {"dns_primary": "10.0.0.5", "dns_secondary": "dc2"},
         {"dns_primary": "10.0.0.5", "dns_secondary": "[::1]:53"},
         {"dns_primary": "", "dns_secondary": "10.0.0.6"},  # a secondary needs a primary
-        {"unfiltered_upstream": "[ff02::1]:53"}, {"unfiltered_upstream": "::"}, {"unfiltered_upstream": "resolver.local"},
+        {"unfiltered_upstream": "[ff02::1]:53"}, {"unfiltered_upstream": "::"}, {"unfiltered_upstream": "bad_name!"},
+        {"unfiltered_upstream": "resolver.local:0"}, {"unfiltered_upstream": "a:b:c"}, {"dns_primary": "resolver.local"},
     ]
     for body in bad:
         r = await put(admin, **body)
@@ -131,7 +149,7 @@ async def test_other_agentdns_settings_do_not_push_the_lists(app, admin, pushed)
 async def test_a_restart_costs_one_push(app, admin, pushed):
     await put(admin, dns_primary="10.0.0.5")
     await app.state.bus.drain()
-    dns_api._pushed_upstreams.clear()  # what a restart does
+    dns_api._pushed.clear()  # what a restart does
     n = len(pushed)
     await put(admin, dns_primary="10.0.0.5", lan_port=5353)
     await app.state.bus.drain()

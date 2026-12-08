@@ -149,7 +149,9 @@ def _validate_policy_data(ctx: Ctx, kind: str, data: dict[str, Any]) -> dict[str
 async def _require_kind_on(ctx: Ctx, kind: str) -> None:
     """Policies of a module the unit switched off can be neither made nor changed (their rows are kept)."""
     if not await ctx.module_on(kind):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"module {kind!r} is switched off for this unit")
+        raise AppError(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "module.disabled", f"module {kind!r} is switched off for this unit", module=kind
+        )
 
 
 def _deny(perm: str) -> AppError:

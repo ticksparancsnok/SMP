@@ -11,6 +11,8 @@ For agents (signed requests, like every agent endpoint):
 For people:
     GET  /status                 per computer: is joining on, where it is, the last error (Devices page)
     POST /devices/{id}/retry     clear a failed or refused join and try again now (domainjoin.manage)
+    POST /devices/{id}/repair    repair a broken trust: the PC leaves the domain and joins again (domainjoin.manage)
+    POST /devices/{id}/retry-leave   ask a PC whose leave failed to try again (core.devices.write: open while Domain is off)
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 
 from smp.core import db
 from smp.core.config import get_settings
@@ -32,10 +34,13 @@ from smp.core.events import Event
 from smp.core.models import Device, DeviceStatus, Organization, Policy, PolicyAssignment
 from smp.core.security import decrypt_secret
 from smp.modules.agent.api import _audit, authenticate_agent
+from smp.modules.directory.models import KIND_COMPUTER, DirectoryObject
 from smp.modules.domainjoin import (
     KIND,
     MANAGE,
     NAME_HELP,
+    NAME_TAKEN,
+    NAME_TAKEN_DC,
     DomainJoinModule,
     agentdns_applies,
     domainjoin_policy,
@@ -134,12 +139,13 @@ async def report(request: Request) -> ReportOut:
         raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "domainjoin.bad_request", "invalid body") from e
     async with db.sessionmaker()() as s:
         device = await _reporting_device(s, found)
-        wanted = await leave_wanted(s, device)
+        row = (await s.execute(select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
+        wanted = await leave_wanted(s, device, row)
+        repairing = row is not None and row.repairing
         # The policy is needed for a join report only: a leave is heard without it, and a PC that must leave is heard
         # whatever it says (a stale `joined` is turned back into `leaving` below).
         if not wanted and body.state not in (m.LEFT_PENDING_REBOOT, m.LEFT, m.LEAVE_FAILED) and await domainjoin_policy(s, device) is None:
             raise AppError(status.HTTP_403_FORBIDDEN, "domainjoin.not_enabled", "joining the domain is not enabled for this computer")
-        row = (await s.execute(select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
         if row is None:
             row = DomainJoin(org_id=device.org_id, device_id=device.id, state=m.REQUESTED, machine_name=device.hostname)
             s.add(row)
@@ -175,8 +181,8 @@ async def report(request: Request) -> ReportOut:
             "device_id": str(found.id), "reason": "domain join state changed"}))
     if retired:
         await request.app.state.bus.publish(Event(subject="core.device.updated", org_id=found.org_id, payload=event))
-    if state in (m.LEFT, m.LEFT_PENDING_REBOOT, m.LEAVE_FAILED) and not wanted:
-        _service(request).kick_background()  # the leave was cancelled meanwhile: the PC joins again
+    if state in (m.LEFT, m.LEFT_PENDING_REBOOT, m.LEAVE_FAILED) and (not wanted or repairing):
+        _service(request).kick_background()  # the leave was cancelled meanwhile (the PC joins again), or a repair goes on to the join
     return ReportOut(state=state)
 
 
@@ -203,6 +209,12 @@ class DeviceJoin(BaseModel):
     # It has to leave the domain (Domain off, or being retired), is joined or on its way out, and its agent has no
     # "domain_leave" capability: it is too old and stays joined.
     leave_unsupported: bool = False
+    # Rename the PC: its name is that of another PC's domain account. A dead or replaced PC frees it once retired.
+    name_taken: bool = False
+    # Its agent reports the "domain_leave" capability (it can leave a domain). False: it stays joined whatever is asked,
+    # so a retire never finishes by itself and the UI offers Force retire at once.
+    leave_capable: bool = True
+    repairing: bool = False  # its broken trust is being repaired: it leaves the domain, then joins again
 
 
 async def _entry(s, device: Device, row: DomainJoin | None, enabled: bool, org: Organization) -> DeviceJoin:
@@ -211,14 +223,15 @@ async def _entry(s, device: Device, row: DomainJoin | None, enabled: bool, org: 
         state = "external_dc"  # shown only: SMP provisions no joins with an external domain controller
     elif enabled and state in m.NOT_JOINED and not await agentdns_applies(s, device):
         state = m.NEEDS_AGENT_DNS  # shown only, like external_dc
+    capable = "domain_leave" in (device.agent_capabilities or [])
     if row is None:
-        return DeviceJoin(device_id=device.id, enabled=enabled, state=state,
+        return DeviceJoin(device_id=device.id, enabled=enabled, state=state, leave_capable=capable,
                           error=NAME_HELP if state == m.INVALID_NAME else None)
-    unsupported = (row.state in m.NEEDS_LEAVE and leave_wanted_for(org, device)
-                   and "domain_leave" not in (device.agent_capabilities or []))
+    unsupported = row.state in m.NEEDS_LEAVE and leave_wanted_for(org, device, row) and not capable
     return DeviceJoin(
         device_id=device.id, enabled=enabled, state=state, machine_name=row.machine_name or None, error=row.last_error,
-        leave_unsupported=unsupported,
+        leave_unsupported=unsupported, leave_capable=capable, repairing=row.repairing,
+        name_taken=state == m.INVALID_NAME and row.last_error in (NAME_TAKEN, NAME_TAKEN_DC),
         attempts=row.attempts, next_attempt_at=row.next_attempt_at, blob_waiting=row.blob_enc is not None,
         delivered_at=row.delivered_at, reported_at=row.reported_at, domain=row.reported_domain, edition=row.edition,
     )
@@ -243,7 +256,7 @@ async def join_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))) 
 # --------------------------------------------------------------------------- retry
 
 # What a retry may start over from. Not a joined PC (nothing to do), not a request with the DC, and not
-# a broken trust (repairing it comes later, P9-4: a new blob would not repair it).
+# a broken trust (a new blob would not repair it: Windows refuses an offline join on a joined PC; /repair does it).
 RETRYABLE = {m.REQUESTED, m.READY, m.FAILED, m.INVALID_NAME, m.UNSUPPORTED_EDITION, m.JOINED_OTHER_DOMAIN}
 
 
@@ -264,16 +277,90 @@ async def retry(device_id: uuid.UUID, ctx: Ctx = Depends(require(MANAGE, any_roo
     if row is None:
         row = DomainJoin(org_id=ctx.org_id, device_id=device.id)
         ctx.db.add(row)
+    details: dict[str, str | None] = {"hostname": device.hostname, "from": old_state}
+    if old_state == m.INVALID_NAME and row.last_error in (NAME_TAKEN, NAME_TAKEN_DC) and valid_netbios_name(device.hostname):
+        if (old := await _retired_holder(ctx, device, row)) is not None:
+            row.computer_dn, row.computer_sid = old.computer_dn, old.computer_sid
+            details["takes_over"] = str(old.device_id)
+            # The account is this PC's now: the retired device lets go of it, in this module and in the directory's
+            # mapping (else that device, deleted later, would have the directory sync disable the account in use).
+            old.computer_dn, old.computer_sid = None, None
+            await ctx.db.execute(delete(DirectoryObject).where(
+                DirectoryObject.org_id == device.org_id, DirectoryObject.kind == KIND_COMPUTER,
+                DirectoryObject.smp_key == str(old.device_id)))
     row.machine_name, row.blob_enc, row.blob_created_at, row.delivered_at = device.hostname, None, None, None
     row.attempts, row.next_attempt_at, row.reuse = 0, None, True
     if valid_netbios_name(device.hostname):
         row.state, row.last_error = m.REQUESTED, None
     else:
         row.state, row.last_error = m.INVALID_NAME, NAME_HELP
-    ctx.audit("domainjoin.retry", device, {"hostname": device.hostname, "from": old_state, "to": row.state})
+    details["to"] = row.state
+    ctx.audit("domainjoin.retry", device, details)
     await ctx.commit()
     _service_of(ctx).kick_background()
     return await _entry(ctx.db, device, row, True, await ctx.get_org())
+
+
+async def _retired_holder(ctx: Ctx, device: Device, row: DomainJoin) -> DomainJoin | None:
+    """The join of a RETIRED device whose domain account has this PC's name, when the person retrying may manage that
+    device too: the PC replaces it (or is it, reimaged), and gets its account. Its SID goes into this row, so the DC
+    reuses the account: without it the DC never hands an account it did not make for this PC (NAME_TAKEN_DC). Taking it
+    over needs both a retire and this retry, by someone allowed both: a PC renamed to a retired PC's name gets nothing.
+    None when this PC already has an account under the name, or there is no such device."""
+    if DomainJoinService._expected_sid(row, device.hostname) is not None:
+        return None
+    name = device.hostname.upper()  # a NetBIOS name (checked by the caller): no LIKE wildcards
+    found = (await ctx.db.execute(
+        ctx.select(DomainJoin, Device).join(Device, Device.id == DomainJoin.device_id).where(
+            DomainJoin.device_id != device.id, Device.status == DeviceStatus.RETIRED, DomainJoin.computer_sid.is_not(None),
+            func.upper(DomainJoin.computer_dn).like(f"CN={name},%"))
+        .order_by(DomainJoin.updated_at.desc()).limit(1))).first()
+    if found is None or not ctx.principal.can(MANAGE, room_id=found[1].room_id):
+        return None
+    return found[0]
+
+
+@router.post("/devices/{device_id}/repair", response_model=DeviceJoin)
+async def repair(device_id: uuid.UUID, ctx: Ctx = Depends(require(MANAGE, any_room=True))) -> DeviceJoin:
+    """Repair the broken trust of a computer (`trust_broken`): it is told to leave the domain (the account is kept), and
+    once it has left (service.py) it joins again, reusing the account. Two restarts, and domain logons fail until it is
+    back. Needs the permission for the computer's room, like Retry join."""
+    device = await ctx.get(Device, device_id)
+    if not ctx.principal.can(MANAGE, room_id=device.room_id):
+        raise AppError(status.HTTP_404_NOT_FOUND, "not_found", "Device not found", entity="Device")  # don't leak it
+    row = (await ctx.db.execute(ctx.select(DomainJoin).where(DomainJoin.device_id == device.id).with_for_update())).scalar_one_or_none()
+    if (row is None or row.state != m.TRUST_BROKEN or device.status != DeviceStatus.ACTIVE or device.agent_public_key is None
+            or device.retiring_at is not None or "domain_leave" not in (device.agent_capabilities or [])  # too old to leave
+            or await domainjoin_policy(ctx.db, device) is None):
+        raise AppError(status.HTTP_409_CONFLICT, "domainjoin.not_repairable",
+                       f"a computer that is {row.state if row else 'not joined'} cannot be repaired", state=row.state if row else None)
+    row.repairing, row.state, row.reuse = True, m.LEAVING, True
+    row.last_error, row.attempts, row.next_attempt_at = None, 0, None
+    ctx.audit("domainjoin.repair", device, {"hostname": device.hostname})
+    ctx.emit("agent.config.changed", {"device_id": str(device.id), "reason": "domain trust repair"})
+    await ctx.commit()
+    _service_of(ctx).kick_background()
+    return await _entry(ctx.db, device, row, True, await ctx.get_org())
+
+
+@router.post("/devices/{device_id}/retry-leave", response_model=DeviceJoin)
+async def retry_leave(device_id: uuid.UUID, ctx: Ctx = Depends(require("core.devices.write", any_room=True))) -> DeviceJoin:
+    """A PC whose leave failed (`leave_failed`) is told to leave again: the row is `leaving` again, without the error, and
+    the agent is woken. Not the join retry: that one needs the policy and `domainjoin.manage`, both gone while Domain is
+    off, which is when most leaves happen; whoever may retire the computer may retry its leave. The agent paces its own
+    attempts (its back-off grows to 30 minutes), so the PC may take a while to report."""
+    device = await ctx.get(Device, device_id)
+    ctx.check("core.devices.write", device.room_id)
+    org = await ctx.get_org()
+    row = (await ctx.db.execute(ctx.select(DomainJoin).where(DomainJoin.device_id == device.id).with_for_update())).scalar_one_or_none()
+    if row is None or row.state != m.LEAVE_FAILED or not leave_wanted_for(org, device, row):
+        raise AppError(status.HTTP_409_CONFLICT, "domainjoin.not_retryable",
+                       f"a computer that is {row.state if row else 'not joined'} cannot retry leaving", state=row.state if row else None)
+    row.state, row.last_error, row.attempts, row.next_attempt_at = m.LEAVING, None, 0, None
+    ctx.audit("domainjoin.retry_leave", device, {"hostname": device.hostname})
+    ctx.emit("agent.config.changed", {"device_id": str(device.id), "reason": "domain leave retried"})
+    await ctx.commit()
+    return await _entry(ctx.db, device, row, await domainjoin_policy(ctx.db, device) is not None, org)
 
 
 def _service_of(ctx: Ctx) -> DomainJoinService:

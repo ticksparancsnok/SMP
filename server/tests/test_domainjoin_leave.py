@@ -20,6 +20,7 @@ from smp.modules.directory import ldapconn
 from smp.modules.directory.ldapconn import Readiness
 from smp.modules.domainjoin import needs_leave, start_leave
 from smp.modules.domainjoin.models import DomainJoin
+from tests.conftest import login_as
 from tests.test_agent import FakeAgent, approve
 from tests.test_domainjoin import (  # noqa: F401  (dc: an autouse fixture of that module)
     BLOB,
@@ -123,7 +124,7 @@ async def joined_pc(app, admin, hostname, capabilities=("domain", "domain_leave"
     return agent, device_id
 
 
-async def test_pcs_that_never_joined_go_straight_to_left(app, admin, dc):
+async def test_domain_off_leaves_a_pc_that_never_joined_as_it_is(app, admin, dc):
     await switch(admin, "org")
     agent, device_id = await pc(app, admin, hostname="NEVER1")
     await settle(app)
@@ -131,10 +132,23 @@ async def test_pcs_that_never_joined_go_straight_to_left(app, admin, dc):
     assert (await domain(admin, False)).status_code == 200
     await settle(app)
     row = await stored_row(device_id)
-    assert row.state == "left" and row.blob_enc is None
-    assert await section(app, agent) is None
-    await settle(app)
+    assert row.state == "ready" and row.blob_enc is not None  # nothing to unjoin: untouched
+    assert await section(app, agent) is None  # but the PC is told nothing while Domain is off
     assert len(dc.seen) == 1  # nothing is provisioned while Domain is off
+
+    assert (await domain(admin, True)).status_code == 200  # Domain on carries on: no new account, no new blob
+    await settle(app)
+    assert (await stored_row(device_id)).state == "ready" and len(dc.seen) == 1
+    assert (await section_of(app, agent))["state"] == "ready"
+
+
+async def test_retiring_still_settles_a_pc_that_never_joined_as_left(app, admin, dc):
+    await switch(admin, "org")
+    agent, device_id = await pc(app, admin, hostname="NEVER2")
+    await settle(app)
+    await set_retiring(app, device_id)
+    row = await stored_row(device_id)
+    assert row.state == "left" and row.blob_enc is None
 
 
 async def test_domain_back_on_rejoins_the_pc_that_left_with_its_account(app, admin, dc):
@@ -169,6 +183,50 @@ async def test_switching_back_before_the_pc_unjoined_does_not_provision_it_again
     assert (await stored_row(device_id)).state == "joined" and (await stored_row(other_id)).state == "joined"
     assert len(dc.seen) == 2  # one blob each, from the first join; no new request (reuse would reset the machine password)
     assert (await section_of(app, agent))["state"] == "joined" and "leave" not in await section_of(app, agent)
+
+
+async def test_a_cancelled_leave_is_requeued_only_once_the_pc_reports_left(app, admin, dc):
+    await switch(admin, "org")
+    agent, device_id = await joined_pc(app, admin, "CANCEL1")
+    assert (await domain(admin, False)).status_code == 200
+    await settle(app)
+    assert (await agent.post(REPORT, {"state": "left_pending_reboot", "domain": "ad.test"})).status_code == 200
+
+    assert (await domain(admin, True)).status_code == 200  # cancelled while the PC waits for its restart
+    await settle(app)
+    row = await stored_row(device_id)
+    assert row.state == "left_pending_reboot" and row.blob_enc is None and len(dc.seen) == 1  # no new join blob yet
+    # it is still told to leave, so its agent finishes the unjoin and reports `left`
+    assert await section(app, agent) == {**LEAVE_SECTION, "state": "left_pending_reboot"}
+
+    assert (await agent.post(REPORT, {"state": "left"})).status_code == 200
+    await settle(app)
+    row = await stored_row(device_id)
+    assert row.state == "ready" and len(dc.seen) == 2 and dc.seen[1]["reuse"] is True
+    assert (await section_of(app, agent))["state"] == "ready" and "leave" not in await section_of(app, agent)
+
+
+async def test_retry_leave_asks_a_pc_whose_leave_failed_to_try_again(app, admin, dc):
+    await switch(admin, "org")
+    agent, device_id = await joined_pc(app, admin, "RETRYL1")
+    url = f"/api/v1/domainjoin/devices/{device_id}/retry-leave"
+    assert (await admin.post(url)).status_code == 409  # joined: nothing to retry
+    assert (await domain(admin, False)).status_code == 200
+    await settle(app)
+    assert (await agent.post(REPORT, {"state": "leave_failed", "error": "ERROR_ACCESS_DENIED"})).status_code == 200
+    assert (await stored_row(device_id)).state == "leave_failed"
+
+    async with login_as(app, admin, "retryl.teacher", [{"role": "teacher"}]) as teacher:
+        assert (await teacher.post(url)).status_code == 403
+    r = await admin.post(url)  # Domain is off: the module's other routes are shut, this one is open
+    assert r.status_code == 200, r.text
+    assert r.json()["state"] == "leaving" and r.json()["error"] is None
+    row = await stored_row(device_id)
+    assert row.state == "leaving" and row.last_error is None and row.attempts == 0
+    assert len(await audits("domainjoin.retry_leave")) == 1
+    assert (await section_of(app, agent))["state"] == "leaving"
+    r = await admin.post(url)
+    assert r.status_code == 409 and r.json()["code"] == "domainjoin.not_retryable"
 
 
 async def test_a_stale_joined_report_does_not_undo_the_order_to_leave(app, admin, dc):
@@ -294,6 +352,7 @@ async def test_status_shows_leave_states_and_agents_too_old_to_leave(app, admin,
     old, old_id = await joined_pc(app, admin, "OLDAGENT", ("domain",))
     st = await status_of(admin)
     assert st[old_id]["leave_unsupported"] is False and st[new_id]["state"] == "joined"  # nobody must leave yet
+    assert st[old_id]["leave_capable"] is False and st[new_id]["leave_capable"] is True
     await set_retiring(app, old_id)
     await set_retiring(app, new_id)
     st = await status_of(admin)
@@ -314,7 +373,8 @@ async def test_dry_run_counts_who_will_leave_and_who_will_join(app, admin, dc):
     await settle(app)
 
     r = await domain(admin, False, dry_run=True)
-    assert r.status_code == 200 and r.json()["details"] == {"domain": {"will_join": 0, "will_leave": 2, "too_old": 1}}
+    # COUNT2's agent is too old to leave: it stays joined, so it is counted apart and not as one that will leave
+    assert r.status_code == 200 and r.json()["details"] == {"domain": {"will_join": 0, "will_leave": 1, "too_old": 1}}
     assert r.json()["enabled"] is True  # a dry run changes nothing
     assert (await stored_row(a)).state == "joined" and (await stored_row(b)).state == "joined"
 
@@ -325,8 +385,27 @@ async def test_dry_run_counts_who_will_leave_and_who_will_join(app, admin, dc):
         row.state = "left"
         await s.commit()
     r = await domain(admin, True, dry_run=True)
-    # COUNT1 left; COUNT3 never joined, so it went to `left` too (it will be provisioned); COUNT2 is still leaving.
-    assert r.json()["details"] == {"domain": {"will_join": 2, "will_leave": 0, "too_old": 0}}
+    # COUNT1 left, so it will join; COUNT3 never joined (its row stays as it is); COUNT2 is still leaving.
+    assert r.json()["details"] == {"domain": {"will_join": 1, "will_leave": 0, "too_old": 0}}
+
+
+async def test_will_join_counts_only_the_pcs_the_policy_targets(app, admin, dc):
+    assignment = await switch(admin, "org")
+    _, a = await joined_pc(app, admin, "POL1")
+    _, b = await joined_pc(app, admin, "POL2")
+    # no new join for POL2 (a device-level assignment that switches joining off; policies can't be made while Domain is off)
+    await switch(admin, "device", b, enabled=False, priority=10)
+    assert (await domain(admin, False)).status_code == 200
+    await settle(app)
+    for device_id in (a, b):
+        async with db.sessionmaker()() as s:
+            row = (await s.execute(select(DomainJoin).where(DomainJoin.device_id == uuid.UUID(device_id)))).scalar_one()
+            row.state = "left"
+            await s.commit()
+    r = await domain(admin, True, dry_run=True)
+    assert r.json()["details"]["domain"]["will_join"] == 1 and r.json()["enabled"] is False  # still off, nothing flushed
+    assert (await admin.delete(f"/api/v1/policy-assignments/{assignment}")).status_code == 204
+    assert (await domain(admin, True, dry_run=True)).json()["details"]["domain"]["will_join"] == 0
 
 
 async def test_the_switch_is_refused_both_ways_without_a_domain_or_with_an_external_dc(app, admin, dc, monkeypatch):
@@ -352,6 +431,42 @@ async def test_the_switch_is_refused_both_ways_without_a_domain_or_with_an_exter
         monkeypatch.delenv("SMP_DC_MODE")
         get_settings.cache_clear()
     assert (await domain(admin, False)).status_code == 200  # available again
+
+
+async def test_off_is_allowed_without_a_domain_controller_while_pcs_are_joined_by_smp(app, admin, dc, monkeypatch):
+    await switch(admin, "org")
+    agent, device_id = await joined_pc(app, admin, "GONE1")
+    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("not_configured", detail="no domain"))
+    r = await domain(admin, True)  # "on" stays refused
+    assert r.status_code == 409 and r.json()["code"] == "module.unavailable"
+    r = await domain(admin, False, dry_run=True)
+    assert r.status_code == 200 and r.json()["details"]["domain"]["will_leave"] == 1 and r.json()["enabled"] is True
+    assert (await domain(admin, False)).status_code == 200
+    await settle(app)
+    assert (await stored_row(device_id)).state == "leaving"
+    assert (await section_of(app, agent))["leave"] is True  # the unjoin is local: no DC needed
+
+
+
+async def test_off_is_refused_without_a_domain_controller_when_nothing_is_joined(app, admin, dc, monkeypatch):
+    await switch(admin, "org")
+    await pc(app, admin, hostname="GONE2")  # never joined: nothing to make leave
+    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("not_configured", detail="no domain"))
+    r = await domain(admin, False)
+    assert r.status_code == 409 and r.json()["code"] == "module.unavailable"
+
+
+async def test_off_stays_refused_with_an_external_dc_even_when_pcs_are_joined(app, admin, dc, monkeypatch):
+    await switch(admin, "org")
+    await joined_pc(app, admin, "EXT1")
+    monkeypatch.setenv("SMP_DC_MODE", "external")
+    get_settings.cache_clear()
+    try:
+        r = await domain(admin, False)
+        assert r.status_code == 409 and "external domain controller" in r.json()["detail"]
+    finally:
+        monkeypatch.delenv("SMP_DC_MODE")
+        get_settings.cache_clear()
 
 
 async def test_the_blob_route_stays_shut_while_domain_is_off(app, admin, dc):

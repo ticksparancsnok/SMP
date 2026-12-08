@@ -7,10 +7,12 @@ package schoolfilter
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -424,5 +426,203 @@ func TestHealthyFirstMovesARecentlyDeadServerLast(t *testing.T) {
 	want := []string{"10.0.0.2:53", "10.0.0.3:53", "10.0.0.1:53"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+// withBodyLimits lowers the API's body limits for one test.
+func withBodyLimits(t *testing.T, sync, imports, entry int64) {
+	t.Helper()
+	oldSync, oldImport, oldEntry := maxSyncBody, maxImportBody, maxEntryBody
+	maxSyncBody, maxImportBody, maxEntryBody = sync, imports, entry
+	t.Cleanup(func() { maxSyncBody, maxImportBody, maxEntryBody = oldSync, oldImport, oldEntry })
+}
+
+func TestAPIBodiesHaveALimit(t *testing.T) {
+	withBodyLimits(t, 4096, 4096, 512)
+	s, h := newTestFilter(t, testToken)
+	post := func(path, contentType string, body []byte) int {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		req.Header.Set("Content-Type", contentType)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	entry := `{"domain":"d%d.example","includeSubdomains":true,"addedBy":"admin","addedAt":"2026-11-22T00:00:00Z"}`
+	var many []string
+	for i := 0; i < 100; i++ {
+		many = append(many, fmt.Sprintf(entry, i))
+	}
+	if code := post("/api/blocklist/sync", "application/json", []byte(`{"entries":[`+strings.Join(many, ",")+`]}`)); code != http.StatusRequestEntityTooLarge {
+		t.Errorf("sync over the limit: status %d, want 413", code)
+	}
+	if code := post("/api/blocklist/entries", "application/json",
+		[]byte(`{"username":"kovacs.janos","domain":"x.example","reason":"`+strings.Repeat("r", 1000)+`"}`)); code != http.StatusRequestEntityTooLarge {
+		t.Errorf("entry over the limit: status %d, want 413", code)
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("username", "kovacs.janos")
+	fw, _ := mw.CreateFormFile("hosts", "hosts.txt")
+	for i := 0; i < 500; i++ {
+		fmt.Fprintf(fw, "0.0.0.0 h%d.example\n", i)
+	}
+	_ = mw.Close()
+	if code := post("/api/blocklist/import", mw.FormDataContentType(), buf.Bytes()); code != http.StatusRequestEntityTooLarge {
+		t.Errorf("import over the limit: status %d, want 413", code)
+	}
+	if n := s.blocklist.Count(); n != 0 {
+		t.Errorf("a refused body changed the lists (%d entries)", n)
+	}
+	// Under the limits all is as before.
+	if code := post("/api/blocklist/sync", "application/json", []byte(`{"entries":[`+strings.Join(many[:3], ",")+`]}`)); code != http.StatusOK {
+		t.Errorf("sync under the limit: status %d", code)
+	}
+}
+
+func TestImportUploadNeedsNoTemporaryFiles(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp) // where multipart parts that don't fit in memory would go
+	_, h := newTestFilter(t, testToken)
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("username", "kovacs.janos")
+	fw, _ := mw.CreateFormFile("hosts", "hosts.txt")
+	line := "# " + strings.Repeat("comment ", 12) + "\n"
+	for written := 0; written < 12<<20; written += len(line) { // a 12 MB hosts file (comments only)
+		_, _ = fw.Write([]byte(line))
+	}
+	_, _ = fw.Write([]byte("0.0.0.0 big-upload.example\n"))
+	_ = mw.Close()
+	req := httptest.NewRequest(http.MethodPost, "/api/blocklist/import", &buf)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("12 MB import: status %d %s", rec.Code, rec.Body.String())
+	}
+	if names, _ := os.ReadDir(tmp); len(names) != 0 {
+		t.Errorf("the upload was spilled to temporary files: %v", names)
+	}
+}
+
+func TestHTTPServerTimeouts(t *testing.T) {
+	srv := newHTTPServer(http.NotFoundHandler())
+	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.WriteTimeout <= 0 || srv.IdleTimeout <= 0 {
+		t.Errorf("timeouts: header %v, read %v, write %v, idle %v; want all set", srv.ReadHeaderTimeout, srv.ReadTimeout, srv.WriteTimeout, srv.IdleTimeout)
+	}
+	if srv.WriteTimeout < srv.ReadTimeout {
+		t.Errorf("write timeout %v < read timeout %v: a big sync's answer would be cut off", srv.WriteTimeout, srv.ReadTimeout)
+	}
+}
+
+func TestForwardedAnswersAreCached(t *testing.T) {
+	upstream, hits := fakeUpstream(t, "10.0.0.1", dns.RcodeSuccess)
+	s := &SchoolFilter{blocklist: NewBlocklist(), sinkhole: net.ParseIP("10.0.0.9")}
+	if err := s.blocklist.SetUpstreams([]string{upstream}); err != nil {
+		t.Fatal(err)
+	}
+	first := ask(t, s, "ok.example.")
+	q := new(dns.Msg)
+	q.SetQuestion("OK.example.", dns.TypeA)
+	w := &testDNSResponseWriter{}
+	if _, err := s.ServeDNS(context.Background(), w, q); err != nil {
+		t.Fatal(err)
+	}
+	second := w.msg
+	if hits.Load() != 1 {
+		t.Errorf("the upstream was asked %d times for the same name, want once", hits.Load())
+	}
+	if len(second.Answer) != 1 || second.Answer[0].(*dns.A).A.String() != "10.0.0.1" || second.Id != q.Id ||
+		second.Question[0].Name != "OK.example." || second.Answer[0].Header().Ttl > first.Answer[0].Header().Ttl {
+		t.Errorf("cached reply %v, want the upstream's answer as a reply to this question", second)
+	}
+
+	// Blocking it now takes effect at once: the cache comes after the blocklist.
+	if err := s.blocklist.Add(Entry{Domain: "ok.example", AddedBy: "admin", AddedAt: "2026-11-22T00:00:00Z"}); err != nil {
+		t.Fatal(err)
+	}
+	if m := ask(t, s, "ok.example."); len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != "10.0.0.9" || m.Answer[0].Header().Ttl != blockTTL {
+		t.Errorf("newly blocked name: %v, want the sinkhole", m)
+	}
+}
+
+func TestAnswerCache(t *testing.T) {
+	var c answerCache
+	now := time.Now()
+	query := func(name string, qtype uint16) (*dns.Msg, cacheKey) {
+		q := new(dns.Msg)
+		q.SetQuestion(name, qtype)
+		key, ok := cacheKeyOf(q)
+		if !ok {
+			t.Fatal("a plain query must be cacheable")
+		}
+		return q, key
+	}
+	answer := func(q *dns.Msg, rcode int, ttl uint32) *dns.Msg {
+		m := new(dns.Msg)
+		m.SetRcode(q, rcode)
+		if rcode == dns.RcodeSuccess {
+			m.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ttl}, A: net.ParseIP("10.0.0.1")}}
+		} else {
+			m.Ns = []dns.RR{&dns.SOA{Hdr: dns.RR_Header{Name: "example.", Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: ttl}, Ns: "ns.example.", Mbox: "h.example.", Minttl: 5}}
+		}
+		return m
+	}
+
+	q, key := query("a.example.", dns.TypeA)
+	c.put(key, "up", answer(q, dns.RcodeSuccess, 30), now)
+	if m := c.get(key, "up", q, now.Add(10*time.Second)); m == nil || m.Answer[0].Header().Ttl != 20 {
+		t.Errorf("after 10 s: %v, want the answer with TTL 20", m)
+	}
+	if m := c.get(key, "up", q, now.Add(30*time.Second)); m != nil {
+		t.Error("kept past its TTL")
+	}
+	if m := c.get(key, "other", q, now); m != nil {
+		t.Error("an answer of other upstreams was used")
+	}
+
+	q, key = query("long.example.", dns.TypeA)
+	c.put(key, "up", answer(q, dns.RcodeSuccess, 86400), now)
+	if m := c.get(key, "up", q, now.Add(cacheMaxTTL)); m != nil {
+		t.Errorf("kept longer than %v", cacheMaxTTL)
+	}
+
+	q, key = query("missing.example.", dns.TypeA)
+	c.put(key, "up", answer(q, dns.RcodeNameError, 3600), now)
+	if c.get(key, "up", q, now.Add(4*time.Second)) == nil || c.get(key, "up", q, now.Add(5*time.Second)) != nil {
+		t.Error("NXDOMAIN: want it kept for the SOA minimum (5 s)")
+	}
+
+	huge := answer(q, dns.RcodeSuccess, 60)
+	for i := 0; i < 100; i++ {
+		huge.Answer = append(huge.Answer, &dns.TXT{Hdr: dns.RR_Header{Name: "huge.example.", Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60}, Txt: []string{strings.Repeat("x", 200)}})
+	}
+	for name, m := range map[string]*dns.Msg{"SERVFAIL": answer(q, dns.RcodeServerFailure, 60), "TTL 0": answer(q, dns.RcodeSuccess, 0), "a 20 kB answer": huge} {
+		q, key := query("not-kept.example.", dns.TypeA)
+		c.put(key, "up", m, now)
+		if c.get(key, "up", q, now) != nil {
+			t.Errorf("%s was cached", name)
+		}
+	}
+
+	// EDNS and DNSSEC questions are answered differently: their own entries; EDNS options aren't kept.
+	q, key = query("e.example.", dns.TypeA)
+	qEDNS := q.Copy()
+	qEDNS.SetEdns0(1232, true)
+	keyEDNS, _ := cacheKeyOf(qEDNS)
+	if keyEDNS == key {
+		t.Fatal("a question with EDNS/DO shares the key of one without")
+	}
+	m := answer(qEDNS, dns.RcodeSuccess, 30)
+	m.SetEdns0(1232, true)
+	m.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: "0102030405060708"}}
+	c.put(keyEDNS, "up", m, now)
+	if got := c.get(keyEDNS, "up", qEDNS, now); got == nil || got.IsEdns0() == nil || len(got.IsEdns0().Option) != 0 {
+		t.Errorf("EDNS answer: %v, want it without the asking client's cookie", got)
+	}
+	if c.get(key, "up", q, now) != nil {
+		t.Error("an EDNS answer was given to a question without EDNS")
 	}
 }

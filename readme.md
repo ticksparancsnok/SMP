@@ -35,7 +35,7 @@ domain, all from one web page, running on your own server.
 | 📦 | **Software deployment** | Upload an `.msi` or `.exe` once; the PCs of a school, building or room install it by themselves. |
 | 🪟 | **Windows domain** | A built-in domain controller (Samba AD). PCs join it by themselves, and SMP keeps its accounts and groups in step. |
 | 🌍 | **Works away from school** | PCs and staff reach SMP from home through a small VPS, or through the school's own public IP. |
-| 💾 | **Safe upgrades and backups** | Encrypted scheduled backups, and upgrades that roll back by themselves if something fails. |
+| 💾 | **Safe upgrades and backups** | Encrypted scheduled backups (with an optional copy to B2, S3, SFTP, Google Drive, ... via rclone), and upgrades that roll back by themselves if something fails. |
 | 🔗 | **Link shortener** | Short links for teachers. |
 
 Everything runs on a server you control. The Windows agent is built by that server
@@ -97,7 +97,7 @@ mode. The [software chart](guides/software-chart/README.md) shows each mode in p
 | [Operations](docs/operations.md) | Installing, updating, backups, access modes, certificates, DNS, agents, software. |
 | [Security](docs/security.md) | The operator checklist and the security review decisions. |
 | [VPS for the public route](docs/frps-vps.md) | Setting up `frps` on the VPS for hybrid and online mode. |
-| [Hosting schools](docs/hosting.md) | Running many schools for others: `tools/new-school.sh`, monitoring, upgrades, limits. |
+| [Hosting schools](docs/hosting.md) | Running many schools for others: `tools/new-school.sh` (through frp or direct), monitoring, upgrades, limits. |
 | [Domain controller](docs/domain-controller.md) | The Windows domain: settings, backups, a second controller. |
 | [Directory sync](docs/directory.md) · [Domain join](docs/domainjoin.md) | How SMP fills the domain and how PCs join it. |
 | [Tunnel gateway](docs/tunnel-gateway.md) | The WireGuard tunnel that brings PCs back to school. |
@@ -150,5 +150,17 @@ documentation and in the web interface (the small notice on the sign-in page and
 the side bar). Everything else, including the name of your system, is yours to change.
 
 Third-party components and their licenses are listed in [NOTICE](NOTICE). Every source
-file carries a copyright and license header. Contributions are accepted under the
-same license.
+file carries a copyright and license header.
+
+## 🤝 Contributing
+
+Contributions are welcome under the [Contributor License Agreement](CLA.md) (CLA): you sign
+it once, with a comment on your first pull request. You keep the authorship of your work
+and are credited for it here and in the git history, but you hold no rights over the
+project as a whole. The CLA also lets the maintainer license contributions under other
+terms, including proprietary ones (for example for a commercial hosted service built in
+part on SMP code). SMP itself stays under the AGPL-3.0.
+
+### Contributors
+
+[![Contributors](https://contrib.rocks/image?repo=ticksparancsnok/SMP)](https://github.com/ticksparancsnok/SMP/graphs/contributors)

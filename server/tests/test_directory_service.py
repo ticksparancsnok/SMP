@@ -4,7 +4,7 @@
 
 """Directory sync with the database: the service (runs, locks, bursts, events, audit), the lookups other modules
 use, ensure_user, the API and its permissions, the CLI, and the migration. The domain controller is the fake of
-tests/test_directory_support.py (ldap3 MOCK_SYNC)."""
+tests/test_directory_support.py."""
 
 from __future__ import annotations
 
@@ -548,7 +548,7 @@ async def test_status_before_and_after(app, org, admin, dc):  # noqa: F811
     assert run["ok"] and run["writes"]["add"] > 10 and run["errors"] == [] and run["counts"]["users"] == 4
     dc.add_foreign_user("student1")
     stray = f"OU=Stray,{SMP_OU}"
-    dc.conn.strategy.add_entry(stray, {"objectClass": ["top", "organizationalUnit"], "ou": "Stray", "objectGUID": [uuid.uuid4().bytes_le]})
+    dc.add_entry(stray, {"objectClass": ["top", "organizationalUnit"], "ou": "Stray", "objectGUID": [uuid.uuid4().bytes_le]})
     assert (await admin.post(SYNC)).json()["writes"] == {}
     body = (await admin.get(STATUS)).json()
     assert body["state"] == "ok" and body["last_run"]["reason"] == "manual" and body["last_success_at"] and body["next_run_at"]
@@ -1070,3 +1070,65 @@ def test_permission_and_staff_definition_come_from_the_role_table(app):
 
     staff = service_mod._staff_roles(reg, Snapshot())
     assert staff == {"admin", "unit_manager", "manager", "teacher"}  # "staff" is the directory.staff_session permission
+
+
+# --------------------------------------------------------------------------- events from the unit's switches, SIDs for the agents
+
+
+async def test_switching_the_domain_feature_on_syncs_at_once(app, org, dc):  # noqa: F811
+    await school(org)
+    await service.run(org.id)
+    stamp = service.state(org.id).last_run
+    for feature in ("dns", "monitoring"):  # features the directory has no interest in
+        await app.state.bus.publish(Event(subject="core.modules.changed", org_id=org.id, payload={"org_id": str(org.id), "feature": feature}))
+        await settle(app)
+        assert service.state(org.id).last_run is stamp, feature
+    switched_off = Event(subject="core.modules.changed", org_id=org.id, payload={"org_id": str(org.id), "feature": "domain"})
+    async with db.sessionmaker()() as s:
+        o = await s.get(service_mod.Organization, org.id)
+        assert o is not None
+        o.disabled_modules = ["domainjoin"]
+        await s.commit()
+    await app.state.bus.publish(switched_off)
+    await settle(app)
+    assert service.state(org.id).last_run is stamp  # off: nothing to do
+    async with db.sessionmaker()() as s:
+        o = await s.get(service_mod.Organization, org.id)
+        assert o is not None
+        o.disabled_modules = []
+        await s.commit()
+    await app.state.bus.publish(switched_off)
+    await settle(app)
+    run = service.state(org.id).last_run
+    assert run is not stamp and run is not None and run.reason == "event"
+
+
+async def test_agents_are_woken_only_when_the_sids_of_their_config_changed(app, org, dc):  # noqa: F811
+    await school(org)
+    woken: list[Event] = []
+
+    async def collect(ev):
+        woken.append(ev)
+
+    app.state.bus.subscribe("agent.config.changed", collect)
+    await service.run(org.id, bus=app.state.bus)  # makes the SMP-Staff group
+    await settle(app)
+    assert len(woken) == 1
+    await service.run(org.id, bus=app.state.bus)  # nothing new
+    await settle(app)
+    assert len(woken) == 1
+    await mk_user(org, "gast", "guest")
+    await service.run(org.id, bus=app.state.bus)  # the guest's account and the SMP-Guests group
+    await settle(app)
+    assert len(woken) == 2 and woken[-1].org_id == org.id
+    async with db.sessionmaker()() as s:
+        assert len(await lookup.guest_sids(s, org.id)) == 1
+
+
+async def test_the_group_sid_caches_are_dropped_by_a_sync(app, org, dc):  # noqa: F811
+    await school(org)
+    lookup._staff_group_sids[org.id] = "S-1-5-21-1-2-3-9999"  # a group that no longer exists
+    await service.run(org.id)
+    async with db.sessionmaker()() as s:
+        sid = await lookup.staff_group_sid(s, org.id)
+    assert sid is not None and sid != "S-1-5-21-1-2-3-9999"

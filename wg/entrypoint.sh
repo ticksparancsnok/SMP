@@ -225,6 +225,7 @@ umask 077
 key=$data/private.key
 if [ ! -s "$key" ]; then
     say "creating the gateway's private key in the wgdata volume"
+    # shellcheck disable=SC2015  # the || part is the error path if any step fails: intended
     wg genkey > "$key.new" && mv "$key.new" "$key" || misconfigured "could not create the private key in $data"
 fi
 chmod 600 "$key"
@@ -271,6 +272,20 @@ load_rules "$cur_gw" "$run/peers.addr" "$run/allow.lst" \
 SMP_WG_LAN_VIA=$(ip -4 route show default | awk '$2 == "via" { print $3; exit }')
 export SMP_WG_LAN_VIA
 [ -z "$SMP_WG_LAN_VIA" ] || say "LAN destinations are masqueraded (next hop $SMP_WG_LAN_VIA)"
+# ...and so they come from the Docker host's own address, which the host itself and the other
+# domain controllers trust (a replica DC accepts every port from it). Those addresses are never
+# reachable through the tunnel, whatever `allow` says (nft-ruleset.sh, SMP_WG_DENY): the host's
+# bridge address (the default gateway), its LAN address (SMP_SINKHOLE_IP) and SMP_DC_PEERS.
+SMP_WG_DENY=''
+for a in $SMP_WG_LAN_VIA $(printf '%s' "${SMP_SINKHOLE_IP:-},${SMP_DC_PEERS:-}" | tr -d ' \t' | tr ',' ' '); do
+    if v4 "$a"; then
+        SMP_WG_DENY="${SMP_WG_DENY:+$SMP_WG_DENY,}$a"
+    else
+        warn "'$a' (SMP_SINKHOLE_IP or SMP_DC_PEERS) is not an IPv4 address: it is not protected from the tunnel PCs"
+    fi
+done
+export SMP_WG_DENY
+[ -z "$SMP_WG_DENY" ] || say "never reachable through the tunnel: $SMP_WG_DENY"
 
 cleanup() {
     say "stopping"
@@ -296,6 +311,7 @@ write_status() {
     dump=$(wg show "$dev" dump 2> /dev/null) || return 0
     tmp=$shared/.status.json.tmp
     if [ -n "$dc_route" ] && [ "$mode" = v1 ]; then dc_json="\"$dc_route\""; else dc_json=null; fi
+    # shellcheck disable=SC2015  # the || part is the error path if any step fails: intended
     {
         printf '{"gateway_public_key":"%s","updated":%s,"peers_version":%s,"dc_route":%s,"peers":{' "$pubkey" "$(date +%s)" "$applied_version" "$dc_json"
         # dump: first line is the interface; then per peer: key, psk, endpoint, allowed-ips,
@@ -380,6 +396,7 @@ apply_peers() {
     # the previous ruleset stays if the new one is refused
     load_rules "$new_gw" "$run/peers.addr.new" "$run/allow.new" "$dns_cur" || { reason=${reason:-"could not build the firewall rules"}; return 2; }
     if [ "$new_gw/$new_len" != "$cur_gw/$cur_len" ]; then
+        # shellcheck disable=SC2015  # the || part is the error path if any step fails: intended
         ip addr flush dev "$dev" && ip addr add "$new_gw/$new_len" dev "$dev" \
             || { reason="could not re-address $dev to $new_gw/$new_len"; return 2; }
         cur_gw=$new_gw

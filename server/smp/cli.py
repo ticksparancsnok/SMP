@@ -268,13 +268,23 @@ async def _unit_add(args) -> None:
     print(f"next: smp bootstrap --org-slug {slug} --org-name {name!r} ...  (its first admin)")  # ruff: ignore[print]
 
 
+def _confirm(question: str) -> bool:
+    """Ask on the terminal; no terminal (a script) counts as no."""
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
 async def _modules(args) -> None:
     """`smp modules`: which features each unit has on; `--enable/--disable FEATURE` switches one for a unit
     (the same column and audit entry as the Modules page; agents pick it up at their next heartbeat)."""
     from smp.core import db  # ruff: ignore[import-outside-top-level]
     from smp.core.config import get_settings  # ruff: ignore[import-outside-top-level]
-    from smp.core.models import AuditLog  # ruff: ignore[import-outside-top-level]
-    from smp.core.orgs import feature_enabled, iter_orgs, missing_requirements, set_feature  # ruff: ignore[import-outside-top-level]
+    from smp.core.errors import AppError  # ruff: ignore[import-outside-top-level]
+    from smp.core.features import check_toggle  # ruff: ignore[import-outside-top-level]
+    from smp.core.models import AuditLog, Organization  # ruff: ignore[import-outside-top-level]
+    from smp.core.orgs import feature_enabled, iter_orgs, set_feature  # ruff: ignore[import-outside-top-level]
     from smp.modules import build_registry  # ruff: ignore[import-outside-top-level]
 
     registry = build_registry(get_settings().enabled_module_names())
@@ -289,8 +299,15 @@ async def _modules(args) -> None:
                 org = (await s.execute(select(Organization).where(Organization.slug == await _org_slug(s, args.org_slug)))).scalar_one_or_none()
                 if org is None:
                     sys.exit("no such unit")
-                if args.enable and (missing := missing_requirements(registry, org, change)):
-                    sys.exit(f"{change} needs {', '.join(missing)}")
+                try:
+                    details = await check_toggle(registry, s, org, change, bool(args.enable))
+                except AppError as e:
+                    sys.exit(str(e.detail))
+                for key, counts in details.items():  # the Domain switch: how many PCs it moves
+                    print(f"{key}: " + ", ".join(f"{k}={v}" for k, v in counts.items()))  # ruff: ignore[print]
+                if details:
+                    if not args.yes and not _confirm(f"switch {change} {'on' if args.enable else 'off'} for {org.slug}?"):
+                        sys.exit("not switched (answer y, or pass --yes)")
                 set_feature(registry, org, change, bool(args.enable))
                 s.add(AuditLog(org_id=org.id, actor_type="system", actor_name="cli", action="core.modules.toggle",
                                target_type="organization", target_id=str(org.id),
@@ -484,8 +501,11 @@ def render_units_compose(plans: list[UnitPlan]) -> dict:  # pyright: ignore[repo
         if not p.dc_ip:
             continue
         secrets[f"ad_admin_password_{slug}"] = {"file": f"./secrets/units/{slug}/ad_admin_password"}
-        volumes |= {f"sambadata-{slug}": {}, f"dcshare-{slug}": {}, f"dcjobs-{slug}": {}}
-        server["volumes"] += [f"dcshare-{slug}:/dc-share-{slug}:ro", f"dcjobs-{slug}:/dc-jobs-{slug}"]
+        # The join queue holds machine passwords: in memory, like the main file's dcjobs-tmpfs (docs/domainjoin.md).
+        volumes |= {f"sambadata-{slug}": {}, f"dcshare-{slug}": {},
+                    f"dcjobs-tmpfs-{slug}": {"driver": "local", "driver_opts": {
+                        "type": "tmpfs", "device": "tmpfs", "o": "size=16m,mode=0711,nodev,nosuid,noexec"}}}
+        server["volumes"] += [f"dcshare-{slug}:/dc-share-{slug}:ro", f"dcjobs-tmpfs-{slug}:/dc-jobs-{slug}"]
         services[f"samba-dc-{slug}"] = {
             "profiles": ["domain"],
             "build": "./samba-dc",
@@ -508,7 +528,7 @@ def render_units_compose(plans: list[UnitPlan]) -> dict:  # pyright: ignore[repo
             "networks": {net: {"aliases": [f"dc.{p.ad_domain}"]}},  # the name in the DC's TLS certificate: the server's LDAPS host
             "secrets": [{"source": f"ad_admin_password_{slug}", "target": "ad_admin_password"}],
             "dns": ["127.0.0.1"],
-            "volumes": [f"sambadata-{slug}:/var/lib/samba", f"dcshare-{slug}:/dc-share", f"dcjobs-{slug}:/dc-jobs"],
+            "volumes": [f"sambadata-{slug}:/var/lib/samba", f"dcshare-{slug}:/dc-share", f"dcjobs-tmpfs-{slug}:/dc-jobs"],
             "security_opt": ["no-new-privileges:true"],
             "cap_drop": ["ALL"],
             "cap_add": ["NET_ADMIN", "CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "NET_BIND_SERVICE"],
@@ -918,6 +938,7 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     mg = mo.add_mutually_exclusive_group()
     mg.add_argument("--enable", metavar="FEATURE", default=None)
     mg.add_argument("--disable", metavar="FEATURE", default=None)
+    mo.add_argument("--yes", "-y", action="store_true", help="don't ask before a switch that moves PCs (Domain)")
     mo.set_defaults(func=lambda a: asyncio.run(_modules(a)))
 
     st = sub.add_parser("status", help="database reachable? school set up? (KEY=value lines)")  # ruff: ignore[line-too-long]

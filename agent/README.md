@@ -58,6 +58,12 @@ This copies the exe to `C:\Program Files\SMP`, creates the PC's key in
   only uses a folder owned by SYSTEM/Administrators, so it always finds its own again.
 - A rejected computer isn't listed again (also not after an IP change or a reinstall):
   SMP -> Devices -> Rejected computers -> Allow again.
+- A computer whose device was **retired** gets the join answer `retired` (from `join` and
+  `join/status`; servers before 1.1.1 said `approved`, which sent the agent into a
+  join/heartbeat-401 loop). The agent then stays suspended and asks again every 10 minutes;
+  **Reactivate** in SMP brings it back within that (a reset of the device's identity makes it
+  ask to join as a new request instead). Older agents take `retired` as "not
+  approved yet" and ask again every few seconds without a join request being created.
 
 What the user sees: an SMP icon in the tray, always while the agent runs. **Grey** =
 the agent runs, nobody views the screen; **colour** = a teacher is viewing it right
@@ -190,7 +196,9 @@ called `tunnel` and is listed in the heartbeat's `capabilities`.
   IPv4 network in `allowed_ips`, a `/0` route) means: tunnel stopped, adapter removed,
   nothing running but a thread that waits for a config. Unknown keys are ignored; one of
   the two endpoints may be missing; IPv6 entries in `allowed_ips` are skipped (IPv4
-  only). `address` is absent until this PC registered its key.
+  only). `address` is absent until this PC registered its key. `peer_public_key` (base64 of
+  the 32-byte key the server holds for this PC; sent together with `address`, absent from
+  servers before 1.1.1) is optional: a malformed or missing one counts as not given.
 - **Its own key.** An X25519 key made at the first enable (never derived from the
   device's P-256 identity key), kept in `tunnel.json` in the state folder, wrapped with
   DPAPI on Windows exactly like the identity key and readable only by SYSTEM and
@@ -199,7 +207,12 @@ called `tunnel` and is listed in the heartbeat's `capabilities`.
 - **Registration.** When the server doesn't know the key yet (new or replaced), or the
   config has no `address`, the agent sends a signed `POST /api/v1/tunnel/agent/register`
   with `{"public_key": "<base64>"}` and gets `{"address": "10.77.0.20"}` (idempotent; a new
-  key rotates and keeps the address). It uses the answer at once; the config carries the
+  key rotates and keeps the address). It also registers again when the config's
+  `peer_public_key` differs from this PC's own public key (the server holds another one,
+  e.g. after a restore of a backup older than a key rotation): the server then replaces its
+  key with ours. A config that differs only in `peer_public_key` never restarts a running
+  tunnel. Older agents ignore the field (unknown keys are ignored), and an older server
+  sends none, so the agent then behaves as before. It uses the answer at once; the config carries the
   address from the next version on. Errors: `tunnel.not_enabled` (403, waits for the
   config and asks again every 5 minutes), `tunnel.pool_exhausted` (409, every 5 minutes,
   an admin has to act), `tunnel.key_in_use` (409, makes a new key and retries),
@@ -259,6 +272,15 @@ device tunnel, then as DNS over HTTPS to the SMP server, with a cache (Phase 5 o
 `docs/plans/domain-tunnel-roadmap.md`, D8). The capability is called `dns` and is listed in
 the heartbeat's `capabilities`; its config section is `agentdns`.
 
+The resolver also answers the names of the config's `browser_blocklist` itself, on every route
+(the unit's list plus the extras the server adds for this PC's building, room or device, which the
+sinkhole can't tell apart): `example.com` covers the name and its subdomains, `.example.com` that
+name only. A listed A, AAAA, HTTPS or SVCB query is answered as the sinkhole would (A = `block_ip`,
+AAAA = `::1`, HTTPS/SVCB empty) while the LAN route is in use, and with `0.0.0.0` / `::` otherwise
+(and before any route has answered); it is never sent upstream or cached. Other query types, the
+SMP server's own name and rule zones go on as before, and with no list (an old server, or a
+teacher's unfiltered session) nothing changes.
+
 On Windows the agent also makes the PC use it (below); on Linux a fake backend only records what
 would be done, so no adapter is ever touched there.
 
@@ -289,13 +311,19 @@ would be done, so no adapter is ever touched there.
   Chrome `HKLM\SOFTWARE\Policies\Google\Chrome\DnsOverHttpsMode` = `off` (REG_SZ), Edge
   `HKLM\SOFTWARE\Policies\Microsoft\Edge\DnsOverHttpsMode` = `off` (REG_SZ), Firefox
   `HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS` `Enabled` = 0 and `Locked` = 1
-  (REG_DWORD). What the agent wrote is recorded in `HKLM\SOFTWARE\SMP\AgentDnsPolicies`; turning
+  (REG_DWORD), Brave `HKLM\SOFTWARE\Policies\BraveSoftware\Brave\DnsOverHttpsMode` = `off`
+  (REG_SZ) and, because Tor windows resolve names at the Tor exit and so bypass the DNS filter,
+  `TorDisabled` = 1 (REG_DWORD), Vivaldi `HKLM\SOFTWARE\Policies\Vivaldi\DnsOverHttpsMode` = `off`
+  (REG_SZ). Opera reads no machine policy at all, so nothing can be written for it: the PC's
+  admins should block or not install it. What the agent wrote is recorded in `HKLM\SOFTWARE\SMP\AgentDnsPolicies`; turning
   DNS off (or `dns-restore`, or uninstall) deletes only recorded values that still hold exactly
   what was written.
 - **Sockets** are bound with `SO_EXCLUSIVEADDRUSE` (no other program can bind port 53 on the same
   address). While another program owns port 53 the state is `bind_failed`, nothing is changed
-  (except that `fail_open` restores adapters a crashed run left pointing at us), and the bind is
-  retried every minute.
+  (except that adapters a crashed run left pointing at us are restored: with `fail_open` at the
+  first failure, with `fail_closed` only when the bind failed a second time, a minute later, and
+  only adapters of an earlier run, never those this run pointed itself), and the bind is retried
+  every minute.
 
 ```json
 "agentdns": {"enabled": true, "failure_mode": "fail_open",
@@ -373,7 +401,12 @@ would be done, so no adapter is ever touched there.
   dropping the capability puts the DNS settings back FIRST and then closes the sockets (under a
   second). If the listeners die or can't be bound again, `fail_open` restores the settings at once,
   `fail_closed` leaves them. `fail_open` also restores settings that a crashed earlier run left
-  pointing at a resolver that can't start now.
+  pointing at a resolver that can't start now; `fail_closed` does too, but only after the bind
+  failed twice in a row (one `bind_retry`, 60 s, apart): right after an agent update the old
+  process may still hold port 53 (os error 10048) and its adapters must not be torn down while it
+  is being replaced, whereas a port that still isn't ours a minute later means nobody is serving
+  the PC, which would be left without DNS for good. Adapters this run pointed itself (the listeners
+  died later) stay with `fail_closed`.
 - **Status**: `Dns::status()` (an `Arc<Mutex<Status>>`: state `off | starting | active | degraded |
   bind_failed`, current route, `adapters_set`, last error) is for a later step (the heartbeat).
   State changes are logged once each: lines starting with `dns:` in `agent.log`.
@@ -416,7 +449,7 @@ of the block page. Every DNS filter has this limit. Off the LAN it shows as "can
 instead (the `0.0.0.0` rewrite above). Plain `http://` sites do get the block page.
 
 Built: the agent also writes SMP's own block list into the browsers' enterprise policies, so
-Chrome, Edge and Firefox show their own "blocked by your organization" page for a blocked
+Chrome, Edge, Brave, Vivaldi and Firefox show their own "blocked by your organization" page for a blocked
 site, HTTPS and HSTS included (the DNS block page still serves everything else). Rejected: an SMP
 root certificate on every PC so the block page can impersonate any site (whoever has the
 server's CA key could then intercept HTTPS on every school PC). How it works and where it stops:
@@ -446,16 +479,18 @@ server's CA key could then intercept HTTPS on every school PC). How it works and
   |---|---|---|---|
   | Chrome | `SOFTWARE\Policies\Google\Chrome\URLBlocklist` | `friv.com` | `.friv.com` |
   | Edge | `SOFTWARE\Policies\Microsoft\Edge\URLBlocklist` | `friv.com` | `.friv.com` |
+  | Brave | `SOFTWARE\Policies\BraveSoftware\Brave\URLBlocklist` | `friv.com` | `.friv.com` |
+  | Vivaldi | `SOFTWARE\Policies\Vivaldi\URLBlocklist` | `friv.com` | `.friv.com` |
   | Firefox | `SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter\Block` | `*://*.friv.com/*` | `*://friv.com/*` |
 
-  Check in the browser: `chrome://policy`, `edge://policy`, `about:policies` (Active; "Reload
-  policies" there if it doesn't show yet). Chrome and Edge refresh policies while running, Firefox
-  reads them at start.
+  Check in the browser: `chrome://policy`, `edge://policy`, `brave://policy`, `vivaldi://policy`,
+  `about:policies` (Active; "Reload policies" there if it doesn't show yet). The Chromium browsers
+  refresh policies while running, Firefox reads them at start.
 - **Ownership**, like the secure-DNS values above: a list key that already exists and isn't ours
   (the school's group policy, a hand-made value) is never touched, only logged. What the agent
   wrote is recorded in `HKLM\SOFTWARE\SMP\AgentDnsPolicies` (`chrome_url_blocklist`,
-  `edge_url_blocklist`, `firefox_website_filter`: a fingerprint of the values, or `writing` in the
-  middle of a change). A list someone changed after the agent wrote it is theirs from then on.
+  `edge_url_blocklist`, `brave_url_blocklist`, `vivaldi_url_blocklist`, `firefox_website_filter`:
+  a fingerprint of the values, or `writing` in the middle of a change). A list someone changed after the agent wrote it is theirs from then on.
   Turning DNS off, stopping the agent or service, `smp-agent uninstall` and `smp-agent
   dns-restore` delete the values and the key of the lists the agent wrote, and the agent's start
   with no resolver config does the same for leftovers of a crashed run. A school allowlist policy
@@ -464,11 +499,20 @@ server's CA key could then intercept HTTPS on every school PC). How it works and
   entry that isn't a plain lower-case domain name (at least two labels, no IP address, nothing
   that means something in a policy pattern), or a duplicate rejects the list, and the browsers get
   none (logged). The rest of the section still works: a bad list never switches the resolver off.
-- **Limits.** Only Chrome, Edge and Firefox, and only on Windows, and only while the agent's DNS
-  feature is on for the PC. Other browsers, other Chromium browsers (Brave, Opera...) and private
+- **Limits.** Only Chrome, Edge, Brave, Vivaldi and Firefox, and only on Windows, and only while
+  the agent's DNS feature is on for the PC. Opera reads no machine policy (nothing to write: the
+  PC's admins should block or not install it), other browsers and private
   or portable copies that ignore machine policy are not covered. The browsers' page is theirs
   ("blocked by your organization", no SMP wording, no language switch). A user with
   administrator rights can undo the policy values (as they could undo the DNS settings).
+
+### Known limitation: DNS is unfiltered for about a minute after an agent update
+
+After every agent update (upgrade or downgrade) the new agent starts while the old process still
+holds `127.0.0.1:53`. The new one reports `bind_failed` (os error 10048) and tries again after
+60 s (`bind_retry`). For about a minute a `fail_open` PC therefore resolves through the network's
+own DNS: unfiltered, and without the AD zone (domain names don't resolve then). After the retry
+the resolver is active again by itself.
 
 ## Software
 
@@ -525,6 +569,10 @@ Every change of state is reported (`POST /api/v1/domainjoin/agent/report`): `uns
 letters, digits and `-`, not starting or ending with `-`: **never renamed**, rename the PC), `joined_other_domain` (left
 alone), `joined_pending_reboot`, `joined`, `trust_broken` (see below), `failed` (one English
 line; the fetch is retried after 1, 2, 4, ... 30 minutes).
+A failed **leave** is retried the same way, but an admin's "Retry leaving" in SMP skips the
+pause: the agent treats the server's state moving from `leave_failed` back to `leaving` as news, drops
+its back-off and tries the unjoin at once. (Its other changes of that state follow its own
+reports and change nothing; an older server never sends this move, so there the pause runs out.)
 
 Guard rails: a restart is only asked for after a successful join, once per join; no new join
 within 30 minutes of the last one; a PC whose sessions can't be read is not restarted. A
@@ -595,7 +643,12 @@ wipes; an answer without it clears it, and invalid entries are ignored. Log: `gu
   until something changes (max ~25 s). A teacher opening the Monitoring page reaches
   every PC in the room within a second, with one idle HTTPS request per PC meanwhile.
   Each heartbeat also reports the computer's own IP (the one it uses to reach SMP, so it's
-  right behind a NAT too), so moving between rooms/VLANs works.
+  right behind a NAT too), so moving between rooms/VLANs works. It also reports the console
+  user's SID (`user_sid`) and, for a local (non-domain) account only, `user_local_admin`
+  (true/false: the logon token holds BUILTIN\Administrators `S-1-5-32-544`, nested groups
+  included; a UAC-filtered administrator still counts); both are left out when unknown.
+  The server uses `user_local_admin` only if its directory setting `local_admins_are_staff`
+  is on.
 - **Monitoring traffic** (schools often have 100 Mbps): nothing at all unless someone
   has the room open. Then a 480 px JPEG thumbnail every 5 s (15-40 KB; a room of 30
   PCs is about 1-2 Mbit/s), an unchanged screen costs an empty request, and only the
@@ -747,6 +800,10 @@ The exe is `target/x86_64-pc-windows-gnu/release/smp-agent.exe`. `fetch-wintun.s
 builds fine, with a build warning, and just has no tunnel adapter. `--network host` may be
 needed in the `docker run` line when new crates have to be downloaded and containers have
 no DNS.
+
+GitHub Actions runs the test and both clippy lines (warnings as errors, with `wintun.dll`)
+in the same image on every push to `main` and the version branches and on pull requests
+that change `agent/`: `.github/workflows/agent.yml`.
 
 **Version:** the agent has no version in `Cargo.toml`. It is `[agent]` in
 `../Version.toml` (the one file holding all SMP versions), compiled in by

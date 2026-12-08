@@ -7,7 +7,7 @@
    "name": "AGPL-3.0-or-later",
    "identifier": "AGPL-3.0-or-later"
   },
-  "version": "1.1.0 D"
+  "version": "1.1.1 D"
  },
  "paths": {
   "/api/v1/auth/login": {
@@ -5711,6 +5711,94 @@
      }
     }
    }
+  },
+  "/api/v1/domainjoin/devices/{device_id}/repair": {
+   "post": {
+    "tags": [
+     "domainjoin"
+    ],
+    "summary": "Repair",
+    "description": "Repair the broken trust of a computer (`trust_broken`): it is told to leave the domain (the account is kept), and\nonce it has left (service.py) it joins again, reusing the account. Two restarts, and domain logons fail until it is\nback. Needs the permission for the computer's room, like Retry join.",
+    "operationId": "repair_api_v1_domainjoin_devices__device_id__repair_post",
+    "parameters": [
+     {
+      "name": "device_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Device Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DeviceJoin"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/domainjoin/devices/{device_id}/retry-leave": {
+   "post": {
+    "tags": [
+     "domainjoin"
+    ],
+    "summary": "Retry Leave",
+    "description": "A PC whose leave failed (`leave_failed`) is told to leave again: the row is `leaving` again, without the error, and\nthe agent is woken. Not the join retry: that one needs the policy and `domainjoin.manage`, both gone while Domain is\noff, which is when most leaves happen; whoever may retire the computer may retry its leave. The agent paces its own\nattempts (its back-off grows to 30 minutes), so the PC may take a while to report.",
+    "operationId": "retry_leave_api_v1_domainjoin_devices__device_id__retry_leave_post",
+    "parameters": [
+     {
+      "name": "device_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Device Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DeviceJoin"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
   }
  },
  "components": {
@@ -6317,6 +6405,11 @@
         "type": "null"
        }
       ]
+     },
+     "awaiting_report": {
+      "type": "boolean",
+      "title": "Awaiting Report",
+      "default": false
      }
     },
     "type": "object",
@@ -6441,6 +6534,21 @@
      "leave_unsupported": {
       "type": "boolean",
       "title": "Leave Unsupported",
+      "default": false
+     },
+     "name_taken": {
+      "type": "boolean",
+      "title": "Name Taken",
+      "default": false
+     },
+     "leave_capable": {
+      "type": "boolean",
+      "title": "Leave Capable",
+      "default": true
+     },
+     "repairing": {
+      "type": "boolean",
+      "title": "Repairing",
       "default": false
      }
     },
@@ -7005,6 +7113,22 @@
        }
       ],
       "title": "Reason"
+     },
+     "requires_missing": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Requires Missing",
+      "default": []
+     },
+     "required_by": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Required By",
+      "default": []
      }
     },
     "type": "object",
@@ -7065,6 +7189,22 @@
        }
       ],
       "title": "Reason"
+     },
+     "requires_missing": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Requires Missing",
+      "default": []
+     },
+     "required_by": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Required By",
+      "default": []
      },
      "details": {
       "additionalProperties": true,
@@ -7699,6 +7839,7 @@
       "enum": [
        "pending",
        "approved",
+       "retired",
        "rejected",
        "unknown"
       ],

@@ -54,6 +54,8 @@ const en = {
   // ------------------------------------------------------------ app shell & navigation
   'app.menu': 'Menu',
   'app.versions': 'Server {server} · web UI {ui}',
+  'app.load_failed': "Can't reach the server right now ({error}). Trying again…",
+  'app.retry': 'Try again',
   'nav.section.overview': 'Overview',
   'nav.section.account': 'Account',
   'nav.section.admin': 'Administration',
@@ -112,14 +114,13 @@ const en = {
   'perm.dns.settings.manage': 'Change the Site blocker settings',
   'perm.dns.blocklist.read': 'View the DNS blocklist and allowlist',
   'perm.dns.blocklist.write': 'Edit the DNS blocklist and allowlist',
-  'perm.dns.review.manage': 'Manage the DNS AI review queue',
   'perm.classroom.screens.view': "Watch the screens of a room's computers (room-scoped)",
   'perm.classroom.layout.edit': "Arrange a room's computers on the monitoring page (room-scoped)",
   'perm.classroom.screens.lock': "Lock the screens, keyboards and mice of a room's computers (room-scoped)",
   'perm.classroom.screens.control': "Control a room's computers remotely: screen, mouse, keyboard (room-scoped)",
   'perm.directory.staff_session': 'Count as staff at shared computers: no screen lock, monitoring or remote control while logged in there',
   'perm.directory.manage': 'See the state of the domain directory sync and run it',
-  'perm.domainjoin.manage': 'Retry the domain join of computers',
+  'perm.domainjoin.manage': 'Retry the domain join and repair the domain trust of computers',
   'perm.agentdns.unfiltered': "Skip the school's DNS filtering while logged in at a shared computer",
   'perm.agentdns.settings.manage': 'Change the Agent DNS settings (the DNS servers the school web filter asks)',
   'perm.agent.rollout.manage': 'Set pilot computers for agent updates and promote a build to all',
@@ -272,6 +273,7 @@ const en = {
   'code.tunnel.subnet_overlap': 'The tunnel network {subnet} overlaps the one of the school "{unit}" ({other}). Choose another.',
   'code.domainjoin.not_enabled': 'Joining the domain is not switched on for this computer (assign a Domain join policy under Policies).',
   'code.domainjoin.not_retryable': "This computer's join can't be retried in its current state.",
+  'code.domainjoin.not_repairable': "This computer's trust can't be repaired in its current state.",
   'code.software.no_storage': 'This SMP server has no folder for installers (SMP_SOFTWARE_DIR).',
   'code.software.bad_file': 'Only Windows Installer packages (.msi) and programs (.exe) can be uploaded.',
   'code.software.too_large': 'The file is too large (at most {max_mb} MB).',
@@ -617,6 +619,8 @@ const en = {
   'devices.join.joined': 'In the domain',
   'devices.join.unsupported_edition': "Windows Home can't join a domain",
   'devices.join.invalid_name': 'Rename the PC',
+  'devices.join.name_taken': 'Name taken',
+  'devices.join.name_taken_help': 'Another PC already has a domain account with this name. If that PC is gone (this one replaces it or was reimaged), retire the old device (Retire, or Force retire if it no longer works), then press Retry join here. If no device in SMP has that account (made by hand, or left over from a deleted device), delete it on the domain controller (samba-tool computer delete and the name), then press Retry join. Otherwise rename this PC.',
   'devices.join.joined_other_domain': 'In another domain',
   'devices.join.trust_broken': 'Domain trust broken',
   'devices.join.failed': 'Join failed',
@@ -629,9 +633,15 @@ const en = {
   'devices.join_leave_unsupported': 'Agent too old to leave the domain',
   'devices.join_leave_unsupported_title': 'This PC must leave the domain, but its agent is too old to do it, so it stays joined. Update the agent, or use Force retire.',
   'devices.join_retry': 'Retry join',
+  'devices.leave_retry': 'Retry leaving',
+  'devices.join_repair': 'Repair trust',
+  'devices.join_repairing': '(repairing trust)',
+  'devices.join_repair_confirm': '{hostname} will leave the domain and join it again, restarting twice (when it is safe to restart). Domain logons fail on it until it is back, which can take up to an hour. Do this outside lessons.',
+  'devices.join_guard_hint': 'The PC waits up to 30 minutes after its last join or leave before joining again.',
   'devices.dns': 'Agent DNS',
   'devices.dns_state': 'DNS: {state}{route}',
   'devices.dns_unreported': 'DNS: not reported yet',
+  'devices.dns_awaiting_report': 'DNS: waiting for the PC\'s first report since the server restarted',
   'devices.dns.active': 'active',
   'devices.dns.bind_failed': 'port in use',
   'devices.dns.adapter_failed': 'adapter failed',
@@ -707,6 +717,8 @@ const en = {
   'policies.data': 'Settings (JSON – checked by the module)',
   'policies.kind_help.tunnel':
     'Switches the device tunnel on for the target. Tick "Enabled" to switch it on, or clear it to switch the tunnel off where a broader assignment switched it on. A computer without any tunnel assignment has no tunnel.',
+  'policies.kind_help.dns':
+    'Extra blocked domains for a building, room or computer, on top of the school\'s DNS block list. The most specific assignment wins: a room\'s list replaces the building\'s, they are not added together.',
   'policies.kind_help.agentdns':
     "Makes the agent on the computer resolve DNS through the school's sinkhole, so site blocking follows the computer. Tick \"Enabled\" to switch it on, or clear it to switch it off where another assignment switched it on. Choose what happens when no route to the sinkhole works. A computer without any Agent DNS assignment keeps its own DNS.",
   'policies.assign_help.tunnel':
@@ -749,6 +761,9 @@ const en = {
   'policies.field.dns.sinkhole_ipv4.help': 'Blocked names resolve to this address.',
   'policies.field.tunnel.enabled': 'Enabled',
   'policies.field.tunnel.enabled.help': 'The tunnel is on for the computers this policy is assigned to. Switch it off to turn the tunnel off where a broader assignment turned it on.',
+  'policies.field.dns.blocked': 'Extra blocked domains',
+  'policies.field.dns.blocked.help':
+    'Blocked on top of the school\'s list on the computers this policy applies to: each domain with its subdomains, one per line, up to 500. Needs Agent DNS on the computer. A staff member\'s unfiltered session is not affected, and the school\'s allowlist does not lift these blocks.',
   'policies.field.agentdns.enabled': 'Enabled',
   'policies.field.agentdns.enabled.help':
     "The computer resolves its DNS through the school's sinkhole. Clear it to switch this off where another assignment switched it on.",
@@ -756,6 +771,9 @@ const en = {
   'policies.field.agentdns.failure_mode.help': "Fail open: Windows keeps a fallback DNS server on the computer, so the internet still works unfiltered. Fail closed: no fallback, so there is no internet while no route to the sinkhole works (for exams).",
   'policies.field.agentdns.failure_mode.fail_open': 'Fail open: keep a fallback DNS server',
   'policies.field.agentdns.failure_mode.fail_closed': 'Fail closed: no fallback, no internet',
+  'policies.field.agentdns.stop_port_holders': 'Stop programs that hold the DNS port',
+  'policies.field.agentdns.stop_port_holders.help':
+    "A signed-in user's program that takes the DNS port before the agent does keeps the school's filter off. On (the default): the agent closes that program, without asking, unless a staff member is signed in. Off: the program is only named in the computer's DNS status and the agent keeps trying. Services are never closed. Turn it off where users need such a program, for example developer tools that run their own DNS server.",
   'policies.field.domainjoin.enabled': 'Join approved computers to the domain',
   'policies.field.domainjoin.enabled.help':
     "Approved computers this policy is assigned to join the school's domain. Clear it to switch joining off where a broader assignment switched it on.",
@@ -911,6 +929,9 @@ const en = {
   'settings.agent.update_spread_s': 'Spread updates over (seconds)',
   'settings.agent.update_spread_s.help':
     'Each computer waits a random time up to this long before downloading, so a whole school doesn\'t download at once.',
+  'settings.agent.repair_agent_at_boot': 'Repair the agent at boot',
+  'settings.agent.repair_agent_at_boot.help':
+    'The domain controller\'s Group Policy runs a start-up script on every domain PC that reinstalls the agent when it is missing or broken. Off: the script is left out of the policy. Applies to a unit with its own domain controller; the change reaches the policy within about a minute.',
   'settings.agent.lan_address': 'Server address on the school network',
   'settings.agent.lan_address.help':
     'An IPv4 address such as 192.168.1.10. Computers in the school try it first and fall back to the public address, so school traffic stays in the school. Empty: public address only. Needs a Let\'s Encrypt (operating-system-trusted) certificate for the public host name: over the school network the computers accept only such a certificate, never the self-signed one, so without it they never use this address.',
@@ -965,6 +986,9 @@ const en = {
     "This school's tunnel network overlaps another school's. Until one of them is changed, the gateway's list of computers is not updated for any school.",
   'settings.tunnel.problem.unit_id':
     "This school's short name can't be used as a gateway unit name (lower-case letters, digits and hyphens, at most 32 characters), so it has no tunnel.",
+  'settings.directory.local_admins_are_staff': 'Local administrators count as staff',
+  'settings.directory.local_admins_are_staff.help':
+    'A local (non-domain) Windows account that is a member of the PC\'s Administrators group counts as staff at that PC: the screen lock, monitoring, remote control and DNS filtering exemptions for staff apply to it. Off: a local account is never staff.',
   'settings.directory.sync_enabled': 'Keep the domain in step with SMP',
   'settings.directory.sync_enabled.help':
     "Off: nothing is written to the domain, not even by \"Sync now\". The accounts and groups there stay as they are.",
@@ -1119,6 +1143,8 @@ const en = {
   'classroom.remote_reason.classroom.remote_busy': 'Someone else is controlling this computer.',
   'classroom.remote_reason.classroom.remote_taken_over': 'Remote control continues in another window.',
   'classroom.remote_reason.classroom.remote_closed': 'Remote control ended.',
+  'classroom.remote_reason.classroom.remote_signed_out': 'You were signed out: remote control ended. Sign in again.',
+  'classroom.remote_reason.classroom.remote_access_lost': 'You may no longer control this computer: remote control ended.',
   'classroom.remote_reason.lost': 'The connection to SMP was lost.',
   'classroom.lock_all': '🔒 Lock all',
   'classroom.unlock_all': 'Unlock all',
@@ -1234,10 +1260,12 @@ const en = {
   'modules.feature.shortlinks': 'Short links',
   'modules.off.domain': 'SMP joins no PC to any domain, and every PC of the unit that SMP joined leaves the domain (a restart is needed).',
   'modules.on.domain': 'The PCs the domain-join policy targets join the unit\'s domain.',
-  'modules.off.dns': 'No blocklists, agent resolver or DoH relay. PCs restore their own DNS; the unit\'s DNS filter keeps forwarding without blocking.',
+  'modules.off.dns': 'No blocklists, agent resolver or DoH relay. PCs restore their own DNS; the unit\'s DNS filter keeps forwarding without blocking. It can\'t be switched off while Domain is on.',
   'modules.off.monitoring': 'No thumbnails, lock or remote control. Locked PCs unlock at once (also during an exam).',
   'modules.off.software': 'No install rounds or downloads. Software that is already installed stays.',
   'modules.off.shortlinks': 'Short links and their pages are gone (404). The data is kept.',
+  'modules.required_by': 'Needed by {features}: switch that off first.',
+  'modules.requires_missing': 'Needs {features} switched on first.',
   'modules.domain.unavailable': 'Needs a domain controller.',
   'modules.domain.external': 'External domain controller: its own admins join the PCs to the domain, and SMP never makes them leave it. This switch stays as it is.',
   'modules.domain.warn_on': 'Switching Domain on affects all PCs of your unit.',
@@ -1250,7 +1278,8 @@ const en = {
   'modules.domain.no_accounts': 'No local accounts are created.',
   'modules.domain.unknown': 'unknown',
   'code.module.unknown_feature': 'There is no such feature.',
-  'code.module.requires': 'This feature needs another one to be switched on first: {requires}.',
+  'code.module.required_by': (p) => `This feature can't be switched off while ${String(p.required_by).split(',').join(', ')} is on.`,
+  'code.module.requires': (p) => `This feature needs another one to be switched on first: ${String(p.requires).split(',').join(', ')}.`,
   'code.module.unavailable': 'This feature is not available right now.',
   'code.module.disabled': 'This feature is switched off for your unit.',
   'code.dns.sinkhole_unreachable': 'DNS filtering can\'t be switched on: your unit\'s DNS filter does not answer.',
@@ -1346,6 +1375,7 @@ const en = {
   'audit.action.domainjoin.provisioned': 'Domain: computer account created',
   'audit.action.domainjoin.delivered': 'Domain: join sent to the PC',
   'audit.action.domainjoin.retry': 'Domain: join retried',
+  'audit.action.domainjoin.repair': 'Domain: trust repair started',
   'audit.action.domainjoin.expired': 'Domain: join expired',
   'audit.action.software.package.update': 'Software package changed',
   'audit.action.software.assignment.update': 'Software assignment changed',

@@ -6,19 +6,34 @@
 """The domain controller's provisioning queue (offline domain join, roadmap Phase 9).
 
 Started by entrypoint.sh (`dc-jobs.py serve`) once per container start, in the background
-next to Samba. The SMP server and this process talk through the shared volume `dcjobs`
-(mounted at /dc-jobs in both containers), like the gateway's peers.json:
+next to Samba. The SMP server and this process talk through the shared volume `dcjobs-tmpfs`
+(in memory; mounted at /dc-jobs in both containers), like the gateway's peers.json:
 
     /dc-jobs/requests/<id>.json   written by the SERVER: atomically (a temporary file whose
                                   name starts with "." in the same directory, then rename);
                                   dot files are ignored here. <id> = 32 lower-case hex digits.
         {"machine_name": "WIN-10-TESTPC", "ou_dn": "OU=Room 101,OU=Main,OU=Computers,OU=SMP,DC=ad,DC=x",
-         "reuse": false}
+         "reuse": false, "expect_sid": null, "owner": "<the device's id in SMP, a lower-case UUID>"}
+                                  expect_sid: the SID of the account the server gave this PC
+                                  before, when it is the account under this name.
+                                  owner: which PC (SMP device) is asking. An account this process
+                                  makes is tagged with it (adminDescription "smp-device:<owner>"),
+                                  and a reused one is tagged again.
     /dc-jobs/results/<id>.json    written by THIS process (mode 600, owner uid 10001, rename
                                   from a temporary dot file); read and deleted by the server.
         {"ok": true, "machine_name": "...", "dn": "CN=...", "sid": "S-1-5-21-...",
-         "savefile_b64": "<base64 of the exact offline-join file>"}
-        {"ok": false, "error": "<one line>"}
+         "savefile_b64": "<base64 of the exact offline-join file>", "warning": null or "<one line>"}
+        {"ok": false, "error": "<one line>", "code": "name_taken" (only then)}
+
+An existing account is reset (reuse) and handed out ONLY to the PC that proves it is its own:
+expect_sid equals the account's SID, or owner equals the account's tag (the PC this process made
+it for: a retry after the server missed the answer). Anything else under that name (another PC's
+account, a retired PC's leftover, one made by hand, one made before the tags existed and whose
+SID the server does not know) is refused with code "name_taken" and its password left alone.
+Once `net` has reset a password, the result is always delivered (the PC's old trust is gone): what
+fails after that (the tag, reading the account back) only adds a warning. The move of a reused
+account to the requested OU comes before the reset and a failure there is a warning too: the
+account stays where it is (the directory sync moves it later).
 
 Every request is validated strictly, then `net offlinejoin provision` runs as smp-sync (the
 password comes from /dc-share/sync-password through the PASSWD environment variable, never
@@ -62,6 +77,9 @@ ID_RE = re.compile(r"^[a-f0-9]{32}$")
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # a bad id still gets a result when its file name is this plain
 ATTR_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,15}$")
 SID_RE = re.compile(r"^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$")
+OWNER_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+TAG_ATTR = "adminDescription"   # not shown in ADUC's General tab; the directory sync writes only description
+TAG_PREFIX = "smp-device:"
 
 
 def log(msg):
@@ -201,7 +219,7 @@ def computers_ou(ou_dn, base_dn):
 
 
 def parse_request(raw, base_dn):
-    """-> (machine_name, canonical ou_dn, reuse) or raises ValueError(one-line message)."""
+    """-> (machine_name, canonical ou_dn, reuse, expect_sid or None, owner or None) or raises ValueError(one-line message)."""
     try:
         doc = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -221,7 +239,21 @@ def parse_request(raw, base_dn):
     reuse = doc.get("reuse", False)
     if not isinstance(reuse, bool):
         raise ValueError("reuse must be true or false")
-    return name, ou_canon, reuse
+    expect_sid = doc.get("expect_sid")
+    if expect_sid is not None and not (isinstance(expect_sid, str) and SID_RE.match(expect_sid)):
+        raise ValueError("expect_sid must be a domain SID (S-1-5-21-...) or null")
+    owner = doc.get("owner")
+    if owner is not None and not (isinstance(owner, str) and OWNER_RE.match(owner)):
+        raise ValueError("owner must be a device id (a lower-case UUID) or null")
+    return name, ou_canon, reuse, expect_sid, owner
+
+
+def proven(account_sid, account_tag, expect_sid, owner):
+    """May an existing account be reset for the requester? Only with proof that it is the requester's own: the SID the
+    server recorded for it, or the tag this process put on it when it made the account for that same device."""
+    if expect_sid is not None and account_sid == expect_sid:
+        return True
+    return bool(owner) and account_tag == TAG_PREFIX + owner
 
 
 # ---- Samba --------------------------------------------------------------------------
@@ -274,6 +306,49 @@ def account_info(samdb, name):
     return str(res[0].dn), sid
 
 
+def sid_and_tag(samdb, dn):
+    """-> (sid text, tag or None) of the account at DN."""
+    import ldb
+    from samba.dcerpc import security
+    from samba.ndr import ndr_unpack
+
+    res = samdb.search(base=ldb.Dn(samdb, dn), scope=ldb.SCOPE_BASE, attrs=["objectSid", TAG_ATTR])
+    if len(res) != 1 or "objectSid" not in res[0]:
+        raise RuntimeError("the computer account cannot be read")
+    tag = str(res[0][TAG_ATTR][0]) if TAG_ATTR in res[0] else None
+    return str(ndr_unpack(security.dom_sid, res[0]["objectSid"][0])), tag
+
+
+def set_tag(samdb, dn, owner):
+    import ldb
+
+    msg = ldb.Message()
+    msg.dn = ldb.Dn(samdb, dn)
+    msg[TAG_ATTR] = ldb.MessageElement(TAG_PREFIX + owner, ldb.FLAG_MOD_REPLACE, TAG_ATTR)
+    samdb.modify(msg)
+
+
+def move_to(samdb, dn, ou_canon):
+    """Move the account at DN into OU_CANON (when it is elsewhere). -> the new DN."""
+    from ldb import Dn
+
+    if parse_dn(dn)[1:] == parse_dn(ou_canon):
+        return dn
+    new_dn = f"CN={escape_value(parse_dn(dn)[0][1])},{ou_canon}"
+    samdb.rename(Dn(samdb, dn), Dn(samdb, new_dn))
+    return new_dn
+
+
+def failure(e):
+    """One line about an exception (Samba's own text for an LdbError or a RuntimeError, else the type)."""
+    if isinstance(e, RuntimeError):
+        return str(e)[:200]
+    args = e.args
+    if type(e).__name__ == "LdbError" and len(args) == 2:
+        return one_line(str(args[1]), 200)
+    return type(e).__name__
+
+
 def under_computers(dn_text, base_dn):
     """True when the (existing, Samba-formatted) DN lies below OU=Computers,OU=SMP."""
     try:
@@ -320,20 +395,34 @@ def run_net(domain, netbios, name, ou_canon, reuse, password, savefile):
         raise RuntimeError("provisioning failed: " + one_line(out))
 
 
-def provision(domain, netbios, name, ou_canon, reuse, work_root):
-    """Run one validated request. Returns the result dict; never raises."""
+def provision(domain, netbios, name, ou_canon, reuse, work_root, expect_sid=None, owner=None):
+    """Run one validated request. Returns the result dict; never raises.
+
+    Reuse resets the machine password of an existing account and hands it to the requester, so it must only ever
+    reach that PC's own account: an existing account is refused (code name_taken) unless `proven` (the SID the server
+    recorded for this PC, or this process's tag for this same device). See the module's docstring."""
     try:
         samdb = open_samdb()
         base_dn = base_dn_of(samdb)
         if not ou_exists(samdb, ou_canon):
             return {"ok": False, "error": "the organizational unit does not exist"}
+        warnings = []
         existing = find_account(samdb, name)
         if existing:
             dn, classes = existing[0]
             if len(existing) != 1 or "computer" not in classes or not under_computers(dn, base_dn):
                 return {"ok": False, "error": f"an account named {name}$ already exists outside OU=Computers,OU=SMP"}
+            account_sid, account_tag = sid_and_tag(samdb, dn)
+            if not proven(account_sid, account_tag, expect_sid, owner):
+                return {"ok": False, "code": "name_taken",
+                        "error": f"the computer account {name} belongs to another computer; it is not reused"}
             if not reuse:
                 return {"ok": False, "error": f"the computer account already exists ({name}); ask for reuse to join it again"}
+            # Before the password is reset: once it is, the answer must go out whatever happens.
+            try:
+                move_to(samdb, dn, ou_canon)
+            except Exception as e:  # noqa: BLE001 - the account stays where it is; the directory sync moves it later
+                warnings.append(f"the account stays in {dn}: it could not be moved ({failure(e)})")
         elif reuse:
             reuse = False   # nothing to reuse: provision normally
         with open(os.path.join(SHARE_DIR, "sync-password"), encoding="utf-8") as f:
@@ -350,18 +439,24 @@ def provision(domain, netbios, name, ou_canon, reuse, work_root):
             shutil.rmtree(workdir, ignore_errors=True)
         if not blob:
             return {"ok": False, "error": "provisioning produced no join data"}
-        dn, sid = account_info(samdb, name)
-        if not SID_RE.match(sid):
-            return {"ok": False, "error": "the computer account has no usable SID"}
-        # An existing account may sit in another room: move it where the request says.
-        if parse_dn(dn)[1:] != parse_dn(ou_canon):
-            from ldb import Dn
-
-            new_dn = f"CN={escape_value(parse_dn(dn)[0][1])},{ou_canon}"
-            samdb.rename(Dn(samdb, dn), Dn(samdb, new_dn))
+        # The password is set now (a reused account's old one is gone): from here nothing may drop the blob.
+        dn = sid = None
+        try:
             dn, sid = account_info(samdb, name)
+            if not SID_RE.match(sid):
+                warnings.append("the computer account has no usable SID")
+                sid = None
+        except Exception as e:  # noqa: BLE001
+            warnings.append(f"the account could not be read back ({failure(e)})")
+        if owner is not None and dn is not None:
+            try:
+                if sid_and_tag(samdb, dn)[1] != TAG_PREFIX + owner:
+                    set_tag(samdb, dn, owner)
+            except Exception as e:  # noqa: BLE001
+                warnings.append(f"the account could not be tagged for this computer ({failure(e)})")
         return {"ok": True, "machine_name": name, "dn": dn, "sid": sid,
-                "savefile_b64": base64.b64encode(blob).decode("ascii")}
+                "savefile_b64": base64.b64encode(blob).decode("ascii"),
+                "warning": "; ".join(warnings)[:300] or None}
     except RuntimeError as e:
         return {"ok": False, "error": str(e)[:300]}
     except Exception as e:  # noqa: BLE001 - one line for the server, details are not secret-free
@@ -480,9 +575,9 @@ def process_pending(domain, netbios, wroot):
                 raw = read_request(qfd, fname)
                 if base_dn is None:
                     base_dn = base_dn_of(open_samdb())
-                name, ou, reuse = parse_request(raw, base_dn)
+                name, ou, reuse, expect_sid, owner = parse_request(raw, base_dn)
                 machine = name
-                result = provision(domain, netbios, name, ou, reuse, wroot)
+                result = provision(domain, netbios, name, ou, reuse, wroot, expect_sid, owner)
             except ValueError as e:
                 result = {"ok": False, "error": str(e)}
             except Exception as e:  # noqa: BLE001
@@ -497,7 +592,7 @@ def process_pending(domain, netbios, wroot):
             except OSError:
                 pass
             if result["ok"]:
-                log(f"{rid} {machine} ok")
+                log(f"{rid} {machine} ok" + (" (warning: {})".format(result["warning"]) if result.get("warning") else ""))
             else:
                 log("{} {} error: {}".format(rid if rid is not None else "-", machine, result["error"]))
         clean_old(rfd, RESULT_MAX_AGE)
@@ -594,6 +689,12 @@ def selftest():
             fails += 1
     reqs_bad = [b"", b"nope", b"[]", b"{}", b'{"machine_name": "A"}',
                 json.dumps({"machine_name": "A", "ou_dn": "OU=Computers,OU=SMP," + base, "reuse": "yes"}).encode(),
+                json.dumps({"machine_name": "A", "ou_dn": "OU=Computers,OU=SMP," + base, "expect_sid": "S-1-5-32-544"}).encode(),
+                json.dumps({"machine_name": "A", "ou_dn": "OU=Computers,OU=SMP," + base, "expect_sid": 5}).encode(),
+                json.dumps({"machine_name": "A", "ou_dn": "OU=Computers,OU=SMP," + base, "owner": 5}).encode(),
+                json.dumps({"machine_name": "A", "ou_dn": "OU=Computers,OU=SMP," + base, "owner": "x"}).encode(),
+                json.dumps({"machine_name": "A", "ou_dn": "OU=Computers,OU=SMP," + base,
+                            "owner": "0B9A0E6C-4D7B-4F3E-9C1A-2D3E4F5A6B7C"}).encode(),   # not lower-case
                 b"\xff\xfe"]
     for r in reqs_bad:
         try:
@@ -603,9 +704,38 @@ def selftest():
         except ValueError:
             pass
     good = json.dumps({"machine_name": "WIN-10-TESTPC", "ou_dn": "OU=Room 101,OU=Main,OU=Computers,OU=SMP," + base, "reuse": False}).encode()
-    if parse_request(good, base) != ("WIN-10-TESTPC", "OU=Room 101,OU=Main,OU=Computers,OU=SMP," + base, False):
+    if parse_request(good, base) != ("WIN-10-TESTPC", "OU=Room 101,OU=Main,OU=Computers,OU=SMP," + base, False, None, None):
         print("FAIL good request")
         fails += 1
+    sid = "S-1-5-21-1-2-3-1104"
+    good_sid = json.dumps({"machine_name": "PC-01", "ou_dn": "OU=Computers,OU=SMP," + base, "reuse": True,
+                           "expect_sid": sid}).encode()
+    if parse_request(good_sid, base)[2:] != (True, sid, None):
+        print("FAIL good request with expect_sid")
+        fails += 1
+    dev, other = "0b9a0e6c-4d7b-4f3e-9c1a-2d3e4f5a6b7c", "1c9a0e6c-4d7b-4f3e-9c1a-2d3e4f5a6b7c"
+    good_owner = json.dumps({"machine_name": "PC-01", "ou_dn": "OU=Computers,OU=SMP," + base, "reuse": True,
+                             "expect_sid": None, "owner": dev}).encode()
+    if parse_request(good_owner, base)[3:] != (None, dev):
+        print("FAIL good request with owner")
+        fails += 1
+    # (account sid, account tag, expect_sid, owner) -> may it be reset for the requester?
+    proofs = [
+        ((sid, None, sid, None), True),                  # the SID the server recorded
+        ((sid, TAG_PREFIX + other, sid, dev), True),     # ... also when the tag names another device (taken over)
+        ((sid, TAG_PREFIX + dev, None, dev), True),      # made for this device (the server missed the answer)
+        ((sid, TAG_PREFIX + dev, "S-1-5-21-1-2-3-9", dev), True),
+        ((sid, None, None, None), False),                # no proof at all: a leftover or hand-made account
+        ((sid, None, None, dev), False),                 # untagged (hand-made, or made before the tags)
+        ((sid, TAG_PREFIX + other, None, dev), False),   # another device's (a retired PC's leftover)
+        ((sid, TAG_PREFIX + dev, None, None), False),    # no owner given: the tag proves nothing
+        ((sid, "smp-device:", None, ""), False),
+        ((sid, None, "S-1-5-21-1-2-3-9", dev), False),   # another SID
+    ]
+    for args, want in proofs:
+        if proven(*args) is not want:
+            print("FAIL proof:", args, "should be", want)
+            fails += 1
     print("selftest:", "ok" if not fails else f"{fails} FAILED")
     return 1 if fails else 0
 

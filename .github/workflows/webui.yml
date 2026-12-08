@@ -1,0 +1,58 @@
+name: Web UI checks
+
+# SMP's web UI (WEBUI/, Vue + TypeScript + Vite), with the packages in WEBUI/package-lock.json:
+# - vue-tsc type check;
+# - vite build, which compiles in [WEBUI] of Version.toml as the server image's build does;
+# - API types: src/api/schema.d.ts must be what `npm run gen:api` makes of openapi.json (both are
+#   committed; openapi.json itself comes from `smp openapi`, see WEBUI/readme.md).
+on:
+  push:
+    branches: [main, "v*"]
+    paths:
+      - WEBUI/**
+      - Version.toml
+      - .github/workflows/webui.yml
+  pull_request:
+    paths:
+      - WEBUI/**
+      - Version.toml
+      - .github/workflows/webui.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:  # a newer push to the same branch or PR cancels the run still going
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  webui:
+    name: API types, typecheck, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: WEBUI
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"  # the same Node as server/Dockerfile (node:24-alpine)
+          cache: npm
+          cache-dependency-path: WEBUI/package-lock.json
+      - id: ci
+        run: npm ci --no-audit --no-fund
+      - name: typecheck
+        run: npm run typecheck
+      - name: vite build
+        run: npx --no-install vite build  # `npm run build` would run the type check again
+      # also after a failed typecheck or build: stale types are often the reason for those
+      - name: API types match openapi.json
+        if: ${{ !cancelled() && steps.ci.outcome == 'success' }}
+        run: |
+          npm run gen:api
+          if ! git diff --exit-code -- src/api/schema.d.ts; then
+            echo "::error file=WEBUI/src/api/schema.d.ts,title=API types out of date::src/api/schema.d.ts does not match openapi.json: run \`npm run gen:api\` in WEBUI/ and commit the result (after \`smp openapi -o ../WEBUI/openapi.json\` if the server's API changed)"
+            exit 1
+          fi

@@ -1,0 +1,63 @@
+name: Site-blocker checks
+
+# SMP's website blocker (Site-blocker/school-dns-demo, CoreDNS with the schoolfilter plugin):
+# - go: gofmt, go vet and the plugin's Go tests (with the race detector);
+# - image: Site-blocker/school-dns-demo/tests/run.sh builds the image as docker compose does and
+#   runs it on a throwaway docker network: the sync API and its token, blocked names, forwarding to
+#   the synced upstreams, the block page, the teacher and hosts-file endpoints, a restart.
+on:
+  push:
+    branches: [main, "v*"]
+    paths:
+      - Site-blocker/school-dns-demo/**
+      - Version.toml
+      - tools/version.sh
+      - .dockerignore
+      - .github/workflows/site-blocker.yml
+  pull_request:
+    paths:
+      - Site-blocker/school-dns-demo/**
+      - Version.toml
+      - tools/version.sh
+      - .dockerignore
+      - .github/workflows/site-blocker.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:  # a newer push to the same branch or PR cancels the run still going
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: go vet and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: Site-blocker/school-dns-demo
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: Site-blocker/school-dns-demo/go.mod
+          cache-dependency-path: Site-blocker/school-dns-demo/go.sum
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error title=gofmt::not gofmt-formatted: $unformatted"
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+
+  image:
+    name: image tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: Site-blocker/school-dns-demo/tests/run.sh

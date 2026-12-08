@@ -27,6 +27,9 @@ This module is the control plane for that:
              Policy resolution (core/policy.py) lets the highest priority win first and the
              most specific target only break ties, so an assignment to a room does NOT beat
              an org assignment of a higher priority (same as the tunnel).
+  extra      kind "dns" (dns module, DnsListPolicy): extra blocked domains of a building, room or device. The winning
+             policy replaces broader ones (no merging). Answered in the DoH path (proxy.blocked_answer) like the
+             sinkhole answers a blocked name, and added to the PC's browser list; staff unfiltered skips it.
   agent      the "agentdns" section of the PC's config, only while the policy is on for it,
              with the school's blocked domains for the browsers' own policies
              ("browser_blocklist": a blocked HTTPS site can't show the block page through DNS
@@ -54,6 +57,7 @@ this module only moves the PC's lookups to them.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import logging
 import re
@@ -72,9 +76,10 @@ from smp.core.config import get_settings
 from smp.core.events import Event
 from smp.core.models import AuditLog, Device, DeviceStatus, ModuleSetting, Organization, Room
 from smp.core.module import Module, Permission
-from smp.core.orgs import unit_of
+from smp.core.orgs import module_on, unit_of
 from smp.core.policy import effective_policies
 from smp.core.roles import TEACHER, UNIT_MANAGER
+from smp.modules.dns import DnsListPolicy
 from smp.modules.dns.browser import BROWSER_LIST_MAX, BrowserList, browser_blocklist
 
 log = logging.getLogger(__name__)
@@ -142,16 +147,32 @@ def parse_dns_server(value: str) -> tuple[str, int]:
     return str(ip), int(port)
 
 
-def _dns_server(setting: str, v: str, *, loopback: bool = True) -> str:
-    """The DNS server setting as `ip:port` / `[v6]:port`; empty stays empty. `loopback=False` refuses
-    127.0.0.1 and ::1 (the sinkhole would ask itself)."""
+def parse_dns_target(value: str) -> tuple[str, int]:
+    """parse_dns_server, or else a host name with an optional port (`resolver.school.local[:53]`, default 53),
+    which the server resolves itself when it forwards (proxy.py `_address`). ValueError saying what is wrong."""
+    try:
+        return parse_dns_server(value)
+    except ValueError as ip_error:
+        v = value.strip().lower()
+        host, sep, port = v.rpartition(":") if v.count(":") == 1 else (v, "", "")
+        if not (_HOSTNAME_RE.match(host) and not re.fullmatch(r"[0-9.]+", host)):  # an address-looking name is a bad address
+            raise ValueError("expected an IP address or a host name, with an optional port, e.g. 192.168.1.10, "
+                             "resolver.school.local:53 or [2001:db8::1]:53") from ip_error
+        if sep and (not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535):
+            raise ValueError("the port must be 1-65535") from None
+        return host, int(port) if sep else DEFAULT_DNS_PORT
+
+
+def _dns_server(setting: str, v: str, *, loopback: bool = True, names: bool = False) -> str:
+    """The DNS server setting as `ip:port` / `[v6]:port` (`name:port` with `names`); empty stays empty.
+    `loopback=False` refuses 127.0.0.1 and ::1 (the sinkhole would ask itself)."""
     if not v.strip():
         return ""
     try:
-        ip, port = parse_dns_server(v)
+        ip, port = (parse_dns_target if names else parse_dns_server)(v)
     except ValueError as e:
         raise _invalid(setting, str(e)) from None
-    if not loopback and ipaddress.ip_address(ip).is_loopback:
+    if not loopback and ipaddress.ip_address(ip).is_loopback:  # (only IP-only settings: names=False)
         raise _invalid(setting, "not a usable address: the sinkhole would ask itself")
     return f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
 
@@ -221,15 +242,16 @@ class AgentDnsSettings(BaseModel):
         return f"{host}:{port}"
 
     unfiltered_upstream: str = Field(
-        "", description="DNS server (IPv4 or IPv6 address, [ipv6]:port, default port 53) that queries of computers with a "
-        "staff member logged in are forwarded to instead of the sinkhole, when the policy lets staff skip the filter. "
-        "The intended value is the host's own resolver. Empty: the feature is off and everybody is filtered",
+        "", description="DNS server (IPv4 or IPv6 address, [ipv6]:port, or a host name; default port 53) that queries of "
+        "computers with a staff member logged in are forwarded to instead of the sinkhole, when the policy lets staff skip "
+        "the filter. A host name is resolved by this server itself (not through the sinkhole). The intended value is the "
+        "host's own resolver. Empty: the feature is off and everybody is filtered",
     )
 
     @field_validator("unfiltered_upstream")
     @classmethod
     def _v_unfiltered_upstream(cls, v: str) -> str:
-        return _dns_server("unfiltered_upstream", v)
+        return _dns_server("unfiltered_upstream", v, names=True)
 
     dns_primary: str = Field(
         "", description="Internet DNS server (IPv4 or IPv6 address, [ipv6]:port, default port 53) the sinkhole forwards "
@@ -264,6 +286,13 @@ class AgentDnsPolicy(BaseModel):
         "fail_open",
         description="When no route to the sinkhole works: fail_open keeps an unfiltered fallback DNS server on the "
         "computer so the internet still works; fail_closed removes it (no internet until a route works), for exams",
+    )
+    stop_port_holders: bool = Field(
+        True,
+        description="When the agent can't take its DNS port because a signed-in user's program holds it (a way to keep "
+        "the filter off), stop that program. Never while a staff member is signed in (their lookups aren't filtered "
+        "anyway). Off: the program is only named in the computer's DNS status, and the agent keeps trying. Services "
+        "are never stopped",
     )
     # `staff_unfiltered` used to be here; it is the dns module's unit-wide setting now (D-L4, migration 0028).
     # Old policy data that still has it is ignored.
@@ -310,6 +339,19 @@ async def agentdns_enabled(db: AsyncSession, device: Device) -> AgentDnsPolicy |
     """The policy if the resolver is on for this device, else None."""
     policy = await effective_policy(db, device)
     return policy if policy is not None and policy.enabled else None
+
+
+async def extra_blocked(db: AsyncSession, device: Device) -> frozenset[str]:
+    """The extra domains blocked for this device by its winning `dns` policy (building / room / device list; a more
+    specific one replaces the broader, no merging). Empty: none, the dns module is off for the unit, or invalid data."""
+    effective = await effective_policies(db, device.org_id, device=device, kinds={"dns"})
+    if (ep := effective.get("dns")) is None:
+        return frozenset()
+    try:
+        return frozenset(DnsListPolicy.model_validate(ep.policy.data).blocked)
+    except ValidationError:
+        log.warning("agentdns: dns policy %s has invalid data; ignored", ep.policy.id)
+        return frozenset()
 
 
 def lan_route(settings: AgentDnsSettings) -> tuple[str, int] | None:
@@ -360,16 +402,21 @@ async def unfiltered_target(db: AsyncSession, registry, device: Device, settings
     switch = await db.get(ModuleSetting, (device.org_id, "dns"))
     if not (switch and (switch.data or {}).get("staff_unfiltered") is True):  # fails closed: off unless set
         return None
-    if (directory := registry.get("directory")) is None or (session := directory.staff.domain_sessions.get(device.id)) is None:
+    if (directory := registry.get("directory")) is None:
         return None
-    from smp.core.context import principal_for_user  # ruff: ignore[import-outside-top-level]
-    from smp.modules.directory import lookup  # ruff: ignore[import-outside-top-level]
+    # A local administrator counted as staff by the directory setting local_admins_are_staff has no SMP user behind
+    # them: the staff flag is the whole decision.
+    if device.id not in directory.staff.local_admins:
+        if (session := directory.staff.domain_sessions.get(device.id)) is None:
+            return None
+        from smp.core.context import principal_for_user  # ruff: ignore[import-outside-top-level]
+        from smp.modules.directory import lookup  # ruff: ignore[import-outside-top-level]
 
-    user = await lookup.user_by_sid(db, device.org_id, session[1])
-    if user is None or user.disabled or not (await principal_for_user(db, user, registry)).can(UNFILTERED):
-        return None
+        user = await lookup.user_by_sid(db, device.org_id, session[1])
+        if user is None or user.disabled or not (await principal_for_user(db, user, registry)).can(UNFILTERED):
+            return None
     try:
-        return parse_dns_server(settings.unfiltered_upstream)
+        return parse_dns_target(settings.unfiltered_upstream)
     except ValueError:
         return None
 
@@ -448,11 +495,16 @@ class AgentDnsModule(Module):
         self.proxy = DohProxy(self)
         self.browser_lists = BrowserListCache()
         # device id -> what its agent last reported (api.py POST /agent/state), newest last. Memory only: the
-        # agent re-sends every 10 minutes. shortcut: not cleared when a device is deleted, only bounded
+        # agent re-sends every 10 minutes, and GET /status says "awaiting_report" until one could have come after a
+        # restart (a table for it would be written 10-minutely by every PC for a value that is stale within minutes).
+        # shortcut: not cleared when a device is deleted, only bounded
         # (api.MAX_REPORTS, oldest dropped); give it a core.device.deleted handler if that ever matters.
         self.reports: dict[uuid.UUID, Any] = {}
+        self.started = time.monotonic()  # for DeviceDns.awaiting_report
         # Devices resolving unfiltered now -> their org, for the audit entry when that changes (_note_unfiltered).
-        # shortcut: lost on restart, so a PC already unfiltered is audited as switching on once more.
+        # shortcut: lost on restart, so a PC already unfiltered is audited as switching on once more, and a role change
+        # wakes nobody for it until its agent heartbeats again (seconds: the long poll breaks and the agent retries
+        # after 1 s, doubling up to 30 s). Staff are not filtered meanwhile: that reads device.staff_session (a column).
         self._unfiltered: dict[uuid.UUID, uuid.UUID] = {}
 
     def router(self) -> APIRouter:
@@ -489,6 +541,27 @@ class AgentDnsModule(Module):
         for subject in ("dns.blocklist.updated", "dns.allowlist.updated"):
             bus.subscribe(subject, lists_changed)
 
+        bus.subscribe("core.modules.changed", self._modules_changed)
+
+    async def _modules_changed(self, event: Event) -> None:
+        """DNS switched off for a unit: forget what this module keeps in memory for it (the PCs' resolvers are
+        switched off by their next config, and nothing reads these any more). The proxy's cache is cleared in on_event."""
+        if (event.payload or {}).get("feature") != self.feature or event.org_id is None:
+            return
+        async with database.sessionmaker()() as s:
+            org = await s.get(Organization, event.org_id)
+            if org is None or self.registry is None or module_on(self.registry, org, self.name):
+                return
+            off = [d for d, o in self._unfiltered.items() if o == event.org_id]
+            # The unfiltered periods end here: close them in the audit log like a logoff would.
+            for device in (await s.execute(select(Device).where(Device.id.in_(off)))).scalars() if off else ():
+                await self._note_unfiltered(s, device, False)
+        for device_id in off:
+            self._unfiltered.pop(device_id, None)  # also those whose device row is gone
+        for device_id in [d for d, r in self.reports.items() if r.org_id == event.org_id]:
+            del self.reports[device_id]
+        self.browser_lists.invalidate(event.org_id)
+
     async def agent_config(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:
         """The "agentdns" section: absent unless the policy switches the resolver on for this PC.
         The same state gives the same section (the agent module hashes the config)."""
@@ -499,6 +572,9 @@ class AgentDnsModule(Module):
         unfiltered = await unfiltered_target(db, self.registry, device, settings) is not None
         await self._note_unfiltered(db, device, unfiltered)
         section: dict[str, Any] = {"enabled": True, "failure_mode": policy.failure_mode}
+        # A staff member's PC isn't filtered, so there is nothing to protect by closing their programs.
+        if policy.stop_port_holders and not unfiltered:
+            section["stop_port_holders"] = True  # additive: old agents ignore it (and stop nothing)
         lan = lan_route(settings)
         # A staff PC resolves through DoH only (the server forwards it, proxy.py), not by the sinkhole's own routes.
         if lan is not None and not unfiltered:
@@ -516,9 +592,17 @@ class AgentDnsModule(Module):
         # The browsers' block list is the school list too: a staff PC goes without it (D-L3). The agent clears its
         # browser policy when the field is missing, and it comes back with the next config after the logoff.
         browser = await self.browser_lists.get(device.org_id)
-        if browser.entries and not unfiltered:
-            section["browser_blocklist"] = list(browser.entries)
-        if browser.truncated and not unfiltered:
+        entries, truncated = list(browser.entries), browser.truncated
+        if extra := (await extra_blocked(db, device) if not unfiltered else frozenset()):
+            # The place's own domains come first (the browsers cut at 1000), and the version changes with them so the
+            # agent drops its DNS cache when a list of this PC changes.
+            entries = sorted(extra) + [e for e in entries if e not in extra]
+            if truncated := truncated or len(entries) > BROWSER_LIST_MAX:
+                entries = entries[:BROWSER_LIST_MAX]
+            section["lists_version"] += "." + hashlib.sha256("\n".join(sorted(extra)).encode()).hexdigest()[:8]
+        if entries and not unfiltered:
+            section["browser_blocklist"] = entries
+        if truncated and not unfiltered:
             section["browser_blocklist_truncated"] = True
         if unfiltered:  # keys only these PCs get: everybody else's config is as it was
             section["unfiltered"] = True

@@ -32,6 +32,7 @@ build/
 .ruff_cache/
 .mypy_cache/
 .coverage
+.coverage.*
 htmlcov/
 
 # ---- Node / web UI (WEBUI/.gitignore has the same, this catches other folders)

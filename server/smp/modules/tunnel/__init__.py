@@ -214,7 +214,7 @@ class TunnelModule(Module):
     async def agent_config(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:
         """The "tunnel" section: absent unless the tunnel is on for this PC, the settings
         name an endpoint and the gateway's key is known (it writes it to status.json).
-        "address" appears once the PC has registered its key."""
+        "address" and "peer_public_key" appear once the PC has registered its key."""
         if device.status != DeviceStatus.ACTIVE or not await tunnel_enabled(db, device):
             return None
         settings = await load_settings(db, device.org_id)
@@ -241,9 +241,12 @@ class TunnelModule(Module):
         }
         from smp.modules.tunnel.models import TunnelPeer
 
-        address = (await db.execute(select(TunnelPeer.address).where(TunnelPeer.device_id == device.id))).scalar_one_or_none()
-        if address is not None and allocator.in_pool(net, address):  # not one left over from an older subnet
-            section["address"] = address
+        peer = (await db.execute(select(TunnelPeer.address, TunnelPeer.public_key).where(TunnelPeer.device_id == device.id))).one_or_none()
+        if peer is not None and allocator.in_pool(net, peer.address):  # not one left over from an older subnet
+            section["address"] = peer.address
+            # The key the server holds for this PC: an agent whose own key differs (a restore older
+            # than a key rotation) registers again. Old agents ignore the field.
+            section["peer_public_key"] = peer.public_key
         return section
 
 

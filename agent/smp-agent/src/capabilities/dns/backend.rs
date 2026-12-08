@@ -21,12 +21,31 @@ pub struct AdapterReport {
     pub adapters: Vec<String>,
 }
 
+/// What `DnsBackend::port_holder` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortHolder {
+    /// The program(s), as "C:\\path\\x.exe (pid 4242, session 1)".
+    pub what: String,
+    /// They were stopped (the port should be free now).
+    pub stopped: bool,
+}
+
 pub trait DnsBackend: Send {
     /// A UDP socket bound to `addr` (always a loopback address). The generic version is a
     /// plain std socket; Windows adds SO_EXCLUSIVEADDRUSE so nobody else can bind next to it.
     fn bind_udp(&self, addr: SocketAddr) -> io::Result<UdpSocket>;
 
     fn bind_tcp(&self, addr: SocketAddr) -> io::Result<TcpListener>;
+
+    /// Called when the resolver can't bind its loopback `port`: which program of a signed-in user
+    /// holds it? A student can keep the filter off by taking the port while the agent restarts
+    /// (Windows lets any user bind port 53). With `stop` (the policy's `stop_port_holders`) such a
+    /// program is stopped; without, it is only named, for the report the school's admins see.
+    /// Services (session 0) are left alone: one may be a DNS server the PC's admins chose.
+    /// None when no such program was found.
+    fn port_holder(&self, _port: u16, _stop: bool) -> Option<PortHolder> {
+        None
+    }
 
     /// Set the physical adapters' DNS servers to `listen` (our loopback addresses). With
     /// `FailOpen` the servers they had stay behind ours as a fallback; with `FailClosed`
@@ -80,7 +99,7 @@ pub mod fake {
     use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
     use std::sync::{Arc, Mutex};
 
-    use super::{bind_tcp_std, bind_udp_std, AdapterReport, DnsBackend};
+    use super::{bind_tcp_std, bind_udp_std, AdapterReport, DnsBackend, PortHolder};
     use crate::capabilities::dns::config::{BrowserBlock, FailureMode};
 
     /// What the backend was asked, in order.
@@ -88,6 +107,7 @@ pub mod fake {
     pub enum Call {
         BindUdp(SocketAddr),
         BindTcp(SocketAddr),
+        PortHolder(u16, bool),
         Point(Vec<IpAddr>, FailureMode),
         Restore,
         Browser(bool),
@@ -111,6 +131,9 @@ pub mod fake {
         snapshot: Option<Vec<IpAddr>>,
         /// Binding these (loopback) ports fails, as if something else owned them.
         pub busy_ports: Vec<u16>,
+        /// Of those, the ones a signed-in user's program holds: `port_holder` names it, and stops it
+        /// (freeing the port) when asked to.
+        pub squatted_ports: Vec<u16>,
         /// `point_adapters` fails with this.
         pub fail_point: Option<String>,
         pub fail_browser: Option<String>,
@@ -131,6 +154,7 @@ pub mod fake {
                 adapter: AdapterState { servers: ORIGINAL_SERVERS.to_vec() },
                 snapshot: None,
                 busy_ports: Vec::new(),
+                squatted_ports: Vec::new(),
                 fail_point: None,
                 fail_browser: None,
                 fail_browser_list: None,
@@ -188,6 +212,19 @@ pub mod fake {
                 return Err(io::Error::new(io::ErrorKind::AddrInUse, "address in use (fake)"));
             }
             bind_tcp_std(addr)
+        }
+
+        fn port_holder(&self, port: u16, stop: bool) -> Option<PortHolder> {
+            let mut s = self.state.lock().unwrap();
+            s.calls.push(Call::PortHolder(port, stop));
+            if !s.squatted_ports.contains(&port) {
+                return None;
+            }
+            if stop {
+                s.squatted_ports.retain(|p| *p != port);
+                s.busy_ports.retain(|p| *p != port);
+            }
+            Some(PortHolder { what: "squatter.exe (pid 4242, session 1)".into(), stopped: stop })
         }
 
         fn point_adapters(&mut self, listen: &[IpAddr], mode: FailureMode) -> Result<AdapterReport, String> {

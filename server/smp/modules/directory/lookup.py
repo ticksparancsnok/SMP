@@ -24,10 +24,15 @@ from smp.modules.directory.desired import STAFF_GROUP_KEY
 from smp.modules.directory.ldapconn import DirectoryError
 from smp.modules.directory.models import KIND_ROLEGROUP, KIND_USER, STATE_ACTIVE, DirectoryObject
 
-# org id -> objectSid of its SMP-Staff group. Only a found SID is kept: the group's SID never changes while it exists.
-# shortcut: a group deleted and re-made (new SID) is not noticed until the server restarts; upgrade when that happens.
+# org id -> objectSid of its SMP-Staff group. Only a found SID is kept; every directory sync forgets them
+# (forget_group_sids), so a group deleted and re-made (new SID) is noticed at the next sync.
 _staff_group_sids: dict[uuid.UUID, str] = {}
 _guest_group_sids: dict[uuid.UUID, str] = {}  # the same for SMP-Guests
+
+
+def forget_group_sids(org_id: uuid.UUID) -> None:
+    _staff_group_sids.pop(org_id, None)
+    _guest_group_sids.pop(org_id, None)
 
 
 async def unit_of_org_id(org_id: uuid.UUID, session: AsyncSession | None = None) -> Unit:

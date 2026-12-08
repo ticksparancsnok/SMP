@@ -10,6 +10,7 @@ Module.agent_config(); this module delivers it and wakes long-polling agents whe
 something they depend on changes. Protocol details: crypto.py and api.py.
 """
 
+import asyncio
 import ipaddress
 import uuid
 
@@ -43,6 +44,12 @@ class AgentSettings(BaseModel):
         443, ge=1, le=65535,
         description="HTTPS port of the server on the school network (used with the address above; "
         "the same certificate requirement applies)",
+    )
+    repair_agent_at_boot: bool = Field(
+        True, description="The domain controller's Group Policy puts a start-up script on every domain PC that checks "
+        "the agent at boot and reinstalls it when it is missing or broken (it needs this server's public address). "
+        "Off: the script is left out of the policy. Applies to a unit with its own domain controller; the change "
+        "reaches the policy within about a minute",
     )
 
     # PydanticCustomError, not ValueError: the settings endpoint puts pydantic's error list
@@ -97,6 +104,7 @@ class AgentModule(Module):
         self.hub = AgentHub()
         # Twice the allowed clock skew: a signature can't be valid for longer than that.
         self.replay = ReplayGuard(ttl_seconds=2 * MAX_SKEW_SECONDS)
+        self._dc_settings: asyncio.Task[None] | None = None
 
     def router(self) -> APIRouter:
         from smp.modules.agent.api import router
@@ -114,6 +122,25 @@ class AgentModule(Module):
 
         for subject in self.WAKE_ON:
             bus.subscribe(subject, wake)
+
+        async def settings_changed(event) -> None:
+            if (event.payload or {}).get("module") == self.name and event.org_id is not None:
+                from smp.modules.agent import dcsettings
+
+                await dcsettings.sync_one(event.org_id)
+
+        bus.subscribe("core.settings.changed", settings_changed)
+
+    async def startup(self) -> None:
+        from smp.modules.agent import dcsettings
+
+        self._dc_settings = asyncio.create_task(dcsettings.loop(), name="agent-dc-settings")
+
+    async def shutdown(self) -> None:
+        task, self._dc_settings = self._dc_settings, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 from smp.modules.agent import models  # noqa: E402, F401  (so Alembic sees the tables)

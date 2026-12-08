@@ -23,7 +23,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 
 from smp.core import db
 from smp.core.config import get_settings
@@ -36,6 +36,8 @@ from smp.modules.directory.ldapconn import DirectoryError
 from smp.modules.domainjoin import (
     KIND,
     NAME_HELP,
+    NAME_TAKEN,
+    NAME_TAKEN_DC,
     agentdns_applies,
     begin_leave,
     cancel_leave,
@@ -103,6 +105,7 @@ class DomainJoinService:
         self._task: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._inflight: set[str] = set()  # DC request ids being waited for
+        self._names: set[tuple[uuid.UUID, str]] = set()  # (org, NAME) being provisioned right now: one PC per name
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -214,8 +217,18 @@ class DomainJoinService:
                 .with_for_update(of=DomainJoin))).all()
             for row, device in rows:
                 before = row.state
-                if leave_wanted_for(org, device):
-                    begin_leave(row)
+                if row.repairing and (device.retiring_at is not None or domain_off(org)
+                                      or row.state not in (*m.LEAVE_IN_PROGRESS, m.LEFT)):
+                    row.repairing = False  # a retire or Domain off wins over a repair; a row that moved on has nothing to repair
+                if row.repairing and row.state == m.LEFT:
+                    # The repair's second half: the PC is in a workgroup; join again with its account (the trust is new).
+                    row.repairing, row.state, row.reuse, row.attempts, row.next_attempt_at, row.last_error = (
+                        False, m.REQUESTED, True, 0, None, None)
+                elif leave_wanted_for(org, device, row):
+                    # Domain off leaves a PC that never joined as it is (Domain on carries on from that state instead of
+                    # provisioning it again from `left`); only a retire settles it as left.
+                    if device.retiring_at is not None or row.state in m.NEEDS_LEAVE:
+                        begin_leave(row)
                 else:
                     cancel_leave(row)
                 if row.state != before:
@@ -309,8 +322,33 @@ class DomainJoinService:
         row.blob_enc = row.blob_created_at = None
         audit(s, device, "domainjoin.invalid_name", {"hostname": device.hostname}, building_ids)
 
+    @staticmethod
+    async def _name_holder(s, device: Device) -> uuid.UUID | None:
+        """Another PC of the unit that holds the domain account named like `device` now, or is being given it: its account
+        is in use (or about to be), so it must never be reset and handed to `device` (a PC renamed to another's name).
+        A PC that left the domain, or was retired (a dead PC, retired at once with force: it never leaves by itself), no
+        longer holds its account: a replacement PC with its name may take it over. That retire is the manager's way out
+        of NAME_TAKEN, and only someone who may retire the old PC can take it.
+        An account is matched by its own name (the CN of `computer_dn`), not by `machine_name`: a PC refused here keeps the
+        name it asked for in `machine_name`, and must not lock the real holder out of its own account."""
+        name = device.hostname.upper()  # a NetBIOS name (checked before): no LIKE wildcards, nothing to escape in a DN
+        return await s.scalar(select(DomainJoin.device_id).join(Device, Device.id == DomainJoin.device_id).where(
+            DomainJoin.org_id == device.org_id, DomainJoin.device_id != device.id, Device.status != DeviceStatus.RETIRED,
+            or_((DomainJoin.state == m.PROVISIONING) & (func.upper(DomainJoin.machine_name) == name),
+                (DomainJoin.state != m.LEFT) & func.upper(DomainJoin.computer_dn).like(f"CN={name},%")),
+        ).limit(1))
+
+    @staticmethod
+    def _expected_sid(row: DomainJoin, name: str) -> str | None:
+        """The SID of this PC's own account when that account is the one named `name` (the DC then refuses to reuse an
+        account under that name with another SID). None when the PC has none yet, or its account has another name."""
+        if row.computer_sid is None or row.computer_dn is None:
+            return None
+        return row.computer_sid if row.computer_dn.split(",", 1)[0].upper() == f"CN={name}".upper() else None
+
     async def _provision(self, device_id: uuid.UUID, unit: Unit | None = None) -> str:
         """Ask the DC (the queue) of `unit` for one PC's blob. Returns "ok", "failed" or "timeout". Never raises."""
+        claimed: tuple[uuid.UUID, str] | None = None
         try:
             async with db.sessionmaker()() as s:
                 device = await s.get(Device, device_id)
@@ -321,7 +359,21 @@ class DomainJoinService:
                     self._set_invalid_name(s, device, row, await building_ids_of(s, device))
                     await s.commit()
                     return "failed"
-                name, reuse = device.hostname, row.reuse
+                # One PC per name at a time (no await between the check and the claim), then: is it another PC's?
+                key = (device.org_id, device.hostname.upper())
+                if key in self._names:
+                    return "failed"  # another PC is being joined under this name right now: the next pass decides
+                self._names.add(key)
+                claimed = key
+                holder = await self._name_holder(s, device)
+                if holder is not None:
+                    row.state, row.machine_name, row.last_error = m.INVALID_NAME, device.hostname, NAME_TAKEN
+                    row.blob_enc = row.blob_created_at = None
+                    audit(s, device, "domainjoin.name_taken", {"hostname": device.hostname, "holder_device_id": str(holder)},
+                          await building_ids_of(s, device))
+                    await s.commit()
+                    return "failed"
+                name, reuse, expect_sid = device.hostname, row.reuse, self._expected_sid(row, device.hostname)
                 row.state, row.machine_name = m.PROVISIONING, name
                 row.attempts += 1
                 await s.commit()
@@ -336,7 +388,10 @@ class DomainJoinService:
                     await self._failed(device_id, f"the domain's OU for the computer is not available: {e}", reuse)
                     return "failed"
             try:
-                result = await dcqueue.run_job(name, ou_dn, reuse, self._inflight, unit)
+                # owner: the DC tags an account it makes with it, so this PC (and no other) can get it again
+                # when the answer is lost (a timeout) and the server never learnt the account's SID.
+                result = await dcqueue.run_job(name, ou_dn, reuse, self._inflight, unit, expect_sid=expect_sid,
+                                               owner=str(device_id))
             except dcqueue.JobTimeout as e:
                 await self._failed(device_id, str(e), True)  # it may have made the account anyway
                 return "timeout"
@@ -344,7 +399,10 @@ class DomainJoinService:
                 await self._requeue(device_id, str(e))
                 return "timeout"
             except dcqueue.JobFailed as e:
-                await self._failed(device_id, str(e), reuse)
+                if e.code == dcqueue.NAME_TAKEN:
+                    await self._taken_on_dc(device_id, str(e))
+                else:
+                    await self._failed(device_id, str(e), reuse)
                 return "failed"
             await self._stored(device_id, ou_dn, result)
             return "ok"
@@ -357,6 +415,9 @@ class DomainJoinService:
             except Exception:
                 log.exception("domainjoin: could not record the failure for %s", device_id)
             return "failed"
+        finally:
+            if claimed is not None:
+                self._names.discard(claimed)
 
     async def _requeue(self, device_id: uuid.UUID, reason: str) -> None:
         async with db.sessionmaker()() as s:
@@ -381,6 +442,22 @@ class DomainJoinService:
                       await building_ids_of(s, device))
             await s.commit()
 
+    async def _taken_on_dc(self, device_id: uuid.UUID, error: str) -> None:
+        """The DC has an account under the PC's name that nothing shows is this PC's (a retired or deleted PC's leftover,
+        one made by hand, or one made before the DC tagged its accounts and whose SID was never recorded here). It was
+        not touched. Like NAME_TAKEN, it waits for a rename or a person (Retry join: api.py, which can hand a retired
+        device's account over)."""
+        async with db.sessionmaker()() as s:
+            device = await s.get(Device, device_id)
+            row = (await s.execute(select(DomainJoin).where(DomainJoin.device_id == device_id))).scalar_one_or_none()
+            if device is None or row is None or row.state != m.PROVISIONING:
+                return
+            row.state, row.last_error, row.next_attempt_at = m.INVALID_NAME, NAME_TAKEN_DC, None
+            row.blob_enc = row.blob_created_at = None
+            audit(s, device, "domainjoin.name_taken", {"hostname": device.hostname, "by": "domain_controller",
+                                                       "error": error[:ERROR_MAX]}, await building_ids_of(s, device))
+            await s.commit()
+
     async def _stored(self, device_id: uuid.UUID, ou_dn: str, result: dcqueue.JobResult) -> None:
         async with db.sessionmaker()() as s:
             device = await s.get(Device, device_id)
@@ -388,11 +465,15 @@ class DomainJoinService:
             if device is None or row is None or row.state != m.PROVISIONING:
                 return  # removed meanwhile, or the PC started to leave: the account stays (a rejoin reuses it), the blob is dropped
             row.state, row.machine_name = m.READY, result.machine_name
-            row.computer_dn, row.computer_sid = result.dn, result.sid
+            if result.dn is not None and result.sid is not None:  # (a DC that could not read the account back says why)
+                row.computer_dn, row.computer_sid = result.dn, result.sid
             row.blob_enc, row.blob_created_at, row.delivered_at = encrypt_secret(result.savefile_b64), now(), None
             row.last_error, row.attempts, row.next_attempt_at, row.reuse = None, 0, None, False
-            audit(s, device, "domainjoin.provisioned", {"hostname": device.hostname, "machine_name": result.machine_name, "ou": ou_dn},
-                  await building_ids_of(s, device))
+            details = {"hostname": device.hostname, "machine_name": result.machine_name, "ou": ou_dn}
+            if result.warning:  # the join file is good; e.g. the account could not be moved to its room
+                log.warning("domainjoin: %s: the domain controller says: %s", result.machine_name, result.warning)
+                details["warning"] = result.warning
+            audit(s, device, "domainjoin.provisioned", details, await building_ids_of(s, device))
             org_id, computer_dn = device.org_id, row.computer_dn
             await s.commit()
         if self.bus is not None:

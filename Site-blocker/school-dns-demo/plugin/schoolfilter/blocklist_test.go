@@ -5,7 +5,9 @@
 package schoolfilter
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +15,10 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/coredns/caddy"
+	"github.com/coredns/coredns/core/dnsserver"
 )
 
 func TestMatchExactAndSubdomain(t *testing.T) {
@@ -213,5 +219,208 @@ func TestMissingBlocklistFileStartsEmpty(t *testing.T) {
 	}
 	if reloaded, err := LoadBlocklist(path); err != nil || reloaded.Count() != 1 {
 		t.Fatalf("after the first sync the file must load: %v", err)
+	}
+}
+
+// entries: n valid entries (what a sync carries), named after tag.
+func entries(tag string, n int) []Entry {
+	out := make([]Entry, n)
+	for i := range out {
+		out[i] = Entry{Domain: fmt.Sprintf("%s-%d.example", tag, i), IncludeSubdomains: true, Reason: strings.Repeat("r", 40),
+			AddedBy: "imported by: admin", AddedAt: "2026-11-22T00:00:00Z"}
+	}
+	return out
+}
+
+func TestSaveReplacesTheFileAtomically(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "blocklist.json")
+	list := NewBlocklist()
+	if err := list.Replace(entries("old", 50), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := list.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Someone (a crash, in effect) still sees the file as it was while the new one is written:
+	// the new file must be a new inode put in place by a rename, never the old one rewritten.
+	reader, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+
+	if err := list.Replace(entries("new", 3), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := list.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	seen, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(seen, old) {
+		t.Errorf("the old file was rewritten in place (%d bytes seen, %d before): a crash mid-write would leave half a file", len(seen), len(old))
+	}
+	if reloaded, err := LoadBlocklist(path); err != nil || reloaded.Count() != 3 {
+		t.Fatalf("after the save: %v", err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o640 {
+		t.Errorf("the file's mode is not kept: %v %v", info.Mode(), err)
+	}
+	if names, _ := os.ReadDir(dir); len(names) != 1 {
+		t.Errorf("temporary files left behind: %v", names)
+	}
+}
+
+func TestSaveOfANewFileIsWorldReadable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "blocklist.json")
+	if err := NewBlocklist().Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm()&0o644 != 0o644 || info.Mode().Perm()&0o133 != 0 {
+		t.Errorf("a new blocklist.json: mode %v (%v), want 0644 as os.WriteFile made it", info.Mode(), err)
+	}
+}
+
+func TestConcurrentSavesLeaveTheNewestWholeFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "blocklist.json")
+	list := NewBlocklist()
+	big, small := entries("big", 10000), entries("small", 1)
+	for round := 0; round < 5; round++ {
+		// A big sync is being saved (it takes a while to encode) when a teacher's entry changes the
+		// lists and is saved too (quickly). Whatever the timing, the file must end up whole and
+		// holding the lists as they are now.
+		if err := list.Replace(big, nil); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error)
+		go func() { done <- list.Save(path) }()
+		time.Sleep(time.Millisecond) // let the big save take its snapshot
+		if err := list.Replace(small, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := list.Save(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		reloaded, err := LoadBlocklist(path)
+		if err != nil {
+			t.Fatalf("round %d: concurrent saves left a file that doesn't load: %v", round, err)
+		}
+		if reloaded.Count() != list.Count() {
+			t.Fatalf("round %d: the file has %d entries, the lists %d: an older save landed last", round, reloaded.Count(), list.Count())
+		}
+	}
+}
+
+func TestSaveRefusesListsThatWouldNotLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "blocklist.json")
+	list := NewBlocklist()
+	if err := list.Replace(entries("good", 2), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := list.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []Entry{
+		{Domain: "no-author.example", AddedAt: "2026-11-22T00:00:00Z"},
+		{Domain: "no-date.example", AddedBy: "admin"},
+		{Domain: "bad-date.example", AddedBy: "admin", AddedAt: "2026-11-22 00:00"},
+	} {
+		if err := list.Replace(append(entries("good", 2), bad), nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := list.Save(path); err == nil {
+			t.Errorf("%s: saved, but the next start would refuse the file", bad.Domain)
+		}
+		if reloaded, err := LoadBlocklist(path); err != nil || reloaded.Count() != 2 {
+			t.Fatalf("%s: the last good file is gone: %v", bad.Domain, err)
+		}
+	}
+}
+
+func TestSyncRefusesWhatTheLoaderWouldRefuse(t *testing.T) {
+	s, h := newTestFilter(t, testToken)
+	if rec := syncLists(t, h, ""); rec.Code != http.StatusOK {
+		t.Fatalf("sync: %d %s", rec.Code, rec.Body.String())
+	}
+	for name, entry := range map[string]string{
+		"no addedBy":    `{"domain":"x.example","addedAt":"2026-11-22T00:00:00Z"}`,
+		"empty addedBy": `{"domain":"x.example","addedBy":"","addedAt":"2026-11-22T00:00:00Z"}`,
+		"no addedAt":    `{"domain":"x.example","addedBy":"admin"}`,
+		"bad addedAt":   `{"domain":"x.example","addedBy":"admin","addedAt":"22/11/2026"}`,
+	} {
+		for _, list := range []string{"entries", "allowlist"} {
+			body := `{"entries":[` + entry + `]}`
+			if list == "allowlist" {
+				body = `{"entries":[],"allowlist":[` + entry + `]}`
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/blocklist/sync", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+testToken)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("%s in %s: status %d, want 400", name, list, rec.Code)
+			}
+			if _, blocked := s.blocklist.Match("blocked.example"); !blocked || s.blocklist.AllowCount() != 0 {
+				t.Errorf("%s in %s: a refused sync changed the lists", name, list)
+			}
+			if _, err := LoadBlocklist(s.blocklistPath); err != nil {
+				t.Fatalf("%s in %s: the next start would refuse the saved file: %v", name, list, err)
+			}
+		}
+	}
+}
+
+func TestUnloadableBlocklistKeepsDNSUp(t *testing.T) {
+	t.Setenv("BLOCKLIST_PATH", "")
+	t.Setenv("SINKHOLE_IP", "")
+	path := filepath.Join(t.TempDir(), "blocklist.json")
+	if err := os.WriteFile(path, []byte(`{"entries":[{"domain":"half.exa`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := caddy.NewTestController("dns", "schoolfilter "+path+" 10.0.0.9 127.0.0.1:0 "+testToken)
+	if err := setup(c); err != nil {
+		t.Fatalf("a blocklist.json that can't be loaded stopped the server (no DNS for the school): %v", err)
+	}
+	s, ok := dnsserver.GetConfig(c).Plugin[0](nil).(*SchoolFilter)
+	if !ok {
+		t.Fatal("schoolfilter not set up")
+	}
+	if s.blocklist.Count() != 0 {
+		t.Errorf("want empty lists, got %d entries", s.blocklist.Count())
+	}
+	if _, blocked := s.blocklist.Match("dns.google"); !blocked {
+		t.Error("the built-in private DNS blocks must still apply")
+	}
+	status := func() string {
+		req := httptest.NewRequest(http.MethodGet, "/api/blocklist/status", nil)
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		rec := httptest.NewRecorder()
+		s.routes().ServeHTTP(rec, req)
+		return rec.Body.String()
+	}
+	if got := status(); !strings.Contains(got, `"loadError":"parse blocklist`) {
+		t.Errorf("status doesn't tell the lists could not be loaded: %s", got)
+	}
+	if rec := syncLists(t, s.routes(), ""); rec.Code != http.StatusOK {
+		t.Fatalf("sync: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := status(); strings.Contains(got, "loadError") {
+		t.Errorf("a sync replaced the lists, but status still reports the load error: %s", got)
+	}
+	if reloaded, err := LoadBlocklist(path); err != nil || reloaded.Count() != 1 {
+		t.Errorf("after the sync the file must load: %v", err)
 	}
 }

@@ -1,0 +1,13 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+# Development only: publishes the database on this host's 127.0.0.1:SMP_DB_PORT (default 5432),
+# for a server run outside Docker (server/README.md) and for the tests. A school's stack
+# never uses it: there the database is reachable only inside the docker network.
+#   docker compose -f docker-compose.yml -f docker-compose.dev-db.yml up -d db
+
+services:
+  db:
+    ports:
+      - "127.0.0.1:${SMP_DB_PORT:-5432}:5432"

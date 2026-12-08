@@ -63,7 +63,11 @@ _sessionmaker: async_sessionmaker[AsyncSession] | None = None
 def init_engine(url: str | None = None) -> AsyncEngine:
     global _engine, _sessionmaker
     settings = get_settings()
-    _engine = create_async_engine(url or settings.database_url, echo=settings.db_echo, pool_pre_ping=True)
+    # hide_parameters: a failed statement's error (and so the server log) names the statement, never the values
+    # sent with it, which can be password hashes, encrypted one-time passwords or pupils' personal data.
+    _engine = create_async_engine(
+        url or settings.database_url, echo=settings.db_echo, pool_pre_ping=True, hide_parameters=True
+    )
     _sessionmaker = async_sessionmaker(_engine, expire_on_commit=False)
     return _engine
 

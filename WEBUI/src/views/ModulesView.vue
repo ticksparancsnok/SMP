@@ -4,12 +4,12 @@
   Attribution required in modified versions: see NOTICE
 -->
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { api, errorText } from '../api/client'
+import { computed, onMounted, ref, watch } from 'vue'
+import { ApiError, api, errorText } from '../api/client'
 import type { components } from '../api/schema'
 import Modal from '../components/Modal.vue'
 import { t, tOr } from '../i18n'
-import { loadSession } from '../session'
+import { loadSession, session } from '../session'
 
 type Feature = components['schemas']['FeatureOut']
 type FeatureToggled = components['schemas']['FeatureToggleOut']
@@ -44,8 +44,33 @@ async function load() {
 }
 onMounted(load)
 
+// A switch made in another tab or by another admin reaches the session through App's refresh (focus / every
+// minute): the enabled modules change, so read the list again (quietly: a failed read keeps what is shown).
+const enabledModules = computed(() => session.modules.map((m) => m.name).join(','))
+watch(enabledModules, async () => {
+  try {
+    features.value = await api.get<Feature[]>('/modules/features')
+  } catch {
+    /* next refresh */
+  }
+})
+
 const put = (feature: string, enabled: boolean, dry_run: boolean) =>
   api.put<FeatureToggled>(`/modules/features/${feature}`, { enabled, dry_run })
+
+/** errorText, with the module names of module.requires turned into feature titles (module.required_by already
+ *  carries feature names). */
+function failText(e: unknown): string {
+  if (e instanceof ApiError && e.code === 'module.requires' && e.params.requires != null) {
+    const mods = String(e.params.requires).split(',')
+    return errorText(new ApiError(e.status, e.detail, e.code, { ...e.params, requires: titles(moduleFeatures(mods)).join(',') }))
+  }
+  if (e instanceof ApiError && e.code === 'module.required_by' && e.params.required_by != null) {
+    const fs = String(e.params.required_by).split(',')
+    return errorText(new ApiError(e.status, e.detail, e.code, { ...e.params, required_by: titles(fs).join(',') }))
+  }
+  return errorText(e)
+}
 
 /** The checkbox was clicked. It only shows the server's state, so put it back until the change is confirmed. */
 async function ask(f: Feature, ev: Event) {
@@ -60,7 +85,7 @@ async function ask(f: Feature, ev: Event) {
       const r = await put(f.feature, enabled, true)
       pending.value = { feature: f, enabled, domain: (r.details?.domain ?? {}) as DomainCounts }
     } catch (e) {
-      error.value = errorText(e)
+      error.value = failText(e)
     } finally {
       busy.value = false
     }
@@ -82,8 +107,8 @@ async function apply(p: Pending) {
     await loadSession() // nav, settings and the policy editor follow the switch
   } catch (e) {
     // inside the dialog when there is one, so the error isn't hidden behind it
-    if (pending.value) dialogError.value = errorText(e)
-    else error.value = errorText(e)
+    if (pending.value) dialogError.value = failText(e)
+    else error.value = failText(e)
   } finally {
     busy.value = false
   }
@@ -92,6 +117,16 @@ async function apply(p: Pending) {
 const title = (f: Feature) => tOr(`modules.feature.${f.feature}`, f.feature)
 // Domain with an external DC: locked on purpose, not a problem to show in red (see domainjoin feature_available).
 const externalDc = (f: Feature) => f.feature === 'domain' && !f.available && !!f.reason?.includes('external')
+const titles = (list: string[]) => list.map((n) => tOr(`modules.feature.${n}`, n))
+const names = (list: string[]) => titles(list).join(', ')
+const requiredBy = (f: Feature) => f.required_by ?? []
+const missing = (f: Feature) => f.requires_missing ?? []
+// requires_missing holds module names: show the title of the feature each one belongs to.
+const moduleFeatures = (mods: string[]) => [...new Set(mods.map((m) => features.value.find((x) => x.modules.includes(m))?.feature ?? m))]
+const missingTitles = (f: Feature) => names(moduleFeatures(missing(f)))
+// Locked: can't switch on while unavailable. Off stays possible (the server decides: a unit whose DC files are gone
+// can still make the PCs leave), except for Domain with an external DC, where hand-joined PCs would leave.
+const locked = (f: Feature) => (!f.available && (!f.enabled || externalDc(f))) || (f.enabled && !!requiredBy(f).length)
 const counts = (n: number | undefined) => (n === undefined ? t('modules.domain.unknown') : String(n))
 </script>
 
@@ -113,7 +148,7 @@ const counts = (n: number | undefined) => (n === undefined ? t('modules.domain.u
             type="checkbox"
             role="switch"
             :checked="f.enabled"
-            :disabled="busy || (!f.available && (!f.enabled || f.feature === 'domain'))"
+            :disabled="busy || locked(f)"
             :aria-label="title(f)"
             @change="ask(f, $event)"
           />
@@ -122,8 +157,10 @@ const counts = (n: number | undefined) => (n === undefined ? t('modules.domain.u
       </div>
       <p v-if="externalDc(f)" class="muted small">{{ t('modules.domain.external') }}</p>
       <p v-else-if="!f.available" class="alert err">
-        {{ f.feature === 'domain' ? t('modules.domain.unavailable') : f.reason || t('modules.unavailable') }}
+        <template v-if="missing(f).length">{{ t('modules.requires_missing', { features: missingTitles(f) }) }}</template>
+        <template v-else>{{ f.feature === 'domain' ? t('modules.domain.unavailable') : f.reason || t('modules.unavailable') }}</template>
       </p>
+      <p v-if="f.enabled && requiredBy(f).length" class="muted small">{{ t('modules.required_by', { features: names(requiredBy(f)) }) }}</p>
       <p class="small"><strong>{{ t('modules.off_means') }}</strong> {{ tOr(`modules.off.${f.feature}`, '') }}</p>
       <p v-if="f.feature === 'domain'" class="small"><strong>{{ t('modules.on_means') }}</strong> {{ t('modules.on.domain') }}</p>
     </section>

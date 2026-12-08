@@ -27,7 +27,6 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from ldap3.utils.conv import escape_filter_chars
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,6 +39,7 @@ from smp.core.roles import STUDENT, TEACHER
 from smp.core.usernames import check_username
 from smp.modules.directory import DirectorySettings, ldapconn, lookup
 from smp.modules.directory.desired import STAFF_GROUP_KEY
+from smp.modules.directory.ldapclient import escape_filter
 from smp.modules.directory.ldapdir import LdapDir, LdapOpError, norm_dn, parse_entry, parse_guid, parse_sid
 from smp.modules.directory.models import KIND_ROLEGROUP, KIND_USER, STATE_ACTIVE, DirectoryObject
 
@@ -93,16 +93,16 @@ def _one(decoded: dict[str, list[str]], key: str) -> str:
 def _find_group(ld: LdapDir, base_dn: str, ref: str) -> _Group | None:
     try:
         if "=" in ref:  # a DN (a sAMAccountName cannot contain "=")
-            entries = [e for e in ld._paged(ref, "(objectClass=group)", GROUP_ATTRS) if norm_dn(e["dn"]) == norm_dn(ref)]
+            entries = [e for e in ld._paged(ref, "(objectClass=group)", GROUP_ATTRS) if norm_dn(e.dn) == norm_dn(ref)]
         else:
-            entries = ld._paged(base_dn, f"(&(objectClass=group)(sAMAccountName={escape_filter_chars(ref)}))", GROUP_ATTRS)
+            entries = ld._paged(base_dn, f"(&(objectClass=group)(sAMAccountName={escape_filter(ref)}))", GROUP_ATTRS)
     except LdapOpError:  # no such object, or not readable
         return None
     for e in entries:
         decoded, raw = parse_entry(e)
         guid, sid = _first(raw, "objectguid"), _first(raw, "objectsid")
         if len(guid) == 16:
-            return _Group(e["dn"], parse_guid(guid), parse_sid(sid) if len(sid) >= 8 else None,
+            return _Group(e.dn, parse_guid(guid), parse_sid(sid) if len(sid) >= 8 else None,
                           next(iter(decoded.get("samaccountname") or []), None))
     return None
 
@@ -110,7 +110,7 @@ def _find_group(ld: LdapDir, base_dn: str, ref: str) -> _Group | None:
 def _members(ld: LdapDir, base_dn: str, group_dn: str) -> dict[str, _Person]:
     # shortcut: memberOf leaves out the primary group (usually Domain Users); upgrade: also match primaryGroupID = the group's
     # RID if a school maps its students that way.
-    flt = f"(&(objectCategory=person)(objectClass=user)(memberOf:{IN_CHAIN}:={escape_filter_chars(group_dn)}))"
+    flt = f"(&(objectCategory=person)(objectClass=user)(memberOf:{IN_CHAIN}:={escape_filter(group_dn)}))"
     out: dict[str, _Person] = {}
     for e in ld._paged(base_dn, flt, USER_ATTRS):
         decoded, raw = parse_entry(e)
@@ -121,7 +121,7 @@ def _members(ld: LdapDir, base_dn: str, group_dn: str) -> dict[str, _Person]:
             uac = int(_one(decoded, "useraccountcontrol") or 0)
         except ValueError:
             uac = 0
-        out[parse_guid(guid)] = _Person(e["dn"], parse_guid(guid), parse_sid(sid) if len(sid) >= 8 else None,
+        out[parse_guid(guid)] = _Person(e.dn, parse_guid(guid), parse_sid(sid) if len(sid) >= 8 else None,
                                         _one(decoded, "samaccountname"), _one(decoded, "displayname"), _one(decoded, "mail"), uac)
     return out
 

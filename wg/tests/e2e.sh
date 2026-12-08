@@ -1,4 +1,5 @@
 #!/bin/bash
+# shellcheck disable=SC2015  # `check && ok || bad`: ok and bad always return 0
 # Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
@@ -26,16 +27,27 @@ GWIP=172.29.77.10
 fail=0
 pass=0
 
-cleanup() {
+# wgm_down: remove the containers and the network (also before setup: a killed run leaves them)
+wgm_down() {
     docker rm -f wgm-gw wgm-p0 wgm-pa1 wgm-pa2 wgm-pb1 wgm-dc0 wgm-dca wgm-dcb wgm-dns0 wgm-dnsa wgm-dnsb > /dev/null 2>&1
     docker network rm "$NET" > /dev/null 2>&1
+}
+cleanup() {
+    wgm_down
     docker run --rm -v "$T:/t" alpine sh -c 'rm -rf /t/*' > /dev/null 2>&1
     rm -rf "$T"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# Ctrl-C or a cancelled CI job: stop here (the EXIT trap cleans up), do not carry on without containers
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 ok() { pass=$((pass + 1)); echo "ok   $*"; }
-bad() { fail=$((fail + 1)); echo "FAIL $*"; }
+bad() {
+    fail=$((fail + 1))
+    echo "FAIL $*"
+    [ -z "${GITHUB_ACTIONS:-}" ] || printf '::error title=wg e2e test::%s\n' "${*%%$'\n'*}"  # first line only
+}
 
 # expect NAME WANT(0|1) -- command...: run in a PC container, 0 = must succeed, 1 = must fail
 expect() {
@@ -74,6 +86,7 @@ publish() { mv "$T/peers.new" "$T/shared/peers.json"; }
 # ---- setup -------------------------------------------------------------------------
 
 mkdir -p "$T/shared" "$T/data"
+wgm_down
 docker image inspect "$IMG" > /dev/null 2>&1 || docker build -q -t "$IMG" "$here" > /dev/null || { echo "cannot build the image"; exit 2; }
 docker network create --subnet 172.29.77.0/24 "$NET" > /dev/null || exit 2
 

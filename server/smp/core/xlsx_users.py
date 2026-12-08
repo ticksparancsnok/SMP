@@ -20,6 +20,7 @@ as coded English messages (see errors.py).
 
 import io
 import re
+import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -52,6 +53,9 @@ FILE_NAMES: dict[Lang, tuple[str, str, str]] = {
 DATETIME_FORMATS: dict[Lang, str] = {"en": "%Y-%m-%d %H:%M", "hu": "%Y.%m.%d. %H:%M"}
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 MAX_ROWS = 5000
+MAX_SCANNED_ROWS = 20 * MAX_ROWS  # blank lines included: a sheet of empty rows must not take minutes either
+MAX_UNPACKED = 64 * 1024 * 1024  # an .xlsx is a zip: what its members unpack to (a real list of 5000 is ~1 MB)
+MAX_MEMBERS = 1000
 MAX_TEXT = 200  # name and class name length
 
 SAMPLE_ROWS = [
@@ -114,10 +118,28 @@ def _text(v: Any) -> str:
     return str(v).strip()
 
 
+def _too_big(data: bytes) -> str | None:
+    """Why the zip is refused before it is opened: a few hundred KB can unpack to gigabytes. The sizes come
+    from the zip's directory; zipfile never unpacks a member past its stated size (and checks its CRC)."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            members = z.infolist()
+    except (zipfile.BadZipFile, ValueError, OSError):
+        return None  # not a zip: load_workbook says what it is
+    if len(members) > MAX_MEMBERS:
+        return f"more than {MAX_MEMBERS} parts"
+    if sum(m.file_size for m in members) > MAX_UNPACKED:
+        return f"unpacks to more than {MAX_UNPACKED // (1024 * 1024)} MB"
+    return None
+
+
 def read_users(data: bytes) -> ParseResult:
     """Parse and validate an import file. Never raises for bad content; problems are
     returned as (row, problem) so the UI can show all of them at once."""
     result = ParseResult()
+    if reason := _too_big(data):
+        result.errors.append((0, Problem("import.unreadable", f"not a readable .xlsx file ({reason})", {"reason": reason})))
+        return result
     try:
         wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     except Exception as e:  # noqa: BLE001 - corrupt zip, wrong format, ...: all mean "not a usable file"
@@ -141,6 +163,11 @@ def read_users(data: bytes) -> ParseResult:
 
         seen: dict[str, int] = {}
         for idx, values in enumerate(rows, start=2):
+            if idx > MAX_SCANNED_ROWS:
+                result.errors.append(
+                    (idx, Problem("import.too_many_rows", f"at most {MAX_ROWS} rows can be imported at once", {"max": MAX_ROWS}))
+                )
+                break
             values = tuple(values or ()) + (None, None, None)
             name, username, classes_raw = (_text(v) for v in values[:3])
             if not (name or username or classes_raw):

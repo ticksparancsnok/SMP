@@ -18,6 +18,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coredns/caddy"
@@ -53,6 +54,10 @@ type SchoolFilter struct {
 	blocklistPath string
 	syncToken     string
 	server        *http.Server
+	cache         answerCache // the upstreams' answers (forwardTo)
+	// Why the lists on disk could not be loaded at the start (empty: they could, or a sync has
+	// replaced them since). Shown by /api/blocklist/status.
+	loadError atomic.Pointer[string]
 }
 
 func init() {
@@ -68,7 +73,7 @@ func (s *SchoolFilter) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dn
 	if !blocked || (qtype != dns.TypeA && qtype != dns.TypeAAAA && qtype != dns.TypeHTTPS && qtype != dns.TypeSVCB) {
 		// Upstreams set by the control plane: ask them here. None: the Corefile's forward, as before.
 		if upstreams := s.blocklist.Upstreams(); len(upstreams) > 0 {
-			return forwardTo(ctx, upstreams, w, r)
+			return s.forwardTo(ctx, upstreams, w, r)
 		}
 		return plugin.NextOrFailure(s.Name(), s.Next, ctx, w, r)
 	}
@@ -108,9 +113,17 @@ const upstreamTimeout = 2 * time.Second
 // forwardTo asks the servers in order and answers with the first usable reply: no reply (timeout,
 // refused connection) or SERVFAIL/REFUSED moves on to the next, and the last reply is the answer if
 // none is usable. A server that gave no reply is asked last for upstreamDownFor, so a dead primary
-// doesn't cost its timeout on every query.
-func forwardTo(ctx context.Context, upstreams []string, w dns.ResponseWriter, r *dns.Msg) (int, error) {
+// doesn't cost its timeout on every query. Answers are cached for a short while (answerCache); only
+// names the blocklist let through get here, so the cache never delays a block.
+func (s *SchoolFilter) forwardTo(ctx context.Context, upstreams []string, w dns.ResponseWriter, r *dns.Msg) (int, error) {
 	state := request.Request{W: w, Req: r}
+	key, cacheable := cacheKeyOf(r)
+	from := strings.Join(upstreams, ",")
+	if cacheable {
+		if reply := s.cache.get(key, from, r, time.Now()); reply != nil {
+			return writeReply(state, w, reply)
+		}
+	}
 	var reply *dns.Msg
 	var lastErr error
 	for _, addr := range healthyFirst(upstreams, time.Now()) {
@@ -129,6 +142,14 @@ func forwardTo(ctx context.Context, upstreams []string, w dns.ResponseWriter, r 
 	if reply == nil {
 		return dns.RcodeServerFailure, lastErr
 	}
+	if cacheable {
+		s.cache.put(key, from, reply, time.Now())
+	}
+	return writeReply(state, w, reply)
+}
+
+// writeReply: cut to what the client can take over UDP.
+func writeReply(state request.Request, w dns.ResponseWriter, reply *dns.Msg) (int, error) {
 	if state.Proto() == "udp" {
 		reply.Truncate(state.Size())
 	}
@@ -180,9 +201,18 @@ func setup(c *caddy.Controller) error {
 	if env := strings.TrimSpace(os.Getenv("BLOCKLIST_PATH")); env != "" {
 		blocklistPath = env
 	}
+	// Lists that can't be loaded (a file damaged on disk or edited by hand: Save never writes one)
+	// don't stop the server. Exiting would leave the whole school without DNS, the container
+	// restarting in a loop with nothing listening for the sync that would repair it. So it starts
+	// with empty lists (the built-in private DNS blocks still apply), says so loudly, and the next
+	// sync from the control plane replaces the file.
 	blocklist, err := LoadBlocklist(blocklistPath)
+	var loadError string
 	if err != nil {
-		return plugin.Error("schoolfilter", err)
+		loadError = err.Error()
+		log.Printf("[ERROR] schoolfilter: the blocklist in %s could not be loaded: %v", blocklistPath, err)
+		log.Printf("[ERROR] schoolfilter: DNS FILTERING IS OFF: starting with empty lists (only the built-in private DNS blocks apply) and the Corefile's forward until the SMP server syncs the lists again (any blocklist change, or `smp dns-sync`)")
+		blocklist = NewBlocklist()
 	}
 	// SINKHOLE_IP (set by docker compose from SMP_SINKHOLE_IP) overrides the Corefile:
 	// blocked names must resolve to the server's LAN address, where nginx shows the
@@ -210,6 +240,9 @@ func setup(c *caddy.Controller) error {
 		blocklistPath: blocklistPath,
 		syncToken:     syncToken,
 	}
+	if loadError != "" {
+		filter.loadError.Store(&loadError)
+	}
 
 	log.Printf("[INFO] schoolfilter: SMP website blocker %s", Version)
 	if syncToken == "" {
@@ -234,15 +267,47 @@ func (s *SchoolFilter) startHTTP() error {
 	if err != nil {
 		return fmt.Errorf("listen for block page on %s: %w", s.httpAddr, err)
 	}
-	// The block page port is reachable by every client on the school network,
-	// so slow clients must not be able to hold connections open forever.
-	s.server = &http.Server{Handler: s.routes(), ReadHeaderTimeout: 10 * time.Second}
+	s.server = newHTTPServer(s.routes())
 	go func() {
 		if err := s.server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("schoolfilter block page stopped: %v", err)
 		}
 	}()
 	return nil
+}
+
+// newHTTPServer: the block page port is reachable by every client on the school network, so slow
+// clients must not be able to hold connections open forever. The read and write timeouts leave room
+// for the biggest sync (maxSyncBody over the docker network, parsed and saved).
+func newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       2 * time.Minute,
+		WriteTimeout:      5 * time.Minute,
+		IdleTimeout:       time.Minute,
+	}
+}
+
+// Request body limits of the token API (vars for the tests). A sync carries the school's whole
+// lists, about 200 bytes an entry as the SMP server sends them: 512 MiB is ~2.7 million entries,
+// more than a 50 MB hosts file imported through SMP adds (dns/imports.py MAX_IMPORT_BYTES: ~2
+// million). An import here is one hosts file, as big as nginx lets through to SMP (64 MB). An entry
+// is one name.
+var (
+	maxSyncBody   int64 = 512 << 20
+	maxImportBody int64 = 64 << 20
+	maxEntryBody  int64 = 64 << 10
+)
+
+// badBody answers a body that could not be read: 413 if it was over its limit, else 400 with msg.
+func badBody(w http.ResponseWriter, err error, msg string) {
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		http.Error(w, fmt.Sprintf("request body over %d bytes", tooBig.Limit), http.StatusRequestEntityTooLarge)
+		return
+	}
+	http.Error(w, msg, http.StatusBadRequest)
 }
 
 // routes serves the public block page at "/" and the blocklist API under
@@ -303,10 +368,13 @@ func (s *SchoolFilter) handleImport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if err := r.ParseMultipartForm(10 << 20); err != nil {
-		http.Error(w, "invalid multipart hosts upload", http.StatusBadRequest)
+	// The whole upload is kept in memory (it is at most maxImportBody): no temporary files.
+	r.Body = http.MaxBytesReader(w, r.Body, maxImportBody)
+	if err := r.ParseMultipartForm(maxImportBody); err != nil {
+		badBody(w, err, "invalid multipart hosts upload")
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 	username, err := frontendUsername(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -338,6 +406,7 @@ func (s *SchoolFilter) handleImport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.blocklist.Save(s.blocklistPath); err != nil {
+		log.Printf("[ERROR] schoolfilter: %v", err)
 		http.Error(w, "could not persist blocklist", http.StatusInternalServerError)
 		return
 	}
@@ -359,8 +428,8 @@ func (s *SchoolFilter) handleEntryCreate(w http.ResponseWriter, r *http.Request)
 		Reason            string   `json:"reason"`
 		Confidence        *float64 `json:"confidence,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEntryBody)).Decode(&request); err != nil {
+		badBody(w, err, "invalid JSON")
 		return
 	}
 	username := strings.TrimSpace(request.Username)
@@ -388,6 +457,7 @@ func (s *SchoolFilter) handleEntryCreate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err := s.blocklist.Save(s.blocklistPath); err != nil {
+		log.Printf("[ERROR] schoolfilter: %v", err)
 		http.Error(w, "could not persist blocklist", http.StatusInternalServerError)
 		return
 	}
@@ -403,29 +473,23 @@ func (s *SchoolFilter) handleSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var payload blocklistFile
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-		http.Error(w, "invalid blocklist JSON", http.StatusBadRequest)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxSyncBody)).Decode(&payload); err != nil {
+		badBody(w, err, "invalid blocklist JSON")
 		return
 	}
-	// Checked before anything changes: a bad sync leaves the current lists in place.
-	if payload.BlockPageLanguage != "" && !validLanguage(payload.BlockPageLanguage) {
-		http.Error(w, "blockPageLanguage must be \"hu\" or \"en\"", http.StatusBadRequest)
-		return
-	}
-	if err := validUpstreams(payload.Upstreams); err != nil {
+	// Checked as a whole before anything changes, with the rules LoadBlocklist uses (validateFile): a
+	// bad sync leaves the current lists in place, and what is saved loads at the next start. No
+	// blockPageLanguage = the default; no upstreams (an old control plane) = the Corefile's forward.
+	if err := s.blocklist.apply(payload); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := s.blocklist.Replace(payload.Entries, payload.Allowlist); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	_ = s.blocklist.SetLanguage(payload.BlockPageLanguage) // checked above; "" = the default
-	_ = s.blocklist.SetUpstreams(payload.Upstreams)        // same; an old control plane sends none: the default
 	if err := s.blocklist.Save(s.blocklistPath); err != nil {
+		log.Printf("[ERROR] schoolfilter: %v", err)
 		http.Error(w, "could not persist blocklist", http.StatusInternalServerError)
 		return
 	}
+	s.loadError.Store(nil) // the lists from disk that could not be loaded are replaced
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]int{"entries": len(payload.Entries), "allowlist": len(payload.Allowlist)})
 }
@@ -437,7 +501,7 @@ func (s *SchoolFilter) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	status := map[string]any{
 		"status":    "ok",
 		"version":   Version,
 		"entries":   s.blocklist.Count(),
@@ -445,7 +509,12 @@ func (s *SchoolFilter) handleStatus(w http.ResponseWriter, r *http.Request) {
 		// the block page's default language (blockPageLanguage of the last sync)
 		"blockPageLanguage": s.blocklist.Language(),
 		"upstreams":         s.blocklist.Upstreams(),
-	})
+	}
+	if loadError := s.loadError.Load(); loadError != nil {
+		// Filtering runs on empty lists until the next sync (see setup).
+		status["loadError"] = *loadError
+	}
+	_ = json.NewEncoder(w).Encode(status)
 }
 
 func (s *SchoolFilter) handleBlockPage(w http.ResponseWriter, r *http.Request) {

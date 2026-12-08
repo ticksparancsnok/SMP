@@ -21,7 +21,9 @@
 //! Stopping (config off, agent stop, Drop) puts the PC's DNS back FIRST, then stops the
 //! listeners. If the listeners die later (or can't be bound again) and the mode is
 //! `fail_open`, the DNS settings are restored at once, so the PC isn't left without
-//! DNS; `fail_closed` leaves them as they are (that is what it is for).
+//! DNS; `fail_closed` leaves them as they are (that is what it is for), except for adapters an
+//! earlier, crashed run left on 127.0.0.1 when the port still can't be bound one retry later
+//! (`bind_failed`: not at the first failure, an agent update's old process may hold the port).
 //!
 //! The state is reported to the server (`StateReport`, POST `REPORT_PATH`) whenever it
 //! changes and every `report_every`, from a short-lived thread so a slow server never holds
@@ -37,6 +39,7 @@
 //! the HTTPS client saw, see `Client::net_epoch`) and the route re-probe thread.
 
 use std::collections::HashSet;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -190,6 +193,8 @@ struct Live {
     adapters: Adapters,
     /// `point_adapters` was called (so `restore_adapters` has something to undo).
     pointed_once: bool,
+    /// Bind attempts that failed in a row (0 once the listeners are up).
+    bind_failures: u32,
     adapters_set: bool,
     browser_on: bool,
     /// What the backend was last given as the browsers' block list (None: nothing yet).
@@ -392,6 +397,7 @@ impl Worker {
                     next_bind: Instant::now(),
                     adapters: Adapters::Pending(Instant::now()),
                     pointed_once: false,
+                    bind_failures: 0,
                     adapters_set: false,
                     browser_on: false,
                     browser_list: None,
@@ -546,7 +552,25 @@ impl Worker {
         let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
         let backend = &self.parts.backend;
-        let (udp4, tcp4) = match backend.bind_udp(v4).and_then(|u| backend.bind_tcp(v4).map(|t| (u, t))) {
+        let bind_v4 = || backend.bind_udp(v4).and_then(|u| backend.bind_tcp(v4).map(|t| (u, t)));
+        let first = match bind_v4() {
+            // Taken (or refused: an exclusive bind against a shared holder fails with "access
+            // denied" on Windows): a signed-in user's program may hold it, to keep the filter off
+            // while the agent restarts. The policy decides: stop it and try again at once, or name
+            // it in the error the server is told, so the school's admins see who holds the port.
+            Err(e) if matches!(e.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied) => {
+                match backend.port_holder(port, l.cfg.stop_port_holders) {
+                    Some(h) if h.stopped => {
+                        log::warn!("dns: stopped {}, which held port {port} (DNS filter tampering?)", h.what);
+                        bind_v4()
+                    }
+                    Some(h) => Err(io::Error::new(e.kind(), format!("{e}; the port is held by {}", h.what))),
+                    None => Err(e),
+                }
+            }
+            other => other,
+        };
+        let (udp4, tcp4) = match first {
             Ok(pair) => pair,
             Err(e) => {
                 self.bind_failed(l, now, format!("can't listen on {v4}: {e}"));
@@ -579,6 +603,7 @@ impl Worker {
             return;
         }
         log::info!("dns: listening on {listen_ips:?}, port {port}");
+        l.bind_failures = 0;
         l.listeners = Some(listeners);
         l.listen_ips = listen_ips;
         l.adapters = Adapters::Pending(now);
@@ -590,9 +615,16 @@ impl Worker {
     fn bind_failed(&mut self, l: &mut Live, now: Instant, why: String) {
         self.warn_once(format!("{why}; the PC's DNS is left alone, trying again in {} s", self.parts.timing.bind_retry.as_secs()));
         l.next_bind = now + self.parts.timing.bind_retry;
-        // A resolver of an earlier run may have left the adapters pointing at nobody: with
-        // fail_open that must not stay so.
-        if l.cfg.failure_mode == FailureMode::FailOpen && self.parts.backend.adapters_ok() {
+        // A resolver of an earlier run may have left the adapters pointing at nobody. fail_open:
+        // that must not stay so, restore at once (the old servers were a fallback anyway).
+        // fail_closed: only for adapters a run before this one left (`!pointed_once`; our own
+        // run's are left on purpose, see `listener_died`), and only from the second failure on:
+        // right after an agent update the old process may still hold the port (os error 10048)
+        // for a moment, and its adapters are not to be torn down while it is being replaced. A
+        // port that is still not ours one `bind_retry` later is not an old process shutting down.
+        l.bind_failures += 1;
+        let stale_closed = l.cfg.failure_mode == FailureMode::FailClosed && !l.pointed_once && l.bind_failures >= 2;
+        if (l.cfg.failure_mode == FailureMode::FailOpen || stale_closed) && self.parts.backend.adapters_ok() {
             log::warn!("dns: the adapters still point at a resolver that isn't running; restoring them");
             self.parts.backend.restore_adapters();
             l.pointed_once = false;

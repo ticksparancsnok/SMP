@@ -5,12 +5,12 @@ Python 3.15+, FastAPI, SQLAlchemy 2 (async), Alembic, Postgres 15+.
 ## Development setup
 
 ```sh
-# from the repo root: start Postgres
-docker compose up -d db
+# from the repo root: start Postgres, published on 127.0.0.1:5432 (SMP_DB_PORT)
+docker compose -f docker-compose.yml -f docker-compose.dev-db.yml up -d db
 
 cd server
-python -m venv .venv && . .venv/bin/activate      # fish: source .venv/bin/activate.fish
-pip install -e ".[dev]"
+uv sync --extra dev --extra typing                 # .venv with the versions in uv.lock
+. .venv/bin/activate                               # fish: source .venv/bin/activate.fish
 
 export SMP_DATABASE_URL=postgresql+asyncpg://smp:smp@127.0.0.1:5432/smp
 export SMP_COOKIE_SECURE=false                     # plain http in dev
@@ -25,9 +25,12 @@ Interactive API docs: http://127.0.0.1:8000/api/docs (sign in as an admin first;
 ## Tests
 
 ```sh
-pytest              # needs `docker compose up -d db`; override with SMP_TEST_DATABASE_URL
+pytest              # needs the database started as above (dev-db overlay); override with SMP_TEST_DATABASE_URL
 ruff check smp tests
+mypy ..             # the whole repository, with the typing extra
 ```
+
+GitHub Actions runs the same three (`.github/workflows/server.yml`) on every push to `main` and the version branches, and on every pull request.
 
 The test database is dropped and recreated each run, and the migrations are applied to it, so the migrations get tested too.
 

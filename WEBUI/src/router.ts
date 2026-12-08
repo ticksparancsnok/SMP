@@ -50,7 +50,12 @@ const router = createRouter({
 })
 
 router.beforeEach(async (to) => {
-  if (!session.loaded) await loadSession()
+  if (!session.loaded) {
+    // A failure other than 401 is kept in session.failed and shown by App.vue: let
+    // the navigation finish so there is something on screen (it used to stay blank).
+    await loadSession().catch(() => {})
+    if (session.failed) return true
+  }
   if (to.meta.public) return session.me && to.path === '/login' ? '/' : true
   if (!session.me) return { path: '/login', query: to.fullPath !== '/' ? { next: to.fullPath } : {} }
   if (session.me.must_change_password) {

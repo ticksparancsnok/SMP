@@ -10,7 +10,7 @@
 //!   2. it is exactly the certificate pinned earlier (SHA-256 of its DER bytes), or
 //!   3. nothing is pinned yet and this is the first contact (trust on first use).
 //!
-//! The certificate seen on each connection is reported back (`last_seen`) so the
+//! The certificate accepted on each connection is reported back (`last_seen`) so the
 //! caller can pin it once the server answered, and update the pin when the school
 //! later installs a real certificate (rule 1). Anything else is refused: an
 //! impostor server can't take over an installed agent.
@@ -160,13 +160,16 @@ impl ServerCertVerifier for PinningVerifier {
         }
 
         let seen = hex(&Sha256::digest(end_entity.as_ref()));
-        *self.last_seen.lock().unwrap() = Some(seen.clone());
         let pin = match self.pinned.lock().unwrap().as_deref() {
             Some(pin) if pin == seen => Pin::Match,
             Some(_) => Pin::Mismatch,
             None => Pin::None,
         };
         if accepts(false, os_trusted, pin) {
+            // Only an accepted certificate is recorded. A refused one must never reach
+            // `last_seen`: the next successful request may run on an older, pooled
+            // connection to the real server, and the caller would then pin the refused one.
+            *self.last_seen.lock().unwrap() = Some(seen);
             Ok(ServerCertVerified::assertion())
         } else {
             Err(TlsError::General(
@@ -223,7 +226,7 @@ pub(crate) mod testpki {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
@@ -256,11 +259,14 @@ pub(crate) mod testpki {
         roots
     }
 
-    /// An HTTPS server on 127.0.0.1 that answers every GET with `body` (JSON) and counts
-    /// the requests it answered (handshakes that failed don't count).
+    /// An HTTPS server on 127.0.0.1 that answers every request with `body` (JSON; `body` can be changed
+    /// meanwhile) and counts the requests it answered (handshakes that failed don't count).
     pub struct TestServer {
         pub addr: SocketAddr,
         pub answered: Arc<AtomicUsize>,
+        pub body: Arc<Mutex<String>>,
+        /// The request path of every request read, in order.
+        pub paths: Arc<Mutex<Vec<String>>>,
     }
 
     impl TestServer {
@@ -285,9 +291,13 @@ pub(crate) mod testpki {
         let addr = listener.local_addr().unwrap();
         let answered = Arc::new(AtomicUsize::new(0));
         let count = answered.clone();
+        let body = Arc::new(Mutex::new(body.to_string()));
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let (body_for_thread, paths_for_thread) = (body.clone(), paths.clone());
         std::thread::spawn(move || {
             for tcp in listener.incoming().flatten() {
                 let (config, count) = (config.clone(), count.clone());
+                let (body, paths) = (body_for_thread.clone(), paths_for_thread.clone());
                 std::thread::spawn(move || {
                     let Ok(conn) = rustls::ServerConnection::new(config) else { return };
                     let mut tls = rustls::StreamOwned::new(conn, tcp);
@@ -299,6 +309,9 @@ pub(crate) mod testpki {
                             Ok(n) => request.extend_from_slice(&buf[..n]),
                         }
                     }
+                    let head = String::from_utf8_lossy(&request);
+                    paths.lock().unwrap().push(head.split_whitespace().nth(1).unwrap_or("").to_string());
+                    let body = body.lock().unwrap().clone();
                     let answer = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
@@ -311,7 +324,7 @@ pub(crate) mod testpki {
                 });
             }
         });
-        TestServer { addr, answered }
+        TestServer { addr, answered, body, paths }
     }
 }
 
@@ -390,12 +403,39 @@ mod tests {
         assert!(!handshake(strict.clone(), SELF_CERT, SELF_KEY, "localhost"));
         assert_eq!(verifier.last_seen(), None, "a refused LAN certificate isn't \"seen\"");
 
-        // the public route saw (and refused) something; a good LAN handshake must not leave it to be pinned
-        verifier.pin(Some("0".repeat(64)));
-        assert!(!handshake(verifier.clone(), SELF_CERT, SELF_KEY, "localhost"));
+        // the public route accepted a certificate; a good LAN handshake still clears it
+        assert!(handshake(verifier.clone(), SELF_CERT, SELF_KEY, "localhost"), "first use");
         assert!(verifier.last_seen().is_some());
         assert!(handshake(strict, GOOD_CERT, GOOD_KEY, "localhost"));
         assert_eq!(verifier.last_seen(), None);
+    }
+
+    /// An impostor's certificate is refused, then a request succeeds on a connection
+    /// opened earlier (no new handshake). Pinning `last_seen` at that point must not
+    /// pick up the refused certificate.
+    #[test]
+    fn a_refused_certificate_is_never_recorded() {
+        use testpki::*;
+        let verifier = PinningVerifier::with_roots(None, roots());
+        let fingerprint = |b64: &str| hex(&Sha256::digest(der(b64)));
+
+        // pinned to the real (self-signed) server certificate, as after first contact
+        verifier.pin(Some(fingerprint(SELF_CERT)));
+        assert!(handshake(verifier.clone(), SELF_CERT, SELF_KEY, "localhost"));
+        assert_eq!(verifier.last_seen(), Some(fingerprint(SELF_CERT)));
+
+        // an impostor: trusted CA, wrong name, not the pin; refused and not recorded
+        assert!(!handshake(verifier.clone(), OTHER_CERT, OTHER_KEY, "localhost"));
+        assert_eq!(verifier.last_seen(), Some(fingerprint(SELF_CERT)), "still the accepted one");
+
+        // with nothing accepted yet, a refusal leaves nothing behind either
+        let fresh = PinningVerifier::with_roots(Some("0".repeat(64)), roots());
+        assert!(!handshake(fresh.clone(), SELF_CERT, SELF_KEY, "localhost"));
+        assert_eq!(fresh.last_seen(), None);
+
+        // a certificate the OS trusts is still recorded, so the pin can follow it (rule 1)
+        assert!(handshake(fresh.clone(), GOOD_CERT, GOOD_KEY, "localhost"));
+        assert_eq!(fresh.last_seen(), Some(fingerprint(GOOD_CERT)));
     }
 
     #[test]

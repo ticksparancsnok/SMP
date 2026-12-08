@@ -12,6 +12,7 @@ school at a time."""
 
 import asyncio
 import json
+import logging
 import re
 import uuid
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ from smp.core.config import get_settings
 from smp.core.context import Ctx, client_ip, require
 from smp.core.errors import AppError
 from smp.core.models import ModuleSetting, Organization
+from smp.core.orgs import iter_orgs
 from smp.core.uploads import read_limited
 from smp.modules.dns import imports
 from smp.modules.dns.domains import (
@@ -48,6 +50,8 @@ from smp.modules.dns.domains import (
     public_suffix_source,
 )
 from smp.modules.dns.models import DnsAllowlistEntry, DnsBlocklistEntry
+
+log = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -180,6 +184,12 @@ class SyncPayload(BaseModel):
     body: bytes
     entries: int
     allowlist: int
+    language: str = ""
+    upstreams: tuple[str, ...] = ()
+
+    def state(self) -> tuple[int, int, str, tuple[str, ...]]:
+        """What the sinkhole reports (GET /api/blocklist/status) once it holds this payload."""
+        return self.entries, self.allowlist, self.language, self.upstreams
 
 
 # Postgres builds the JSON: 100k rows never become Python objects (that took over a second
@@ -216,7 +226,7 @@ async def sync_payload(s: AsyncSession, org_id: uuid.UUID) -> SyncPayload:
     extra = b',"upstreams":' + json.dumps(upstreams).encode() if upstreams else b""
     body = (b'{"entries":' + block_json.encode() + b',"allowlist":' + allow_json.encode()
             + b',"blockPageLanguage":"' + language.encode() + b'"' + extra + b'}')
-    return SyncPayload(body=body, entries=n_block, allowlist=n_allow)
+    return SyncPayload(body=body, entries=n_block, allowlist=n_allow, language=language, upstreams=tuple(upstreams))
 
 
 async def _dns_settings(s: AsyncSession, org_id: uuid.UUID):
@@ -317,11 +327,57 @@ async def sinkhole_answers(target: SinkholeTarget) -> bool:
     return response.status_code == 200
 
 
+async def sinkhole_load_error(target: SinkholeTarget) -> str | None:
+    """The sinkhole's `loadError`: it started with a blocklist.json it could not load, so it runs with empty
+    lists (filtering off) until a sync replaces them. None when it loaded fine or doesn't say (an older one).
+    Raises httpx.HTTPError when it can't be reached or refuses the token."""
+    headers = {"Authorization": f"Bearer {target.token}"} if target.token else {}
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        response = await client.get(target.url.rstrip("/") + "/api/blocklist/status", headers=headers)
+    response.raise_for_status()
+    body = response.json()
+    error = body.get("loadError") if isinstance(body, dict) else None
+    return error if isinstance(error, str) and error else None
+
+
+async def heal_sinkholes(registry) -> list[uuid.UUID]:
+    """Push the lists again to every unit (DNS on) whose sinkhole reports a load error. Returns those units.
+    One unit's trouble (unreachable, a failed push) doesn't stop the others; it is retried next round."""
+    from smp.core.orgs import feature_enabled, iter_orgs  # ruff: ignore[import-outside-top-level]
+
+    async with db.sessionmaker()() as s:
+        units = [(o.id, await sinkhole_target(s, o.id)) for o in await iter_orgs(s) if feature_enabled(registry, o, "dns")]
+    healed = []
+    for org_id, target in units:
+        try:
+            error = await sinkhole_load_error(target)
+            if error is None:
+                continue
+            log.warning("the DNS sinkhole of unit %s could not load its saved lists (%s), so it is not filtering: sending them again", org_id, error)
+            await sync_org(org_id)
+            healed.append(org_id)
+        except Exception as e:  # noqa: BLE001 - next round
+            log.debug("DNS sinkhole check for unit %s: %s", org_id, e)
+    return healed
+
+
+async def sinkhole_state(target: SinkholeTarget) -> tuple[int, int, str, tuple[str, ...]]:
+    """What the sinkhole holds now, as SyncPayload.state() (its status endpoint). Raises httpx.HTTPError
+    when it can't be reached or refuses the token, ValueError/KeyError on an answer that is not its status."""
+    headers = {"Authorization": f"Bearer {target.token}"} if target.token else {}
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        response = await client.get(target.url.rstrip("/") + "/api/blocklist/status", headers=headers)
+    response.raise_for_status()
+    data = response.json()
+    return int(data["entries"]), int(data["allowlist"]), str(data["blockPageLanguage"]), tuple(data.get("upstreams") or ())
+
+
 _sync_locks: dict[uuid.UUID, asyncio.Lock] = {}
-# What each school's sinkhole was last sent as its internet DNS servers (sync_org), to tell an agentdns settings
-# change that matters to it from one that does not. shortcut: memory only; after a restart the first agentdns
-# settings change pushes once more.
-_pushed_upstreams: dict[uuid.UUID, list[str]] = {}
+# What each school's sinkhole was last sent (SyncPayload.state()): tells an agentdns settings change that matters to it
+# from one that does not, and lets resync_all notice a sinkhole that lost its lists. None: the last push failed, so one
+# is owed. Missing: unknown (the server just started), so the first resync_all pushes.
+_pushed: dict[uuid.UUID, tuple[int, int, str, tuple[str, ...]] | None] = {}
+RESYNC_S = 60.0  # how often resync_all looks at the sinkholes: one small GET each while nothing is wrong
 
 
 async def sync_org(org_id: uuid.UUID) -> None:
@@ -330,17 +386,48 @@ async def sync_org(org_id: uuid.UUID) -> None:
     lock = _sync_locks.setdefault(org_id, asyncio.Lock())
     async with lock:
         async with db.sessionmaker()() as s:
-            upstreams = (await _agentdns_settings(s, org_id)).internet_dns()  # before the payload: a race errs towards one more push
             payload = await sync_payload(s, org_id)
             target = await sinkhole_target(s, org_id)
-        await push_to_sinkhole(payload, target)
-        _pushed_upstreams[org_id] = upstreams
+        try:
+            await push_to_sinkhole(payload, target)
+        except Exception:
+            _pushed[org_id] = None  # resync_all retries; the sinkhole keeps its old lists until then
+            raise
+        _pushed[org_id] = payload.state()
 
 
 async def upstreams_changed(org_id: uuid.UUID) -> bool:
     """Do the school's internet DNS servers differ from what its sinkhole was last sent?"""
+    last = _pushed.get(org_id)
+    if last is None:
+        return True
     async with db.sessionmaker()() as s:
-        return (await _agentdns_settings(s, org_id)).internet_dns() != _pushed_upstreams.get(org_id)
+        return (await _agentdns_settings(s, org_id)).internet_dns() != list(last[3])
+
+
+async def resync_all() -> None:
+    """Push to every school's sinkhole that is not known to hold what we last sent: after a failed push, after the
+    server's start, and when a sinkhole came back without its lists (no data volume) or was changed by another
+    process (`smp dns-sync`). A sinkhole that does not answer is skipped quietly until it does. Never raises.
+    shortcut: only the counts, the language and the servers are compared, so a failed push is always retried,
+    but a same-size change made behind our back is not noticed; `smp dns-sync` fixes that."""
+    async with db.sessionmaker()() as s:
+        orgs = await iter_orgs(s)
+    for org in orgs:
+        try:
+            async with db.sessionmaker()() as s:
+                target = await sinkhole_target(s, org.id)
+            held = await sinkhole_state(target)
+        except (httpx.HTTPError, ValueError, KeyError) as e:  # no sinkhole of its own, unreachable, or not its answer
+            log.debug("DNS sinkhole of %s not checked: %s", org.slug, e)
+            continue
+        if _pushed.get(org.id) == held:  # (None and missing never equal a state)
+            continue
+        try:
+            await sync_org(org.id)
+            log.info("DNS sinkhole of %s resynchronised", org.slug)
+        except Exception as e:  # noqa: BLE001 - one school's trouble must not stop the others
+            log.warning("DNS sinkhole of %s: resynchronising failed: %s", org.slug, e)
 
 
 async def sync_sinkhole(ctx: Ctx) -> None:

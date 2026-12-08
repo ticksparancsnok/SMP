@@ -9,6 +9,7 @@ to wait, otherwise `retiring_at` until the PC has left the domain; PATCH no long
 import asyncio
 import uuid
 
+import pytest
 from sqlalchemy import select
 
 from smp.core import db
@@ -131,6 +132,52 @@ async def test_patch_cannot_retire_or_change_a_retired_device(app, admin, dc):
     assert (await device_of(device_id)).status == DeviceStatus.RETIRED
 
 
+async def test_a_status_change_is_refused_while_the_device_is_retiring(app, admin, dc):
+    await switch(admin, "org")
+    agent, device_id = await joined_pc(app, admin, "RET10")
+    assert (await retire(admin, device_id)).json()["retiring_at"] is not None
+    url = f"{DEVICES}/{device_id}"
+    r = await admin.patch(url, json={"status": "pending"})
+    assert r.status_code == 409 and r.json()["code"] == "core.device.retiring", r.text
+    d = await device_of(device_id)
+    assert d.status == DeviceStatus.ACTIVE and d.retiring_at is not None  # nothing changed, the leave goes on
+    assert (await stored_row(device_id)).state == "leaving"
+    assert (await admin.patch(url, json={"status": "active", "notes": "same status"})).status_code == 200  # no change of status
+    assert (await admin.patch(url, json={"notes": "other fields"})).status_code == 200
+    assert (await admin.post(f"{DEVICES}/{device_id}/cancel-retire")).status_code == 200
+    assert (await admin.patch(url, json={"status": "pending"})).status_code == 200
+
+
+async def test_force_retire_works_on_an_active_device_that_is_not_retiring(app, admin, dc):
+    """For a PC that can't leave (agent too old, offline): no Retire first."""
+    await switch(admin, "org")
+    agent, device_id = await joined_pc(app, admin, "RET11", ("domain",))  # no domain_leave: too old
+    r = await retire(admin, device_id, force="true")
+    assert r.status_code == 200 and r.json()["status"] == "retired" and r.json()["retiring_at"] is None
+    assert (await audits("core.device.retire"))[-1].details == {"hostname": "RET11", "waiting": False, "force": True}
+    assert (await stored_row(device_id)).state == "joined"  # nothing was asked of the PC
+
+
+async def test_a_retire_hook_that_raises_leaves_no_partial_effects(app, admin, dc, monkeypatch):
+    await switch(admin, "org")
+    agent, device_id = await joined_pc(app, admin, "RET12")
+    module = app.state.registry.get("domainjoin")
+    real = type(module).device_retiring
+
+    async def then_fails(self, db_, device):  # asks the PC to leave (a change in the session), then a later hook's failure
+        await real(self, db_, device)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(type(module), "device_retiring", then_fails)
+    with pytest.raises(RuntimeError):
+        await retire(admin, device_id)
+    monkeypatch.setattr(type(module), "device_retiring", real)
+    d = await device_of(device_id)
+    assert d.status == DeviceStatus.ACTIVE and d.retiring_at is None
+    assert (await stored_row(device_id)).state == "joined"  # the row's change was rolled back with the retire
+    assert await audits("core.device.retire") == []
+
+
 async def test_a_pending_device_cannot_be_retired(app, admin):
     r = await admin.post(DEVICES, json={"hostname": "PRE1"})
     assert r.status_code == 201
@@ -163,3 +210,12 @@ async def test_another_unit_cannot_retire_it(app, admin, dc):
     async with db.sessionmaker()() as s:
         d = (await s.execute(select(Device).where(Device.id == uuid.UUID(device_id)))).scalar_one()
         assert d.status == DeviceStatus.ACTIVE and d.retiring_at is None
+
+
+async def test_force_retire_of_an_online_pc_whose_agent_cannot_leave_is_accepted_at_once(app, admin, dc):
+    await switch(admin, "org")
+    agent, device_id = await joined_pc(app, admin, "RET12", ("domain",))  # no domain_leave: the UI offers Force directly
+    assert (await agent.heartbeat()).status_code == 200  # online
+    r = await retire(admin, device_id, force="true")  # no plain Retire first
+    assert r.status_code == 200 and r.json()["status"] == "retired" and r.json()["retiring_at"] is None
+    assert (await audits("core.device.retire"))[-1].details == {"hostname": "RET12", "waiting": False, "force": True}

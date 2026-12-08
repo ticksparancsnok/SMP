@@ -34,3 +34,8 @@ pub fn console_user() -> Option<String> {
 pub fn console_account() -> (Option<String>, Option<String>) {
     platform::console_account()
 }
+
+/// Is the console user a local account in the PC's Administrators group? None: unknown, or a domain account.
+pub fn console_user_local_admin() -> Option<bool> {
+    platform::console_user_local_admin()
+}

@@ -2,8 +2,8 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Staff sessions on shared PCs (Phase S, docs/plans/domain-tunnel-roadmap.md; moved here from classroom by
-docs/plans/modules-toggle.md section 5, so DNS doesn't depend on Monitoring).
+"""Staff sessions on shared PCs (Phase S, docs/plans/domain-tunnel-roadmap.md; moved here from classroom,
+so DNS doesn't depend on Monitoring; docs/architecture.md, "Staff detection").
 
 While a staff member (a user with `directory.staff_session`) is logged in at a PC, `device.staff_session` is
 true. The heartbeat (modules/agent/api.py) asks StaffTracker.update() on every presence report; that asks
@@ -12,13 +12,16 @@ control are off, its setting `staff_exemption`) and agentdns (the PC resolves un
 `staff_unfiltered` and the setting `unfiltered_upstream`), each with its own check on the reading side.
 
 The flag is only computed while a consumer wants it for the PC's unit (wanted() below); otherwise it is cleared.
-The agent decides nothing here: the server matches the domain SID the agent reports with a directory user.
+The agent decides nothing here: the server matches the domain SID the agent reports with a directory user. The one
+exception is the directory setting `local_admins_are_staff` (off by default): then the agent's report that a local
+account is in the PC's Administrators group counts as staff too (local_admin_staff()).
 """
 
 from __future__ import annotations
 
 import logging
 import re
+import time
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -46,6 +49,13 @@ CONSUMERS = (
 )
 
 
+# unit id -> (the answer of wanted(), until when it holds). Every heartbeat asks; the answer only changes with the unit's
+# modules or settings, and StaffTracker.config_changed() forgets it on exactly those events. The TTL is the safety net
+# for a change that sends no event here (a settings row edited in the database, another server process).
+WANTED_TTL_S = 60.0
+_wanted_cache: dict[uuid.UUID, tuple[bool, float]] = {}
+
+
 def is_domain_sid(sid: str | None) -> bool:
     """Does `sid` have the shape of a domain user's SID (the only kind that is ever looked up)?"""
     return bool(sid) and DOMAIN_USER_SID_RE.fullmatch(sid or "") is not None
@@ -65,14 +75,19 @@ async def staff_group_sid(db: AsyncSession, org_id: uuid.UUID) -> str | None:
 async def wanted(db: AsyncSession, registry: ModuleRegistry, org_id: uuid.UUID) -> bool:
     """Does a consumer want `device.staff_session` for this unit: Monitoring on and its setting `staff_exemption`
     on, or DNS on with its switch `staff_unfiltered` on and the Agent DNS setting `unfiltered_upstream` set."""
+    if (hit := _wanted_cache.get(org_id)) is not None and hit[1] > time.monotonic():
+        return hit[0]
     org = await db.get(Organization, org_id)
     if org is None:
         return False
+    answer = False
     for names, fields in CONSUMERS:
         if all(module_on(registry, org, n) for n in names) and all([await _setting(db, registry, org_id, owner, field)
                                                                      for owner, field in fields]):
-            return True
-    return False
+            answer = True
+            break
+    _wanted_cache[org_id] = (answer, time.monotonic() + WANTED_TTL_S)
+    return answer
 
 
 async def _setting(db: AsyncSession, registry: ModuleRegistry, org_id: uuid.UUID, owner: str, field: str) -> Any:
@@ -91,6 +106,16 @@ async def decide(db: AsyncSession, registry: ModuleRegistry, device: Device, use
     usernames: a bare account name is spoofable (roadmap section 6 / 11).
     """
     return await staff_for_sid(db, registry, device.org_id, user_sid)
+
+
+async def local_admin_staff(db: AsyncSession, registry: ModuleRegistry, device: Device, user_sid: str | None,
+                            user_local_admin: bool | None) -> bool:
+    """Is the user at `device` staff as a local administrator: the agent reports a local account in the PC's
+    Administrators group, the unit's setting `local_admins_are_staff` is on, and the SID is not an SMP user's
+    (a domain user is always decided by their role)."""
+    if user_local_admin is not True or not await _setting(db, registry, device.org_id, "directory", "local_admins_are_staff"):
+        return False
+    return not (is_domain_sid(user_sid) and await lookup.user_by_sid(db, device.org_id, user_sid or "") is not None)
 
 
 async def staff_for_sid(db: AsyncSession, registry: ModuleRegistry, org_id: uuid.UUID, user_sid: str | None) -> bool:
@@ -113,23 +138,31 @@ class StaffTracker:
         # device id -> (org id, the domain SID its console user reported in the last heartbeat): what a role
         # change needs to find the PCs of a user, and what agentdns asks for the user's permission. Not
         # persisted: the agents report again within one long poll after a restart.
+        # Kept only while a consumer wants the flag for the unit (update(), config_changed()).
         self.domain_sessions: dict[uuid.UUID, tuple[uuid.UUID, str]] = {}
+        # device id -> org id of the PCs whose staff flag is the local-administrator rule (no SMP user behind it, so
+        # agentdns must not look for one). Same lifetime as domain_sessions.
+        self.local_admins: dict[uuid.UUID, uuid.UUID] = {}
         self._registry: ModuleRegistry | None = None  # from the first heartbeat (the event handler needs it)
 
     async def update(self, db: AsyncSession, registry: ModuleRegistry, device: Device, user_name: str | None,
-                     user_sid: str | None) -> bool:
+                     user_sid: str | None, user_local_admin: bool | None = None) -> bool:
         """Called from the heartbeat after the presence was stored on `device`: decide whether the logged-in user
         is staff and store it. Returns True when the flag changed (the caller commits and then wakes the waiting
         agents). A PC that turns staff loses its remote session and pictures at once."""
         self._registry = registry
-        if user_name and is_domain_sid(user_sid):
+        want = bool(user_name) and await wanted(db, registry, device.org_id)
+        if want and is_domain_sid(user_sid):
             assert user_sid is not None
             self.domain_sessions[device.id] = (device.org_id, user_sid)
         else:
             self.domain_sessions.pop(device.id, None)
-        staff = False
-        if user_name and await wanted(db, registry, device.org_id):
-            staff = await decide(db, registry, device, user_name, user_sid)
+        local = want and await local_admin_staff(db, registry, device, user_sid, user_local_admin)
+        if local:
+            self.local_admins[device.id] = device.org_id
+        else:
+            self.local_admins.pop(device.id, None)
+        staff = local or (want and await decide(db, registry, device, user_name, user_sid))
         if staff == device.staff_session:
             return False
         device.staff_session = staff
@@ -139,6 +172,25 @@ class StaffTracker:
             assert isinstance(classroom, ClassroomModule)  # the module registered as "classroom"
             classroom.staff_session_started(device.id)
         return True
+
+    async def config_changed(self, event: Event) -> None:
+        """core.settings.changed / core.modules.changed of a unit: forget the cached wanted() answer (before any await, so
+        the next heartbeat already sees the change) and, when no consumer wants the flag any more, the unit's sessions
+        (the PCs' flags are cleared by their next heartbeat)."""
+        org_id = event.org_id
+        _wanted_cache.pop(org_id, None)
+        if self._registry is None or not (any(o == org_id for o, _ in self.domain_sessions.values())
+                                          or org_id in self.local_admins.values()):
+            return
+        from smp.core import db as database
+
+        async with database.sessionmaker()() as db:
+            if await wanted(db, self._registry, org_id):
+                return
+        for device_id in [d for d, (o, _) in self.domain_sessions.items() if o == org_id]:
+            self.domain_sessions.pop(device_id, None)
+        for device_id in [d for d, o in self.local_admins.items() if o == org_id]:
+            self.local_admins.pop(device_id, None)
 
     async def recheck(self, bus: Any, event: Event) -> None:
         """A user's roles, state or existence changed (core.user.updated / deleted): decide again for the PCs

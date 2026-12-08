@@ -40,7 +40,7 @@ def _do_run(connection) -> None:
 
 
 async def run_online() -> None:
-    engine = create_async_engine(_url())
+    engine = create_async_engine(_url(), hide_parameters=True)  # no values in errors (smp/core/db.py)
     async with engine.connect() as conn:
         await conn.run_sync(_do_run)
     await engine.dispose()

@@ -63,6 +63,13 @@ struct Status {
     error: Option<String>,
 }
 
+/// An admin's "retry" on a failed leave: the server moves its row from `leave_failed` back to `leaving`. Unlike
+/// its other state changes (which follow our own reports) that one is a request, so the back-off is dropped.
+/// An older server never sends the transition and nothing changes there.
+fn retry_requested(old: &DomainConfig, new: &DomainConfig) -> bool {
+    new.leave && old.server_state.as_deref() == Some("leave_failed") && new.server_state.as_deref() == Some("leaving")
+}
+
 pub struct Engine {
     api: Arc<dyn JoinApi>,
     backend: Box<dyn DomainBackend>,
@@ -112,7 +119,7 @@ impl Engine {
         // The server's own view of the state changes after every report of ours and is
         // no reason to try a failed join again at once.
         let news = match (&self.config, &new) {
-            (Some(old), Some(new)) => !old.same_settings(new),
+            (Some(old), Some(new)) => !old.same_settings(new) || retry_requested(old, new),
             (None, Some(_)) => true,
             _ => false,
         };

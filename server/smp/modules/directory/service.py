@@ -56,7 +56,7 @@ from smp.modules.directory.desired import OU_UNASSIGNED, BuildContext, build
 from smp.modules.directory.external import sync_external
 from smp.modules.directory.ldapconn import DirectoryError, DirInfo, readiness, require_ready, service_connection
 from smp.modules.directory.ldapdir import LdapDir, LdapOpError
-from smp.modules.directory.lookup import unit_of_org_id
+from smp.modules.directory.lookup import forget_group_sids, guest_group_sid, guest_sids, staff_group_sid, unit_of_org_id
 from smp.modules.directory.models import KIND_OU, KIND_USER, STATE_ACTIVE, DirectoryObject
 from smp.modules.directory.snapshot import Snapshot, load_snapshot
 from smp.modules.directory.sync import MapEntry, Outcome, Reconciler
@@ -139,6 +139,18 @@ async def _domainjoin_on(registry: ModuleRegistry | None, s: AsyncSession, org_i
         return False
     org = await s.get(Organization, org_id)
     return org is None or DOMAINJOIN_MODULE not in (org.disabled_modules or ())  # the registry part is `_domainjoin_enabled`
+
+
+async def _agent_sids(org_id: uuid.UUID) -> tuple[Any, ...] | None:
+    """The domain SIDs that go into the agents' config (the SMP-Staff and SMP-Guests groups, the guests' accounts), read
+    fresh from the mapping table (the lookups' caches are dropped first). None when they can't be read."""
+    forget_group_sids(org_id)
+    try:
+        async with db.sessionmaker()() as s:
+            return (await staff_group_sid(s, org_id), await guest_group_sid(s, org_id), await guest_sids(s, org_id))
+    except Exception:  # noqa: BLE001 - only decides whether to wake the agents
+        log.warning("directory: couldn't read the SIDs of the agents' config", exc_info=True)
+        return None
 
 
 async def load_settings(s: AsyncSession, org_id: uuid.UUID) -> DirectorySettings:
@@ -293,6 +305,16 @@ class DirectoryService:
         if event.payload.get("module") == "directory" and await self._ready(event.org_id):
             self.schedule(event.org_id, bus)
 
+    async def on_modules_changed(self, event: Event, bus: Any = None) -> None:
+        """Domain (module domainjoin) switched on for a unit: its devices get computer accounts now, not at the next timer run.
+        Switched off, or any other feature: nothing (the sync leaves the accounts alone)."""
+        mod = self.registry.get(DOMAINJOIN_MODULE) if self.registry is not None else None
+        if mod is None or event.payload.get("feature") != mod.feature or not await self._ready(event.org_id):
+            return
+        async with db.sessionmaker()() as s:
+            if await _domainjoin_on(self.registry, s, event.org_id):
+                self.schedule(event.org_id, bus)
+
     @staticmethod
     async def _ready(org_id: uuid.UUID) -> bool:
         """Is this unit's domain configured and its DC's files there?"""
@@ -430,6 +452,7 @@ class DirectoryService:
         outcome: Outcome | None = None
         failure: DirectoryError | None = None
         settings = DirectorySettings()
+        sids_changed = False
         try:
             async with db.sessionmaker()() as s:
                 settings = await load_settings(s, org_id)
@@ -441,10 +464,13 @@ class DirectoryService:
                 # Before the directory is read (see _clear_activated for why that order matters).
                 pending = await _pending_passwords(s, org_id) if only_users is None else {}
             only = {str(u) for u in only_users} if only_users is not None else None
+            sids_before = await _agent_sids(org_id)
             outcome = await asyncio.to_thread(_work, info, snap, mapping, _staff_roles(registry, snap),
                                               settings.deleted_retention_days, only, now, only_ous, unit)
             failure = outcome.fatal
             await self._persist(org_id, outcome, mapping, reason, only_users is not None, st)
+            sids_after = await _agent_sids(org_id)
+            sids_changed = sids_before is not None and sids_after is not None and sids_before != sids_after
             if pending and outcome.fatal is None:
                 await _clear_activated(org_id, pending, outcome)
         except DirectoryError as e:
@@ -472,6 +498,8 @@ class DirectoryService:
             await bus.publish(Event(subject="directory.synced", org_id=org_id, payload={
                 "ok": ok, "reason": reason, "writes": info_out.writes, "errors": len(info_out.errors),
             }))
+            if sids_changed:  # a guest account made while the DC was down: the agents get its SID now, not at their next poll
+                await bus.publish(Event(subject="agent.config.changed", org_id=org_id, payload={"reason": "directory SIDs changed"}))
         if failure is not None:
             raise failure
         return info_out

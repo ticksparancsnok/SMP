@@ -162,14 +162,14 @@ async function loadDns() {
 const DNS_BADGE: Record<string, string> = { active: 'ok', off: 'closed', bind_failed: 'danger', adapter_failed: 'danger' }
 const dnsOf = (d: Device) => dnss.value.get(d.id)
 function dnsLabel(i: DeviceDns): string {
-  if (!i.reported) return t('devices.dns_unreported')
+  if (!i.reported) return t(i.awaiting_report ? 'devices.dns_awaiting_report' : 'devices.dns_unreported')
   const { state, route } = i.reported
   return t('devices.dns_state', { state: tOr(`devices.dns.${state}`, state), route: route ? ` · ${route}` : '' })
 }
 const dnsBadge = (i: DeviceDns) => (i.reported ? (DNS_BADGE[i.reported.state] ?? 'warning') : 'closed')
 
 // What a retry may start over from (the server decides too: 409 domainjoin.not_retryable).
-const JOIN_RETRYABLE = ['requested', 'ready', 'failed', 'invalid_name', 'unsupported_edition', 'joined_other_domain']
+const JOIN_RETRYABLE = ['requested', 'ready', 'failed', 'invalid_name', 'name_taken', 'unsupported_edition', 'joined_other_domain']
 const JOIN_BADGE: Record<string, string> = {
   none: 'closed',
   requested: 'info',
@@ -183,6 +183,7 @@ const JOIN_BADGE: Record<string, string> = {
   leave_failed: 'danger',
   unsupported_edition: 'warning',
   invalid_name: 'warning',
+  name_taken: 'warning',
   joined_other_domain: 'warning',
   trust_broken: 'danger',
   failed: 'danger',
@@ -190,22 +191,32 @@ const JOIN_BADGE: Record<string, string> = {
   external_dc: 'closed',
 }
 // States whose server-side detail (English text) is worth a line of its own.
-const JOIN_SHOWS_ERROR = ['requested', 'failed', 'leave_failed', 'invalid_name']  // invalid_name: the badge says only "Rename the PC"
-/** The join as the Devices page shows it; null = joining is not on for this PC (or it is not approved). */
+const JOIN_SHOWS_ERROR = ['requested', 'failed', 'leave_failed', 'invalid_name', 'name_taken']  // invalid_name: the badge says only "Rename the PC"
+/** The join as the Devices page shows it; null = joining is not on for this PC (or it is not approved). A retired PC
+ *  shows the last state it was left in (still in the domain, or out of it). */
 const LEAVE_STATES = new Set(['leaving', 'left_pending_reboot', 'left', 'leave_failed'])
+const IN_DOMAIN_STATES = new Set(['joined', 'joined_pending_reboot', 'trust_broken', 'leaving', 'left_pending_reboot', 'leave_failed'])
 function joinOf(d: Device): { key: string; info: DeviceJoin } | null {
   const info = joins.value.get(d.id)
+  if (!info) return null
+  if (d.status === 'retired') {
+    return info.state && (IN_DOMAIN_STATES.has(info.state) || info.state === 'left') ? { key: info.state, info } : null
+  }
   // A PC that is leaving shows it even when the policy no longer targets it (Domain off ignores the policy).
-  const leaving = !!info && (info.leave_unsupported || LEAVE_STATES.has(info.state ?? ''))
-  if (!info || !(info.enabled || leaving) || d.status !== 'active') return null
-  return { key: info.state ?? 'none', info }
+  const leaving = info.leave_unsupported || LEAVE_STATES.has(info.state ?? '')
+  if (!(info.enabled || leaving) || d.status !== 'active') return null
+  // The name is another PC's domain account: its own badge, as the way out may be retiring that PC.
+  return { key: info.name_taken ? 'name_taken' : (info.state ?? 'none'), info }
 }
 const joinLabel = (key: string) => tOr(`devices.join.${key}`, key)
+/** The line under the badge: translated where SMP knows the case, else the server's (English) detail. */
+const joinDetail = (j: { key: string; info: DeviceJoin }) => (j.key === 'name_taken' ? t('devices.join.name_taken_help') : j.info.error ?? '')
 function joinTitle(d: Device): string {
   const j = joinOf(d)
   if (!j) return ''
   const parts = [joinLabel(j.key)]
-  if (j.info.error) parts.push(j.info.error)
+  const detail = joinDetail(j)
+  if (detail) parts.push(detail)
   if (j.info.next_attempt_at) parts.push(t('devices.join_next_try', { when: fmtDate(j.info.next_attempt_at) }))
   if (j.info.domain && j.key !== 'joined') parts.push(t('devices.join_domain', { domain: j.info.domain }))
   return parts.join('\n')
@@ -228,6 +239,60 @@ async function retryJoin(d: Device) {
     retryingJoin.value = next
   }
   loadJoin()
+}
+
+// A PC whose trust is broken: leave the domain and join again (two restarts; the server does the steps). Confirmed in a Modal.
+const canRepair = (d: Device) => d.status === 'active' && joinOf(d)?.key === 'trust_broken' && can('domainjoin.manage', d.room_id)
+const repairConfirm = ref<Device | null>(null)
+async function repairTrust() {
+  const d = repairConfirm.value
+  if (!d) return
+  repairConfirm.value = null
+  retryingJoin.value = new Set(retryingJoin.value).add(d.id)
+  try {
+    await api.post(`/domainjoin/devices/${d.id}/repair`)
+    error.value = ''
+  } catch (e) {
+    error.value = errorText(e)
+  } finally {
+    const next = new Set(retryingJoin.value)
+    next.delete(d.id)
+    retryingJoin.value = next
+  }
+  loadJoin()
+}
+
+// The agent holds a new join back for 30 minutes after the last one (JOIN_GUARD): a PC that is ready right after a
+// join or leave looks stuck without a hint. The server has the time of the PC's last report only; that is close enough.
+const JOIN_GUARD_MS = 30 * 60 * 1000
+function waitsForGuard(d: Device): boolean {
+  const j = joinOf(d)
+  return j?.key === 'ready' && !!j.info.reported_at && Date.now() - new Date(j.info.reported_at).getTime() < JOIN_GUARD_MS
+}
+
+// A PC whose leave failed: ask it to try again (the agent also retries by itself, with a growing pause).
+const canRetryLeave = (d: Device) => d.status === 'active' && joinOf(d)?.key === 'leave_failed' && canWriteDevice(d)
+async function retryLeave(d: Device) {
+  retryingJoin.value = new Set(retryingJoin.value).add(d.id)
+  try {
+    await api.post(`/domainjoin/devices/${d.id}/retry-leave`)
+    error.value = ''
+  } catch (e) {
+    error.value = errorText(e)
+  } finally {
+    const next = new Set(retryingJoin.value)
+    next.delete(d.id)
+    retryingJoin.value = next
+  }
+  loadJoin()
+}
+
+// Force retire straight away (no Retire first): a PC in the domain that can't leave it, because its agent is too old
+// (it doesn't report the domain_leave capability, online or not) or because it is off. The API accepts a force retire
+// of any active device.
+const canForce = (d: Device) => {
+  const info = joins.value.get(d.id)
+  return IN_DOMAIN_STATES.has(info?.state ?? '') && (info?.leave_capable === false || !isOnline(d.last_seen_at))
 }
 
 /** Back to the first page after a filter change; the [limit, offset] watcher loads it. */
@@ -497,16 +562,20 @@ async function reject(r: JoinRequest) {
 // ---------------------------------------------------------------- retire / reactivate
 // A domain PC is not retired at once: it leaves the domain first (retiring_at is set until then).
 const RETIRE_ACTIONS = {
-  retire: { path: 'retire', confirm: 'devices.confirm_retire' },
-  force: { path: 'retire?force=true', confirm: 'devices.confirm_force_retire' },
-  cancel: { path: 'cancel-retire', confirm: 'devices.confirm_cancel_retire' },
-  reactivate: { path: 'reactivate', confirm: 'devices.confirm_reactivate' },
+  retire: { path: 'retire', label: 'devices.retire', confirm: 'devices.confirm_retire' },
+  force: { path: 'retire?force=true', label: 'devices.retire_force', confirm: 'devices.confirm_force_retire' },
+  cancel: { path: 'cancel-retire', label: 'devices.retire_cancel', confirm: 'devices.confirm_cancel_retire' },
+  reactivate: { path: 'reactivate', label: 'devices.reactivate', confirm: 'devices.confirm_reactivate' },
 } as const
-async function lifecycle(d: Device, action: keyof typeof RETIRE_ACTIONS) {
-  const a = RETIRE_ACTIONS[action]
-  if (!confirm(t(a.confirm, { hostname: d.hostname }))) return
+// The action waiting for the admin's confirmation (a Modal, like the Modules page).
+const confirming = ref<{ d: Device; action: keyof typeof RETIRE_ACTIONS } | null>(null)
+const lifecycle = (d: Device, action: keyof typeof RETIRE_ACTIONS) => (confirming.value = { d, action })
+async function confirmLifecycle() {
+  if (!confirming.value) return
+  const { d, action } = confirming.value
+  confirming.value = null
   try {
-    await api.post(`/devices/${d.id}/${a.path}`)
+    await api.post(`/devices/${d.id}/${RETIRE_ACTIONS[action].path}`)
     error.value = ''
   } catch (e) {
     error.value = errorText(e)
@@ -694,13 +763,14 @@ async function showPolicies(d: Device) {
               <span class="badge" :class="deviceStatusClass(d.status)">{{ deviceStatusLabel(d.status) }}</span>
               <span v-if="d.retiring_at" class="badge warning" :title="t('devices.retiring')">{{ t('devices.retiring_short') }}</span>
               <template v-if="joinOf(d)">
-                <span class="badge" :class="JOIN_BADGE[joinOf(d)!.key] ?? ''" :title="joinTitle(d)">{{ joinLabel(joinOf(d)!.key) }}</span>
+                <span class="badge" :class="d.status === 'retired' ? 'closed' : (JOIN_BADGE[joinOf(d)!.key] ?? '')" :title="joinTitle(d)">{{ joinLabel(joinOf(d)!.key) }}<template v-if="joinOf(d)!.info.repairing"> {{ t('devices.join_repairing') }}</template></span>
                 <span v-if="joinOf(d)!.info.leave_unsupported" class="badge danger" :title="t('devices.join_leave_unsupported_title')">{{ t('devices.join_leave_unsupported') }}</span>
               </template>
               <span v-if="dnsOf(d)?.enabled" class="badge" :class="dnsBadge(dnsOf(d)!)" :title="dnsOf(d)!.reported?.error ?? ''">{{ dnsLabel(dnsOf(d)!) }}</span>
               <span v-if="dnsOf(d)?.unfiltered" class="badge warning" :title="t('devices.dns_unfiltered_hint')">{{ t('devices.dns_unfiltered') }}</span>
             </div>
-            <div v-if="joinOf(d)?.info.error && JOIN_SHOWS_ERROR.includes(joinOf(d)!.key)" class="muted small">{{ joinOf(d)!.info.error }}</div>
+            <div v-if="joinOf(d) && joinDetail(joinOf(d)!) && JOIN_SHOWS_ERROR.includes(joinOf(d)!.key)" class="muted small">{{ joinDetail(joinOf(d)!) }}</div>
+            <div v-if="waitsForGuard(d)" class="muted small">{{ t('devices.join_guard_hint') }}</div>
           </td>
           <td v-if="cols.includes('last_seen')" :data-label="t('devices.last_seen')">
             <span class="nowrap"><span class="dot" :class="{ on: isOnline(d.last_seen_at) }"></span>{{ fmtRelative(d.last_seen_at) }}</span>
@@ -725,9 +795,16 @@ async function showPolicies(d: Device) {
             <button v-if="canRetryJoin(d)" class="ghost small" :disabled="retryingJoin.has(d.id)" @click="retryJoin(d)">
               {{ t('devices.join_retry') }}
             </button>
+            <button v-if="canRepair(d)" class="ghost small" :disabled="retryingJoin.has(d.id)" @click="repairConfirm = d">
+              {{ t('devices.join_repair') }}
+            </button>
+            <button v-if="canRetryLeave(d)" class="ghost small" :disabled="retryingJoin.has(d.id)" @click="retryLeave(d)">
+              {{ t('devices.leave_retry') }}
+            </button>
             <template v-if="canWriteDevice(d)">
               <button class="ghost small" @click="openEdit(d)">{{ t('common.edit') }}</button>
               <button v-if="d.status === 'active' && !d.retiring_at" class="ghost small" @click="lifecycle(d, 'retire')">{{ t('devices.retire') }}</button>
+              <button v-if="d.status === 'active' && !d.retiring_at && canForce(d)" class="danger small" @click="lifecycle(d, 'force')">{{ t('devices.retire_force') }}</button>
               <template v-if="d.status === 'active' && d.retiring_at">
                 <button class="ghost small" @click="lifecycle(d, 'cancel')">{{ t('devices.retire_cancel') }}</button>
                 <button class="danger small" @click="lifecycle(d, 'force')">{{ t('devices.retire_force') }}</button>
@@ -827,6 +904,28 @@ async function showPolicies(d: Device) {
         <button>{{ t('common.save') }}</button>
       </div>
     </form>
+  </Modal>
+
+  <Modal v-if="confirming" :title="t(RETIRE_ACTIONS[confirming.action].label)" @close="confirming = null">
+    <div class="stack">
+      <p>{{ t(RETIRE_ACTIONS[confirming.action].confirm, { hostname: confirming.d.hostname }) }}</p>
+      <div class="modal-foot">
+        <button type="button" class="ghost" @click="confirming = null">{{ t('common.cancel') }}</button>
+        <button type="button" :class="{ danger: confirming.action !== 'reactivate' }" @click="confirmLifecycle">
+          {{ t(RETIRE_ACTIONS[confirming.action].label) }}
+        </button>
+      </div>
+    </div>
+  </Modal>
+
+  <Modal v-if="repairConfirm" :title="t('devices.join_repair')" @close="repairConfirm = null">
+    <div class="stack">
+      <p>{{ t('devices.join_repair_confirm', { hostname: repairConfirm.hostname }) }}</p>
+      <div class="modal-foot">
+        <button type="button" class="ghost" @click="repairConfirm = null">{{ t('common.cancel') }}</button>
+        <button type="button" class="danger" @click="repairTrust">{{ t('devices.join_repair') }}</button>
+      </div>
+    </div>
   </Modal>
 
   <Modal v-if="policiesOf" :title="t('devices.effective_title', { hostname: policiesOf.hostname })" wide @close="policiesOf = null">

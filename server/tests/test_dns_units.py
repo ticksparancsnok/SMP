@@ -122,3 +122,55 @@ async def test_the_token_is_not_in_any_response(app, admin, org, sinkholes):
     assert "very-secret-token" not in r.text
     for path in ("/api/v1/modules/dns/settings", "/api/v1/modules"):
         assert "very-secret-token" not in (await admin.get(path)).text
+
+
+async def test_a_sinkhole_that_could_not_load_its_lists_gets_them_again(app, org, sinkholes, monkeypatch):
+    """A sinkhole that started with a blocklist.json it couldn't load runs unfiltered and says so (loadError):
+    the server's check sends that unit's lists again, and only to units that have DNS switched on."""
+    from smp.core.orgs import set_feature
+
+    registry = app.state.registry
+    b = await add_org("school-b")
+    c = await add_org("school-c")
+    for slug in ("default", "school-b", "school-c"):
+        give_token(sinkholes.units, slug, f"token-of-{slug}")
+    async with db.sessionmaker()() as s:
+        off = await s.get(Organization, c.id)
+        assert off is not None
+        set_feature(registry, off, "dns", False)
+        await s.commit()
+    await block(b, "only-b.example")
+    broken = {"dns-sinkhole-school-b", "dns-sinkhole-school-c"}
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(f"{request.method} {request.url.host}{request.url.path}")
+        if request.method == "POST":
+            broken.discard(request.url.host)
+            sinkholes.sent.append((str(request.url), "", json.loads(request.content)))
+            return httpx.Response(200, json={})
+        body = {"loadError": "blocklist.json: entry 3 has no addedAt"} if request.url.host in broken else {"entries": 1}
+        return httpx.Response(200, json=body)
+
+    monkeypatch.setattr(api, "httpx", SimpleNamespace(
+        AsyncClient=lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(handler), **kw),
+        Timeout=httpx.Timeout, HTTPError=httpx.HTTPError))
+
+    assert await api.heal_sinkholes(registry) == [b.id]
+    ((url, _, body),) = sinkholes.sent
+    assert url == "http://dns-sinkhole-school-b:8080/api/blocklist/sync"
+    assert [e["domain"] for e in body["entries"]] == ["only-b.example"]
+    assert not any("school-c" in c for c in calls)  # DNS off there: not even asked
+    assert await api.heal_sinkholes(registry) == []  # repaired: nothing more to send
+
+
+async def test_the_sinkhole_check_survives_an_unreachable_sinkhole(app, org, sinkholes, monkeypatch):
+    give_token(sinkholes.units, "default", "t")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no route", request=request)
+
+    monkeypatch.setattr(api, "httpx", SimpleNamespace(
+        AsyncClient=lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(handler), **kw),
+        Timeout=httpx.Timeout, HTTPError=httpx.HTTPError))
+    assert await api.heal_sinkholes(app.state.registry) == []

@@ -480,3 +480,55 @@ async def test_role_change_does_nothing_while_the_setting_is_off_or_nobody_is_lo
     assert (await admin.put(f"/api/v1/users/{uid}/roles", json=[{"role": "student"}])).status_code == 200
     await app.state.bus.drain()
     assert directory.calls == []
+
+
+# --------------------------------------------------------------------------- local administrators (setting local_admins_are_staff)
+
+
+async def set_local_admins(admin, on: bool) -> None:
+    r = await admin.put("/api/v1/modules/directory/settings", json={"local_admins_are_staff": on})
+    assert r.status_code == 200, r.text
+    assert r.json()["local_admins_are_staff"] is on
+
+
+async def test_local_admin_is_staff_only_with_the_setting_on_and_the_agent_saying_so(app, admin, monkeypatch):
+    room, (pc,) = await setup_room(app, admin, n=1)
+    await set_exemption(admin, True)
+    FakeDirectory(monkeypatch, {})
+    local = "S-1-5-21-9-8-7-1001"
+    # default off: the report changes nothing
+    await pc.heartbeat(user="pcadmin", user_sid=local, user_local_admin=True)
+    assert await staff_flag(pc) is False
+    await set_local_admins(admin, True)
+    await app.state.bus.drain()
+    await pc.heartbeat(user="pcadmin", user_sid=local, user_local_admin=True)
+    assert await staff_flag(pc) is True
+    assert app.state.registry.get("directory").staff.local_admins
+    # a local account that is not an administrator, an old agent (no field) and no SID at all: not staff
+    for kwargs in ({"user_local_admin": False}, {}, {"user_local_admin": None}):
+        await pc.heartbeat(user="pcadmin", user_sid=local, **kwargs)
+        assert await staff_flag(pc) is False
+    assert not app.state.registry.get("directory").staff.local_admins
+    await pc.heartbeat(user="pcadmin", user_local_admin=True)  # no SID: still the agent's word that counts
+    assert await staff_flag(pc) is True
+    # switched off again: the next heartbeat clears it
+    await set_local_admins(admin, False)
+    await app.state.bus.drain()
+    await pc.heartbeat(user="pcadmin", user_sid=local, user_local_admin=True)
+    assert await staff_flag(pc) is False
+
+
+async def test_local_admin_setting_does_not_touch_domain_users(app, admin, monkeypatch):
+    room, (pc,) = await setup_room(app, admin, n=1)
+    await set_exemption(admin, True)
+    await set_local_admins(admin, True)
+    await make_user(admin, "dom.teacher4", "teacher")
+    await make_user(admin, "dom.student4", "student")
+    FakeDirectory(monkeypatch, {f"{DOM}-1201": "dom.teacher4", f"{DOM}-1202": "dom.student4"})
+    await pc.heartbeat(user="dom.teacher4", user_sid=f"{DOM}-1201")
+    assert await staff_flag(pc) is True
+    # a student whose SID is on file stays a student even if the report says administrator
+    await pc.heartbeat(user="dom.student4", user_sid=f"{DOM}-1202", user_local_admin=True)
+    assert await staff_flag(pc) is False
+    await pc.heartbeat(user="dom.student4", user_sid=f"{DOM}-1202")
+    assert await staff_flag(pc) is False

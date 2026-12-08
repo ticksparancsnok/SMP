@@ -12,6 +12,7 @@ This page is for the people who **run SMP for other schools** (goal 3 of the roa
 - **One school = one SMP stack** (decision D9): its own folder, compose project, volumes (database, domain controller, tunnel key), `.env`, secrets and backups. Nothing is shared between schools except the host's kernel and docker daemon, and the VPS.
 - **The VPS** runs only `frps`. HTTPS (443) is shared by name (SNI, TLS passed through: the VPS can't read it). Each school needs **its own public UDP port** for the WireGuard device tunnel. Set it up once: [frps-vps.md](frps-vps.md).
 - **The hosting host** runs the stacks. Their `frpc` containers connect out to the VPS, so the host opens no inbound port.
+- A school whose public address reaches its stack itself (a public address of its own, or a router that forwards ports to the host) doesn't use the VPS at all: `new-school.sh --route direct` (section 2).
 
 ## 1. Once: the VPS and the host
 
@@ -58,6 +59,20 @@ If the install stops half way, the folder stays: fix the cause and run `./instal
 4. `curl -sS --resolve <hostname>:443:<VPS IP> https://<hostname>/healthz` answers `{"status":"ok",...}` once the certificate is there (Let's Encrypt: a minute or two after the start, `docker compose logs -f acme`). More checks: [frps-vps.md](frps-vps.md) "Verify it end to end".
 5. Add the school to the monitoring (section 4).
 
+### A school without the VPS (`--route direct`)
+
+```sh
+tools/new-school.sh iskola --route direct --base-domain smp.tools --bind-addr 203.0.113.7 --dry-run
+```
+
+`--route direct` (`SMP_PUBLIC_ROUTE=direct`, the same as `./install.sh` asks) is for a school whose public name reaches this host without frp: no `frpc`, no frps entry, no token, no public UDP port on a VPS (`--frp-server`, `--frp-token-file`, `--frp-ca-file`, `--frp-tls-name`, `--udp-port` and `--udp-range` are refused with it). Differences from the frp route:
+
+- The stack's HTTP, HTTPS and WireGuard ports bind to `--bind-addr` (default every address), not to `127.0.0.1`: give the school's public address when the host has several. The database stays on `127.0.0.1`, the DNS sinkhole on `--sinkhole-ip`. Never forward 53 or 80 from the internet (the block page is on the HTTP port).
+- The script ends with a different list: DNS `<hostname> A <the school's public IPv4>` (DNS only), forward TCP 443 (or the `--public-port`) to the stack's HTTPS port, and the WireGuard UDP port. The device tunnel's endpoint is the public name with the stack's own WireGuard port (printed in the plan); change it under Settings -> Device tunnel if the router maps it to another public port.
+- Several direct stacks on one host need an address (or router mapping) each for TCP 443; the script gives them different host ports, but the public side is yours to arrange. Not tested here with a real router.
+
+`--public-port N` (`SMP_PUBLIC_PORT`, either route) is for a public HTTPS port other than 443: PCs then use `<hostname>:N`. With frp that is the VPS's port (`frps.toml` `vhostHTTPSPort`, one port for all the schools on that frps, and its firewalls); with `direct` the port the school's address forwards. `frpc` doesn't use it.
+
 If **several hosting hosts share one VPS**, give each host its own disjoint `--udp-range` (or `SMP_HOSTING_UDP_RANGE`): the script only sees its own host, and the UDP port is unique per VPS.
 
 ## 3. Several stacks on one host: what is published
@@ -69,7 +84,7 @@ An online-mode stack publishes these on the host (from `docker-compose.yml`):
 | `SMP_HTTP_PORT` / `SMP_HTTPS_PORT` (80/443) | `nginx` | **No**: frpc reaches nginx inside the docker network (`nginx:8443`). Only for the LAN and for debugging. |
 | `SMP_SINKHOLE_IP:SMP_DNS_PORT` (53, TCP+UDP) | `dns-sinkhole` | No (the school's LAN is not here) |
 | `SMP_WG_PORT` (51820/udp) | `wg` (profile `tunnel`) | **No**: frpc reaches `wg:51820` inside the docker network; the VPS's UDP port is the public one |
-| `127.0.0.1:SMP_DB_PORT` (5432) | `db` | No (development only) |
+| `127.0.0.1:SMP_DB_PORT` (5432) | `db` | No: not published at all, except with the development overlay `docker-compose.dev-db.yml` |
 
 Defaults collide between stacks, so `new-school.sh` gives every stack its own ports and binds them to `127.0.0.1` (`SMP_BIND_ADDR`, `SMP_DB_PORT`, `SMP_HTTP_PORT`, `SMP_HTTPS_PORT`, `SMP_DNS_PORT`, `SMP_WG_PORT` in `.env`, all in the answers). Compose project names, volumes, networks and secrets already differ per folder. Check any two stacks with `docker compose config` in each folder (the published `ports:` must differ and be on `127.0.0.1`), and see what is listening with `ss -tulpn`.
 
@@ -137,11 +152,11 @@ tools/units.sh                                                                  
 docker compose exec server smp unit list                                          # slug, host, domain, DC, tunnel subnet, name
 ```
 
-What `tools/units.sh` does: creates `secrets/units/<slug>/ad_admin_password` and `dns-sync-token` (random, mode 600, never overwritten), has the server print `docker-compose.units.yml` (`smp unit compose`), checks it with `docker compose config -q`, adds it to `COMPOSE_FILE` in `.env`, and runs `docker compose up -d`. Per school it makes a DNS sinkhole `dns-sinkhole-<slug>` and, when the school has a domain, a NetBIOS name and a tunnel subnet, a domain controller `samba-dc-<slug>`, each on its own docker network `unit-<slug>` (volumes `sambadata-`, `dcshare-`, `dcjobs-`, `dnsdata-<slug>`). The unit the install's own settings describe (the oldest one with no `--ad-domain`: the first school, before it became several) keeps the main file's `samba-dc`. Back up the new volumes and `secrets/units/` like the main ones.
+What `tools/units.sh` does: creates `secrets/units/<slug>/ad_admin_password` and `dns-sync-token` (random, mode 600, never overwritten), has the server print `docker-compose.units.yml` (`smp unit compose`), checks it with `docker compose config -q`, adds it to `COMPOSE_FILE` in `.env`, and runs `docker compose up -d`. Per school it makes a DNS sinkhole `dns-sinkhole-<slug>` and, when the school has a domain, a NetBIOS name and a tunnel subnet, a domain controller `samba-dc-<slug>`, each on its own docker network `unit-<slug>` (volumes `sambadata-`, `dcshare-`, `dnsdata-<slug>`, and `dcjobs-tmpfs-<slug>` in memory). The unit the install's own settings describe (the oldest one with no `--ad-domain`: the first school, before it became several) keeps the main file's `samba-dc`. Back up the new volumes and `secrets/units/` like the main ones.
 
 ### Backups and upgrades with several schools
 
-- **Backups** (`tools/backup.sh`, and the one `./upgrade.sh` makes first): besides `domain.smpbackup` (the main `samba-dc`), each **running** `samba-dc-<slug>` is saved to its own `domain-<slug>.smpbackup`, encrypted with `SMP_BACKUP_KEY` like the rest and subject to the same retention. A unit's domain controller that is not running is warned about (in the journal / on screen) and left out of that backup. The units' sinkholes get their lists from the server (`smp dns-sync`); `dcshare-<slug>` and `dcjobs-<slug>` are rebuilt by the controller. **`secrets/units/` is not in any backup** (neither is `secrets/`): copy it away with the stack's `.env`.
+- **Backups** (`tools/backup.sh`, and the one `./upgrade.sh` makes first): besides `domain.smpbackup` (the main `samba-dc`), each **running** `samba-dc-<slug>` is saved to its own `domain-<slug>.smpbackup`, encrypted with `SMP_BACKUP_KEY` like the rest and subject to the same retention. A unit's domain controller that is not running is warned about (in the journal / on screen) and left out of that backup. The units' sinkholes get their lists from the server (`smp dns-sync`); `dcshare-<slug>` is rebuilt by the controller and `dcjobs-tmpfs-<slug>` is in memory. **`secrets/units/` is not in any backup** (neither is `secrets/`): copy it away with the stack's `.env`.
 - **Restore** (`tools/backup.sh --restore`, `./upgrade.sh --rollback`): every `domain-<slug>.smpbackup` goes back into its own `samba-dc-<slug>` only (that service is stopped meanwhile). A unit whose domain has a second domain controller (replica) is **refused** by the restore, as for the main one: it is reported, left running as it was, and the other units go on. Re-join a lost replica instead ([domain-controller.md](domain-controller.md), "Second domain controller").
 - **Upgrades**: `docker-compose.units.yml` is made by the server, not shipped in the release, so `./upgrade.sh` runs `tools/units.sh` once more after the new version is up (a failure there is only a warning: run it by hand). A rollback does not regenerate it.
 - **Removing** the stack (`./uninstall.sh`) removes every unit's containers, volumes and networks with the rest; `secrets/units/` and `docker-compose.units.yml` stay in the folder (it says so).
@@ -170,7 +185,7 @@ Before the first run:
 
 **Other limits.**
 
-- **Ports of the host:** several stacks per host work. `docker-compose.yml` reads `SMP_BIND_ADDR`, `SMP_DB_PORT` and the other port settings (section 3), and `new-school.sh` gives each stack its own block of five ports on `127.0.0.1` and its own docker subnet. Checked by rendering two stacks' `docker compose config` with those settings: no shared host port, no fixed container name, separate networks and volumes; the backup timers are named per folder (`smp-backup-<folder>-<hash>`). Not yet checked by running two full stacks side by side. Only an older release installed with `--ref`, whose `docker-compose.yml` still publishes a fixed `127.0.0.1:5432`, is limited to one stack per host: `new-school.sh` detects that and refuses when 5432 is already in use.
+- **Ports of the host:** several stacks per host work. `docker-compose.yml` reads `SMP_BIND_ADDR` and the other port settings (section 3) and doesn't publish the database, and `new-school.sh` gives each stack its own block of five ports on `127.0.0.1` and its own docker subnet. Checked by rendering two stacks' `docker compose config` with those settings: no shared host port, no fixed container name, separate networks and volumes; the backup timers are named per folder (`smp-backup-<folder>-<hash>`). Not yet checked by running two full stacks side by side. Only an older release installed with `--ref`, whose `docker-compose.yml` still publishes a fixed `127.0.0.1:5432`, is limited to one stack per host: `new-school.sh` detects that and refuses when 5432 is already in use.
 - **DNS sinkhole of a hosted school:** `SMP_SINKHOLE_IP` is `127.0.0.1` for a hosted stack (there is no school LAN on the host): blocked names resolve to an address the PCs can't use for the block page. Filtering for hosted PCs relies on the agent's resolver (the DNS-over-HTTPS route through frp, decision D8), not on the LAN sinkhole.
 - **One VPS, one bandwidth:** all schools' online PCs share the VPS's internet bandwidth ([frps-vps.md](frps-vps.md), "Oracle Cloud notes" for what the free shapes give). Watch it; more VPSes are future work (phase 11).
 - **Blast radius:** schools on one host share the kernel and the docker daemon. A container breakout reaches every school on that host.

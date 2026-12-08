@@ -5,7 +5,7 @@
 // Who is logged in, what they may do, which modules are enabled, and their own UI
 // settings (language, rows per page), saved on the account: PATCH /auth/preferences.
 import { reactive, watch } from 'vue'
-import { api, ApiError } from './api/client'
+import { api, ApiError, errorText } from './api/client'
 import type { Manifest, Me, PreferencesPatch, UiRoute } from './api/types'
 import { ROLE_TABLE, ROLES, type RoleName } from './format'
 import { locale, tOr } from './i18n'
@@ -14,19 +14,34 @@ export const session = reactive({
   me: null as Me | null,
   modules: [] as Manifest[],
   loaded: false,
+  // Set when the first load failed for a reason other than "not signed in" (server
+  // restarting, rate limit): App.vue shows it and retries; the router asks again.
+  failed: '',
 })
 
 export async function loadSession(): Promise<void> {
+  session.failed = ''
   try {
     session.me = await api.get<Me>('/auth/me')
     applyLanguage(session.me)
     session.modules = await api.get<Manifest[]>('/modules')
   } catch (e) {
-    if (!(e instanceof ApiError) || e.status !== 401) throw e
-    session.me = null
-    session.modules = []
+    if (e instanceof ApiError && e.status === 401) {
+      session.me = null
+      session.modules = []
+    } else {
+      // A reload (after login, a module switch) keeps what it had and lets the
+      // caller show the error. A failed first load has nothing to show: don't
+      // mark it loaded, so the next navigation or App.vue's retry asks again.
+      if (!session.loaded) {
+        session.me = null
+        session.modules = []
+        session.failed = errorText(e) || 'error'
+      }
+      throw e
+    }
   } finally {
-    session.loaded = true
+    if (!session.failed) session.loaded = true
   }
 }
 

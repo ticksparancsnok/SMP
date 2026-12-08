@@ -50,7 +50,7 @@
 # samba-tool through the environment of one python process, never as a command-line
 # argument, and is never printed.
 #
-# The offline-join queue is a second shared volume, /dc-jobs (dcjobs): the server writes
+# The offline-join queue is a second shared volume, /dc-jobs (dcjobs-tmpfs): the server writes
 # request files, dc-jobs.py (started below, before Samba) answers them. It never sees a
 # password on a command line either: the sync account's password reaches `net` through the
 # environment.
@@ -716,6 +716,15 @@ fi
 # the SMP server's, made by its directory sync, which may run long after this start: exit
 # code 3 = something is still missing, so a background loop (below, next to Samba) asks again.
 # 2 = a wrong setting or a foreign GPO in the way (do not retry). Anything else only warns: logons matter more.
+# The SMP server tells gpo.py its "Repair the agent at boot" setting in /dc-jobs/settings/gpo.json (gpo.py reads it; no file = on).
+# The folder is the server's, like requests/ (mode 700 there; this one holds nothing secret, so 755).
+gpo_settings=/dc-jobs/settings/gpo.json
+if [ "$role" = primary ] && [ -d /dc-jobs ]; then
+    # shellcheck disable=SC2015  # warn if any of the three steps fails: intended
+    mkdir -p "${gpo_settings%/*}" && chown "$server_uid:$server_uid" "${gpo_settings%/*}" && chmod 0755 "${gpo_settings%/*}" \
+        || warn "cannot make ${gpo_settings%/*}: the agent repair setting of the SMP server does not reach the Group Policy (it stays on)"
+fi
+gpo_sig() { cksum < "$gpo_settings" 2>/dev/null || echo none; }
 gpo_rc=0
 [ "$role" != primary ] || python3 -I /smp/gpo.py settle "$domain" || gpo_rc=$?
 case $gpo_rc in
@@ -751,7 +760,7 @@ sleep 1
 
 # The provisioning queue (offline domain join, Phase 9): dc-jobs.py polls /dc-jobs/requests
 # every 2 seconds and runs `net offlinejoin provision` as smp-sync for each valid request. It
-# waits for Samba itself. Only when the dcjobs volume is mounted (docker-compose.yml). If it
+# waits for Samba itself. Only when the dcjobs-tmpfs volume is mounted (docker-compose.yml). If it
 # stops (it should not), it is started again after a minute. See "The provisioning queue" in
 # docs/domain-controller.md.
 jobs=/dc-jobs
@@ -765,29 +774,43 @@ elif [ -d "$jobs" ]; then
         done
     ) &
 else
-    warn "$jobs is missing (docker-compose.yml mounts the dcjobs volume there): offline domain joins are not served"
+    warn "$jobs is missing (docker-compose.yml mounts the dcjobs-tmpfs volume there): offline domain joins are not served"
 fi
 
 # The baseline Group Policy, until it is complete (gpo.py settle says 0): every 30 seconds at
-# first, then every 2 minutes. Only what changed is logged. A wrong setting (2) ends it.
-if [ "$gpo_rc" != 0 ] && [ "$gpo_rc" != 2 ]; then
+# first, then every 2 minutes. Only what changed is logged. A wrong setting (2) ends it. Once complete (primary
+# only) it keeps looking every 30 seconds whether the SMP server changed the settings file (above) and settles
+# again only then; a settle that fails after that goes back to the retry schedule.
+if [ "$role" = primary ] && [ "$gpo_rc" != 2 ]; then
     (
         n=0
         last=''
+        settled=0
+        [ "$gpo_rc" != 0 ] || settled=1
+        seen=$(gpo_sig)
         while :; do
-            if [ "$n" -lt 5 ]; then
+            if [ "$settled" = 1 ] || [ "$n" -lt 5 ]; then
                 n=$((n + 1))
                 sleep 30
             else
                 sleep 120
             fi
+            now=$(gpo_sig)
+            if [ "$settled" = 1 ] && [ "$now" = "$seen" ]; then
+                continue
+            fi
+            seen=$now
             rc=0
             out=$(python3 -I /smp/gpo.py settle "$domain" 2>&1) || rc=$?
             if [ "$out" != "$last" ]; then
                 printf '%s\n' "$out"
                 last=$out
             fi
-            case $rc in 0 | 2) break ;; esac
+            case $rc in
+                0) settled=1 ;;
+                2) break ;;
+                *) settled=0; n=0 ;;
+            esac
         done
     ) &
 fi

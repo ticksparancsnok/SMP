@@ -23,8 +23,6 @@ import asyncio
 import logging
 from collections.abc import Sequence
 
-from ldap3 import MODIFY_REPLACE
-from ldap3.core.exceptions import LDAPException
 from sqlalchemy import select
 
 from smp.core.config import get_settings
@@ -34,6 +32,7 @@ from smp.core.models import User
 from smp.core.orgs import Unit
 from smp.core.roles import is_guest
 from smp.modules.directory import ldapconn
+from smp.modules.directory.ldapclient import MODIFY_REPLACE, Connection, LdapError
 from smp.modules.directory.ldapconn import DirectoryError, encode_password
 from smp.modules.directory.ldapdir import read_pwd_last_set
 from smp.modules.directory.lookup import dn_of_user, unit_of_org_id, upn_of
@@ -80,12 +79,12 @@ class _NoSuchObject(DirectoryError):
 # --------------------------------------------------------------------------- blocking part
 
 
-def _result_text(conn) -> str:
+def _result_text(conn: Connection) -> str:
     r = conn.result or {}
     return str(r.get("message") or r.get("description") or "").strip()
 
 
-def _fail(conn, what: str) -> DirectoryError:
+def _fail(conn: Connection, what: str) -> DirectoryError:
     """The error for a modify that was refused."""
     code = (conn.result or {}).get("result")
     text = _result_text(conn)
@@ -96,16 +95,16 @@ def _fail(conn, what: str) -> DirectoryError:
     return DirectoryError("directory.unavailable", f"the domain controller refused {what}: {text or code}")
 
 
-def _modify(conn, dn: str, changes: dict, what: str) -> None:
+def _modify(conn: Connection, dn: str, changes: dict, what: str) -> None:
     try:
         ok = conn.modify(dn, changes)
-    except LDAPException as e:
+    except LdapError as e:
         raise DirectoryError("directory.unavailable", f"cannot reach the domain controller: {e}") from e
     if not ok:
         raise _fail(conn, what)
 
 
-def _reset(conn, dn: str, password: str, *, must_change: bool, unlock: bool) -> None:
+def _reset(conn: Connection, dn: str, password: str, *, must_change: bool, unlock: bool) -> None:
     """Reset-Password: unicodePwd replace, then the "must change" flag, and the unlock."""
     if "\x00" in password:
         raise PasswordRejected("the password contains a NUL character")

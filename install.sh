@@ -205,7 +205,7 @@ access_ask() {
     say "The public route: how $ACC_HOST reaches this server."
     say "  frp     through a VPS running frps (this server needs no public address; docs/frps-vps.md)"
     say "  direct  this server is reachable itself: a public address of its own, or the router forwards"
-    say "          TCP 443 (and the WireGuard UDP port for the device tunnel) to it"
+    say "          TCP 443 (or another port: SMP_PUBLIC_PORT in .env) and the WireGuard UDP port for the device tunnel to it"
     while :; do
         ask ACC_ROUTE "Public route (frp or direct)" frp
         ACC_ROUTE=${ACC_ROUTE,,}
@@ -215,6 +215,7 @@ access_ask() {
     if [ "$ACC_ROUTE" = direct ]; then
         say "Point $ACC_HOST's DNS at that public address and forward ONLY TCP 443 -> this host's HTTPS port and"
         say "the WireGuard UDP port (SMP_WG_PORT, default 51820; only for the device tunnel). Never forward 53 or 80."
+        say "If the router forwards another public port instead of 443, set SMP_PUBLIC_PORT=<that port> in .env: PCs then use $ACC_HOST:<port>."
     else
         while :; do
             ask ACC_FRP_ADDR "frp server address (the VPS: its hostname or IP address)"
@@ -632,6 +633,7 @@ dc_save_external() {
     write_secret ext_dc/bind_password "$EXT_PASS"
     chmod 644 secrets/ext_dc/bind_password
     if [ -n "$EXT_CA" ]; then
+        # shellcheck disable=SC2015  # die if either the copy or the chmod fails
         cp "$EXT_CA" secrets/ext_dc/ca.pem && chmod 644 secrets/ext_dc/ca.pem || die "can't write secrets/ext_dc/ca.pem"
     fi
     env_set COMPOSE_FILE docker-compose.yml:docker-compose.ext-dc.yml
@@ -764,6 +766,7 @@ replica_dc_install() {  # replica_dc_install THIS_HOSTS_MAIN_ADDRESS
     say "created .env and secrets/ad_admin_password (mode 600)"
 
     step "Building and starting the replica (it joins the domain: allow a few minutes)"
+    nonlocal_bind
     dc up -d --build || die "building / starting the replica failed (see above); fix the cause, then run: docker compose up -d --build"
     dc_wait
     if [ $dc_ok != yes ]; then
@@ -897,6 +900,21 @@ tunnel_seed() {
 
 # Sourced (the tests do that): only the helpers above are wanted, not an installation.
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
+
+# The DNS filter (and a DC with LAN access) bind port 53 on this host's LAN address. At boot Docker can
+# start before DHCP has set that address; the bind then fails and Docker never retries, so the filter
+# stays down until someone starts it by hand. Binding an address the host doesn't have yet avoids that.
+nonlocal_bind() {
+    local f=/etc/sysctl.d/90-smp.conf
+    [ -f $f ] && [ "$(sysctl -n net.ipv4.ip_nonlocal_bind 2>/dev/null)" = 1 ] && return 0
+    if [ "$(id -u)" = 0 ] && printf '# SMP (install.sh): Docker may start before this host has its LAN address\nnet.ipv4.ip_nonlocal_bind = 1\n' > $f \
+        && sysctl -q -p $f >/dev/null; then
+        say "set net.ipv4.ip_nonlocal_bind = 1 ($f): the DNS filter starts even if the network comes up late at boot"
+    else
+        warn "Couldn't set net.ipv4.ip_nonlocal_bind (needs root). Without it the DNS filter may not start after a reboot."
+        warn "As root: echo 'net.ipv4.ip_nonlocal_bind = 1' > $f && sysctl -p $f"
+    fi
+}
 
 # ------------------------------------------------------------------ getting SMP
 # Where SMP is downloaded from. A modified SMP served elsewhere: --download-url, or change
@@ -1120,6 +1138,7 @@ if [ ! -f .env ]; then
         ask answer "Type DELETE to start over, or press Enter to stop"
         [ "$answer" = DELETE ] || die "stopped; restore your .env and run ./install.sh again"
         ids=$(docker ps -aq --filter "volume=$volume" </dev/null)
+        # shellcheck disable=SC2086  # split on purpose: one argument per container id
         [ -n "$ids" ] && docker rm -f $ids >/dev/null
         docker volume rm "$volume" >/dev/null
         db_exists=no
@@ -1281,6 +1300,7 @@ if ! dc build; then
     die "building failed (see above). Most often a download during the build (\"Could not find a version\", \"timed out\", \"Temporary failure in name resolution\"): this server can't reach the package registries (PyPI, npm, Rust crates, Go modules); check its DNS, firewall or proxy, then run ./install.sh again. SMP as it was keeps running."
 fi
 step "Starting the containers"
+nonlocal_bind
 if ! dc up -d; then
     die "starting the containers failed (see above). If a port is already in use on this machine: SMP_HTTP_PORT / SMP_HTTPS_PORT (80/443) and SMP_DNS_PORT (53) in .env, then run ./install.sh again"
 fi
@@ -1294,7 +1314,7 @@ step "Waiting for the server"
 health='import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/healthz", timeout=2)'
 started=no
 for _ in $(seq 1 90); do
-    if dc logs --no-log-prefix server 2>/dev/null | grep -q "SMP can't start"; then
+    if grep -q "SMP can't start" < <(dc logs --no-log-prefix server 2>/dev/null); then
         break
     fi
     if dc exec -T server python -c "$health" >/dev/null 2>&1; then
@@ -1430,16 +1450,18 @@ fi
 cert_mode=$(env_get SMP_CERT_MODE)
 if [ "$access_mode" = hybrid ] || [ "$access_mode" = online ]; then
     say ""
+    public_port=$(env_get SMP_PUBLIC_PORT)
     say "Public route ($access_mode): https://$public_host$(public_port_suffix)/"
     say "             online PCs: smp-agent.exe install --server $public_host$(public_port_suffix)"
     if [ "$(env_get SMP_PUBLIC_ROUTE)" = direct ]; then
         say "             direct (no frp): the DNS name $public_host points to this server's public address, which"
-        say "             forwards TCP 443 here (and UDP $(env_get SMP_WG_PORT | grep . || echo 51820) for the device tunnel); nothing else"
+        say "             forwards TCP ${public_port:-443} here (and UDP $(env_get SMP_WG_PORT | grep . || echo 51820) for the device tunnel); nothing else"
     else
         say "             frpc (container) connects this server to frps at $(env_get SMP_FRP_SERVER_ADDR):$(env_get SMP_FRP_SERVER_PORT)"
         say "             check there: docker compose logs frpc   (\"login to server success\" / \"start proxy success\")"
-        say "             on the VPS: frps is running with the same token, its port $(env_get SMP_FRP_SERVER_PORT) and TCP 443 are open"
+        say "             on the VPS: frps is running with the same token, its port $(env_get SMP_FRP_SERVER_PORT) and TCP ${public_port:-443} are open"
         say "             in the firewall, and the DNS name $public_host points to the VPS"
+        [ -z "$public_port" ] || [ "$public_port" = 443 ] || say "             (${public_port}: frps.toml's vhostHTTPSPort on the VPS must be $public_port; frpc itself doesn't use SMP_PUBLIC_PORT)"
     fi
     if [ "$cert_mode" = letsencrypt-cloudflare ]; then
         say "             the certificate is issued and renewed by the acme container (a minute or two after the start);"

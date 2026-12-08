@@ -4,8 +4,8 @@
 
 """The read-only sync from an external domain controller (modules/directory/external.py).
 
-ldap3's MOCK_SYNC does not know the transitive-membership matching rule the sync asks the DC for, so the directory is
-a hand-made stand-in for the connection: it answers the three searches the sync makes (a group by name, a group by DN,
+The fake DC of test_directory_support.py does not know the transitive-membership matching rule the sync asks the DC
+for, so the directory is a hand-made stand-in for the connection: it answers the three searches the sync makes (a group by name, a group by DN,
 the users in a group, nested groups included)."""
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from smp.core.models import AuthSession, ModuleSetting, RoleAssignment, User
 from smp.core.orgs import unit_of
 from smp.modules.directory import ldapconn, lookup
 from smp.modules.directory.external import sync_external
+from smp.modules.directory.ldapclient import Entry
 from smp.modules.directory.ldapconn import DirectoryError, DirInfo, Readiness
 from smp.modules.directory.ldapdir import norm_dn
 from smp.modules.directory.models import KIND_ROLEGROUP, KIND_USER, DirectoryObject
@@ -74,13 +75,13 @@ class FakeAD:
         return out
 
     # -- the connection the sync sees
-    def entry(self, dn: str, d: dict, attrs: dict[str, str]) -> dict:
+    def entry(self, dn: str, d: dict, attrs: dict[str, str]) -> Entry:
         raw = {k: [v.encode()] for k, v in attrs.items() if v != ""}
         raw["objectGUID"] = [d["guid"].bytes_le]
         raw["objectSid"] = [sid_bytes(d["rid"])]
-        return {"type": "searchResEntry", "dn": dn, "raw_attributes": raw}
+        return Entry(dn, raw)
 
-    def search(self, conn: SimpleNamespace, base: str, flt: str) -> list[dict]:
+    def search(self, conn: SimpleNamespace, base: str, flt: str) -> list[Entry]:
         conn.result = {"result": 0}
         if m := re.fullmatch(r"\(&\(objectClass=group\)\(sAMAccountName=(.*)\)\)", flt):
             return [self.entry(dn, g, {"sAMAccountName": g["sam"]}) for dn, g in self.groups.items()
@@ -99,8 +100,7 @@ class FakeAD:
 
     def connection(self) -> SimpleNamespace:
         conn = SimpleNamespace(result={"result": 0})
-        conn.extend = SimpleNamespace(standard=SimpleNamespace(
-            paged_search=lambda base, flt, **kw: self.search(conn, base, flt)))
+        conn.paged_search = lambda base, flt, attributes, page_size: self.search(conn, base, flt)
         return conn
 
 
