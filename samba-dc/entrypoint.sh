@@ -720,6 +720,7 @@ fi
 # The folder is the server's, like requests/ (mode 700 there; this one holds nothing secret, so 755).
 gpo_settings=/dc-jobs/settings/gpo.json
 if [ "$role" = primary ] && [ -d /dc-jobs ]; then
+    # shellcheck disable=SC2015  # warn if any of the three steps fails: intended
     mkdir -p "${gpo_settings%/*}" && chown "$server_uid:$server_uid" "${gpo_settings%/*}" && chmod 0755 "${gpo_settings%/*}" \
         || warn "cannot make ${gpo_settings%/*}: the agent repair setting of the SMP server does not reach the Group Policy (it stays on)"
 fi

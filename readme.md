@@ -150,5 +150,17 @@ documentation and in the web interface (the small notice on the sign-in page and
 the side bar). Everything else, including the name of your system, is yours to change.
 
 Third-party components and their licenses are listed in [NOTICE](NOTICE). Every source
-file carries a copyright and license header. Contributions are accepted under the
-same license.
+file carries a copyright and license header.
+
+## 🤝 Contributing
+
+Contributions are welcome under the [Contributor License Agreement](CLA.md) (CLA): you sign
+it once, with a comment on your first pull request. You keep the authorship of your work
+and are credited for it here and in the git history, but you hold no rights over the
+project as a whole. The CLA also lets the maintainer license contributions under other
+terms, including proprietary ones (for example for a commercial hosted service built in
+part on SMP code). SMP itself stays under the AGPL-3.0.
+
+### Contributors
+
+[![Contributors](https://contrib.rocks/image?repo=ticksparancsnok/SMP)](https://github.com/ticksparancsnok/SMP/graphs/contributors)

@@ -26,14 +26,17 @@ jobs:
             const authorId = pr.user.id;
             const headSha = pr.head.sha;
 
-            // Add your 2 existing contributors here AFTER their DÁP PDFs are signed
-            const EXEMPT_USERS = [
-              owner,
-              'dependabot[bot]',
-              'github-actions[bot]'
+            // Cleared without a PR comment. People by GitHub user ID (a login can be renamed and taken
+            // over by someone else): the maintainer and the current contributors, whose CLA is (or will be)
+            // signed on paper (DÁP PDF). Bots by login.
+            const EXEMPT_IDS = [
+              137046076, // ticksparancsnok (maintainer)
+              93077892,  // Schunche
+              212172284, // robmosz05
             ];
+            const EXEMPT_BOTS = ['dependabot[bot]', 'github-actions[bot]'];
 
-            if (EXEMPT_USERS.includes(author)) {
+            if (author === owner || EXEMPT_IDS.includes(authorId) || EXEMPT_BOTS.includes(author)) {
               await github.rest.repos.createCommitStatus({
                 owner, repo, sha: headSha,
                 state: 'success',
@@ -61,7 +64,7 @@ jobs:
                 owner, repo, sha: headSha,
                 state: 'success',
                 context: 'cla/signed',
-                description: 'CLA v1.0 signed and on file'
+                description: 'CLA signed and on file'
               });
               return;
             }
@@ -133,7 +136,7 @@ jobs:
             const newEntry = {
               id: signer.id,
               login: signer.login,
-              cla_version: '1.0',
+              cla_version: '2.0',
               signed_at: new Date().toISOString(),
               pr_number: prNumber,
               comment_url: context.payload.comment.html_url
@@ -195,7 +198,7 @@ jobs:
               owner, repo, sha: pr.head.sha,
               state: 'success',
               context: 'cla/signed',
-              description: 'CLA v1.0 signed and recorded'
+              description: 'CLA v2.0 signed and recorded'
             });
 
             await github.rest.reactions.createForIssueComment({

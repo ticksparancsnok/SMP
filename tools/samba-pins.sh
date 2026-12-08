@@ -26,6 +26,7 @@ case ${1:-} in
     *) echo "error: unknown option: $1 (see --help)" >&2; exit 1 ;;
 esac
 die() { echo "error: $*" >&2; exit 1; }
+# shellcheck disable=SC2015  # die ends the script
 command -v docker >/dev/null && command -v curl >/dev/null || die "needs docker and curl"
 [ -f "$pins" ] || die "$pins is missing"
 image=$(sed -n 's/^FROM //p' "$here/samba-dc/Dockerfile" | head -n 1)

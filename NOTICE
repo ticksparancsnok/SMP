@@ -29,9 +29,9 @@ It must be kept:
     link), and in the `--help` text of the agent program.
 
 The notice may be translated and reworded to fit the interface, as long as it says
-that the work is based on SMP (with the copyright notice above and a "Powered by SMP"
-attribution link to the original project. and gives the address above. Everything else about
-the work, including its name, may be changed freely.
+that the work is based on SMP, keeps the copyright notice above and a "Powered by SMP"
+attribution link to the original project, and gives the address above. Everything else
+about the work, including its name, may be changed freely.
 
 Source code for network users (section 13): if you run a modified SMP for others
 over a network, its interface must offer them the source code of your version. The
