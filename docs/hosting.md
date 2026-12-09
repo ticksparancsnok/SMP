@@ -170,6 +170,8 @@ Before the first run:
 
 ## Known limits
 
+**Stacks from 1.1.1 or earlier can't share one frps.** Their `frpc` named every school's proxy `smp-https` (and `smp-wireguard`), and frps accepts each proxy name once: the second school logs in but gets `proxy [smp-https] already exists` and is unreachable. Later versions name the proxies after the school's hostname (`smp-https-<hostname>`). Upgrade such stacks (section 5), or fix one in place as in [frps-vps.md](frps-vps.md), "Verify it end to end", step 2.
+
 **One shared frps token: can a school's frpc claim another school's hostname or UDP port?** Tested here with frp v0.72.0 (`frps` with one token and `allowPorts = [ { start = 7002, end = 7010 } ]`, three clients with the same token):
 
 - While school A is connected, a second client that asks for A's hostname gets `router config conflict` and for A's UDP port `port already used`. First come, first served.
