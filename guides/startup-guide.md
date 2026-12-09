@@ -339,7 +339,9 @@ docker compose ps                    # every container "running" or "healthy"
 curl -k https://localhost/healthz    # {"status":"ok",...}
 ```
 
-In hybrid or online mode, also check the route through the VPS:
+In hybrid or online mode, the installer checks the route through the VPS by itself at
+the end ("Checking the public route") and says what is wrong if it doesn't work. To
+check it again later:
 
 ```sh
 docker compose logs frpc             # "login to server success", then "start proxy success"
@@ -348,7 +350,7 @@ docker compose logs acme             # with letsencrypt: the certificate was iss
 curl -sS https://smp.iskola.hu/healthz
 ```
 
-If `frpc` logs in but then repeats a warning, the route isn't working yet:
+What `frpc`'s warnings mean (it repeats them every few seconds while the problem lasts):
 
 - `start error: proxy [smp-https] already exists`: another SMP on the same frps
   registered the same proxy name. SMP up to 1.1.1 named every school's proxy
@@ -361,9 +363,14 @@ If `frpc` logs in but then repeats a warning, the route isn't working yet:
   docker compose up -d --force-recreate frpc
   ```
   (use your own hostname). The next upgrade replaces the file with the fixed one.
-- `router config conflict`: another client already registered **your hostname**. Ask
-  the frps administrator which one; only one client can hold a name.
-- `login to server failed: ... token`: the token is wrong.
+- `start error: proxy [smp-https-<your hostname>] already exists`: another install
+  with **your hostname** is connected to that frps (an older or a test install of the
+  same school). Stop it, or ask the frps administrator which one it is.
+- `router config conflict`: a client with another proxy name (e.g. an SMP 1.1.1)
+  already registered your hostname. Only one client can hold a name.
+- `connect to server error: token in login doesn't match ...`: the token
+  (`SMP_FRP_TOKEN` in `.env`) is wrong. Other `connect to server error` messages mean
+  `frpc` can't reach frps: check the address, the port and the VPS's firewalls.
 
 If the domain controller is still starting, give it a few minutes: its first start
 creates the domain.

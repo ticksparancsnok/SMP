@@ -209,7 +209,7 @@ def test_token_prompt_names_frps_toml(fresh: Path) -> None:
     assert r.returncode == 0, r.stderr
     # read -p shows a prompt only on a terminal, so the wording is checked in the script itself
     script = INSTALL_SH.read_text()
-    assert "Paste the frp auth token you set as auth.token in frps.toml on the VPS (not shown, kept in .env)" in script
+    assert "Paste the frps token (auth.token in frps.toml on the VPS; ask its administrator if someone else runs it) (not shown, kept in .env)" in script
     assert "Verify the frps certificate? (recommended once frps has a certificate you can name; default n)" in script
     assert "checking frps's certificate" in r.stdout  # the explanation before the question
 
@@ -601,3 +601,102 @@ def test_tunnel_seed_args_follow_the_access_answers(tmp_path: Path, env: dict[st
     r = run(tmp_path, "tunnel_seed_args", None)
     assert r.returncode == 0, r.stderr
     assert r.stdout.splitlines() == expected
+
+
+
+# ------------------------------------------------------------------ the public route check (frp)
+# route_check reads frpc's log (docker compose logs) and asks for /healthz through the VPS (curl --resolve).
+# Both are stubbed here: LOG is frpc's log, CURL curl's exit status, DNS what getent answers for the hostname.
+LOGIN = "2026-12-09 10:00:00.000 [I] [client/service.go:389] [a1b2] login to server success, get run id [a1b2]"
+HTTPS_OK = "2026-12-09 10:00:00.100 [I] [client/control.go:174] [a1b2] [smp-https-smp.iskola.hu] start proxy success"
+ROUTE_ENV = "SMP_ACCESS_MODE=hybrid\nSMP_PUBLIC_HOSTNAME=smp.iskola.hu\nSMP_FRP_SERVER_ADDR=203.0.113.10\nSMP_FRP_SERVER_PORT=7000\n"
+ROUTE_STUBS = r"""
+sleep() { :; }
+dc() { [ "$1" = logs ] && printf '%s\n' "$LOG"; }
+curl() { printf '%s\n' "$*" >> curl.args; return "${CURL:-0}"; }
+getent() { [ "$2" = smp.iskola.hu ] && [ -n "${DNS:-}" ] && printf '%s STREAM smp.iskola.hu\n' $DNS; return 0; }
+if route_check; then echo "ROUTE=ok"; else echo "ROUTE=no"; fi
+"""
+
+
+def route(cwd: Path, log: str, curl: int = 0, dns: str = "203.0.113.10", env: str = ROUTE_ENV) -> str:
+    (cwd / ".env").write_text(env)
+    r = run(cwd, ROUTE_STUBS, None, env={**os.environ, "LOG": log, "CURL": str(curl), "DNS": dns})
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+def test_route_works_through_the_vps(tmp_path: Path) -> None:
+    out = route(tmp_path, f"{LOGIN}\n{HTTPS_OK}")
+    assert "the public route works" in out and "ROUTE=ok" in out
+    assert "resolves" not in out  # the DNS record points at the VPS: nothing to say
+    # the real name, sent to the VPS's address (as a PC outside the school would)
+    assert "--resolve smp.iskola.hu:443:203.0.113.10 https://smp.iskola.hu:443/healthz" in (tmp_path / "curl.args").read_text()
+
+
+def test_route_check_uses_the_public_port(tmp_path: Path) -> None:
+    route(tmp_path, f"{LOGIN}\n{HTTPS_OK}", env=ROUTE_ENV + "SMP_PUBLIC_PORT=8443\n")
+    assert "--resolve smp.iskola.hu:8443:203.0.113.10 https://smp.iskola.hu:8443/healthz" in (tmp_path / "curl.args").read_text()
+
+
+def test_proxy_name_taken_is_reported(tmp_path: Path) -> None:
+    # what SMP 1.1.1 got on a shared frps (as seen on a real install)
+    log = f"{LOGIN}\n2026-12-09 10:00:00.100 [W] [client/control.go:172] [a1b2] [smp-https] start error: proxy [smp-https] already exists"
+    out = route(tmp_path, log)
+    assert "ROUTE=no" in out
+    assert "frps refused the route: proxy [smp-https] already exists" in out
+    assert "another install" in out
+    assert not (tmp_path / "curl.args").exists()  # no point asking the VPS
+
+
+def test_a_later_success_wins_over_an_earlier_refusal(tmp_path: Path) -> None:
+    log = f"{LOGIN}\nx [W] [smp-https-smp.iskola.hu] start error: proxy [smp-https-smp.iskola.hu] already exists\n{LOGIN}\n{HTTPS_OK}"
+    assert "ROUTE=ok" in route(tmp_path, log)
+
+
+def test_hostname_held_by_another_client(tmp_path: Path) -> None:
+    out = route(tmp_path, f"{LOGIN}\nx [W] [a1b2] [smp-https-smp.iskola.hu] start error: router config conflict")
+    assert "ROUTE=no" in out and "already holds the name smp.iskola.hu" in out
+
+
+@pytest.mark.parametrize(("log", "says"), [
+    # frp v0.72.0 reports a wrong token as a connect error
+    ("x [W] [client/service.go:380] connect to server error: token in login doesn't match token from configuration",
+     "frps refused frpc's token"),
+    ("x [W] [client/service.go:380] connect to server error: dial tcp 203.0.113.10:7000: i/o timeout",
+     "frpc can't reach frps at 203.0.113.10:7000: dial tcp"),
+    ("smp-frpc: NOT STARTED: SMP_FRP_TOKEN (the shared secret of frps) is not set",
+     "frpc is not running: SMP_FRP_TOKEN (the shared secret of frps) is not set"),
+    ("smp-frpc: forwarding https for smp.iskola.hu via 203.0.113.10:7000", "frpc hasn't reported a working route yet"),
+    ("", "frpc hasn't reported a working route yet"),
+])
+def test_frpc_failures_are_explained(tmp_path: Path, log: str, says: str) -> None:
+    out = route(tmp_path, log)
+    assert "ROUTE=no" in out and says in out
+
+
+def test_untrusted_certificate_still_counts_as_routed(tmp_path: Path) -> None:
+    out = route(tmp_path, f"{LOGIN}\n{HTTPS_OK}", curl=60, env=ROUTE_ENV + "SMP_CERT_MODE=letsencrypt-cloudflare\n")
+    assert "ROUTE=ok" in out
+    assert "certificate browsers don't trust" in out and "docker compose logs acme" in out
+
+
+def test_no_answer_through_the_vps_points_at_its_port(tmp_path: Path) -> None:
+    out = route(tmp_path, f"{LOGIN}\n{HTTPS_OK}", curl=35)
+    assert "ROUTE=no" in out
+    assert "frps accepted the route" in out and "vhostHTTPSPort must be 443" in out
+
+
+@pytest.mark.parametrize(("dns", "says"), [
+    ("", "doesn't resolve from this server"),
+    ("192.168.1.10", "resolves to 192.168.1.10, not to the VPS (203.0.113.10)"),  # split DNS: only a hint
+])
+def test_dns_record_hints(tmp_path: Path, dns: str, says: str) -> None:
+    out = route(tmp_path, f"{LOGIN}\n{HTTPS_OK}", dns=dns)
+    assert says in out and "ROUTE=ok" in out
+
+
+def test_udp_port_refusal_is_reported(tmp_path: Path) -> None:
+    log = f"{LOGIN}\n{HTTPS_OK}\nx [W] [smp-wireguard-smp.iskola.hu] start error: port not allowed"
+    out = route(tmp_path, log, env=ROUTE_ENV + "SMP_WG_PUBLIC_UDP_PORT=7002\n")
+    assert "refused the device tunnel's UDP port: port not allowed" in out and "ROUTE=ok" in out
