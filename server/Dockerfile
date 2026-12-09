@@ -28,8 +28,9 @@ RUN nice -n 10 node_modules/.bin/vite build
 # ---- Windows agent (Rust, cross-compiled here; SMP offers it at /downloads/smp-agent.exe)
 # Same toolchain as agent/Dockerfile.build: keep the two versions in step.
 FROM rust:1.100.0-slim-trixie AS agent
+# mingw links the exe; curl and unzip fetch Wintun (1b below). One apt-get: one package index.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 \
+ && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 ca-certificates curl unzip \
  && rm -rf /var/lib/apt/lists/* \
  && rustup target add x86_64-pc-windows-gnu
 WORKDIR /agent
@@ -49,15 +50,12 @@ RUN mkdir smp-agent/src && echo 'fn main() {}' > smp-agent/src/main.rs \
 # 1b) The prebuilt Wintun driver DLL for the agent's device tunnel: downloaded from
 #     wintun.net at the pinned version, checked against the pinned SHA-256 and embedded
 #     unmodified (tools/fetch-wintun.sh, THIRD-PARTY.md). Not committed to the repository.
-#     If curl/unzip can't be installed or the download or the check fails (no internet,
-#     wintun.net down), the build goes on WITHOUT it: the agent then runs as ever and
-#     its tunnel reports "wintun not available" and stays off.
+#     If the download or the check fails (no internet, wintun.net down), the build goes
+#     on WITHOUT it: the agent then runs as ever and its tunnel reports "wintun not
+#     available" and stays off.
 COPY tools/fetch-wintun.sh /fetch-wintun.sh
-RUN { apt-get update \
-      && apt-get install -y --no-install-recommends ca-certificates curl unzip \
-      && sh /fetch-wintun.sh /agent/smp-agent/vendor/wintun; } \
-    || echo "WARNING: wintun.dll could not be fetched: this agent is built WITHOUT the device tunnel (see tools/fetch-wintun.sh)" >&2; \
-    rm -rf /var/lib/apt/lists/*
+RUN sh /fetch-wintun.sh /agent/smp-agent/vendor/wintun \
+    || echo "WARNING: wintun.dll could not be fetched: this agent is built WITHOUT the device tunnel (see tools/fetch-wintun.sh)" >&2
 # 2) The agent itself. Its version is [agent] of Version.toml: build.rs reads
 #    ../../Version.toml (here: /Version.toml, only the [agent] section), and the Devices
 #    page shows the same value from smp-agent.version.
