@@ -2,6 +2,7 @@ name: Web UI checks
 
 # SMP's web UI (WEBUI/, Vue + TypeScript + Vite), with the packages in WEBUI/package-lock.json:
 # - vue-tsc type check;
+# - knip: unused (or unlisted) packages in package.json;
 # - vite build, which compiles in [WEBUI] of Version.toml as the server image's build does;
 # - API types: src/api/schema.d.ts must be what `npm run gen:api` makes of openapi.json (both are
 #   committed; openapi.json itself comes from `smp openapi`, see WEBUI/readme.md).
@@ -47,6 +48,10 @@ jobs:
         run: npm run typecheck
       - name: vite build
         run: npx --no-install vite build  # `npm run build` would run the type check again
+      # package.json lists only packages the code, its configs or its scripts use
+      - name: unused dependencies (knip)
+        if: ${{ !cancelled() && steps.ci.outcome == 'success' }}
+        run: npx --yes knip@6.55.0 --dependencies --no-progress
       # also after a failed typecheck or build: stale types are often the reason for those
       - name: API types match openapi.json
         if: ${{ !cancelled() && steps.ci.outcome == 'success' }}

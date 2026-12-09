@@ -21,7 +21,9 @@ RUN npm ci --no-audit --no-fund
 COPY WEBUI/ ./
 # vite.config.ts compiles in [WEBUI] of ../Version.toml (here: /Version.toml)
 COPY --from=versions /v/WEBUI.toml /Version.toml
-RUN npm run build
+# Only the bundle (vite build), not `npm run build`: its type check (vue-tsc) takes 4/5 of the time
+# and runs in CI (webui.yml) before a release.
+RUN nice -n 10 node_modules/.bin/vite build
 
 # ---- Windows agent (Rust, cross-compiled here; SMP offers it at /downloads/smp-agent.exe)
 # Same toolchain as agent/Dockerfile.build: keep the two versions in step.
@@ -31,6 +33,10 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && rustup target add x86_64-pc-windows-gnu
 WORKDIR /agent
+# Compile jobs sized to the free memory (~1 GB each; tools/build-jobs.sh), at low CPU priority
+# (nice): a small machine stays usable while the agent builds. SMP_BUILD_JOBS overrides the count.
+ARG SMP_BUILD_JOBS=
+COPY tools/build-jobs.sh /build-jobs.sh
 # 1) The dependencies, with an empty main.rs: Docker keeps this layer until
 #    Cargo.toml / Cargo.lock change, so later builds compile only SMP's own code.
 #    (Cargo warns "unused dependency" here: expected, main.rs is empty.)
@@ -38,7 +44,7 @@ COPY agent/Cargo.toml agent/Cargo.lock ./
 COPY agent/.cargo ./.cargo
 COPY agent/smp-agent/Cargo.toml ./smp-agent/
 RUN mkdir smp-agent/src && echo 'fn main() {}' > smp-agent/src/main.rs \
- && cargo build --release --locked --target x86_64-pc-windows-gnu \
+ && nice -n 10 cargo build --release --locked --target x86_64-pc-windows-gnu -j "$(sh /build-jobs.sh 1024)" \
  && rm -r smp-agent/src
 # 1b) The prebuilt Wintun driver DLL for the agent's device tunnel: downloaded from
 #     wintun.net at the pinned version, checked against the pinned SHA-256 and embedded
@@ -59,7 +65,7 @@ COPY agent/smp-agent ./smp-agent
 COPY --from=versions /v/agent.toml /Version.toml
 COPY tools/version.sh /
 RUN touch smp-agent/src/main.rs \
- && cargo build --release --locked --target x86_64-pc-windows-gnu \
+ && nice -n 10 cargo build --release --locked --target x86_64-pc-windows-gnu -j "$(sh /build-jobs.sh 1024)" \
  && mkdir /out \
  && cp target/x86_64-pc-windows-gnu/release/smp-agent.exe /out/ \
  && sh /version.sh agent /Version.toml > /out/smp-agent.version
@@ -81,14 +87,16 @@ RUN SMP_VERSION_FILE=/p/Version.toml uv export --locked --no-emit-project --form
 # ---- the dependencies installed, into /install: python-ldap comes as source only and is compiled
 # against OpenLDAP's libldap here, so the compiler and the headers stay out of the server image.
 # Hashes are checked as below (for python-ldap: of its source archive).
+# Installed with uv (from stage pydeps), not pip: it downloads in parallel, ~2.5x as fast. Bytecode
+# compiled in advance (--compile-bytecode), as pip does: the server image doesn't write any.
 FROM python:3.15-slim AS pybuild
-ENV PIP_NO_CACHE_DIR=1 PIP_ROOT_USER_ACTION=ignore PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_RETRIES=10 PIP_DEFAULT_TIMEOUT=60
+ENV UV_NO_CACHE=1 UV_PYTHON_DOWNLOADS=never UV_HTTP_RETRIES=10 UV_HTTP_TIMEOUT=60
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc libc6-dev libldap-dev libsasl2-dev \
  && rm -rf /var/lib/apt/lists/*
+COPY --from=pydeps /usr/local/bin/uv /usr/local/bin/uv
 COPY --from=pydeps /p/requirements.txt /tmp/requirements.txt
-RUN pip install --quiet --require-hashes --prefix=/install -r /tmp/requirements.txt
+RUN uv pip install --quiet --system --compile-bytecode --require-hashes --prefix=/install -r /tmp/requirements.txt
 
 # ---- server
 FROM python:3.15-slim

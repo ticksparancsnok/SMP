@@ -9,9 +9,11 @@ COPY Site-blocker/school-dns-demo/go.mod Site-blocker/school-dns-demo/go.sum ./
 RUN go mod download
 COPY Site-blocker/school-dns-demo/ ./
 # The version is [Site-blocker] of Version.toml (the only place SMP's versions are kept).
-COPY Version.toml tools/version.sh /smp/
+COPY Version.toml tools/version.sh tools/build-jobs.sh /smp/
+# Compile jobs sized to the free memory (tools/build-jobs.sh), at low CPU priority (nice).
+ARG SMP_BUILD_JOBS=
 RUN version=$(sh /smp/version.sh Site-blocker /smp/Version.toml) \
- && go build -ldflags "-X 'school-dns-demo/plugin/schoolfilter.Version=$version'" -o school-dns-demo .
+ && nice -n 10 go build -p "$(sh /smp/build-jobs.sh 512)" -ldflags "-X 'school-dns-demo/plugin/schoolfilter.Version=$version'" -o school-dns-demo .
 
 FROM debian:trixie-slim
 WORKDIR /app

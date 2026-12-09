@@ -11,7 +11,9 @@ clap = { version = "4", features = ["derive"] }  # command line (join / run / st
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 log = "0.4"
-env_logger = "0.11"                            # RUST_LOG=debug for details
+# RUST_LOG=debug for details. Without its "regex" feature (~10% of the agent's compile
+# time): RUST_LOG=target/text filters on plain text instead of a regular expression.
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 # HTTPS: a small blocking client (threads, no async runtime) on rustls with the "ring"
 # crypto backend, which cross-compiles to Windows without a C toolchain.
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }

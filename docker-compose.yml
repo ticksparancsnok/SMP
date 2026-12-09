@@ -70,6 +70,9 @@ services:
     build:
       context: .
       dockerfile: server/Dockerfile
+      args:
+        # compile jobs at once for the Windows agent; empty: sized to the free memory (tools/build-jobs.sh)
+        SMP_BUILD_JOBS: ${SMP_BUILD_JOBS:-}
     environment:
       SMP_DATABASE_URL: postgresql+asyncpg://smp:${SMP_DB_PASSWORD:-smp}@db:5432/smp
       # nginx terminates TLS, so cookies are always HTTPS-only.
@@ -142,6 +145,8 @@ services:
       # the repository root, like the server's: the image needs Version.toml
       context: .
       dockerfile: Site-blocker/school-dns-demo/Dockerfile
+      args:
+        SMP_BUILD_JOBS: ${SMP_BUILD_JOBS:-}  # as the server's
     environment:
       # Shared secret for every /api/blocklist/* endpoint; the server sends it as a
       # Bearer token. Without a token the API is disabled rather than open.

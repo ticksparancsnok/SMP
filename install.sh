@@ -1109,6 +1109,13 @@ step "Checking prerequisites"
 command -v docker >/dev/null || die "docker is not installed"
 docker compose version </dev/null >/dev/null 2>&1 || die "the docker compose plugin is missing"
 docker info </dev/null >/dev/null 2>&1 || die "can't talk to the docker daemon (is it running? are you in the docker group?)"
+# Without buildx, docker builds with its legacy builder: one stage after the other, not in
+# parallel, so the server image takes ~1.5x as long (the agent, Python and the web UI in turn).
+if ! docker buildx version </dev/null >/dev/null 2>&1; then
+    warn "docker buildx is not installed: the build works, but slower (its stages run one by one)."
+    warn "  Install it for faster builds: Debian/Ubuntu (Docker's repository): sudo apt install docker-buildx-plugin;"
+    warn "  Arch: sudo pacman -S docker-buildx; Fedora: sudo dnf install docker-buildx-plugin"
+fi
 [ -f .env.example ] || die ".env.example not found (run this from the SMP directory)"
 project=$(dc config --no-interpolate 2>/dev/null | sed -n 's/^name: //p' | head -n 1)
 project=${project:-smp}
@@ -1295,8 +1302,10 @@ if [ -f tools/preflight.sh ]; then
         warn "since the last build can't be built without them (check this server's DNS, firewall or proxy)."
     fi
 fi
-step "Building the containers (the first build compiles the Windows agent too: allow 5-10 minutes)"
-if ! dc build; then
+step "Building the containers (the first build compiles the Windows agent too: allow 5-10 minutes, more on a small machine)"
+# The server image (the Windows agent, Rust) first, then the rest: one large compile at a time, so a
+# small machine doesn't run out of memory (the compilers size their jobs to it: tools/build-jobs.sh).
+if ! { dc build server && dc build; }; then
     die "building failed (see above). Most often a download during the build (\"Could not find a version\", \"timed out\", \"Temporary failure in name resolution\"): this server can't reach the package registries (PyPI, npm, Rust crates, Go modules); check its DNS, firewall or proxy, then run ./install.sh again. SMP as it was keeps running."
 fi
 step "Starting the containers"

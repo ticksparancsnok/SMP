@@ -1,7 +1,7 @@
 name: Site-blocker checks
 
 # SMP's website blocker (Site-blocker/school-dns-demo, CoreDNS with the schoolfilter plugin):
-# - go: gofmt, go vet and the plugin's Go tests (with the race detector);
+# - go: gofmt, go vet, unused modules (go mod tidy -diff) and the plugin's Go tests (with the race detector);
 # - image: Site-blocker/school-dns-demo/tests/run.sh builds the image as docker compose does and
 #   runs it on a throwaway docker network: the sync API and its token, blocked names, forwarding to
 #   the synced upstreams, the block page, the teacher and hosts-file endpoints, a restart.
@@ -52,6 +52,13 @@ jobs:
             exit 1
           fi
       - run: go vet ./...
+      # go.mod lists only modules the code imports (an unused one is downloaded on every build)
+      - name: unused modules (go mod tidy)
+        run: |
+          if ! go mod tidy -diff; then
+            echo "::error file=Site-blocker/school-dns-demo/go.mod,title=go.mod not tidy::run \`go mod tidy\` in Site-blocker/school-dns-demo and commit go.mod and go.sum"
+            exit 1
+          fi
       - run: go test -race -count=1 ./...
 
   image:

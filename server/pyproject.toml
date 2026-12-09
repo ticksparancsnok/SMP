@@ -19,7 +19,6 @@ dependencies = [
     "cryptography>=43",  # encrypts one-time passwords at rest (Fernet)
     "httpx>=0.27",  # dns module: pushes the blocklist to the Go sinkhole
     "tldextract>=5.1",  # dns module: Public Suffix List (bundled snapshot, used offline)
-    "pillow>=13.0.0",
     "python-ldap>=3.4.8",  # directory module: SMP -> the domain controller over LDAPS / StartTLS (OpenLDAP libldap)
 ]
 
@@ -39,6 +38,7 @@ typing = [
     "types-PyYAML",
     "numpy>=2.5.5",
     "pydeps>=3.0.9",
+    "pillow>=13.0.0",  # agent/tools/make_tray_icons.py (mypy checks the whole repository); the server never uses it
 ]
 
 [project.scripts]
@@ -79,6 +79,28 @@ exclude_also = [
     "if TYPE_CHECKING:",
     "raise NotImplementedError",
     "@(abc\\.)?abstractmethod",
+]
+
+[tool.deptry]
+# Unused or undeclared dependencies (CI: server.yml). Run: uv run --with deptry deptry .
+known_first_party = ["smp"]
+
+[tool.deptry.per_rule_ignores]
+# DEP002 "declared but not imported": these are used without an import of their own name.
+DEP002 = [
+    "email-validator",  # pydantic's EmailStr (core/api/users.py) needs it
+    "defusedxml",       # openpyxl picks it up by itself to parse .xlsx safely
+    "pytest",           # imported in tests/, which deptry does not scan
+    "pytest-asyncio", "pytest-cov", "pytest-xdist",  # pytest plugins
+    "ruff", "mypy", "pydeps",                        # command line tools
+    "asyncpg-stubs", "types-openpyxl", "types-PyYAML", "numpy",  # read by mypy
+    "pillow",           # only agent/tools/make_tray_icons.py, outside server/
+]
+# DEP003 "imported, but only installed as another package's dependency": known cases.
+DEP003 = [
+    "yaml",           # cli.py, optional (falls back to JSON); comes with uvicorn[standard]
+    "starlette",      # FastAPI is built on it
+    "pydantic_core",  # pydantic's own core
 ]
 
 [tool.mypy]

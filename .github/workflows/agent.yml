@@ -1,6 +1,6 @@
 name: Agent checks
 
-# The device agent (agent/, Rust): its unit tests and clippy, for Linux and for the Windows .exe.
+# The device agent (agent/, Rust): its unit tests and clippy, unused dependencies (cargo-machete), for Linux and for the Windows .exe.
 # Runs in the build image of agent/Dockerfile.build, so CI uses the same pinned toolchain as the
 # release build and as `cargo-docker` in agent/README.md. No formatting check.
 on:
@@ -73,3 +73,15 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: clippy (Windows)
         run: cargo clippy --locked --target x86_64-pc-windows-gnu -- -D warnings
+
+  unused-deps:
+    name: unused dependencies (cargo-machete)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # It only reads Cargo.toml and the sources: no build, so the runner's own cargo will do.
+      - run: cargo install cargo-machete --version 0.10.1 --locked
+      # A false positive (a crate used only through a macro, say): list it in smp-agent/Cargo.toml
+      # under [package.metadata.cargo-machete] ignored = ["name"], with the reason.
+      - run: cargo machete agent

@@ -11,7 +11,7 @@ repository = "https://github.com/ticksparancsnok/SMP"
 
 [profile.release]
 opt-level = 3
-lto = true
-codegen-units = 1
+lto = "thin"         # not "fat": that one ends in a single-threaded step (minutes on a small machine)
+codegen-units = 16  # with thin LTO the final optimisation runs on every CPU
 strip = true
 panic = "abort"
