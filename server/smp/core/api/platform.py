@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, ValidationError
 
 from smp.core.api import ORMModel
+from smp.core.backup_status import widget as backup_widget
 from smp.core.context import Ctx, get_ctx, module_disabled, require
 from smp.core.dashboard import audit_in_scope
 from smp.core.db import utcnow
@@ -43,6 +44,13 @@ async def dashboard(ctx: Ctx = Depends(get_ctx)):
             widgets.extend(await m.dashboard(ctx))
         except Exception:
             log.exception("dashboard() of module %s failed", m.name)
+            await ctx.db.rollback()
+    if ctx.principal.can("*"):  # the install's backups: for its administrators only
+        try:
+            if backup := await backup_widget(ctx.db, ctx.org_id, utcnow()):
+                widgets.append(backup)
+        except Exception:
+            log.exception("backup card failed")
             await ctx.db.rollback()
     return sorted(widgets, key=lambda w: w.order)
 

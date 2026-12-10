@@ -155,6 +155,25 @@ Setting up the VPS, in short (full instructions in
 > Whoever controls the VPS could cut the route, but could not read or change the
 > traffic.
 
+#### Option B, when someone else runs the VPS
+
+Often an administrator already runs frps for several schools and only gives you a few
+values. You then skip the VPS steps above. Ask them for:
+
+| Ask the administrator for | Often called | Installer question (section 3.3) |
+|---|---|---|
+| Your public hostname, e.g. `school.smp.tools`, with its DNS record already pointing at the VPS ("DNS only") | domain | Public hostname |
+| The VPS's address | frp IP, frp server | frp server address |
+| The frps port, if it isn't 7000 | frp port | frp server port |
+| The frps token | frp key, frp token | frp auth token |
+| A Cloudflare API token that may edit DNS in that domain's zone | cloudflare token | Cloudflare API token (answer `letsencrypt` to "Certificate") |
+| The public HTTPS port, if it isn't 443 | | none: set `SMP_PUBLIC_PORT` in `.env` |
+| Whether frps has a certificate you can verify | | Verify the frps certificate? (`n` if they don't know) |
+
+Answer `hybrid` or `online` to "Access mode" and `frp` to "Public route". The e-mail
+for Let's Encrypt is your own. Then check the route (section 3.6). Other schools on the
+same frps are normal: each one registers its own hostname.
+
 ### 2.4 Software on the SMP server
 
 | What | Why | Check with |
@@ -320,13 +339,38 @@ docker compose ps                    # every container "running" or "healthy"
 curl -k https://localhost/healthz    # {"status":"ok",...}
 ```
 
-In hybrid or online mode, also check the route through the VPS:
+In hybrid or online mode, the installer checks the route through the VPS by itself at
+the end ("Checking the public route") and says what is wrong if it doesn't work. To
+check it again later:
 
 ```sh
-docker compose logs frpc             # look for "login to server success"
+docker compose logs frpc             # "login to server success", then "start proxy success"
+docker compose logs acme             # with letsencrypt: the certificate was issued and installed
 # from a machine outside the school:
 curl -sS https://smp.iskola.hu/healthz
 ```
+
+What `frpc`'s warnings mean (it repeats them every few seconds while the problem lasts):
+
+- `start error: proxy [smp-https] already exists`: another SMP on the same frps
+  registered the same proxy name. SMP up to 1.1.1 named every school's proxy
+  `smp-https`, so on a shared frps only the first school got through. Upgrade (later
+  versions name it after the hostname, e.g. `smp-https-smp.iskola.hu`), or fix it in
+  place:
+  ```sh
+  cd /opt/smp
+  sed -i 's/^name = "smp-https"$/name = "smp-https-smp.iskola.hu"/' frpc/entrypoint.sh
+  docker compose up -d --force-recreate frpc
+  ```
+  (use your own hostname). The next upgrade replaces the file with the fixed one.
+- `start error: proxy [smp-https-<your hostname>] already exists`: another install
+  with **your hostname** is connected to that frps (an older or a test install of the
+  same school). Stop it, or ask the frps administrator which one it is.
+- `router config conflict`: a client with another proxy name (e.g. an SMP 1.1.1)
+  already registered your hostname. Only one client can hold a name.
+- `connect to server error: token in login doesn't match ...`: the token
+  (`SMP_FRP_TOKEN` in `.env`) is wrong. Other `connect to server error` messages mean
+  `frpc` can't reach frps: check the address, the port and the VPS's firewalls.
 
 If the domain controller is still starting, give it a few minutes: its first start
 creates the domain.

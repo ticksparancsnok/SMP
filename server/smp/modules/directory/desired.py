@@ -24,6 +24,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from smp.core.roles import GUEST, ROLE_DEFS, SCOPE_BUILDING, SCOPE_ROOM
+from smp.core.usernames import BUILTIN_ACCOUNTS
 from smp.modules.directory import naming
 from smp.modules.directory.snapshot import Snapshot, SUser
 
@@ -223,6 +224,10 @@ def build(snap: Snapshot, ctx: BuildContext) -> Desired:  # noqa: PLR0915
     cn_alloc: dict[str, naming.NameAllocator] = defaultdict(naming.NameAllocator)
     for u in users:
         key = user_keys[u.id]
+        if u.username.lower() in BUILTIN_ACCOUNTS:  # made before the name was refused: the domain has that account already
+            out.skipped[key] = "the name is a built-in Windows domain account"
+            out.warnings.append(f"user {u.username!r}: the name is a built-in Windows domain account; the user gets no domain account")
+            continue
         sam = _user_sam(u, key, used_sam, ctx)
         if sam is None:
             out.skipped[key] = "no free Windows logon name"

@@ -204,7 +204,7 @@ const en = {
   'code.password.too_common': 'This password is too common and easy to guess. Choose another one.',
   'code.password.contains_username': 'The password must not contain the username.',
   'code.users.invalid_username':
-    "Invalid username: '{username}'. Use 1-64 characters: letters, digits and . _ - without accents (no @, no spaces); it must not start or end with a dot or contain two dots in a row.",
+    "Invalid username: '{username}'. Use 1-64 characters: letters, digits and . _ - without accents (no @, no spaces); it must not start or end with a dot or contain two dots in a row. The names administrator, guest, krbtgt and defaultaccount are reserved (built-in domain accounts).",
   'code.users.email_taken': 'This e-mail address already belongs to another user.',
   'code.users.admin_not_room_scoped': 'The administrator role cannot be limited to a room.',
   'code.users.cannot_disable_self': 'You cannot disable yourself.',
@@ -259,6 +259,8 @@ const en = {
   'code.core.device.not_retiring': 'This device is not waiting to be retired.',
   'code.core.device.not_retired': 'Only a retired device can be reactivated.',
   'code.core.device.use_retire_actions': 'A device is retired and reactivated with the Retire and Reactivate buttons, not with the status field.',
+  'code.core.device.uninstall_unsupported':
+    'This device’s agent is too old to uninstall itself. Update it first, or remove the device without that option.',
   'code.classroom.bad_layout': 'Invalid seating plan: every computer must be in this room, each in its own cell.',
   'code.classroom.no_frame': 'No current screen.',
   'code.classroom.bad_logo': 'The logo must be a PNG image of at most {max_side}×{max_side} pixels.',
@@ -292,7 +294,7 @@ const en = {
   'code.import.too_many_rows': 'at most {max} rows can be imported at once',
   'code.import.missing_username': 'the username is missing',
   'code.import.invalid_username':
-    "invalid username: '{username}' (1-64 characters: letters, digits and . _ - without accents; no @; must not start or end with a dot or contain two dots in a row)",
+    "invalid username: '{username}' (1-64 characters: letters, digits and . _ - without accents; no @; must not start or end with a dot or contain two dots in a row; not administrator, guest, krbtgt or defaultaccount)",
   'code.import.duplicate_username': "the username '{username}' already appears in row {row}",
   'code.import.name_too_long': 'the name can be at most {max} characters',
   'code.import.class_too_long': 'a class name can be at most {max} characters',
@@ -343,6 +345,20 @@ const en = {
       .map(([count, one, many]) => plural(count as number, one as string, many as string))
       .join(' · '),
   'widget.core.groups': 'Groups',
+  'widget.core.backup': 'Backups',
+  'widget.core.backup.hint': (p) => {
+    const days = n(p, 'days'), hours = n(p, 'hours')
+    const ago = days >= 2 ? `${days} days` : hours ? `${hours} h` : 'less than 1 h'
+    const last = p.hours === undefined ? '' : `last backup ${ago} ago`
+    switch (p.state) {
+      case 'ok': return last + (p.remote === 'ok' ? ', copied off the server' : '')
+      case 'remote_failed': return `${last}; the copy off the server failed`
+      case 'failed': return `the last run failed: ${p.message || 'see the journal'}` + (last ? ` (${last})` : '')
+      case 'stale': return `${last} (expected ${p.interval}): check the schedule`
+      case 'never': return 'no backup recorded: see docs/operations.md'
+      default: return 'scheduled backups are off: see docs/operations.md'
+    }
+  },
   'widget.core.temporary_policies': 'Temporary policies',
   'widget.core.temporary_policies.hint': 'e.g. exam mode',
   'widget.core.failed_logins': 'Failed logins',
@@ -671,6 +687,12 @@ const en = {
   'devices.reactivate': 'Reactivate',
   'devices.retiring': 'Retiring: waiting for the PC to leave the domain and restart',
   'devices.retiring_short': 'Retiring',
+  'devices.uninstalling': 'Uninstalling…',
+  'devices.uninstalling_title': 'Waiting for the PC to uninstall its agent; the device is deleted when it has. Remove it again to delete it now.',
+  'devices.remove_uninstall': 'Also uninstall the agent from the PC',
+  'devices.remove_uninstall_hint':
+    'The PC removes its agent the next time it contacts the server, and the device is then deleted. Until then it stays in the list as “Uninstalling…”. If the PC never comes back, remove the device again without this option.',
+  'devices.remove_uninstall_old': 'Its agent is too old for this: update it first.',
   'devices.confirm_retire':
     'Retire {hostname}? If the PC is in the domain, it first leaves the domain and restarts (when nobody is logged on, or at the nightly restart, so this can take a while and has no time limit). Only then is it retired. Afterwards only local accounts can log on to it.',
   'devices.confirm_force_retire':
@@ -1309,6 +1331,7 @@ const en = {
   'audit.action.core.device.update': 'Device changed',
   'audit.action.core.device.retire': 'Device retired',
   'audit.action.core.device.retire_cancel': 'Device retirement cancelled',
+  'audit.action.core.device.uninstall_request': 'Agent uninstall requested',
   'audit.action.core.device.reactivate': 'Device reactivated',
   'audit.action.core.device.delete': 'Device deleted',
   'audit.action.core.group.create': 'Group created',

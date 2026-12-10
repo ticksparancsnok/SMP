@@ -307,6 +307,12 @@ classification".
 The `schoolfilter` plugin runs before `log` and `forward`. It answers blocked
 queries itself; all other queries are passed on.
 
+Only the CoreDNS plugins imported in `main.go` (`log`, `forward`, and `acl` for the
+open-resolver note in the Corefile) are compiled in, not all of CoreDNS's: a build of
+all of them takes about 4x the time and memory. Any other directive added here needs its
+import there too (`_ "github.com/coredns/coredns/plugin/<name>"`), or the server stops at
+startup with `no action found for directive '<name>' with server type 'dns' (missing a plugin?)`.
+
 ### Testing
 
 Run the tests with:

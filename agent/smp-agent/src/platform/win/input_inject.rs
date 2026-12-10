@@ -24,7 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
 
-use super::input_block::teacher_stamp;
+use super::input_block::{lock_stamp, teacher_stamp};
 use crate::capabilities::remote::input::{InputEvent, MouseButton};
 
 /// Replay `events` in order (one SendInput call: Windows keeps them together).
@@ -39,6 +39,18 @@ pub fn send(events: &[InputEvent]) {
         // Mostly: the secure desktop (UAC prompt) is in front. Not worth more than debug.
         log::debug!("SendInput took {sent} of {} events", inputs.len());
     }
+}
+
+/// Tap Esc (which closes a Start menu) with the lock's own stamp, so the hooks let it through
+/// also while everything else is blocked (lock_window.rs).
+pub fn tap_escape_for_lock() {
+    const ESC: u16 = 0x01; // scan code
+    let inputs = [
+        keyboard_stamped(ESC, KEYEVENTF_SCANCODE, lock_stamp()),
+        keyboard_stamped(ESC, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP, lock_stamp()),
+    ];
+    // SAFETY: a slice of fully initialised INPUT structures and their size.
+    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
 }
 
 fn to_input(event: &InputEvent) -> INPUT {
@@ -81,9 +93,13 @@ fn mouse(dx: i32, dy: i32, data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
 }
 
 fn keyboard(scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    keyboard_stamped(scan, flags, teacher_stamp())
+}
+
+fn keyboard_stamped(scan: u16, flags: KEYBD_EVENT_FLAGS, stamp: usize) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         // With KEYEVENTF_SCANCODE Windows ignores the virtual key: the scan code decides.
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: teacher_stamp() } },
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: stamp } },
     }
 }

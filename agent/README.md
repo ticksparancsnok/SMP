@@ -48,8 +48,21 @@ This copies the exe to `C:\Program Files\SMP`, creates the PC's key in
 (or "by network"). Within a few seconds the PC appears as online.
 
 - Running `install` again with a new exe upgrades it (same identity, no new approval).
-- `smp-agent.exe uninstall` removes the service; `--purge` also deletes the identity
-  and logs (then remove the device in SMP too, or reset its identity).
+- `smp-agent.exe uninstall` removes the service, undoes the DNS settings and policies and then
+  tells SMP (a signed `POST /api/v1/agent/uninstalled`, 8 s at most, best effort: it prints
+  whether SMP was told, and an older SMP that doesn't know the call, or no connection, never
+  stops the uninstall). SMP then shows the device as retired. `--purge` also deletes the
+  identity and logs. Without `--purge` the identity stays: a reinstalled PC joins with it and
+  shows as retired until an admin reactivates it in SMP; with `--purge` it joins as a new
+  device (and the old one stays retired, remove it in SMP).
+- Remote uninstall: when an admin removes a device in SMP and chooses to uninstall the agent
+  too, SMP puts `"uninstall": true` in the heartbeat config's `agent` section (only offered
+  for agents that report the `uninstall` capability). The service copies its exe to
+  `C:\Program Files\SMP\smp-agent.uninstall.exe` and starts `uninstall --purge` from it,
+  detached (a running service can't delete its own exe); that does the same as the manual
+  command, and finally deletes `C:\Program Files\SMP` once it has ended itself. A domain-joined
+  PC stays in the domain. The screen/lock helpers end with the service. If SMP can't be told,
+  the device stays "uninstalling" in SMP and an admin can remove it.
 - Logs: `C:\ProgramData\SMP\logs\agent.log` (service) and `helper.log` (screen/tray).
 - `smp-agent.exe status` (as administrator) shows the server, fingerprint and device id.
 - The folder is `C:\ProgramData\SMP` unless someone else had made a folder with that
@@ -579,9 +592,10 @@ within 30 minutes of the last one; a PC whose sessions can't be read is not rest
 restart that was asked for but didn't happen (cancelled, or blocked by an app with unsaved
 work) is not asked for again: restart the PC by hand.
 
-`trust_broken` is detection only (repair comes later): every 30 minutes the agent reads the
-secure channel's last status (`I_NetLogonControl2`, `NETLOGON_CONTROL_TC_QUERY`) and reports
-it only for "access denied" / "no trust account" codes, never for "no DC reachable".
+`trust_broken` is detection only (repair comes later): every 30 minutes the agent verifies the
+secure channel against a DC (`I_NetLogonControl2`, `NETLOGON_CONTROL_TC_VERIFY`, like
+`nltest /sc_verify`; the cached status of `TC_QUERY` would not notice a reset password) and
+reports it only for "access denied" / "no trust account" codes, never for "no DC reachable".
 
 The code: `src/capabilities/domain/` (decisions in `engine.rs` and `rules.rs`, tested on
 Linux with a fake PC and a fake server) and `src/platform/win/domain.rs` (the Windows calls).

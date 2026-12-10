@@ -23,6 +23,7 @@
     (the commands with --org-slug need it once the server has several units; with one, it is that one)
     smp reencrypt-otps                re-encrypt stored OTPs after rotating SMP_SECRET_KEY
     smp backup encrypt|decrypt|verify database dumps with SMP_BACKUP_KEY, stdin -> stdout
+    smp backup report --result ok|failed --interval daily ...   what a scheduled run did (tools/backup.sh): the home-page card
     smp openapi -o ../WEBUI/openapi.json   dump the API schema for the UI
     smp serve                         run the API server
 """  # ruff: ignore[line-too-long, over-indentation]
@@ -875,8 +876,33 @@ def cmd_serve(args) -> None:  # ruff: ignore[undocumented-public-function]
     )
 
 
+async def _backup_report(args) -> None:
+    """What tools/backup.sh did, for the admins' home-page card (smp/core/backup_status.py): stored for every unit."""
+    from smp.core import db  # ruff: ignore[import-outside-top-level]
+    from smp.core.backup_status import record  # ruff: ignore[import-outside-top-level]
+    from smp.core.orgs import iter_orgs  # ruff: ignore[import-outside-top-level]
+
+    if not (args.interval or args.result):
+        sys.exit("smp backup report: give --interval and/or --result")
+    db.init_engine()
+    try:
+        async with db.sessionmaker()() as s:
+            orgs = await iter_orgs(s)
+            if not orgs:
+                sys.exit("smp backup report: no unit is set up yet")
+            now = db.utcnow()
+            for o in orgs:
+                await record(s, o.id, now, interval=args.interval, result=args.result, remote=args.remote, message=args.message)
+            await s.commit()
+    finally:
+        await db.dispose_engine()
+
+
 def cmd_backup(args) -> None:
     """Stdin -> stdout, for pipes like `pg_dump -Fc | smp backup encrypt > file` (see smp/core/backup.py and tools/db-backup.sh)."""  # ruff: ignore[line-too-long]
+    if args.action == "report":  # no key, no stdin: only the database
+        asyncio.run(_backup_report(args))
+        return
     from smp.core.backup import BackupError, decrypt, encrypt  # ruff: ignore[import-outside-top-level]
     from smp.core.config import get_settings  # ruff: ignore[import-outside-top-level]
 
@@ -974,8 +1000,12 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     r = sub.add_parser("reencrypt-otps", help="re-encrypt stored one-time passwords after rotating SMP_SECRET_KEY")  # ruff: ignore[line-too-long]
     r.set_defaults(func=lambda a: asyncio.run(_reencrypt_otps(a)))
 
-    bk = sub.add_parser("backup", help="encrypt/decrypt a database dump with SMP_BACKUP_KEY (stdin -> stdout)")  # ruff: ignore[line-too-long]
-    bk.add_argument("action", choices=["encrypt", "decrypt", "verify"])
+    bk = sub.add_parser("backup", help="encrypt/decrypt a database dump with SMP_BACKUP_KEY (stdin -> stdout), or `report` a scheduled run")  # ruff: ignore[line-too-long]
+    bk.add_argument("action", choices=["encrypt", "decrypt", "verify", "report"])
+    bk.add_argument("--interval", choices=["off", "hourly", "daily", "weekly"], help="report: SMP_BACKUP_INTERVAL")
+    bk.add_argument("--result", choices=["ok", "failed"], help="report: how the run went")
+    bk.add_argument("--remote", choices=["ok", "failed", "off"], help="report: the copy off the server")
+    bk.add_argument("--message", default="", help="report: why it failed")
     bk.set_defaults(func=cmd_backup)
 
     o = sub.add_parser("openapi", help="dump the OpenAPI schema as JSON")

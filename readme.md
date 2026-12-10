@@ -44,7 +44,7 @@ and downloaded from it, so nothing about your school passes through anyone else.
 ## 🚀 Quick start
 
 **You need:** a Linux server with a fixed address on the school network, Docker with the
-Compose plugin, `curl` or `wget`, 4 GB RAM and 32 GB of free disk.
+Compose plugin (and buildx, for faster builds), `curl` or `wget`, 4 GB RAM and 32 GB of free disk.
 
 ```sh
 mkdir -p /opt/smp && cd /opt/smp

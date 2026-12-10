@@ -12,7 +12,7 @@
 //!                  workgroup; the computer account in the domain is kept (no NETSETUP_ACCT_DELETE)
 //!   sessions       WTSEnumerateSessionsW + WTSSessionInfoEx (locked? last input? disconnected since?)
 //!   restart        InitiateShutdownW, planned (OS / reconfiguration), with a short grace
-//!   trust          I_NetLogonControl2(NETLOGON_CONTROL_TC_QUERY): the secure channel's last status
+//!   trust          I_NetLogonControl2(NETLOGON_CONTROL_TC_VERIFY): verifies the secure channel against a DC
 //!
 //! Compile-checked only so far: this needs a test on a real PC (see agent/README.md,
 //! "Domain join").
@@ -25,7 +25,7 @@ use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
 use windows::Win32::NetworkManagement::NetManagement::{
     I_NetLogonControl2, NetApiBufferFree, NetGetJoinInformation, NetRequestOfflineDomainJoin, NetUnjoinDomain,
-    NETLOGON_CONTROL_TC_QUERY, NETLOGON_INFO_2, NETSETUP_JOIN_STATUS, NETSETUP_PROVISION_ONLINE_CALLER,
+    NETLOGON_CONTROL_TC_VERIFY, NETLOGON_INFO_2, NETSETUP_JOIN_STATUS, NETSETUP_PROVISION_ONLINE_CALLER,
     NetSetupDomainName, NetSetupUnjoined, NetSetupWorkgroupName,
 };
 use windows::Win32::Security::{
@@ -48,7 +48,7 @@ use windows::Win32::System::SystemInformation::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::registry;
-use crate::capabilities::domain::backend::{trust_from_status, DomainBackend, Membership, Trust};
+use crate::capabilities::domain::backend::{trust_from_verify, DomainBackend, Membership, Trust};
 use crate::capabilities::domain::blob::Secret;
 use crate::capabilities::domain::rules::UserSession;
 
@@ -198,11 +198,13 @@ impl DomainBackend for WindowsDomain {
         let name_ptr: *const u16 = name.as_ptr();
         let mut buffer: *mut u8 = std::ptr::null_mut();
         // SAFETY: Data is a pointer to the LPWSTR naming the domain (as documented for
-        // TC_QUERY); the answer buffer is freed with NetApiBufferFree.
+        // TC_QUERY and TC_VERIFY); the answer buffer is freed with NetApiBufferFree.
+        // TC_VERIFY (not TC_QUERY, which only returns the cached status of a channel that is
+        // already up) really checks the channel against a DC, so a reset machine password shows.
         unsafe {
             let code = I_NetLogonControl2(
                 PCWSTR::null(),
-                NETLOGON_CONTROL_TC_QUERY,
+                NETLOGON_CONTROL_TC_VERIFY,
                 2,
                 (&name_ptr as *const *const u16).cast(),
                 &mut buffer,
@@ -210,9 +212,9 @@ impl DomainBackend for WindowsDomain {
             if code != 0 || buffer.is_null() {
                 return Trust::Unknown;
             }
-            let status = (*(buffer as *const NETLOGON_INFO_2)).netlog2_tc_connection_status;
+            let info = *(buffer as *const NETLOGON_INFO_2);
             let _ = NetApiBufferFree(Some(buffer as *const c_void));
-            trust_from_status(status)
+            trust_from_verify(info.netlog2_flags, info.netlog2_pdc_connection_status, info.netlog2_tc_connection_status)
         }
     }
 }

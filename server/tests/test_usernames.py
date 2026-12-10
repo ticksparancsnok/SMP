@@ -61,6 +61,12 @@ def test_reasons_are_english_sentences_without_the_name():
         check_username("a..b")
 
 
+@pytest.mark.parametrize("name", ["guest", "Guest", "ADMINISTRATOR", "krbtgt", "DefaultAccount"])
+def test_builtin_domain_accounts_are_refused(name):
+    with pytest.raises(ValueError, match="built-in Windows domain account"):
+        check_username(name)
+
+
 @pytest.mark.parametrize("name", GOOD)
 async def test_api_accepts_valid_names(admin, name):
     r = await admin.post("/api/v1/users", json={"username": name, "roles": [{"role": "student"}]})

@@ -321,6 +321,9 @@ class Device(UUIDPk, Timestamps, OrgScoped, Base):
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Set while a retire waits for the PC to leave the domain: the status stays ACTIVE until the agent reports it left.
     retiring_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Set when an admin removed the device with "also uninstall the agent": the heartbeat config tells the agent
+    # to uninstall itself; when it confirms (POST /agent/uninstalled) the device is deleted.
+    uninstall_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     notes: Mapped[str] = mapped_column(Text, default="")
 

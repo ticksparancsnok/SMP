@@ -199,7 +199,7 @@ const hu: Dictionary = {
   'code.password.too_common': 'Ez a jelszó túl gyakori, könnyen kitalálható. Válassz másikat.',
   'code.password.contains_username': 'A jelszó nem tartalmazhatja a felhasználónevet.',
   'code.users.invalid_username':
-    "Érvénytelen felhasználónév: '{username}'. 1-64 karakter lehet: ékezet nélküli betű, szám és . _ - (nincs @, nincs szóköz); nem kezdődhet és nem végződhet ponttal, és nem lehet benne két egymás melletti pont.",
+    "Érvénytelen felhasználónév: '{username}'. 1-64 karakter lehet: ékezet nélküli betű, szám és . _ - (nincs @, nincs szóköz); nem kezdődhet és nem végződhet ponttal, és nem lehet benne két egymás melletti pont. Az administrator, guest, krbtgt és defaultaccount nevek foglaltak (beépített tartományi fiókok).",
   'code.users.email_taken': 'Ez az e-mail cím már egy másik felhasználóhoz tartozik.',
   'code.users.admin_not_room_scoped': 'Az adminisztrátor szerepkör nem köthető teremhez.',
   'code.users.cannot_disable_self': 'Saját magadat nem tilthatod le.',
@@ -253,6 +253,8 @@ const hu: Dictionary = {
   'code.core.device.not_retiring': 'Ez az eszköz nem vár kivezetésre.',
   'code.core.device.not_retired': 'Csak kivezetett eszközt lehet újra aktiválni.',
   'code.core.device.use_retire_actions': 'Az eszközt a Kivezetés és az Újraaktiválás gombbal lehet kivezetni és visszahozni, nem az állapot mezővel.',
+  'code.core.device.uninstall_unsupported':
+    'Ennek az eszköznek az ügynöke túl régi ahhoz, hogy magát eltávolítsa. Frissítsd előbb, vagy az eszközt ezen opció nélkül töröld.',
   'code.classroom.bad_layout': 'Érvénytelen ülésrend: minden gépnek ebben a teremben, külön cellában kell lennie.',
   'code.classroom.no_frame': 'Nincs friss képernyőkép.',
   'code.classroom.bad_logo': 'A logónak legfeljebb {max_side}×{max_side} pixeles PNG képnek kell lennie.',
@@ -286,7 +288,7 @@ const hu: Dictionary = {
   'code.import.too_many_rows': 'legfeljebb {max} sor importálható egyszerre',
   'code.import.missing_username': 'hiányzik a felhasználónév',
   'code.import.invalid_username':
-    "érvénytelen felhasználónév: '{username}' (1-64 karakter: ékezet nélküli betű, szám és . _ - ; nem lehet benne @; nem kezdődhet és nem végződhet ponttal, és nem lehet benne két egymás melletti pont)",
+    "érvénytelen felhasználónév: '{username}' (1-64 karakter: ékezet nélküli betű, szám és . _ - ; nem lehet benne @; nem kezdődhet és nem végződhet ponttal, és nem lehet benne két egymás melletti pont; nem administrator, guest, krbtgt vagy defaultaccount)",
   'code.import.duplicate_username': "a(z) '{username}' felhasználónév már szerepel a {row}. sorban",
   'code.import.name_too_long': 'a név legfeljebb {max} karakter lehet',
   'code.import.class_too_long': 'az osztály neve legfeljebb {max} karakter lehet',
@@ -338,6 +340,21 @@ const hu: Dictionary = {
       .map(([role, label]) => `${n(p, role)} ${label}`)
       .join(' · '),
   'widget.core.groups': 'Csoportok',
+  'widget.core.backup': 'Mentések',
+  'widget.core.backup.hint': (p) => {
+    const days = n(p, 'days'), hours = n(p, 'hours')
+    const ago = days >= 2 ? `${days} napja` : hours ? `${hours} órája` : 'kevesebb mint 1 órája'
+    const every: Record<string, string> = { hourly: 'óránként', daily: 'naponta', weekly: 'hetente' }
+    const last = p.hours === undefined ? '' : `utolsó mentés ${ago}`
+    switch (p.state) {
+      case 'ok': return last + (p.remote === 'ok' ? ', a szerveren kívülre is másolva' : '')
+      case 'remote_failed': return `${last}; a szerveren kívüli másolás sikertelen`
+      case 'failed': return `az utolsó futás sikertelen: ${p.message || 'lásd a naplót'}` + (last ? ` (utolsó sikeres mentés ${ago})` : '')
+      case 'stale': return `${last} (${every[String(p.interval)] ?? p.interval} kellene): ellenőrizd az ütemezést`
+      case 'never': return 'nincs rögzített mentés: lásd docs/operations.md'
+      default: return 'az ütemezett mentés ki van kapcsolva: lásd docs/operations.md'
+    }
+  },
   'widget.core.temporary_policies': 'Ideiglenes szabályok',
   'widget.core.temporary_policies.hint': 'pl. vizsgamód',
   'widget.core.failed_logins': 'Sikertelen belépések',
@@ -663,6 +680,12 @@ const hu: Dictionary = {
   'devices.reactivate': 'Újraaktiválás',
   'devices.retiring': 'Kivezetés folyamatban: várunk, hogy a gép elhagyja a tartományt és újrainduljon',
   'devices.retiring_short': 'Kivezetés folyamatban',
+  'devices.uninstalling': 'Eltávolítás folyamatban…',
+  'devices.uninstalling_title': 'Várunk, hogy a gép eltávolítsa az ügynökét; utána az eszköz törlődik. Ha most azonnal törölnéd, töröld újra.',
+  'devices.remove_uninstall': 'Az ügynököt is távolítsa el a gépről',
+  'devices.remove_uninstall_hint':
+    'A gép a következő szerverkapcsolatkor eltávolítja az ügynökét, az eszköz pedig ezután törlődik. Addig „Eltávolítás folyamatban…” állapotban marad a listában. Ha a gép sosem jelentkezik, töröld az eszközt újra ezen opció nélkül.',
+  'devices.remove_uninstall_old': 'Az ügynöke túl régi ehhez: frissítsd előbb.',
   'devices.confirm_retire':
     'Kivezeted a(z) {hostname} gépet? Ha tartományban van, előbb elhagyja a tartományt és újraindul (amikor nincs bejelentkezett felhasználó, vagy az éjszakai újraindításkor, ezért eltarthat egy ideig, és nincs időkorlát). Csak ezután lesz kivezetve. Utána csak helyi fiókkal lehet bejelentkezni rá.',
   'devices.confirm_force_retire':
@@ -1298,6 +1321,7 @@ const hu: Dictionary = {
   'audit.action.core.device.update': 'Eszköz módosítva',
   'audit.action.core.device.retire': 'Eszköz kivonva',
   'audit.action.core.device.retire_cancel': 'Eszköz kivonása visszavonva',
+  'audit.action.core.device.uninstall_request': 'Ügynök-eltávolítás kérve',
   'audit.action.core.device.reactivate': 'Eszköz újraaktiválva',
   'audit.action.core.device.delete': 'Eszköz törölve',
   'audit.action.core.group.create': 'Csoport létrehozva',

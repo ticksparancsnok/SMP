@@ -1984,6 +1984,7 @@
      "devices"
     ],
     "summary": "Delete Device",
+    "description": "Delete a device (204). With `uninstall_agent=true` the PC's agent is asked to uninstall itself first (202,\nthe device): it stays, with `uninstall_requested_at` set, until the agent confirms, which deletes it. Only an\nactive device whose agent reports the \"uninstall\" capability may be asked (else 409). A plain DELETE always\ndeletes at once, also while an uninstall is pending (the way out when the PC never comes back).",
     "operationId": "delete_device_api_v1_devices__device_id__delete",
     "parameters": [
      {
@@ -1995,11 +1996,31 @@
        "format": "uuid",
        "title": "Device Id"
       }
+     },
+     {
+      "name": "uninstall_agent",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "boolean",
+       "default": false,
+       "title": "Uninstall Agent"
+      }
      }
     ],
     "responses": {
      "204": {
       "description": "Successful Response"
+     },
+     "202": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DeviceOut"
+        }
+       }
+      },
+      "description": "Accepted"
      },
      "422": {
       "description": "Validation Error",
@@ -4142,6 +4163,21 @@
         }
        }
       }
+     }
+    }
+   }
+  },
+  "/api/v1/agent/uninstalled": {
+   "post": {
+    "tags": [
+     "agent"
+    ],
+    "summary": "Uninstalled",
+    "description": "The agent has uninstalled itself (body ignored). An uninstall the admin asked for deletes the device; one\nnobody asked for (the PC's owner removed the agent) retires it, keeping it and its history.",
+    "operationId": "uninstalled_api_v1_agent_uninstalled_post",
+    "responses": {
+     "204": {
+      "description": "Successful Response"
      }
     }
    }
@@ -6634,6 +6670,32 @@
        }
       ],
       "title": "Retiring At"
+     },
+     "uninstall_requested_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Uninstall Requested At"
+     },
+     "agent_capabilities": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Agent Capabilities"
      },
      "agent_id": {
       "anyOf": [

@@ -60,3 +60,5 @@ agent.json.tmp
 
 # ---- misc
 /docs/plans/
+# ---- graphify knowledge graph (local cache, rebuilt by the git hooks)
+/graphify-out/

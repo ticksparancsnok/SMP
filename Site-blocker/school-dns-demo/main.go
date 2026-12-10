@@ -8,8 +8,14 @@ import (
 	_ "school-dns-demo/plugin/schoolfilter"
 
 	"github.com/coredns/coredns/core/dnsserver"
-	_ "github.com/coredns/coredns/core/plugin"
 	"github.com/coredns/coredns/coremain"
+
+	// Only the CoreDNS plugins the Corefile uses, and acl for issue #5 (see the Corefile).
+	// core/plugin would compile all of them (cloud DNS providers, Kubernetes, etcd, ...):
+	// 4x the build time and memory. A new directive in the Corefile needs its import here.
+	_ "github.com/coredns/coredns/plugin/acl"
+	_ "github.com/coredns/coredns/plugin/forward"
+	_ "github.com/coredns/coredns/plugin/log"
 )
 
 func main() {

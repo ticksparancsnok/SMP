@@ -1,6 +1,6 @@
 name: Server checks
 
-# ruff, mypy and the test suite of the server (server/), with the versions in server/uv.lock.
+# ruff, mypy, deptry (unused dependencies) and the test suite of the server (server/), with the versions in server/uv.lock.
 # The tests also read files outside server/ (Version.toml, install.sh, tools/), so there is no path filter.
 on:
   push:
@@ -38,6 +38,10 @@ jobs:
         run: uv run --no-sync ruff check smp tests
       - name: mypy
         run: uv run --no-sync mypy ..  # the whole repository: also samba-dc/ and agent/tools/
+      # unused and undeclared dependencies of pyproject.toml; settings and known cases: [tool.deptry]
+      - name: deptry
+        if: ${{ !cancelled() }}
+        run: uv run --no-sync --with deptry==0.25.1 deptry .
 
   test:
     name: pytest

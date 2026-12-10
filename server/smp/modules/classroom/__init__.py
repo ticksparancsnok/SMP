@@ -92,6 +92,16 @@ REMOTE_INPUT_PATH = "/api/v1/classroom/agent/remote/input"
 LOCK_DEFAULT_TEXT = {"hu": "A számítógépet a tanár zárolta.", "en": "This computer was locked by the teacher."}
 
 
+def room_building_ids(room_id: uuid.UUID | None) -> Any:
+    """AuditLog.building_ids for an entry written outside a request (no Ctx.audit): the room's building, looked up
+    by the INSERT itself like Ctx.audit does; NULL for a room in no building (or a deleted one)."""
+    from types import SimpleNamespace
+
+    from smp.core.context import _audit_building_ids
+
+    return _audit_building_ids(SimpleNamespace(room_id=room_id), None)
+
+
 async def lock_language(db: AsyncSession, org_id) -> str:
     """The locked screens' language: the block page's (DNS settings), so one school-wide
     setting decides what students read, not each PC's Windows language."""
@@ -250,7 +260,7 @@ class ClassroomModule(Module):
             for room_id, v in gone:
                 s.add(AuditLog(org_id=org_id, actor_type="user", actor_id=str(v.user_id), actor_name=v.user_name,
                                action="classroom.watch.stop", target_type="room", target_id=str(room_id),
-                               details={"reason": "monitoring switched off"}))
+                               details={"reason": "monitoring switched off"}, building_ids=room_building_ids(room_id)))
             unlocked = (await s.execute(delete(ClassroomLock).where(ClassroomLock.org_id == org_id)
                                         .returning(ClassroomLock.device_id))).scalars().all()
             if unlocked:

@@ -222,11 +222,16 @@ impl Engine {
     fn joined_step(&mut self, config: &DomainConfig, joined: &str, now: Instant) -> Duration {
         let domain = config.domain.as_str();
         let due = self.trust_checked.is_none_or(|t| now.saturating_duration_since(t) >= TRUST_EVERY);
+        let was_broken = self.status.as_ref().is_some_and(|s| s.state == State::TrustBroken);
         let broken = if due {
             self.trust_checked = Some(now);
-            self.backend.trust(joined) == Trust::Broken
+            match self.backend.trust(joined) {
+                Trust::Broken => true,
+                Trust::Ok => false,
+                Trust::Unknown => was_broken, // no DC reachable (off-site): keep what the last real answer said
+            }
         } else {
-            self.status.as_ref().is_some_and(|s| s.state == State::TrustBroken)
+            was_broken
         };
         if broken {
             self.set(

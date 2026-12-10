@@ -228,7 +228,7 @@ access_ask() {
             warn "not a port number (1-65535): $ACC_FRP_PORT"
         done
         while :; do
-            ask_secret ACC_FRP_TOKEN "Paste the frp auth token you set as auth.token in frps.toml on the VPS (not shown, kept in .env)"
+            ask_secret ACC_FRP_TOKEN "Paste the frps token (auth.token in frps.toml on the VPS; ask its administrator if someone else runs it) (not shown, kept in .env)"
             ACC_FRP_TOKEN=$(trim "$ACC_FRP_TOKEN")
             is_secret "$ACC_FRP_TOKEN" && break
             warn "use letters, digits and . _ ~ : @ / + = - only (e.g. one made with: openssl rand -hex 32)"
@@ -274,10 +274,10 @@ access_ask() {
     [ "$ACC_CERT_MODE" = letsencrypt-cloudflare ] || return 0
 
     say ""
-    say "Let's Encrypt needs an e-mail address (expiry notices) and a Cloudflare API token."
-    say "Create the token in Cloudflare (My Profile -> API Tokens) with ONE permission only: Zone - DNS - Edit,"
-    say "limited to the single zone of $ACC_HOST. Don't use the Global API Key or a broader token: it is"
-    say "stored in this server's .env (chmod 600)."
+    say "Let's Encrypt needs an e-mail address (expiry notices: your own) and a Cloudflare API token."
+    say "If someone else runs the domain's DNS, they give you the token. To create it yourself: in Cloudflare"
+    say "(My Profile -> API Tokens), with ONE permission only: Zone - DNS - Edit, limited to the single zone of"
+    say "$ACC_HOST. Don't use the Global API Key or a broader token: it is stored in this server's .env (chmod 600)."
     while :; do
         ask ACC_EMAIL "E-mail address for Let's Encrypt"
         is_email "$ACC_EMAIL" && break
@@ -899,6 +899,97 @@ tunnel_seed() {
 }
 
 # Sourced (the tests do that): only the helpers above are wanted, not an installation.
+# route_check: after the start, in frp mode: did frps accept the route, and does it answer through the VPS? (the call: see below)
+frpc_last() {  # frpc_last LOG REGEX -> the newest line of LOG that matches (frpc retries and repeats itself)
+    grep -E "$2" <<<"$1" | tail -n 1 || true
+}
+route_check() {
+    local log="" https_line="" wg_line="" login_line="" host addr port ip="" code=0 rc=0 resolved i
+    host=$(env_get SMP_PUBLIC_HOSTNAME) addr=$(env_get SMP_FRP_SERVER_ADDR)
+    port=$(env_get SMP_PUBLIC_PORT); port=${port:-443}
+    # Wait for a verdict on the HTTPS proxy, about 45 s at most (frpc started a while ago, with the rest).
+    for i in $(seq 1 15); do
+        log=$(dc logs --no-log-prefix frpc 2>/dev/null || true)
+        https_line=$(frpc_last "$log" '\[smp-https[^]]*\] start (proxy success|error)')
+        case $https_line in *'start proxy success'*) break ;; esac
+        if grep -q 'smp-frpc: NOT STARTED' <<<"$log"; then break; fi
+        if [ -n "$https_line" ] && [ "$i" -ge 3 ]; then break; fi  # a refusal is repeated: a few looks are enough
+        sleep 3
+    done
+    login_line=$(frpc_last "$log" 'login to (the )?server|connect to server error')
+    case $https_line in
+        *'start proxy success'*) say "frps accepted the route for $host" ;;
+        *'already exists'*)
+            warn "frpc logged in, but frps refused the route: ${https_line##*start error: }"
+            warn "Another client on that frps uses the same proxy name, so it serves the same name $host: another install"
+            warn "of this school (an older or a test one) is still connected. Stop that one, or ask the frps administrator."
+            return 1 ;;
+        *'router config conflict'*)
+            warn "frpc logged in, but another client on that frps already holds the name $host (router config conflict)."
+            warn "Only one client can hold a name: ask the frps administrator which one it is."
+            return 1 ;;
+        *'start error'*)
+            warn "frpc logged in, but frps refused the route: ${https_line##*start error: }"
+            return 1 ;;
+        *)
+            if grep -q 'smp-frpc: NOT STARTED' <<<"$log"; then
+                warn "frpc is not running: $(frpc_last "$log" 'smp-frpc: NOT STARTED' | sed 's/^smp-frpc: NOT STARTED: //')"
+                warn "Fix it in .env, then run: docker compose up -d frpc"
+            elif [[ $login_line == *token* ]]; then  # v0.72.0: "connect to server error: token in login doesn't match ..."
+                warn "frps refused frpc's token: ${login_line##*error: }"
+                warn "SMP_FRP_TOKEN in .env must be frps.toml's auth.token. Fix it, then: docker compose up -d frpc"
+            elif [[ $login_line == *'connect to server error'* ]]; then
+                warn "frpc can't reach frps at $addr:$(env_get SMP_FRP_SERVER_PORT): ${login_line##*connect to server error: }"
+                warn "Check the address and the port, and that the VPS's firewalls let this school's address in."
+            elif [[ $login_line == *failed* ]]; then
+                warn "frps refused frpc's login: ${login_line##*failed: }"
+                warn "Most often the token (SMP_FRP_TOKEN in .env) isn't the one in frps.toml. Fix it, then: docker compose up -d frpc"
+            else
+                warn "frpc hasn't reported a working route yet. Check later: docker compose logs frpc"
+                warn "(\"login to server success\", then \"start proxy success\")"
+            fi
+            return 1 ;;
+    esac
+    if [ -n "$(env_get SMP_WG_PUBLIC_UDP_PORT)" ]; then
+        wg_line=$(frpc_last "$log" '\[smp-wireguard[^]]*\] start (proxy success|error)')
+        case $wg_line in
+            *'start proxy success'*) say "frps accepted the device tunnel's UDP port $(env_get SMP_WG_PUBLIC_UDP_PORT)" ;;
+            *'start error'*) warn "frps refused the device tunnel's UDP port: ${wg_line##*start error: } (allowPorts in frps.toml?)" ;;
+        esac
+    fi
+    # The whole path, as a PC outside the school sees it: the VPS's address, with the real name (SNI).
+    if is_ipv4 "$addr"; then ip=$addr; else ip=$(getent ahostsv4 "$addr" 2>/dev/null | awk 'NR == 1 { print $1 }' || true); fi
+    if ! command -v curl >/dev/null || [ -z "$ip" ]; then
+        say "To check the whole route, open from a machine outside the school: https://$host$(public_port_suffix)/"
+        return 0
+    fi
+    curl -sS -o /dev/null --max-time 10 --resolve "$host:$port:$ip" "https://$host:$port/healthz" 2>/dev/null || code=$?
+    case $code in
+        0) say "${G}the public route works${N}: https://$host$(public_port_suffix)/ answers through the VPS ($ip)" ;;
+        60)
+            warn "https://$host$(public_port_suffix)/ answers through the VPS, but with a certificate browsers don't trust (yet)."
+            if [ "$(env_get SMP_CERT_MODE)" = letsencrypt-cloudflare ]; then
+                warn "Let's Encrypt is probably still issuing it (a minute or two). Check: docker compose logs acme"
+                warn "(\"installed the certificate\" = done)"
+            else
+                warn "Put a trusted certificate into nginx/certs/, then: docker compose restart nginx"
+            fi ;;
+        *)
+            warn "frps accepted the route, but https://$host:$port/ through the VPS ($ip) didn't answer from here (curl error $code)."
+            warn "On the VPS: frps.toml's vhostHTTPSPort must be $port, and TCP $port open in both of its firewalls."
+            rc=1 ;;
+    esac
+    # The DNS record. This server may get the LAN address on purpose (split DNS): then it is only a hint.
+    resolved=$(getent ahostsv4 "$host" 2>/dev/null | awk '{ print $1 }' | sort -u | tr '\n' ' ' || true)
+    case " $resolved" in
+        *" $ip "*) ;;
+        " ") warn "$host doesn't resolve from this server: its DNS record must point at the VPS ($ip), \"DNS only\"." ;;
+        *) warn "From this server, $host resolves to ${resolved% }, not to the VPS ($ip). Fine if the school's DNS answers the"
+           warn "LAN address on purpose; on the internet the record must point at the VPS, \"DNS only\"." ;;
+    esac
+    return $rc
+}
+
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 
 # The DNS filter (and a DC with LAN access) bind port 53 on this host's LAN address. At boot Docker can
@@ -1109,6 +1200,13 @@ step "Checking prerequisites"
 command -v docker >/dev/null || die "docker is not installed"
 docker compose version </dev/null >/dev/null 2>&1 || die "the docker compose plugin is missing"
 docker info </dev/null >/dev/null 2>&1 || die "can't talk to the docker daemon (is it running? are you in the docker group?)"
+# Without buildx, docker builds with its legacy builder: one stage after the other, not in
+# parallel, so the server image takes ~1.5x as long (the agent, Python and the web UI in turn).
+if ! docker buildx version </dev/null >/dev/null 2>&1; then
+    warn "docker buildx is not installed: the build works, but slower (its stages run one by one)."
+    warn "  Install it for faster builds: Debian/Ubuntu (Docker's repository): sudo apt install docker-buildx-plugin;"
+    warn "  Arch: sudo pacman -S docker-buildx; Fedora: sudo dnf install docker-buildx-plugin"
+fi
 [ -f .env.example ] || die ".env.example not found (run this from the SMP directory)"
 project=$(dc config --no-interpolate 2>/dev/null | sed -n 's/^name: //p' | head -n 1)
 project=${project:-smp}
@@ -1295,8 +1393,10 @@ if [ -f tools/preflight.sh ]; then
         warn "since the last build can't be built without them (check this server's DNS, firewall or proxy)."
     fi
 fi
-step "Building the containers (the first build compiles the Windows agent too: allow 5-10 minutes)"
-if ! dc build; then
+step "Building the containers (the first build compiles the Windows agent too: allow 5-10 minutes, more on a small machine)"
+# The server image (the Windows agent, Rust) first, then the rest: one large compile at a time, so a
+# small machine doesn't run out of memory (the compilers size their jobs to it: tools/build-jobs.sh).
+if ! { dc build server && dc build; }; then
     die "building failed (see above). Most often a download during the build (\"Could not find a version\", \"timed out\", \"Temporary failure in name resolution\"): this server can't reach the package registries (PyPI, npm, Rust crates, Go modules); check its DNS, firewall or proxy, then run ./install.sh again. SMP as it was keeps running."
 fi
 step "Starting the containers"
@@ -1397,6 +1497,17 @@ if grep -qx samba-dc <<<"$services"; then
     fi
 fi
 
+# ------------------------------------------------------------------ public route (frp)
+# frpc can log in to frps and still not be routed (a proxy name or hostname another client holds), and nothing
+# else would say so: read what frpc reports, then ask for /healthz through the VPS's address, as a PC outside
+# the school would. Never a reason to stop: SMP is up on the LAN either way.
+route_ok=no
+if [ "$(env_get SMP_ACCESS_MODE)" != local ] && [ "$(env_get SMP_PUBLIC_ROUTE)" != direct ] \
+    && grep -qx frpc <<<"$(dc config --services 2>/dev/null || true)"; then
+    step "Checking the public route"
+    if route_check; then route_ok=yes; fi
+fi
+
 # ------------------------------------------------------------------ scheduled backups
 # (Re)applies SMP_BACKUP_INTERVAL from .env: the systemd timer, or a cron file. Not a reason to stop: SMP itself is up.
 backups_ok=yes
@@ -1458,14 +1569,18 @@ if [ "$access_mode" = hybrid ] || [ "$access_mode" = online ]; then
         say "             forwards TCP ${public_port:-443} here (and UDP $(env_get SMP_WG_PORT | grep . || echo 51820) for the device tunnel); nothing else"
     else
         say "             frpc (container) connects this server to frps at $(env_get SMP_FRP_SERVER_ADDR):$(env_get SMP_FRP_SERVER_PORT)"
-        say "             check there: docker compose logs frpc   (\"login to server success\" / \"start proxy success\")"
-        say "             on the VPS: frps is running with the same token, its port $(env_get SMP_FRP_SERVER_PORT) and TCP ${public_port:-443} are open"
-        say "             in the firewall, and the DNS name $public_host points to the VPS"
+        if [ $route_ok = yes ]; then
+            say "             checked: frps routes $public_host here (see \"Checking the public route\" above)"
+        else
+            warn "             NOT confirmed working (see \"Checking the public route\" above). Check: docker compose logs frpc"
+            say "             (\"login to server success\", then \"start proxy success\"); on the VPS: frps is running with the same token,"
+            say "             its port $(env_get SMP_FRP_SERVER_PORT) and TCP ${public_port:-443} are open in the firewall, and the DNS name $public_host points to the VPS"
+        fi
         [ -z "$public_port" ] || [ "$public_port" = 443 ] || say "             (${public_port}: frps.toml's vhostHTTPSPort on the VPS must be $public_port; frpc itself doesn't use SMP_PUBLIC_PORT)"
     fi
     if [ "$cert_mode" = letsencrypt-cloudflare ]; then
         say "             the certificate is issued and renewed by the acme container (a minute or two after the start);"
-        say "             follow it with: docker compose logs -f acme"
+        say "             follow it with: docker compose logs -f acme   (Ctrl+C stops watching; SMP keeps running)"
     else
         say "             the certificate for $public_host: put a trusted one (not self-signed) into nginx/certs/"
     fi

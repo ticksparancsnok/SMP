@@ -583,10 +583,21 @@ async function confirmLifecycle() {
   load() // also refreshes the domain state
 }
 
-async function remove(d: Device) {
-  if (!confirm(t('devices.confirm_delete', { hostname: d.hostname }))) return
+// Remove asks first (a Modal, not confirm()): the admin may also have the PC's agent uninstall itself, which keeps the
+// device, "Uninstalling…", until the agent confirms. Without it the device is deleted at once.
+const removing = ref<Device | null>(null)
+const alsoUninstall = ref(false)
+const canUninstall = (d: Device) => d.status === 'active' && !!d.agent_capabilities?.includes('uninstall')
+function remove(d: Device) {
+  removing.value = d
+  alsoUninstall.value = false
+}
+async function confirmRemove() {
+  if (!removing.value) return
+  const d = removing.value
+  removing.value = null
   try {
-    await api.del(`/devices/${d.id}`)
+    await api.del(`/devices/${d.id}${alsoUninstall.value ? '?uninstall_agent=true' : ''}`)
     open.value = false
     load()
   } catch (e) {
@@ -762,6 +773,7 @@ async function showPolicies(d: Device) {
             <div class="badges">
               <span class="badge" :class="deviceStatusClass(d.status)">{{ deviceStatusLabel(d.status) }}</span>
               <span v-if="d.retiring_at" class="badge warning" :title="t('devices.retiring')">{{ t('devices.retiring_short') }}</span>
+              <span v-if="d.uninstall_requested_at" class="badge warning" :title="t('devices.uninstalling_title')">{{ t('devices.uninstalling') }}</span>
               <template v-if="joinOf(d)">
                 <span class="badge" :class="d.status === 'retired' ? 'closed' : (JOIN_BADGE[joinOf(d)!.key] ?? '')" :title="joinTitle(d)">{{ joinLabel(joinOf(d)!.key) }}<template v-if="joinOf(d)!.info.repairing"> {{ t('devices.join_repairing') }}</template></span>
                 <span v-if="joinOf(d)!.info.leave_unsupported" class="badge danger" :title="t('devices.join_leave_unsupported_title')">{{ t('devices.join_leave_unsupported') }}</span>
@@ -914,6 +926,22 @@ async function showPolicies(d: Device) {
         <button type="button" :class="{ danger: confirming.action !== 'reactivate' }" @click="confirmLifecycle">
           {{ t(RETIRE_ACTIONS[confirming.action].label) }}
         </button>
+      </div>
+    </div>
+  </Modal>
+
+  <Modal v-if="removing" :title="t('common.delete')" @close="removing = null">
+    <div class="stack">
+      <p>{{ t('devices.confirm_delete', { hostname: removing.hostname }) }}</p>
+      <div v-if="removing.status === 'active'" class="field">
+        <label class="check">
+          <input v-model="alsoUninstall" type="checkbox" :disabled="!canUninstall(removing)" /> {{ t('devices.remove_uninstall') }}
+        </label>
+        <span class="muted small">{{ canUninstall(removing) ? t('devices.remove_uninstall_hint') : t('devices.remove_uninstall_old') }}</span>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="ghost" @click="removing = null">{{ t('common.cancel') }}</button>
+        <button type="button" class="danger" @click="confirmRemove">{{ t('common.delete') }}</button>
       </div>
     </div>
   </Modal>

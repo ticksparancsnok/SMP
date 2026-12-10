@@ -17,7 +17,15 @@
 //!   * every half second it puts itself on top again (another topmost window, e.g.
 //!     Task Manager set to "always on top", could have come up) and follows changes of
 //!     the monitor layout;
-//!   * the mouse pointer is hidden over it.
+//!   * the mouse pointer is hidden over it;
+//!   * the Start menu, search and the other shell panels (StartMenuExperienceHost.exe,
+//!     SearchHost.exe, ...) sit in a window band above every topmost window, so
+//!     re-raising can't beat them (and a touch swipe, or a menu that was already open
+//!     when the lock came, can still show one). So every 150 ms the foreground window's
+//!     program is checked by its file name: a shell panel gets an Esc (sent with the
+//!     lock's own stamp, so our hooks let it through) and the lock takes the focus
+//!     back; one that is still there half a second later is ended (Windows starts it
+//!     again on demand).
 //!
 //! What the lock does NOT stop (Windows doesn't let any program): Ctrl+Alt+Del, and the
 //! secure screen it opens (lock, sign out, switch user, shut down, Task Manager). Signing
@@ -34,8 +42,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::{anyhow, Context, Result};
-use windows::core::{w, BOOL};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::core::{w, BOOL, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, EnumDisplayMonitors, FillRect,
     InvalidateRect, SelectObject, SetBkMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -44,21 +52,33 @@ use windows::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowRect, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
+    GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
     SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
 };
 
+use super::input_inject;
 use crate::capabilities::lock::picture::{self, Image, BACKGROUND, TEXT};
 
 const WM_UPDATE: u32 = WM_APP + 1; // the message or logo changed
 const WM_UNLOCK: u32 = WM_APP + 2; // close for good
 const KEEP_ON_TOP_TIMER: usize = 1;
 const KEEP_ON_TOP_MS: u32 = 500;
+const SHELL_WATCH_TIMER: usize = 2;
+const SHELL_WATCH_MS: u32 = 150;
+/// Checks in a row with a shell panel in front before its program is ended.
+const SHELL_STRIKES_TO_END: u32 = 4;
+/// Programs whose windows are the Start menu, search and the other shell panels.
+const SHELL_PANELS: [&str; 5] =
+    ["startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe", "searchui.exe", "shellexperiencehost.exe"];
 
 /// What the lock screen shows.
 struct Content {
@@ -125,6 +145,8 @@ struct State {
     /// The logo prepared for each monitor size seen: (width, height) -> picture.
     /// Emptied when the content changes.
     logos: Vec<((i32, i32), Option<Image>)>,
+    /// Checks in a row that found a shell panel in front (see `watch_shell_panels`).
+    shell_strikes: u32,
 }
 
 thread_local! {
@@ -146,7 +168,7 @@ fn virtual_screen() -> (i32, i32, i32, i32) {
 
 fn create_window(content: Arc<Mutex<Content>>) -> Result<HWND> {
     STATE.with(|s| {
-        *s.borrow_mut() = Some(State { content, logos: vec![] })
+        *s.borrow_mut() = Some(State { content, logos: vec![], shell_strikes: 0 })
     });
     // SAFETY: standard window creation; the class name and procedure are 'static.
     unsafe {
@@ -177,6 +199,7 @@ fn create_window(content: Arc<Mutex<Content>>) -> Result<HWND> {
         let _ = ShowWindow(window, SW_SHOW);
         let _ = SetForegroundWindow(window);
         SetTimer(Some(window), KEEP_ON_TOP_TIMER, KEEP_ON_TOP_MS, None);
+        SetTimer(Some(window), SHELL_WATCH_TIMER, SHELL_WATCH_MS, None);
         Ok(window)
     }
 }
@@ -193,6 +216,63 @@ fn keep_on_top(window: HWND) {
     }
 }
 
+/// Is this program file (full path) one of the shell's Start/search/panel hosts?
+fn is_shell_panel(image_path: &str) -> bool {
+    let name = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path).to_ascii_lowercase();
+    SHELL_PANELS.contains(&name.as_str())
+}
+
+/// The program file of the foreground window's process, and that process opened for
+/// ending it (the caller closes the handle).
+fn foreground_program() -> Option<(String, windows::Win32::Foundation::HANDLE)> {
+    // SAFETY: plain queries; the handle is closed by the caller, or here when unusable.
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, pid).ok()?;
+        let mut buffer = [0u16; 520];
+        let mut len = buffer.len() as u32;
+        match QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len) {
+            Ok(()) => Some((String::from_utf16_lossy(&buffer[..len as usize]), process)),
+            Err(_) => {
+                let _ = CloseHandle(process);
+                None
+            }
+        }
+    }
+}
+
+/// While locked, no Start menu or search panel may stay in front (see the top of this
+/// file): Esc and the focus back, and after `SHELL_STRIKES_TO_END` checks in a row the
+/// program itself is ended.
+fn watch_shell_panels(window: HWND) {
+    let panel = foreground_program().filter(|(path, handle)| {
+        let is = is_shell_panel(path);
+        if !is {
+            // SAFETY: the handle we just opened.
+            let _ = unsafe { CloseHandle(*handle) };
+        }
+        is
+    });
+    let strikes = STATE.with(|s| {
+        s.borrow_mut().as_mut().map(|state| {
+            state.shell_strikes = if panel.is_some() { state.shell_strikes + 1 } else { 0 };
+            state.shell_strikes
+        })
+    });
+    let (Some((path, process)), Some(strikes)) = (panel, strikes) else { return };
+    if strikes >= SHELL_STRIKES_TO_END {
+        log::warn!("a shell panel stayed in front of the lock; ending {path}");
+        // SAFETY: the process handle opened with PROCESS_TERMINATE just above.
+        let _ = unsafe { TerminateProcess(process, 1) };
+    } else {
+        input_inject::tap_escape_for_lock();
+        keep_on_top(window);
+    }
+    // SAFETY: the handle we opened.
+    let _ = unsafe { CloseHandle(process) };
+}
+
 extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
         WM_PAINT => {
@@ -206,7 +286,11 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
             LRESULT(1)
         }
         WM_TIMER => {
-            keep_on_top(window);
+            if wparam.0 == SHELL_WATCH_TIMER {
+                watch_shell_panels(window);
+            } else {
+                keep_on_top(window);
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
@@ -405,5 +489,18 @@ fn draw_image(dc: HDC, image: &Image, x: i32, y: i32) {
     // SAFETY: `image.bgra` holds w * h * 4 bytes, as the header says.
     unsafe {
         StretchDIBits(dc, x, y, w, h, 0, 0, w, h, Some(image.bgra.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_shell_panel;
+
+    #[test]
+    fn shell_panels_are_found_by_file_name() {
+        assert!(is_shell_panel(r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe"));
+        assert!(is_shell_panel(r"c:\windows\systemapps\x\SEARCHHOST.EXE"));
+        assert!(!is_shell_panel(r"C:\Windows\explorer.exe"));
+        assert!(!is_shell_panel(r"C:\Users\a\NotSearchHost.exe"));
     }
 }

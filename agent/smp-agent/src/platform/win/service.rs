@@ -151,7 +151,7 @@ fn ask_building() -> Result<Option<String>> {
     }
 }
 
-pub fn uninstall(purge: bool) -> Result<()> {
+pub fn uninstall(purge: bool, remove_files: bool) -> Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .context("run as administrator")?;
     match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE) {
@@ -168,15 +168,80 @@ pub fn uninstall(purge: bool) -> Result<()> {
         Ok(what) => println!("{what}."),
         Err(e) => println!("Couldn't undo all of the DNS changes ({e}); run `smp-agent dns-restore` again, or fix the adapters' DNS settings by hand."),
     }
+    // After the service is gone (it would join again as a new device) and its DNS resolver
+    // is undone (the server's name resolves again), before --purge deletes the identity
+    // that signs this. A failure never stops the uninstall.
+    match Agent::open(&state::default_path(), None).map_err(|e| format!("{e:#}")).and_then(|a| a.client.uninstalled().map_err(|e| e.to_string())) {
+        Ok(()) => println!("SMP was told that this computer no longer runs the agent."),
+        Err(e) => println!("SMP couldn't be told that the agent was uninstalled ({e}); remove the device in SMP."),
+    }
     if purge {
         let dir = super::state_dir();
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))?;
-            println!("Deleted {} (identity and logs). Remove the device in SMP too.", dir.display());
+        // a session helper may still be closing its log file (it ends with the service)
+        let mut tries = 0;
+        while dir.exists() {
+            match std::fs::remove_dir_all(&dir) {
+                Err(_) if tries < 5 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                result => {
+                    result.with_context(|| format!("deleting {}", dir.display()))?;
+                    println!("Deleted {} (identity and logs).", dir.display());
+                }
+            }
         }
     }
-    println!("You can delete {} now.", program_dir().display());
+    if remove_files {
+        delete_program_dir_later();
+    } else {
+        println!("You can delete {} now.", program_dir().display());
+    }
     Ok(())
+}
+
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+/// The service's way to `smp-agent uninstall --purge`, started from SMP's "uninstall" flag
+/// (capabilities/uninstall.rs). The running exe can't be deleted and the service can't
+/// stop itself synchronously, so: copy the exe next to itself (C:\Program Files\SMP: only
+/// administrators write there) and start `uninstall --purge --remove-files` from the copy,
+/// detached from the service. That process stops and removes the service, undoes DNS and
+/// policies, tells the server, deletes the state folder and, after it ended itself, the
+/// program folder. The session helpers end with the service (their pipe closes).
+pub fn start_remote_uninstall() -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let exe = crate::platform::exe_path();
+    let copy = exe.with_file_name("smp-agent.uninstall.exe");
+    // fails while an earlier copy still runs: one uninstall at a time
+    std::fs::copy(&exe, &copy).with_context(|| format!("copying to {}", copy.display()))?;
+    let spawn = |flags: u32| {
+        std::process::Command::new(&copy).args(["uninstall", "--purge", "--remove-files"]).creation_flags(flags).spawn()
+    };
+    spawn(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
+        .or_else(|_| spawn(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP))
+        .context("starting the uninstall")?;
+    Ok(())
+}
+
+/// The program folder holds the exe running right now: let a detached `cmd` delete it
+/// after we ended (ping is the usual 3 s pause), then say so.
+fn delete_program_dir_later() {
+    use std::os::windows::process::CommandExt;
+    let dir = program_dir();
+    let comspec = std::env::var_os("ComSpec").unwrap_or_else(|| OsString::from("cmd.exe"));
+    let started = std::process::Command::new(comspec)
+        .raw_arg(format!("/C ping -n 4 127.0.0.1 >nul & rmdir /s /q \"{}\"", dir.display()))
+        .current_dir(std::env::temp_dir())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn();
+    match started {
+        Ok(_) => println!("{} is deleted in a few seconds.", dir.display()),
+        Err(e) => println!("Couldn't schedule the deletion of {} ({e}); delete it by hand.", dir.display()),
+    }
 }
 
 /// Copy this exe to C:\Program Files\SMP (only administrators can change files

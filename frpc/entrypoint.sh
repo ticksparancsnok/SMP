@@ -78,6 +78,11 @@ for d in $domains; do
     custom_domains="$custom_domains, \"$d\""
 done
 custom_domains=${custom_domains#, }
+# The proxies' names: unique on frps, which refuses a second proxy of the same name ("proxy
+# [...] already exists") whoever registers it. Several schools share one frps, so the name
+# carries this route's first name (a wildcard written as `wildcard.`).
+route_id=${domains%% *}
+case $route_id in '*.'*) route_id=wildcard.${route_id#\*.} ;; esac
 for p in "$port" "$local_port"; do
     case $p in '' | *[!0-9]*) misconfigured "port '$p' is not a number" ;; esac
     [ "$p" -ge 1 ] && [ "$p" -le 65535 ] || misconfigured "port '$p' is out of range"
@@ -146,7 +151,7 @@ log.to = "console"
 log.level = "info"
 
 [[proxies]]
-name = "smp-https"
+name = "smp-https-$route_id"
 type = "https"
 # the SNI name PCs and browsers ask for; frps routes by it, nginx terminates TLS
 customDomains = [$custom_domains]
@@ -163,7 +168,7 @@ if [ -n "$udp_port" ]; then
     cat >> "$conf" <<TOML
 
 [[proxies]]
-name = "smp-wireguard"
+name = "smp-wireguard-$route_id"
 type = "udp"
 localIP = "wg"
 localPort = 51820

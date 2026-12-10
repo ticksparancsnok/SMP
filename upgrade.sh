@@ -561,7 +561,7 @@ rollback_to() {
     say "files of SMP $target_version are back"
 
     step "Building SMP $target_version (the current one keeps running meanwhile)"
-    docker compose build </dev/null || die "building failed (see above); fix it and run ./upgrade.sh --rollback $dir again"
+    { docker compose build server </dev/null && docker compose build </dev/null; } || die "building failed (see above); fix it and run ./upgrade.sh --rollback $dir again"  # one large compile at a time (install.sh)
 
     if [ $have_db = yes ] || [ $have_dc = yes ] || [ ${#unit_files[@]} -gt 0 ]; then
         # shellcheck source=tools/db-backup.sh
