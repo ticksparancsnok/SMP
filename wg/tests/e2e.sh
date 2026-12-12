@@ -132,6 +132,7 @@ stub dnsb ''
 docker run -d --name wgm-gw --network "$NET" --ip "$GWIP" --read-only --tmpfs /run/wg:mode=0700 \
     --cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_OVERRIDE --sysctl net.ipv4.ip_forward=1 \
     -e SMP_DC_IP=10.77.0.2 -e SMP_WG_DC_HOST=wgm-dc0 -e SMP_WG_DNS_UPSTREAM=wgm-dns0:1053 \
+    -e SMP_WG_PORT=51999 -e SMP_WG_PUBLIC_UDP_PORT=51888 -e SMP_ACCESS_MODE=hybrid -e SMP_PUBLIC_ROUTE=frp \
     -v "$here:/smp:ro" -v "$T/data:/data" -v "$T/shared:/shared" --entrypoint /bin/sh "$IMG" /smp/entrypoint.sh > /dev/null || exit 2
 for _ in $(seq 1 20); do [ -s "$T/shared/status.json" ] && break; sleep 1; done
 GWPUB=$(jq -r .gateway_public_key "$T/shared/status.json")
@@ -184,6 +185,7 @@ expect "v1: PC reaches the DC at SMP_DC_IP (tcp 389)" 0 -- tcp_banner wgm-p0 10.
 expect "v1: DNS to the gateway address reaches the sinkhole (masqueraded)" 0 -- dns_answer wgm-p0 10.77.0.1 dns0
 [ "$(jq -r .dc_route "$T/shared/status.json")" != null ] && ok "v1: status dc_route set" || bad "v1: status dc_route"
 [ "$(jq -r 'has("units")' "$T/shared/status.json")" = false ] && ok "v1: status has no units member" || bad "v1: status has units"
+[ "$(jq -c .ports "$T/shared/status.json")" = '{"lan":51999,"public_udp":51888,"route":"frp"}' ] && ok "status: ports (published LAN/public UDP port, route)" || bad "status ports: $(jq -c .ports "$T/shared/status.json")"
 
 # ---- 2. v2: two units (live switch from v1) ------------------------------------------
 

@@ -75,7 +75,7 @@ declare -A ANS_KEYS=(
 ANS_OPTIONAL=" ca_path ACC_FRP_TLS_NAME EXT_CA "  # questions an empty answer is fine for: no key = empty
 # Not questions: settings of the stack that are written into .env as they are (checked when loaded)
 ANS_SETTINGS=(SMP_DOCKER_SUBNET SMP_HTTP_PORT SMP_HTTPS_PORT SMP_DNS_PORT SMP_WG_PORT SMP_WG_SUBNET SMP_WG_PUBLIC_UDP_PORT SMP_PUBLIC_PORT SMP_DB_PORT SMP_BIND_ADDR SMP_ACME_STAGING)
-ANS_YESNO=(SMP_FRP_TLS_VERIFY SMP_UNITS)  # the yes/no questions that have a key (the domain controller's is SMP_DC_MODE / SMP_AD_DOMAIN)
+ANS_YESNO=(SMP_FRP_TLS_VERIFY SMP_UNITS SMP_DOMAIN_JOIN)  # the yes/no questions that have a key (the domain controller's is SMP_DC_MODE / SMP_AD_DOMAIN)
 
 ans_ask() {  # ans_ask VAR "question" [default] [secret]: the same contract as ask
     local key=${ANS_KEYS[$1]:-} v
@@ -446,9 +446,28 @@ dc_ask_ip() {
         addrs=$(ip -4 -o addr show 2>/dev/null || true)
         if ! grep -qE "inet ${DC_IP//./\\.}/" <<<"$addrs"; then
             warn "$DC_IP is not an address of this server yet (ip -4 addr doesn't show it). Add it to the network interface"
-            warn "permanently (e.g. in /etc/network/interfaces or netplan), or the DC can't start; SMP_DC_IP in .env."
+            warn "permanently (e.g. in /etc/network/interfaces or netplan), or the PCs on the LAN can't reach the DC; SMP_DC_IP in .env."
         fi
     fi
+}
+
+# dc_ip_check: with SMP_DC_LAN_ACCESS on / allowlist the PCs reach the DC at SMP_DC_IP on the LAN, so it must be an
+# address of this host. The DC still starts without it (net.ipv4.ip_nonlocal_bind, see nonlocal_bind), but nobody
+# answers ARP for the address and every domain logon fails. Run after every start; only a warning (an upgrade must work).
+dc_ip_check() {
+    local ip addrs
+    case $(env_get SMP_DC_LAN_ACCESS) in on | allowlist) ;; *) return 0 ;; esac
+    ip=$(env_get SMP_DC_IP)
+    command -v ip >/dev/null 2>&1 && [ -n "$ip" ] || return 0
+    addrs=$(ip -o -4 addr 2>/dev/null || true)
+    [ -n "$addrs" ] || return 0  # (can't tell)
+    ! grep -qE "inet ${ip//./\\.}/" <<<"$addrs" || return 0
+    warn ""
+    warn "WARNING: the domain controller's address SMP_DC_IP=$ip is not an address of this server (ip -4 addr doesn't show it)."
+    warn "The DC is running, but nothing on this network answers for $ip: the PCs on the LAN can't reach the domain controller"
+    warn "and every domain logon fails (\"the domain isn't available\"). Add $ip to this server's LAN interface permanently"
+    warn "(e.g. in /etc/network/interfaces or netplan), or correct SMP_DC_IP in .env; then run: docker compose up -d samba-dc"
+    warn ""
 }
 
 # dc_ask_external: the questions for a domain controller the school already has (answers in DC_DOMAIN / DC_IP and
@@ -775,6 +794,7 @@ replica_dc_install() {  # replica_dc_install THIS_HOSTS_MAIN_ADDRESS
         die "see: docker compose logs samba-dc (is the first DC reachable at $RD_PRIMARY, and the password right?), then run: docker compose up -d"
     fi
     say "${G}the replica $RD_NAME is up${N} at $DC_IP (domain $DC_DOMAIN)"
+    dc_ip_check
     step "Now, on the first domain controller's host ($RD_PRIMARY_HOST)"
     say "1. in its .env set (add both addresses to the list if it has one already):"
     say "     SMP_DC_PEERS=$RD_HOST,$DC_IP"
@@ -862,39 +882,19 @@ pc_server() {
     local mode host; mode=$(env_get SMP_ACCESS_MODE); host=$(env_get SMP_PUBLIC_HOSTNAME)
     if { [ "$mode" = hybrid ] || [ "$mode" = online ]; } && [ -n "$host" ]; then printf '%s%s' "$host" "$(public_port_suffix)"; else printf '%s' "$1"; fi
 }
-# tunnel_seed_args: the `smp tunnel-seed` arguments (one per line) for this .env: the device tunnel's endpoints, as the
-# PCs reach the gateway. Nothing for several schools (each sets its own, with a tunnel network of its own) or when no
-# route is known: frp forwards the WireGuard port only with SMP_WG_PUBLIC_UDP_PORT; with `direct` the router forwards it.
-tunnel_seed_args() {
-    local mode route lan="" public="" pub_port="" wg_port
-    [ -z "${UNITS_BASE:-}" ] && [[ $(env_get SMP_CERT_NAMES) != *'*.'* ]] || return 0
-    mode=$(env_get SMP_ACCESS_MODE); mode=${mode:-local}; route=$(env_get SMP_PUBLIC_ROUTE)
-    [ "$mode" = online ] || lan=$(env_get SMP_SINKHOLE_IP)  # this server's LAN address
-    if [ "$mode" != local ]; then
-        if [ "$route" = direct ]; then
-            public=$(env_get SMP_PUBLIC_HOSTNAME)
-        else
-            pub_port=$(env_get SMP_WG_PUBLIC_UDP_PORT)
-            [ -z "$pub_port" ] || public=$(env_get SMP_PUBLIC_HOSTNAME)
-        fi
-    fi
-    [ -n "$lan$public" ] || return 0
-    wg_port=$(env_get SMP_WG_PORT)
-    [ -z "$lan" ] || printf '%s\n' --lan "$lan"
-    [ -z "$public" ] || printf '%s\n' --public "$public"
-    [ -z "$pub_port" ] || printf '%s\n' --public-port "$pub_port"
-    [ -z "$wg_port" ] || printf '%s\n' --port "$wg_port"
-}
-# tunnel_seed: first-time setup only. Without an endpoint no PC gets a tunnel, so a tunnel policy would do nothing until
-# someone fills them in under Settings -> Device tunnel. An admin's own settings are never changed (the CLI checks).
-tunnel_seed() {
-    local args out
-    mapfile -t args < <(tunnel_seed_args)
+# policies_seed JOIN: first-time setup only, after the domain controller is healthy (a re-run or an upgrade never gets here):
+# with JOIN=yes the whole-school Agent DNS and Domain join policies, and in any case a Tunnel policy when the PCs reach the
+# DC only through the tunnel (SMP_DC_LAN_ACCESS off). `smp policies-seed` makes none of a kind the school already has. The
+# tunnel's endpoints need no seeding: they come from .env.
+policies_seed() {
+    local args=() what="" out
+    [ "$1" != yes ] || { args+=(--domain-join); what="an Agent DNS and a Domain join policy"; }
+    case $(env_get SMP_DC_LAN_ACCESS) in on | allowlist) ;; *) args+=(--tunnel); what="${what:+$what and }a Tunnel policy" ;; esac
     [ ${#args[@]} -gt 0 ] || return 0
-    if out=$(dc exec -T server smp tunnel-seed "${args[@]}" 2>&1); then
+    if out=$(dc exec -T server smp policies-seed "${args[@]}" 2>&1); then
         say "$out"
     else
-        warn "the device tunnel's endpoints were not set ($out): set them in Settings -> Device tunnel"
+        warn "the policies were not created ($out): in Policies, make $what and assign them to the whole school (or run: docker compose exec server smp policies-seed ${args[*]})"
     fi
 }
 
@@ -909,7 +909,7 @@ route_check() {
     port=$(env_get SMP_PUBLIC_PORT); port=${port:-443}
     # Wait for a verdict on the HTTPS proxy, about 45 s at most (frpc started a while ago, with the rest).
     for i in $(seq 1 15); do
-        log=$(dc logs --no-log-prefix frpc 2>/dev/null || true)
+        log=$(dc logs --no-log-prefix ${frpc_since:+--since "$frpc_since"} frpc 2>/dev/null || true)
         https_line=$(frpc_last "$log" '\[smp-https[^]]*\] start (proxy success|error)')
         case $https_line in *'start proxy success'*) break ;; esac
         if grep -q 'smp-frpc: NOT STARTED' <<<"$log"; then break; fi
@@ -1054,6 +1054,7 @@ without the check: ./install.sh --local.
   SMP_DC_PRIMARY_IP*  SMP_DC_PRIMARY_HOST*  SMP_AD_ADMIN_PASSWORD*  SMP_DC_LAN_ACCESS (on)  SMP_DC_LAN_ALLOW  SMP_DOCKER_SUBNET
   SMP_BACKUP_INTERVAL (daily)  SMP_BACKUP_KEEP_DAYS (14)  SMP_EXTRA_SERVER_NAMES  SMP_SINKHOLE_IP
   SMP_SCHOOL_NAME*  SMP_ADMIN_USERNAME (admin)             (the first-time setup)
+  SMP_DOMAIN_JOIN (yes)   with SMP's own domain controller, first-time setup: create the whole-school Agent DNS and Domain join policies
   written into .env as given: $(printf '%s ' "${ANS_SETTINGS[@]}")
 The generated secrets (database, secret key, backup key, the domain's Administrator password) are
 generated as always. An existing .env is never changed by it.
@@ -1401,14 +1402,24 @@ if ! { dc build server && dc build; }; then
 fi
 step "Starting the containers"
 nonlocal_bind
+running_before=$(dc ps -q --status running 2>/dev/null || true)  # container ids: which ones `up -d` leaves as they are
 if ! dc up -d; then
     die "starting the containers failed (see above). If a port is already in use on this machine: SMP_HTTP_PORT / SMP_HTTPS_PORT (80/443) and SMP_DNS_PORT (53) in .env, then run ./install.sh again"
 fi
-# The tunnel gateway runs its scripts from ./wg (a bind mount, not the image), so `up -d` leaves it
-# running on the old ones after an upgrade. A restart costs the PCs a few seconds of tunnel.
-if dc ps --status running --services 2>/dev/null | grep -x wg >/dev/null; then
-    dc restart wg >/dev/null || warn "the tunnel gateway did not restart: run docker compose restart wg"
-fi
+# These run a script from a bind mount (./wg, ./frpc/entrypoint.sh, ./acme/entrypoint.sh), not from the image, and
+# only read it at container start: `up -d` leaves an unchanged container running on the old ones after an upgrade.
+# (nginx, server, dns-sinkhole and samba-dc are built into their images: `build` + `up -d` already replace them.)
+# wg: a restart costs the PCs a few seconds of tunnel. frpc: the public route is down for a few seconds. acme:
+# nothing (it only checks the certificate again, and renews it when 30 days or less are left). Only containers that
+# were running before `up -d` and that it left alone: one it just created already has the new files (and acme may be
+# getting the first certificate of a fresh install right now).
+frpc_since=""  # route_check reads frpc's log from here: the restarted one's verdict, not the old run's
+for svc in wg frpc acme; do
+    cid=$(dc ps -q --status running "$svc" 2>/dev/null || true)
+    if [ -z "$cid" ] || ! grep -qx "$cid" <<<"$running_before"; then continue; fi
+    [ "$svc" != frpc ] || frpc_since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    dc restart "$svc" >/dev/null || warn "$svc did not restart: run docker compose restart $svc"
+done
 
 step "Waiting for the server"
 health='import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/healthz", timeout=2)'
@@ -1449,7 +1460,7 @@ say "${G}nginx is up${N} ($(dc logs --no-log-prefix nginx 2>/dev/null | sed -n '
 # ------------------------------------------------------------------ first-time setup
 status=$(dc exec -T server smp status) || die "the server can't reach its database: $status"
 school=$(sed -n 's/^school_name=//p' <<<"$status")
-created=no
+created=no join_pcs=no
 if [ "$(sed -n 's/^bootstrapped=//p' <<<"$status")" = yes ]; then
     step "Already set up for: $school"
     say "nothing else to do (containers rebuilt and migrated)"
@@ -1468,7 +1479,12 @@ else
     otp=$(sed -n 's/^SMP_ADMIN_OTP=//p' <<<"$out")
     until=$(sed -n 's/^SMP_ADMIN_OTP_VALID_UNTIL=//p' <<<"$out")
     created=yes
-    tunnel_seed
+    # With SMP's own domain controller (the "domain" profile): offer the policies that join the PCs. Made below, once the
+    # DC is healthy (the first start takes minutes, so the question is asked now, with the others).
+    if [[ ,$(env_get COMPOSE_PROFILES), == *,domain,* ]] \
+        && yesno "Join the PCs to the domain automatically? (creates the Agent DNS and Domain join policies for the whole school)" y SMP_DOMAIN_JOIN; then
+        join_pcs=yes
+    fi
 fi
 
 # The DNS container keeps its lists on a volume, but a new or emptied volume (or a
@@ -1494,6 +1510,17 @@ if grep -qx samba-dc <<<"$services"; then
         warn "The domain controller did not become healthy (state: ${state:-not created}). The rest of SMP is up."
         dc logs --no-log-prefix --tail 30 samba-dc 2>/dev/null || true
         warn "See: docker compose logs samba-dc   (fix the cause, then run ./install.sh again)"
+    fi
+    dc_ip_check
+fi
+
+# First-time setup only, and only with a healthy DC: the policies the chosen features need.
+if [ $created = yes ] && [ $dc_on = yes ]; then
+    if [ $dc_ok = yes ]; then
+        step "Creating the policies the domain controller needs"
+        policies_seed $join_pcs
+    else
+        warn "The domain controller is not healthy, so no policies were created for it. Once it is, make them in Policies and assign them to the whole school: Agent DNS and Domain join to join the PCs, and Tunnel when the DC has no LAN access (or run: docker compose exec server smp policies-seed --domain-join --tunnel)."
     fi
 fi
 

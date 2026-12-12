@@ -22,6 +22,10 @@ peers whose device is approved (active, with an identity) and has the tunnel swi
 Removing a device, resetting its identity, un-approving it or switching the policy off drops
 the peer at the next render (which every relevant event triggers). Roadmap: D4, §9 Phase 4.
 
+Where the endpoints and ports come from: .env owns this server's LAN address (SMP_SINKHOLE_IP) and the
+school's public name (SMP_PUBLIC_HOSTNAME, or the unit's own name), the gateway its ports (status.json).
+The settings of the same names are overrides: empty means automatic (`resolve()`), a value wins.
+
 Off by default: nothing happens without a "tunnel" policy assignment, endpoints in the
 settings and a gateway that has written its key to status.json.
 """
@@ -30,7 +34,9 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import os
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import APIRouter
@@ -39,9 +45,10 @@ from pydantic_core import PydanticCustomError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from smp.core.config import get_settings
 from smp.core.models import Device, DeviceStatus, ModuleSetting, Organization
 from smp.core.module import Module
-from smp.core.orgs import Unit, unit_of
+from smp.core.orgs import Unit, host_name, unit_of
 from smp.core.policy import effective_policies
 from smp.modules.tunnel import allocator, destinations, wg
 
@@ -73,15 +80,20 @@ def _host(value: str) -> str:
 class TunnelSettings(BaseModel):
     endpoint_lan: str = Field(
         "", description="Address of the SMP server on the school network (host name or IP) where the gateway's "
-        "WireGuard port is reachable. Empty: PCs don't try the school network route",
+        "WireGuard port is reachable. Empty: automatic, the server's LAN address from .env (SMP_SINKHOLE_IP)",
     )
     endpoint_public: str = Field(
         "", description="Public host name of the school (the WireGuard UDP port is forwarded to it, see the frp "
-        "setup). Empty: no public route, so the tunnel works inside the school only",
+        "setup). Empty: automatic, the school's public host name when the install has a public route (hybrid or "
+        "online); otherwise no public route, so the tunnel works inside the school only",
     )
-    port: int = Field(51820, ge=1, le=65535, description="WireGuard UDP port of the gateway on the school network")
+    port: int | None = Field(
+        None, ge=1, le=65535, description="WireGuard UDP port of the gateway on the school network. Empty: "
+        "automatic, the port the gateway reports (SMP_WG_PORT, default 51820)",
+    )
     public_port: int | None = Field(
-        None, ge=1, le=65535, description="UDP port on the public route. Empty: the same as the port above",
+        None, ge=1, le=65535, description="UDP port on the public route. Empty: automatic, the UDP port the frp "
+        "route forwards (SMP_WG_PUBLIC_UDP_PORT), else the same as the port above",
     )
     subnet: str = Field(
         "10.77.0.0/16", description="The tunnel network. The gateway is its first address (10.77.0.1); computers "
@@ -121,6 +133,88 @@ class TunnelSettings(BaseModel):
         except ValueError as e:
             raise _invalid(e) from None
         return [e.strip().lower() for e in v]
+
+
+DEFAULT_PORT = 51820
+PUBLIC_MODES = ("hybrid", "online")  # SMP_ACCESS_MODE values that have a public route
+
+
+@dataclass(frozen=True)
+class Resolved:
+    """The tunnel's endpoints and ports as they take effect (`resolve`), and what each is when its setting is
+    empty (`auto_*`, with where it comes from: "env", "unit", "gateway", "port" or "default"; "" / None source:
+    nothing). The effective `public` is "" when there is no public route."""
+
+    lan: str
+    public: str
+    port: int
+    public_port: int
+    auto_lan: str
+    auto_lan_source: str | None
+    auto_public: str
+    auto_public_source: str | None
+    auto_port: int
+    auto_port_source: str
+    auto_public_port: int
+    auto_public_port_source: str
+
+
+def _auto_host(raw: str) -> str:
+    try:
+        return _host(raw)
+    except ValueError:
+        log.warning("tunnel: the environment gives %r as an endpoint; it is not a usable host, ignored", raw)
+        return ""
+
+
+def _env_port() -> int | None:
+    raw = os.environ.get("SMP_WG_PORT", "").strip()
+    return int(raw) if raw.isdigit() and 1 <= int(raw) <= 65535 else None
+
+
+def resolve(settings: TunnelSettings, unit: Unit, gw: wg.GatewayStatus) -> Resolved:
+    """The effective values: a setting that is set wins, an empty one is automatic.
+      lan          SMP_SINKHOLE_IP (this server's LAN address)
+      public       the unit's public host name (its own, else SMP_PUBLIC_HOSTNAME), only with SMP_ACCESS_MODE
+                   hybrid or online
+      port         the gateway's reported LAN port, else SMP_WG_PORT, else 51820
+      public_port  with the frp route the gateway's public UDP port, else the effective `port`
+    The gateway's ports are the last it wrote (even if its status has gone stale), so a PC's config does not
+    change while the gateway restarts."""
+    auto_lan = _auto_host(get_settings().sinkhole_ip)
+    mode = os.environ.get("SMP_ACCESS_MODE", "").strip().lower()
+    auto_public = _auto_host(unit.hostname) if mode in PUBLIC_MODES else ""
+    ports = gw.ports
+    if ports is not None and ports.lan is not None:
+        auto_port, port_source = ports.lan, "gateway"
+    elif (env_port := _env_port()) is not None:
+        auto_port, port_source = env_port, "env"
+    else:
+        auto_port, port_source = DEFAULT_PORT, "default"
+    port = settings.port or auto_port
+    if ports is not None and ports.route == "frp" and ports.public_udp is not None:
+        auto_public_port, public_port_source = ports.public_udp, "gateway"
+    else:
+        auto_public_port, public_port_source = port, "port"
+    return Resolved(
+        lan=settings.endpoint_lan or auto_lan,
+        public=settings.endpoint_public or auto_public,
+        port=port,
+        public_port=settings.public_port or auto_public_port,
+        auto_lan=auto_lan,
+        auto_lan_source="env" if auto_lan else None,
+        auto_public=auto_public,
+        auto_public_source=("env" if unit.hostname == host_name(get_settings().public_hostname) else "unit") if auto_public else None,
+        auto_port=auto_port,
+        auto_port_source=port_source,
+        auto_public_port=auto_public_port,
+        auto_public_port_source=public_port_source,
+    )
+
+
+async def resolved_values(db: AsyncSession, org_id, gw: wg.GatewayStatus | None = None) -> Resolved:
+    """`resolve` for one unit: its settings, its public name, and the gateway's status."""
+    return resolve(await load_settings(db, org_id), await unit_for(db, org_id), gw if gw is not None else wg.read_status())
 
 
 class TunnelPolicy(BaseModel):
@@ -212,23 +306,23 @@ class TunnelModule(Module):
         await self.service.stop()
 
     async def agent_config(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:
-        """The "tunnel" section: absent unless the tunnel is on for this PC, the settings
-        name an endpoint and the gateway's key is known (it writes it to status.json).
+        """The "tunnel" section: absent unless the tunnel is on for this PC, an endpoint is
+        known (the settings, else .env: `resolve`) and the gateway's key is known (it writes it to status.json).
         "address" and "peer_public_key" appear once the PC has registered its key."""
         if device.status != DeviceStatus.ACTIVE or not await tunnel_enabled(db, device):
             return None
         settings = await load_settings(db, device.org_id)
         if (net := await effective_subnet(db, device.org_id)) is None:  # a unit without a subnet of its own
             return None
+        unit = await unit_for(db, device.org_id)
+        gw = wg.read_status()
+        values = resolve(settings, unit, gw)
         endpoints = [
             {"kind": kind, "host": host, "port": port}
-            for kind, host, port in (
-                ("lan", settings.endpoint_lan, settings.port),
-                ("public", settings.endpoint_public, settings.public_port or settings.port),
-            )
+            for kind, host, port in (("lan", values.lan, values.port), ("public", values.public, values.public_port))
             if host
         ]
-        gateway_key = wg.read_status().public_key
+        gateway_key = gw.public_key
         if not endpoints or gateway_key is None:
             return None
         section: dict[str, Any] = {
@@ -236,7 +330,7 @@ class TunnelModule(Module):
             "gateway_public_key": gateway_key,
             "endpoints": endpoints,
             "allowed_ips": list(dict.fromkeys([f"{allocator.gateway_address(net)}/32",
-                                               *destinations.routes(allowed_destinations(settings, await unit_for(db, device.org_id)))])),
+                                               *destinations.routes(allowed_destinations(settings, unit))])),
             "keepalive": settings.keepalive,
         }
         from smp.modules.tunnel.models import TunnelPeer

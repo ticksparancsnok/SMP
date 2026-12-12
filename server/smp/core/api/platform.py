@@ -124,8 +124,10 @@ async def toggle_feature(name: str, body: FeatureToggleIn, ctx: Ctx = Depends(re
         set_feature(ctx.registry, org, feature, body.enabled)
         ctx.audit("core.modules.toggle", org, {"feature": feature, "enabled": body.enabled})
         ctx.emit("core.modules.changed", {"org_id": str(org.id), "feature": feature})
+        # Before the commit, whose event publishing awaits: a watcher pass running meanwhile must not announce it again.
+        # (A failed commit leaves the watcher believing in a switch that didn't happen: one spurious announcement.)
+        note_switch(org.id, feature, body.enabled)
         await ctx.commit()
-        note_switch(org.id, feature, body.enabled)  # the watcher mustn't announce it a second time
     return FeatureToggleOut(**(await _feature_out(ctx, feature)).model_dump(), details=details)
 
 
@@ -157,7 +159,10 @@ def settings_access(core_perm: str):
 @router.get("/modules/{name}/settings")
 async def get_module_settings(name: str, ctx: Ctx = Depends(settings_access("core.settings.read"))) -> dict[str, Any]:
     await _settings_model(ctx, name)
-    return (await ctx.settings(name)).model_dump(mode="json")
+    data = (await ctx.settings(name)).model_dump(mode="json")
+    if name == "core":  # the school's name lives in the unit itself (Organization.name); the stored copy may lag
+        data["school_name"] = (await ctx.get_org()).name
+    return data
 
 
 @router.put("/modules/{name}/settings")
@@ -176,6 +181,13 @@ async def put_module_settings(
     if row is None:
         row = ModuleSetting(org_id=ctx.org_id, module=name)
         ctx.db.add(row)
+    if name == "core":  # saving the school name renames this unit (and only this one); left out = unchanged
+        org = await ctx.get_org()
+        new_name = str(body["school_name"]).strip() if "school_name" in body else org.name
+        data["school_name"] = new_name
+        if new_name != org.name:
+            ctx.audit("core.unit.rename", target_type="organization", target_id=org.id, details={"old": org.name, "new": new_name})
+            org.name = new_name
     old = dict(row.data or {})
     row.data = data
     row.updated_by = ctx.principal.id

@@ -132,6 +132,17 @@ fi
 case $port in '' | *[!0-9]* | 0*) misconfigured "SMP_WG_PORT '$port' is not a port number" ;; esac
 [ "${#port}" -le 5 ] && [ "$port" -le 65535 ] || misconfigured "SMP_WG_PORT '$port' is out of range (1-65535)"
 
+# What the status.json tells the server about how this gateway is published (the server compares it with
+# the ports it hands to PCs): the LAN port, the public UDP port of the frp route (SMP_WG_PUBLIC_UDP_PORT,
+# which frpc forwards here; null = none, or not a port number: frpc reports that) and the route. Only
+# informative: a wrong value here never stops the gateway.
+public_udp=${SMP_WG_PUBLIC_UDP_PORT:-}
+case $public_udp in '' | *[!0-9]* | 0*) public_udp=null ;; *) [ "${#public_udp}" -le 5 ] && [ "$public_udp" -le 65535 ] || public_udp=null ;; esac
+case ${SMP_ACCESS_MODE:-local} in
+    hybrid | online) case ${SMP_PUBLIC_ROUTE:-frp} in direct) public_route=direct ;; *) public_route=frp ;; esac ;;
+    *) public_route=local ;; # no public route at all (docs: SMP_ACCESS_MODE)
+esac
+
 # net_check CIDR: sets net_int, net_len, net_mask; fails with net_err set
 net_check() {
     net_err=''
@@ -303,17 +314,19 @@ ctx_id=''         # v2: the unit poll_dns/poll_dc work on right now (units.sh); 
 ulog=''           # log prefix of that unit ("[unit a] "); empty in v1
 mode=v1           # v1: one unit from the env (+ peers.json v1); v2: units from peers.json (units.sh)
 
-# write_status: {"gateway_public_key", "updated", "peers_version", "dc_route", "peers": {key: {last_handshake, rx, tx}}
-# [, "units": {id: {subnet, gateway_address, dc_route, dns}}  (peers.json v2 only)]}
-# peers_version and dc_route are additions to the contract: the version of the last peers.json
-# applied, and the address of the DC container the DC's /32 route points to (null: none).
+# write_status: {"gateway_public_key", "updated", "peers_version", "dc_route", "ports": {lan, public_udp, route},
+# "peers": {key: {last_handshake, rx, tx}} [, "units": {id: {subnet, gateway_address, dc_route, dns}}  (peers.json v2 only)]}
+# peers_version, dc_route and ports are additions to the contract: the version of the last peers.json
+# applied, the address of the DC container the DC's /32 route points to (null: none), and how the gateway is
+# published (lan: SMP_WG_PORT; public_udp: SMP_WG_PUBLIC_UDP_PORT or null; route: frp, direct or local).
 write_status() {
     dump=$(wg show "$dev" dump 2> /dev/null) || return 0
     tmp=$shared/.status.json.tmp
     if [ -n "$dc_route" ] && [ "$mode" = v1 ]; then dc_json="\"$dc_route\""; else dc_json=null; fi
     # shellcheck disable=SC2015  # the || part is the error path if any step fails: intended
     {
-        printf '{"gateway_public_key":"%s","updated":%s,"peers_version":%s,"dc_route":%s,"peers":{' "$pubkey" "$(date +%s)" "$applied_version" "$dc_json"
+        printf '{"gateway_public_key":"%s","updated":%s,"peers_version":%s,"dc_route":%s,"ports":{"lan":%s,"public_udp":%s,"route":"%s"},"peers":{' \
+            "$pubkey" "$(date +%s)" "$applied_version" "$dc_json" "$port" "$public_udp" "$public_route"
         # dump: first line is the interface; then per peer: key, psk, endpoint, allowed-ips,
         # latest-handshake, rx, tx, keepalive (tab separated)
         printf '%s\n' "$dump" | awk -F'\t' 'NR > 1 { printf "%s\"%s\":{\"last_handshake\":%.0f,\"rx\":%.0f,\"tx\":%.0f}", (n++ ? "," : ""), $1, $5, $6, $7 }'

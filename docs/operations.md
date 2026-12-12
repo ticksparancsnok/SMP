@@ -41,13 +41,18 @@ installed. In scripts (or without internet access) use `./install.sh --local`: i
 rebuilds what's installed and never checks for or downloads anything. In a git
 checkout (development) `./install.sh` uses the checkout's files as they are, and
 `./upgrade.sh` refuses: update with git.
+The containers that read a script from a bind mount only at start (the tunnel gateway `wg`, `frpc`,
+`acme`) are restarted by `install.sh` after `up -d`, so an upgrade takes effect there too: the tunnel and
+the public route are down for a few seconds. With the domain controller in LAN mode
+(`SMP_DC_LAN_ACCESS=on` or `allowlist`) it also checks that `SMP_DC_IP` is an address of this host and
+warns loudly when it isn't ([domain-controller.md](domain-controller.md), "LAN mode"); the upgrade still goes on.
 
 On the host of a **second domain controller** (a folder made by `./install.sh --replica-dc`,
 `SMP_DC_ROLE=replica` in `.env`) `./upgrade.sh` does a shorter job: the same download,
 comparison and file replacement (the replaced files are kept in `backups/`), then only
 `docker compose build samba-dc` and `up -d samba-dc` (never `install.sh --local`, which would set up an SMP
 server there), a wait until the replica is healthy, and `samba-tool dbcheck --cross-ncs` and
-`drs showrepl`. No database or domain backup is made (a replica is re-joined, never restored); if the new image
+`drs showrepl` (and the same `SMP_DC_IP` check). No database or domain backup is made (a replica is re-joined, never restored); if the new image
 doesn't build or start, the old files and image come back. Upgrade the first domain controller's host first
 ([domain-controller.md](domain-controller.md), "Upgrading").
 
@@ -76,7 +81,7 @@ failure. The backups also stay on this server; to keep a copy off it too, set up
 one-off server container); administrators see a **Backups** card on the home page: when the last good backup was made, whether
 the last run failed (with the reason), whether the copy off the server worked, and a warning when the last good backup is older
 than twice the interval (the timer stopped or runs keep failing) or none was ever recorded. With `SMP_BACKUP_INTERVAL=off` the
-card only says the schedule is off. Reporting is best effort: if the database is down the run still keeps its exit code, and
+card only says the schedule is off (and when the last backup was). Reporting is best effort: if the database is down the run still keeps its exit code, and
 the journal says `can't tell SMP how the backup went`. A run that is killed outright reports nothing; the card then turns to
 the warning once the interval has passed twice.
 
@@ -210,6 +215,13 @@ prints how many PCs it will move (`will_join`, `will_leave`, `too_old`) and asks
 counts as no; `--yes` answers yes). The CLI runs in its own process, so the running server doesn't hear the
 switch at once: it reads every unit's switches every 30 seconds and then announces each change like the web
 page does (agents and modules react within about half a minute; DNS lists are pushed by the command itself).
+
+`smp policies-seed [--unit SLUG] [--domain-join] [--tunnel]` makes the whole-school policies `install.sh` offers at the
+first-time setup: `--domain-join` an Agent DNS and a Domain join policy, `--tunnel` a Tunnel policy (all enabled, assigned to
+the whole school at priority 0, audited as the CLI). Per kind it does nothing when the unit already has a policy of that
+kind, so it can be run again safely. `smp tunnel-seed` is still accepted but does nothing: the device tunnel's endpoints
+and ports come from `.env` (Settings → Device tunnel only overrides them). The school name under Settings → Core renames
+the unit: it is what the portal and `smp status` show (audited as `core.unit.rename`).
 
 ## Computers (agent)
 

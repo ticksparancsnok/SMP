@@ -11,7 +11,9 @@ import base64
 import json
 import os
 import secrets
+import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -61,9 +63,12 @@ async def settle(app) -> None:
     await app.state.bus.drain()
 
 
-def gateway_status(d: Path, key: str | None = GATEWAY_KEY, peers: dict | None = None) -> None:
-    """What the gateway container writes."""
-    doc = {"gateway_public_key": key, "updated": 1_800_000_000, "peers": peers or {}}
+def gateway_status(d: Path, key: str | None = GATEWAY_KEY, peers: dict | None = None, updated: int | None = None,
+                   ports: dict | None = None) -> None:
+    """What the gateway container writes (`updated` now, unless given; `ports` only when given: older gateways have none)."""
+    doc = {"gateway_public_key": key, "updated": int(time.time()) if updated is None else updated, "peers": peers or {}}
+    if ports is not None:
+        doc["ports"] = ports
     (d / "status.json").write_text(json.dumps(doc))
 
 
@@ -155,7 +160,7 @@ async def status_of(client) -> dict[str, dict]:
 
 async def test_settings_defaults_and_validation(admin):
     defaults = (await admin.get(SETTINGS)).json()
-    assert defaults == {"endpoint_lan": "", "endpoint_public": "", "port": 51820, "public_port": None,
+    assert defaults == {"endpoint_lan": "", "endpoint_public": "", "port": None, "public_port": None,
                         "subnet": "10.77.0.0/16", "keepalive": 25, "allowed_destinations": []}
 
     ok = await configure(admin, endpoint_lan=" 192.168.1.10 ", endpoint_public="Iskola.Example.org", public_port=443,
@@ -518,8 +523,10 @@ async def test_nothing_is_written_without_the_shared_directory(app, admin, gatew
     await svc(app).tick(force_sync=True)  # the timer does nothing either
     assert not absent.exists()  # not even created
     assert (await admin.get("/api/v1/tunnel/gateway")).json() == {
-        "gateway_public_key": None, "peers_total": 0, "peers_with_handshake": 0, "shared_dir_present": False,
-        "problem": None}
+        "gateway_public_key": None, "peers_total": 0, "peers_with_handshake": 0, "problem": "no_gateway",
+        "warnings": [], "ports": None,
+        "auto": {"endpoint_lan": {"value": None, "source": None}, "endpoint_public": {"value": None, "source": None},
+                 "port": {"value": 51820, "source": "default"}, "public_port": {"value": 51820, "source": "port"}}}
     # ... and the database side keeps working (the PC just has no gateway to connect to)
     assert await tunnel_section(app, agent) is None  # no key known
     assert (await register(agent)).status_code == 200
@@ -527,6 +534,7 @@ async def test_nothing_is_written_without_the_shared_directory(app, admin, gatew
 
 async def test_the_gateway_status_says_when_no_endpoint_is_set(app, admin, gateway_dir):
     """Without an endpoint no PC gets a tunnel section: Settings shows why (lab 2026-12-06)."""
+    gateway_status(gateway_dir)
     assert (await admin.get("/api/v1/tunnel/gateway")).json()["problem"] == "no_endpoint"
     await configure(admin, endpoint_public="")
     assert (await admin.get("/api/v1/tunnel/gateway")).json()["problem"] is None  # one endpoint is enough
@@ -566,7 +574,8 @@ async def test_a_failing_handler_is_logged_not_raised(app, admin, gateway_dir, m
 async def test_gateway_status_is_read_cached_and_tolerates_garbage(app, admin, gateway_dir):
     assert wg.read_status() == wg.GatewayStatus()  # no file
     peer = wg_key()
-    gateway_status(gateway_dir, peers={peer: {"last_handshake": 1_800_000_100, "rx": 5, "tx": 7}, "junk": {}, wg_key(): "x"})
+    gateway_status(gateway_dir, peers={peer: {"last_handshake": 1_800_000_100, "rx": 5, "tx": 7}, "junk": {}, wg_key(): "x"},
+                   updated=1_800_000_000)
     st = wg.read_status()
     assert st.public_key == GATEWAY_KEY and st.updated == 1_800_000_000
     assert st.peers == {peer: wg.PeerStat(1_800_000_100, 5, 7)}  # entries that aren't peers are ignored
@@ -590,21 +599,25 @@ async def test_handshakes_are_stored_and_the_gateway_summary(app, admin, gateway
     ka, kb = wg_key(), wg_key()
     await register(a, ka)
     await register(b, kb)
-    gateway_status(gateway_dir, peers={ka: {"last_handshake": 1_800_000_100, "rx": 1, "tx": 2},
+    hs = int(time.time()) - 100
+    gateway_status(gateway_dir, peers={ka: {"last_handshake": hs, "rx": 1, "tx": 2},
                                        kb: {"last_handshake": 0, "rx": 0, "tx": 0}})
     assert await svc(app).sync_handshakes() == 1
     assert await svc(app).sync_handshakes() == 0  # nothing new
     st = await status_of(admin)
-    assert st[ida]["last_handshake_at"].startswith("2027-01-15") and st[idb]["last_handshake_at"] is None
+    assert datetime.fromtimestamp(hs, UTC) == datetime.fromisoformat(st[ida]["last_handshake_at"]) and st[idb]["last_handshake_at"] is None
     assert st[ida] | {"last_handshake_at": None} == {
-        "device_id": ida, "enabled": True, "registered": True, "address": "10.77.0.16", "last_handshake_at": None, "route": None}  # no route reported
+        "device_id": ida, "enabled": True, "registered": True, "address": "10.77.0.16", "last_handshake_at": None, "route": None,
+        "state": "connected"}  # no route reported
 
-    gateway_status(gateway_dir, peers={ka: {"last_handshake": 1_800_000_050}})  # an older time never overwrites
+    gateway_status(gateway_dir, peers={ka: {"last_handshake": hs - 50}})  # an older time never overwrites
     assert await svc(app).sync_handshakes() == 0
 
     assert (await admin.get("/api/v1/tunnel/gateway")).json() == {
-        "gateway_public_key": GATEWAY_KEY, "peers_total": 2, "peers_with_handshake": 1, "shared_dir_present": True,
-        "problem": None}
+        "gateway_public_key": GATEWAY_KEY, "peers_total": 2, "peers_with_handshake": 1, "problem": None,
+        "warnings": [], "ports": None,
+        "auto": {"endpoint_lan": {"value": None, "source": None}, "endpoint_public": {"value": None, "source": None},
+                 "port": {"value": 51820, "source": "default"}, "public_port": {"value": 51820, "source": "port"}}}
 
 
 async def test_a_new_gateway_key_wakes_the_agents(app, admin, gateway_dir):

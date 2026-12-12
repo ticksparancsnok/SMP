@@ -1301,6 +1301,8 @@ fn fast() -> worker::Timing {
     worker::Timing {
         tick: Duration::from_millis(20),
         bind_retry: Duration::from_millis(250),
+        startup_grace: Duration::ZERO, // (the tests of the grace period set their own)
+        startup_retry: Duration::from_millis(40),
         rebind_first: Duration::from_millis(100),
         adapters_check: Duration::from_millis(150),
         adapter_backoff_min: Duration::from_millis(40),
@@ -1326,6 +1328,10 @@ impl Rig {
     }
 
     fn in_dir(dir: tempfile::TempDir, port: u16, setup: impl FnOnce(&FakeBackend)) -> Rig {
+        Rig::in_dir_timed(dir, port, fast(), setup)
+    }
+
+    fn in_dir_timed(dir: tempfile::TempDir, port: u16, timing: worker::Timing, setup: impl FnOnce(&FakeBackend)) -> Rig {
         let fake = FakeBackend::default();
         fake.with(|s| s.probe_port = Some(port));
         setup(&fake);
@@ -1343,7 +1349,7 @@ impl Rig {
             clock: Arc::new(Instant::now),
             epoch: Arc::new(move || epoch_for_parts.load(Ordering::SeqCst)),
             resolver_timing: resolver::Timing::default(),
-            timing: fast(),
+            timing,
             limits: Limits::default(),
             kill_listeners: kill.clone(),
             guard: SessionGuard::new(Box::new(move || console_for_guard.lock().unwrap().clone()), Duration::ZERO),
@@ -1697,6 +1703,61 @@ fn a_leftover_from_a_crashed_run_is_restored_when_fail_open_cannot_bind() {
         os.point_adapters(&["127.0.0.1".parse().unwrap()], FailureMode::FailOpen).unwrap();
         assert!(os.adapters_ok());
     });
+    rig.wait_state(State::BindFailed);
+    eventually("restored", Duration::from_secs(2), || (rig.fake.servers() == ORIGINAL_SERVERS.to_vec()).then_some(()));
+    rig.dns.stop();
+}
+
+#[test]
+fn startup_retry_delay_applies_only_in_the_grace_period() {
+    let timing = worker::Timing { startup_grace: Duration::from_secs(30), startup_retry: Duration::from_millis(1500), ..worker::Timing::default() };
+    let delay = |secs: u64| worker::startup_retry_delay(&timing, Duration::from_secs(secs));
+    assert_eq!(delay(0), Some(Duration::from_millis(1500)));
+    assert_eq!(delay(29), Some(Duration::from_millis(1500)));
+    assert_eq!(delay(30), None, "the grace is over: the normal bind-failure path");
+    assert_eq!(delay(600), None);
+    let none = worker::Timing { startup_grace: Duration::ZERO, ..timing };
+    assert_eq!(worker::startup_retry_delay(&none, Duration::ZERO), None, "no grace configured");
+    // the default is what the README says
+    let d = worker::Timing::default();
+    assert_eq!((d.startup_grace, d.startup_retry), (Duration::from_secs(30), Duration::from_millis(1500)));
+}
+
+fn grace_timing() -> worker::Timing {
+    worker::Timing { startup_grace: Duration::from_secs(30), ..fast() }
+}
+
+#[test]
+fn an_old_process_that_lets_go_of_the_port_soon_after_the_start_never_makes_it_bind_failed() {
+    let port = free_port();
+    let mut rig = Rig::in_dir_timed(tempfile::tempdir().unwrap(), port, grace_timing(), |fake| fake.with(|s| s.busy_ports.push(port)));
+    rig.dns.apply_config(Some(&section(port, "fail_open")));
+    std::thread::sleep(Duration::from_millis(400)); // longer than bind_retry (250 ms): the normal path would have failed by now
+    assert_ne!(rig.state(), State::BindFailed, "an update's old process may still hold the port");
+    assert_eq!(rig.restores(), 0);
+    assert_eq!(rig.points(), 0);
+    rig.fake.with(|s| s.busy_ports.clear());
+    rig.wait_state(State::Active);
+    assert!(loopback_first(&rig.fake.servers()));
+    assert_eq!(rig.restores(), 0, "nothing was torn down");
+    rig.dns.stop();
+}
+
+#[test]
+fn a_leftover_is_kept_during_the_grace_period_and_restored_after_it_with_fail_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    config::save(dir.path(), &section(port, "fail_open")).unwrap();
+    let timing = worker::Timing { startup_grace: Duration::from_millis(600), ..fast() };
+    let mut rig = Rig::in_dir_timed(dir, port, timing, |fake| {
+        fake.with(|s| s.busy_ports.push(port));
+        use super::backend::DnsBackend;
+        let mut os = fake.clone();
+        os.point_adapters(&["127.0.0.1".parse().unwrap()], FailureMode::FailOpen).unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(loopback_first(&rig.fake.servers()), "within the grace the old process's adapters are left alone");
+    assert_ne!(rig.state(), State::BindFailed);
     rig.wait_state(State::BindFailed);
     eventually("restored", Duration::from_secs(2), || (rig.fake.servers() == ORIGINAL_SERVERS.to_vec()).then_some(()));
     rig.dns.stop();

@@ -75,7 +75,8 @@ This copies the exe to `C:\Program Files\SMP`, creates the PC's key in
   `join/status`; servers before 1.1.1 said `approved`, which sent the agent into a
   join/heartbeat-401 loop). The agent then stays suspended and asks again every 10 minutes;
   **Reactivate** in SMP brings it back within that (a reset of the device's identity makes it
-  ask to join as a new request instead). Older agents take `retired` as "not
+  ask to join as a new request instead). While it waits, the agent sends no state reports (they
+  would only get a 401); they resume with the first answer that isn't `retired`. Older agents take `retired` as "not
   approved yet" and ask again every few seconds without a join request being created.
 
 What the user sees: an SMP icon in the tray, always while the agent runs. **Grey** =
@@ -415,7 +416,8 @@ would be done, so no adapter is ever touched there.
   second). If the listeners die or can't be bound again, `fail_open` restores the settings at once,
   `fail_closed` leaves them. `fail_open` also restores settings that a crashed earlier run left
   pointing at a resolver that can't start now; `fail_closed` does too, but only after the bind
-  failed twice in a row (one `bind_retry`, 60 s, apart): right after an agent update the old
+  failed twice in a row (one `bind_retry`, 60 s, apart, counted after the first 30 s of the agent's life,
+  during which a failed bind is only retried every 1.5 s): right after an agent update the old
   process may still hold port 53 (os error 10048) and its adapters must not be torn down while it
   is being replaced, whereas a port that still isn't ours a minute later means nobody is serving
   the PC, which would be left without DNS for good. Adapters this run pointed itself (the listeners
@@ -519,13 +521,17 @@ server's CA key could then intercept HTTPS on every school PC). How it works and
   ("blocked by your organization", no SMP wording, no language switch). A user with
   administrator rights can undo the policy values (as they could undo the DNS settings).
 
-### Known limitation: DNS is unfiltered for about a minute after an agent update
+### DNS after an agent update
 
-After every agent update (upgrade or downgrade) the new agent starts while the old process still
-holds `127.0.0.1:53`. The new one reports `bind_failed` (os error 10048) and tries again after
-60 s (`bind_retry`). For about a minute a `fail_open` PC therefore resolves through the network's
-own DNS: unfiltered, and without the AD zone (domain names don't resolve then). After the retry
-the resolver is active again by itself.
+After every agent update (upgrade or downgrade) the new agent starts while the old process may
+still hold `127.0.0.1:53`. For the first 30 s after the agent starts, a failed bind is therefore
+just tried again every 1.5 s (`startup_grace` / `startup_retry`): no `bind_failed`, no report, and
+the PC's DNS settings stay as they are, so the old process's settings carry over and the new
+resolver takes the port as soon as the old one lets go (normally within a few seconds). Only a
+port that is still not ours after those 30 s takes the usual bind-failure path described above
+(`bind_failed`, retried every 60 s, `fail_open` restoring the settings at once, `fail_closed`
+after the second failure). Until the new resolver is up (a few seconds) the PC resolves through
+whatever its DNS settings point at: the old process's resolver while that still runs.
 
 ## Software
 

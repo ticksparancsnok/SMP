@@ -9,8 +9,10 @@
     smp migrate                       apply DB migrations
     smp dns-sync                      push the DNS block/allowlists to the sinkhole (install.sh does)
     smp directory-sync [--org-slug X] sync SMP's users, groups and rooms to the Windows domain (Samba AD)
-    smp tunnel-seed --lan IP --public HOST [--port N --public-port N]
-                                      the device tunnel's endpoints, only while its settings were never saved (install.sh)
+    smp tunnel-seed [...]             does nothing now (kept for old scripts): the device tunnel's endpoints come from .env
+    smp policies-seed --domain-join --tunnel [--unit SLUG]
+                                      whole-school Agent DNS + Domain join / Tunnel policies, per kind only if the unit has
+                                      none of that kind yet (install.sh, first-time setup)
     smp unit add --slug a --name "X" --hostname a.smp.tools [--ad-domain --netbios --dc-ip --tunnel-subnet --timezone]
                                       add a school to this server (several share one stack, one host name each)
     smp unit list                     the schools on this server
@@ -626,50 +628,73 @@ async def _dns_sync(args) -> None:
     print(f"dns-sync: {payload.entries} blocked and {payload.allowlist} allowed domain(s) sent to {url}")  # ruff: ignore[line-too-long, print]
 
 
-async def _tunnel_seed(args) -> None:
-    """install.sh's first-time setup: the device tunnel's endpoints (Settings -> Device tunnel), so a tunnel policy
-    works without a visit to Settings first (without an endpoint no PC gets a tunnel). Only while the unit has no
-    tunnel settings saved: an admin's own are never changed."""
-    from pydantic import ValidationError
+def _tunnel_seed(args) -> None:
+    """Kept so older install.sh / upgrade.sh copies and scripts that still call it don't fail. The device tunnel's
+    endpoints and ports come from .env now (SMP_SINKHOLE_IP, SMP_PUBLIC_HOSTNAME, SMP_WG_*), and Settings -> Device
+    tunnel only overrides them: nothing is written here."""
+    print("tunnel-seed: nothing to do: the device tunnel's endpoints now come from .env automatically "  # ruff: ignore[print]
+          "(Settings -> Device tunnel only overrides them)")
 
+
+# What `smp policies-seed` makes: kind -> (name, description, policy data). Whole-school, priority 0.
+_SEED_POLICIES = {
+    "agentdns": ("Whole school: Agent DNS", "Every PC resolves DNS through the school's sinkhole (made by install.sh)",
+                 {"enabled": True, "failure_mode": "fail_open"}),
+    "domainjoin": ("Whole school: Domain join", "Every approved PC joins the school's domain (made by install.sh)",
+                   {"enabled": True}),
+    "tunnel": ("Whole school: Tunnel", "Every PC keeps a tunnel to the school's server (made by install.sh)",
+               {"enabled": True}),
+}
+
+
+async def _policies_seed(args) -> None:
+    """install.sh's first-time setup: the whole-school policies the chosen features need, so they work without a
+    visit to the Policies page. --domain-join: Agent DNS + Domain join; --tunnel: Tunnel. Per kind only while the unit
+    has no policy of that kind at all (an admin's own are never touched; a re-run changes nothing). Each is validated
+    by its module's policy model, assigned to the whole school at priority 0 and audited like the Policies page does."""
     from smp.core import db
-    from smp.core.errors import AppError
-    from smp.core.models import AuditLog, ModuleSetting, Organization
-    from smp.modules.tunnel import TunnelSettings
-    from smp.modules.tunnel.service import check_settings
+    from smp.core.api.policies import AssignmentIn
+    from smp.core.config import get_settings
+    from smp.core.models import AuditLog, Organization, Policy, PolicyAssignment, TargetType
+    from smp.core.orgs import module_on
+    from smp.modules import build_registry
 
-    given = {k: v for k, v in (("endpoint_lan", args.lan), ("endpoint_public", args.public), ("port", args.port),
-                               ("public_port", args.public_port)) if v}
-    if not (given.get("endpoint_lan") or given.get("endpoint_public")):
-        sys.exit("tunnel-seed: give --lan and/or --public")
-    try:
-        settings = TunnelSettings.model_validate(given)
-    except ValidationError as e:
-        sys.exit(f"tunnel-seed: {'; '.join(err['msg'] for err in e.errors())}")
+    kinds = [*(("agentdns", "domainjoin") if args.domain_join else ()), *(("tunnel",) if args.tunnel else ())]
+    if not kinds:
+        sys.exit("policies-seed: give --domain-join and/or --tunnel")
+    registry = build_registry(get_settings().enabled_module_names())
     db.init_engine()
     try:
         async with db.sessionmaker()() as s:
             org = (await s.execute(select(Organization).where(Organization.slug == await _org_slug(s, args.org_slug)))).scalar_one_or_none()
             if org is None:
-                sys.exit("tunnel-seed: school not set up yet")
-            if await s.get(ModuleSetting, (org.id, "tunnel")) is not None:
-                print("tunnel-seed: the device tunnel settings are saved already; left as they are")  # ruff: ignore[print]
-                return
-            try:
-                await check_settings(s, org.id, given)  # several units: each needs a subnet of its own (not given here)
-            except AppError as e:
-                sys.exit(f"tunnel-seed: {e.detail}")
-            data = settings.model_dump(mode="json")
-            s.add(ModuleSetting(org_id=org.id, module="tunnel", data=data))
-            s.add(AuditLog(org_id=org.id, actor_type="system", actor_name="cli", action="core.settings.update",
-                           target_type="module", target_id="tunnel", details={"new": data, "old": {}}))
+                sys.exit("policies-seed: school not set up yet")
+            for kind in kinds:
+                name, description, wanted = _SEED_POLICIES[kind]
+                if (model := registry.policy_model(kind)) is None or not module_on(registry, org, kind):
+                    print(f"policies-seed: {kind}: the module is not on for this school; no policy made")  # ruff: ignore[print]
+                    continue
+                if (await s.execute(select(Policy.id).where(Policy.org_id == org.id, Policy.kind == kind).limit(1))).first():
+                    print(f"policies-seed: {kind}: the school has a policy of this kind already; left as it is")  # ruff: ignore[print]
+                    continue
+                data = model.model_validate(wanted).model_dump(mode="json")
+                policy = Policy(org_id=org.id, building_id=None, kind=kind, name=name, description=description, data=data)
+                s.add(policy)
+                await s.flush()
+                s.add(AuditLog(org_id=org.id, actor_type="system", actor_name="cli", action="core.policy.create",
+                               target_type="policy", target_id=str(policy.id),
+                               details={"kind": kind, "name": name, "data": data, "building_id": None}))
+                assignment = AssignmentIn(policy_id=policy.id, target_type=TargetType.ORG, priority=0)
+                row = PolicyAssignment(org_id=org.id, **assignment.model_dump())
+                s.add(row)
+                await s.flush()
+                s.add(AuditLog(org_id=org.id, actor_type="system", actor_name="cli", action="core.policy.assign",
+                               target_type="policyassignment", target_id=str(row.id),
+                               details={**assignment.model_dump(mode="json"), "policy_name": name, "kind": kind}))
+                print(f"policies-seed: {kind}: made {name!r} and assigned it to the whole school")  # ruff: ignore[print]
             await s.commit()
     finally:
         await db.dispose_engine()
-    routes = [f"{kind} {host}:{port}" for kind, host, port in (
-        ("school network", settings.endpoint_lan, settings.port),
-        ("public", settings.endpoint_public, settings.public_port or settings.port)) if host]
-    print(f"tunnel-seed: the device tunnel's endpoints: {', '.join(routes)}")  # ruff: ignore[print]
 
 
 async def _directory_sync(args) -> None:
@@ -975,13 +1000,20 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     ds.add_argument("--org-slug", default=None, help="the unit (required once the server has several)")
     ds.set_defaults(func=lambda a: asyncio.run(_dns_sync(a)))
 
-    ts = sub.add_parser("tunnel-seed", help="set the device tunnel's endpoints, only while its settings were never saved (install.sh)")
-    ts.add_argument("--lan", default="", help="this server's address on the school network")
-    ts.add_argument("--public", default="", help="the public host name the WireGuard UDP port is reachable at")
-    ts.add_argument("--port", type=int, default=None, help="the gateway's WireGuard UDP port on the school network (default 51820)")
-    ts.add_argument("--public-port", type=int, default=None, help="the UDP port on the public route (default: the same)")
-    ts.add_argument("--org-slug", default=None, help="the unit (required once the server has several)")
-    ts.set_defaults(func=lambda a: asyncio.run(_tunnel_seed(a)))
+    # Accepted and ignored: the endpoints come from .env now (older scripts still call this).
+    ts = sub.add_parser("tunnel-seed", help="does nothing now: the device tunnel's endpoints come from .env automatically")
+    ts.add_argument("--lan", default="", help="ignored")
+    ts.add_argument("--public", default="", help="ignored")
+    ts.add_argument("--port", type=int, default=None, help="ignored")
+    ts.add_argument("--public-port", type=int, default=None, help="ignored")
+    ts.add_argument("--org-slug", default=None, help="ignored")
+    ts.set_defaults(func=_tunnel_seed)
+
+    ps = sub.add_parser("policies-seed", help="make the whole-school policies the chosen features need (install.sh, first-time setup)")
+    ps.add_argument("--domain-join", action="store_true", help="Agent DNS and Domain join policies")
+    ps.add_argument("--tunnel", action="store_true", help="a Tunnel policy")
+    ps.add_argument("--unit", "--org-slug", dest="org_slug", default=None, help="the unit (required once the server has several)")
+    ps.set_defaults(func=lambda a: asyncio.run(_policies_seed(a)))
 
     dr = sub.add_parser("directory-sync", help="sync users, groups and rooms to the Windows domain (Samba AD)")  # ruff: ignore[line-too-long]
     dr.add_argument("--org-slug", "--org", dest="org_slug", default=None, help="the unit (required once the server has several)")

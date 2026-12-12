@@ -579,29 +579,58 @@ def test_answers_public_port_must_be_a_port(fresh: Path) -> None:
     assert r.returncode != 0 and "SMP_PUBLIC_PORT is not a port number" in r.stderr
 
 
-@pytest.mark.parametrize(("env", "expected"), [
-    # hybrid over frp with the WireGuard UDP port forwarded: both routes, the public one on that port
-    ({"SMP_ACCESS_MODE": "hybrid", "SMP_PUBLIC_ROUTE": "frp", "SMP_PUBLIC_HOSTNAME": "smp.iskola.hu",
-      "SMP_SINKHOLE_IP": "192.168.1.10", "SMP_WG_PUBLIC_UDP_PORT": "7001"},
-     ["--lan", "192.168.1.10", "--public", "smp.iskola.hu", "--public-port", "7001"]),
-    # frp without a UDP port forwards no tunnel: the school network only
-    ({"SMP_ACCESS_MODE": "hybrid", "SMP_PUBLIC_ROUTE": "frp", "SMP_PUBLIC_HOSTNAME": "smp.iskola.hu",
-      "SMP_SINKHOLE_IP": "192.168.1.10"}, ["--lan", "192.168.1.10"]),
-    # direct: the router forwards the gateway's own port; online has no school network route
-    ({"SMP_ACCESS_MODE": "online", "SMP_PUBLIC_ROUTE": "direct", "SMP_PUBLIC_HOSTNAME": "smp.iskola.hu",
-      "SMP_SINKHOLE_IP": "192.168.1.10", "SMP_WG_PORT": "51999"}, ["--public", "smp.iskola.hu", "--port", "51999"]),
-    ({"SMP_ACCESS_MODE": "local", "SMP_SINKHOLE_IP": "10.0.0.2"}, ["--lan", "10.0.0.2"]),
-    ({"SMP_ACCESS_MODE": "online", "SMP_PUBLIC_ROUTE": "frp", "SMP_PUBLIC_HOSTNAME": "smp.iskola.hu"}, []),
-    # several schools: each sets its own
-    ({"SMP_ACCESS_MODE": "online", "SMP_PUBLIC_ROUTE": "direct", "SMP_PUBLIC_HOSTNAME": "a.smp.tools",
-      "SMP_CERT_NAMES": "*.smp.tools,smp.tools"}, []),
-])
-def test_tunnel_seed_args_follow_the_access_answers(tmp_path: Path, env: dict[str, str], expected: list[str]) -> None:
-    (tmp_path / ".env").write_text("".join(f"{k}={v}\n" for k, v in env.items()))
-    r = run(tmp_path, "tunnel_seed_args", None)
-    assert r.returncode == 0, r.stderr
-    assert r.stdout.splitlines() == expected
+def test_install_no_longer_seeds_the_tunnel_endpoints(tmp_path: Path) -> None:
+    """The endpoints come from .env (the settings only override them): no tunnel_seed helper, no call of `smp tunnel-seed`."""
+    r = run(tmp_path, "type tunnel_seed tunnel_seed_args", [])
+    assert r.returncode != 0 and "not found" in r.stderr
+    assert "tunnel-seed" not in INSTALL_SH.read_text()
 
+
+# policies_seed with `docker compose exec server smp ...` stubbed: ARGS is what the CLI would be called with.
+POLICIES_STUB = r"""
+dc() { printf '%s\n' "$*" > dc.args; return "${DC_RC:-0}"; }
+policies_seed "${JOIN:-yes}"
+"""
+
+
+@pytest.mark.parametrize(("lan", "join", "expected"), [
+    ("off", "yes", "exec -T server smp policies-seed --domain-join --tunnel"),  # the PCs reach the DC only through the tunnel
+    ("", "yes", "exec -T server smp policies-seed --domain-join --tunnel"),
+    ("on", "yes", "exec -T server smp policies-seed --domain-join"),
+    ("allowlist", "yes", "exec -T server smp policies-seed --domain-join"),
+    ("off", "no", "exec -T server smp policies-seed --tunnel"),  # no join wanted: the tunnel policy is still needed
+    ("on", "no", None),  # nothing to create: the CLI isn't called
+])
+def test_policies_seed_adds_the_tunnel_policy_without_lan_access_to_the_dc(
+    tmp_path: Path, lan: str, join: str, expected: str | None,
+) -> None:
+    (tmp_path / ".env").write_text(f"SMP_DC_LAN_ACCESS={lan}\n" if lan else "")
+    r = run(tmp_path, POLICIES_STUB, None, env={**os.environ, "JOIN": join})
+    assert r.returncode == 0, r.stderr
+    if expected is None:
+        assert not (tmp_path / "dc.args").exists()
+    else:
+        assert (tmp_path / "dc.args").read_text().strip() == expected
+
+
+def test_policies_seed_failure_only_warns_and_names_what_to_create(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("SMP_DC_LAN_ACCESS=off\n")
+    r = run(tmp_path, POLICIES_STUB, None, env={**os.environ, "DC_RC": "1"})
+    assert r.returncode == 0
+    out = r.stdout + r.stderr
+    assert "policies were not created" in out and "Domain join policy" in out and "Tunnel policy" in out
+
+
+def test_answers_domain_join_key_is_known_and_yes_no(tmp_path: Path) -> None:
+    (tmp_path / "answers.env").write_text("SMP_DOMAIN_JOIN=no\n")
+    script = 'ANSWERS=answers.env; answers_load answers.env; yesno "Join?" y SMP_DOMAIN_JOIN && echo YES || echo NO'
+    r = run(tmp_path, script, None)
+    assert r.returncode == 0 and r.stdout.strip() == "NO", r.stderr
+    (tmp_path / "answers.env").write_text("")
+    assert run(tmp_path, script, None).stdout.strip() == "YES"  # the default
+    (tmp_path / "answers.env").write_text("SMP_DOMAIN_JOIN=maybe\n")
+    r = run(tmp_path, script, None)
+    assert r.returncode != 0 and "SMP_DOMAIN_JOIN must be yes or no" in r.stderr
 
 
 # ------------------------------------------------------------------ the public route check (frp)
@@ -700,3 +729,27 @@ def test_udp_port_refusal_is_reported(tmp_path: Path) -> None:
     log = f"{LOGIN}\n{HTTPS_OK}\nx [W] [smp-wireguard-smp.iskola.hu] start error: port not allowed"
     out = route(tmp_path, log, env=ROUTE_ENV + "SMP_WG_PUBLIC_UDP_PORT=7002\n")
     assert "refused the device tunnel's UDP port: port not allowed" in out and "ROUTE=ok" in out
+
+
+# ------------------------------------------------------------------ SMP_DC_IP must be an address of this host (LAN mode)
+IP_STUB = r"""
+ip() { printf '%s\n' '1: lo    inet 127.0.0.1/8 scope host lo' '2: eth0    inet 192.168.1.5/24 brd 192.168.1.255 scope global eth0' '2: eth0    inet 192.168.1.60/24 scope global secondary eth0'; }
+dc_ip_check
+"""
+
+
+@pytest.mark.parametrize(("access", "dc_ip", "warned"), [
+    ("on", "192.168.1.60", False),  # a (secondary) address of the host
+    ("allowlist", "192.168.1.61", True),
+    ("on", "192.168.1.6", True),  # not a prefix match of 192.168.1.60
+    ("on", "192.168.1.5", False),
+    ("off", "192.168.1.61", False),  # tunnel only: the LAN never needs it
+    ("", "192.168.1.61", False),
+])
+def test_dc_ip_must_be_a_host_address_in_lan_mode(tmp_path: Path, access: str, dc_ip: str, warned: bool) -> None:
+    (tmp_path / ".env").write_text(f"SMP_DC_LAN_ACCESS={access}\nSMP_DC_IP={dc_ip}\n")
+    r = run(tmp_path, IP_STUB, None)
+    assert r.returncode == 0, r.stderr  # only a warning: never fails an upgrade
+    assert ("is not an address of this server" in r.stdout) is warned
+    if warned:
+        assert dc_ip in r.stdout and "logon fails" in r.stdout and "docker compose up -d samba-dc" in r.stdout

@@ -11,7 +11,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -184,6 +184,8 @@ pub struct Client {
     /// Sent with every join request (State::building); set once the state is loaded,
     /// or when the installer answers the question after the first request.
     building: RwLock<Option<String>>,
+    /// The server said this computer's device is retired (see `set_retired`).
+    retired: AtomicBool,
 }
 
 impl Client {
@@ -206,7 +208,15 @@ impl Client {
             request_counter: AtomicU64::new(0),
             net_epoch: AtomicU64::new(0),
             building: RwLock::new(None),
+            retired: AtomicBool::new(false),
         }
+    }
+
+    /// Set while the server answers "retired" to this computer's join questions (core/runner.rs):
+    /// every signed request would be refused with 401 then, so `post_no_answer` (the periodic
+    /// state reports) doesn't send one. Cleared by any other answer, so a reactivation resumes them.
+    pub fn set_retired(&self, retired: bool) {
+        self.retired.store(retired, Ordering::Relaxed);
     }
 
     pub fn set_building(&self, building: Option<String>) {
@@ -547,6 +557,9 @@ impl Client {
 
     /// A signed JSON POST the server answers without a body (204), e.g. status reports.
     pub fn post_no_answer<B: Serialize>(&self, path: &str, body: &B) -> Result<(), ApiError> {
+        if self.retired.load(Ordering::Relaxed) {
+            return Err(ApiError::Unauthorized); // what the server would answer; spares it (and the log) the request
+        }
         let raw = serde_json::to_vec(body).map_err(|e| ApiError::Transport(e.to_string()))?;
         self.send("POST", path, "application/json", &[], &raw, Duration::from_secs(30))?;
         Ok(())
@@ -773,6 +786,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!((out.status.as_str(), out.fingerprint_display.as_str()), ("retired", "AB:CD"));
+    }
+
+    #[test]
+    fn a_retired_computer_sends_no_reports_until_the_flag_is_cleared() {
+        // nothing listens on port 1: a request that is really sent fails as a transport error
+        let client = Client::new("https://127.0.0.1:1", Identity::generate(), None);
+        client.set_retired(true);
+        assert!(matches!(client.post_no_answer("/api/v1/agent/x", &serde_json::json!({})), Err(ApiError::Unauthorized)));
+        client.set_retired(false);
+        assert!(matches!(client.post_no_answer("/api/v1/agent/x", &serde_json::json!({})), Err(ApiError::Transport(_))));
     }
 
     fn heartbeat(user_sid: Option<&str>) -> HeartbeatIn {

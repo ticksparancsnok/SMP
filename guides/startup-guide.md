@@ -282,8 +282,9 @@ Later runs keep what is in `.env`. Answers marked **must answer** have no defaul
 
 | Question | What to answer |
 |---|---|
-| School name | **Must answer.** Shown in the portal. This creates your first *unit*. |
+| School name | **Must answer.** Shown in the portal. This creates your first *unit*. You can change it later under **Settings → Core**. |
 | Administrator username | Default `admin`. Letters, digits and `. _ @ -` only. |
+| Join the PCs to the domain automatically? | Only asked when SMP runs its own domain controller. Default **yes**: the installer creates the **Agent DNS** and **Domain join** policies for the whole school once the domain controller is healthy (and a **Tunnel** policy too, when the domain controller has no LAN access). Answer `n` to create them yourself later (section 4.5). |
 
 ### 3.4 Unattended install
 
@@ -536,13 +537,22 @@ tunnel's network, and PCs reach it only through the tunnel (section 4.6).
 
 #### Let the PCs join
 
-SMP copies your users, classes and rooms into the domain by itself. To make the
-PCs join it, create two **policies** under **Policies** and assign both to the
-whole school (or to the buildings or rooms you want):
+SMP copies your users, classes and rooms into the domain by itself. If you answered
+yes to "Join the PCs to the domain automatically?" during the install, the two
+policies below already exist ("Whole school: Agent DNS" and "Whole school: Domain
+join", assigned to the whole school), and there is nothing to do. With LAN access `off`
+the installer also makes "Whole school: Tunnel", whatever you answered. The installer only makes them at the first-time setup,
+and never a kind you already have. If you answered no, or want other targets, create
+two **policies** under **Policies** and assign both to the whole school (or to the
+buildings or rooms you want):
 
 1. **Agent DNS**: the agent then sends the domain's names to the domain controller.
    Without it, no domain user can log on.
 2. **Domain join**: turns the automatic join on, and sets the nightly restart time.
+
+To make the same policies later from the command line (they are skipped for a kind
+that already exists): `docker compose exec server smp policies-seed --domain-join`
+(add `--tunnel` when the domain controller has no LAN access).
 
 Each approved PC then joins by itself and restarts at that time. **Devices** shows the
 state of each one; after the restart it says "In the domain". Students and staff can
@@ -576,7 +586,7 @@ network, through the tunnel, or as DNS over HTTPS through the public route.
 **The device tunnel (for domain logons outside the school).** A PC at home reaches
 the domain controller only through the tunnel. With the **direct** route, forward the
 WireGuard UDP port (51820) on the router, put `tunnel` into `COMPOSE_PROFILES` as in
-step 2 below, and fill in **Settings → Device tunnel** as in step 3 with port 51820.
+step 2 below; **Settings → Device tunnel** needs nothing (step 3).
 Through **frp**, to offer it:
 
 1. Pick a free UDP port on the VPS, e.g. `7002`. Add it to `allowPorts` in
@@ -585,9 +595,12 @@ Through **frp**, to offer it:
    `COMPOSE_PROFILES` line contains `tunnel` (e.g. `COMPOSE_PROFILES=frp,acme,tunnel`).
    The installer adds `tunnel` by itself only when the domain controller's LAN access
    is `off`. Then run `./install.sh --local` (it keeps your settings and rebuilds).
-3. Under **Settings → Device tunnel**, fill in **Gateway address on the school
-   network** (the server's LAN address), **Public gateway host name** (the public
-   hostname) and **Public port (UDP)** (`7002`, the same port as in step 1).
+3. **Settings → Device tunnel** needs nothing: with its fields empty, the gateway
+   address on the school network is the server's LAN address (`SMP_SINKHOLE_IP`),
+   the public host name is the public hostname, and the ports are the ones the
+   gateway reports (`SMP_WG_PORT`, and `SMP_WG_PUBLIC_UDP_PORT` through frp). Each
+   field shows its automatic value; fill one in only to override it. The page warns
+   when a value can't work (for example a port the gateway isn't published on).
 4. Create a **Device tunnel** policy and assign it to the PCs that need it.
 
 Details and the server's requirements are in

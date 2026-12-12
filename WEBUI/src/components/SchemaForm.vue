@@ -16,7 +16,8 @@ import { t, tOr } from '../i18n'
 
 // `required`: keys of fields the form must have filled in beyond what the schema says (e.g. a field that is
 // only mandatory in some installs); such a field gets the browser's required check and no "optional" tag.
-const props = defineProps<{ schema: JsonSchema; disabled?: boolean; i18nPrefix?: string; required?: string[] }>()
+// `hints`: a read-only line shown under a field's description, by field key (e.g. the value an empty field falls back to).
+const props = defineProps<{ schema: JsonSchema; disabled?: boolean; i18nPrefix?: string; required?: string[]; hints?: Record<string, string> }>()
 const uid = useId()
 const model = defineModel<Record<string, unknown>>({ required: true })
 
@@ -116,6 +117,7 @@ function setText(f: Field, raw: string) {
         />
       </template>
       <span v-if="f.description" class="muted small">{{ f.description }}</span>
+      <span v-if="props.hints?.[f.key]" class="small">{{ props.hints[f.key] }}</span>
     </div>
   </div>
 </template>

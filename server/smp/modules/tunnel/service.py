@@ -39,6 +39,7 @@ from smp.modules.tunnel import (
     destinations,
     effective_subnet,
     load_settings,
+    resolve,
     tunnel_enabled,
     unit_for,
     wg,
@@ -163,7 +164,7 @@ async def make_plan(s, org_id: uuid.UUID, *, multi: bool = False) -> Plan:
     doc = {
         "subnet": str(net),
         "gateway_address": str(allocator.gateway_address(net)),
-        "port": settings.port,
+        "port": resolve(settings, unit, wg.read_status()).port,  # informational for the gateway
         "peers": [{"public_key": p.public_key, "address": p.address} for p in peers],
         "allow": destinations.rules(allowed_destinations(settings, unit)),
     }

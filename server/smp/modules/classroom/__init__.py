@@ -97,9 +97,9 @@ def room_building_ids(room_id: uuid.UUID | None) -> Any:
     by the INSERT itself like Ctx.audit does; NULL for a room in no building (or a deleted one)."""
     from types import SimpleNamespace
 
-    from smp.core.context import _audit_building_ids
+    from smp.core.context import audit_building_ids
 
-    return _audit_building_ids(SimpleNamespace(room_id=room_id), None)
+    return audit_building_ids(SimpleNamespace(room_id=room_id), None)
 
 
 async def lock_language(db: AsyncSession, org_id) -> str:

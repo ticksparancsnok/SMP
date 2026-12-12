@@ -58,7 +58,11 @@ def test_card_states():
     assert state(status(timedelta(hours=3), remote="failed")) == "remote_failed"
     assert state(status(timedelta(hours=60), remote="failed")) == "stale"
     assert state(status(interval="off")) == "off"
-    assert state(status(timedelta(days=90), interval="off")) == "ok"  # a hand-made one: never "stale" without a schedule
+    # switched off after earlier backups (or a hand-made one since): neutral, never "stale", whatever the last result was
+    assert state(status(timedelta(days=90), interval="off")) == "off"
+    assert state(status(timedelta(hours=3), interval="off", remote="failed")) == "off"
+    off = card(status(timedelta(days=90), interval="off"), NOW)
+    assert off is not None and off.value == "–" and "last backup" in off.hint
 
     failed = status(timedelta(hours=3), last_run={"at": NOW.isoformat(), "result": "failed", "message": "disk full"})
     w = card(failed, NOW)

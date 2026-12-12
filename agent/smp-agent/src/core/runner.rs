@@ -171,8 +171,10 @@ impl Agent {
         let mut delay = 5;
         while !stop.load(Ordering::Relaxed) {
             let status = self.client.join_status();
-            if status.is_ok() {
+            if let Ok(s) = &status {
                 self.contact.touch();
+                // a retired device's periodic reports would only be refused (401); any other answer lifts that
+                self.client.set_retired(s.status == "retired");
             }
             match status {
                 Ok(s) if s.status == "approved" => {
@@ -210,16 +212,19 @@ impl Agent {
                         Ok(r) if r.status == "rejected" => {
                             // e.g. reinstalled with a new key, but this machine was rejected
                             self.remember_certificate();
+                            self.client.set_retired(false);
                             log::warn!("an admin rejected this computer in SMP (Devices); waiting");
                             delay = REJECTED_CHECK_EVERY_S;
                         }
                         Ok(r) if r.status == "retired" => {
                             self.remember_certificate();
+                            self.client.set_retired(true);
                             log::warn!("this computer was retired in SMP (Devices); checking again every 10 minutes");
                             delay = self.retired_check_every_s;
                         }
                         Ok(r) => {
                             self.remember_certificate();
+                            self.client.set_retired(false);
                             on_pending(&r.fingerprint_display);
                             asked = true;
                             delay = 5;
@@ -447,7 +452,8 @@ mod tests {
         let status_asks = || server.paths.lock().unwrap().iter().filter(|p| p.contains("/join/status")).count();
         let stop = AtomicBool::new(false);
         // nothing asserts inside the scope and `stop` is set on a timeout, so a failure fails instead of hanging
-        let (asked_again, still_waiting, approved) = std::thread::scope(|scope| {
+        let client = agent.client.clone();
+        let (asked_again, still_waiting, reports_refused, approved) = std::thread::scope(|scope| {
             let waiting = scope.spawn(|| agent.wait_until_approved(&stop, |_| {}));
             let wait_for = |what: &dyn Fn() -> bool| {
                 let deadline = Instant::now() + Duration::from_secs(15);
@@ -457,14 +463,21 @@ mod tests {
             };
             wait_for(&|| status_asks() >= 2);
             let (asked_again, still_waiting) = (status_asks() >= 2, !waiting.is_finished());
+            let reports_refused = matches!(client.post_no_answer("/api/v1/agent/x", &json!({})), Err(ApiError::Unauthorized));
             *server.body.lock().unwrap() = r#"{"status":"approved","fingerprint_display":"AA"}"#.into();
             wait_for(&|| waiting.is_finished());
             stop.store(true, Ordering::Relaxed);
-            (asked_again, still_waiting, waiting.join().unwrap().unwrap())
+            let approved = waiting.join().unwrap().unwrap();
+            (asked_again, still_waiting, reports_refused, approved)
         });
         assert!(asked_again, "it asks again after the retired delay");
         assert!(still_waiting, "retired: it keeps waiting");
         assert!(approved, "approved again: it goes on");
+        assert!(reports_refused, "while retired, the periodic reports are not sent (they would get a 401)");
+        assert!(
+            !matches!(client.post_no_answer("/api/v1/agent/x", &json!({})), Err(ApiError::Unauthorized)),
+            "reactivated: the reports are sent again"
+        );
         assert!(!server.paths.lock().unwrap().iter().any(|p| p.ends_with("/join")), "a retired computer sends no join request");
     }
 

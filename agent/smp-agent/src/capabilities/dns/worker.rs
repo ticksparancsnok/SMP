@@ -7,7 +7,9 @@
 //! For a usable config, in this order:
 //!  1. bind 127.0.0.1:<port> (UDP and TCP; both are needed) and, when the PC has IPv6,
 //!     [::1]:<port>; a failure is `bind_failed`, the adapters are left alone, and it is
-//!     tried again every 60 s;
+//!     tried again every 60 s (in the first 30 s after the agent started: every 1.5 s, and
+//!     only then `bind_failed`, because after an agent update the old process may hold the port
+//!     for a moment);
 //!  2. start the listeners and send one query (`*.invalid`, answered by the resolver
 //!     itself) through the real UDP socket: any answer, even SERVFAIL, shows it is alive;
 //!  3. only then `point_adapters` (retried with a growing pause, 5 s ... 5 minutes, while
@@ -67,6 +69,10 @@ pub struct Timing {
     pub tick: Duration,
     /// Between bind attempts after a failure.
     pub bind_retry: Duration,
+    /// For this long after the agent started, a failed bind is just tried again after
+    /// `startup_retry` (see `startup_retry_delay`).
+    pub startup_grace: Duration,
+    pub startup_retry: Duration,
     /// Before the first rebind after the listeners died.
     pub rebind_first: Duration,
     /// Between `adapters_ok()` checks.
@@ -86,6 +92,8 @@ impl Default for Timing {
         Self {
             tick: Duration::from_millis(100),
             bind_retry: Duration::from_secs(60),
+            startup_grace: Duration::from_secs(30),
+            startup_retry: Duration::from_millis(1500),
             rebind_first: Duration::from_secs(5),
             adapters_check: Duration::from_secs(60),
             adapter_backoff_min: Duration::from_secs(5),
@@ -95,6 +103,14 @@ impl Default for Timing {
             report_every: Duration::from_secs(600),
         }
     }
+}
+
+/// How long to wait before the next bind attempt when one failed `since_start` after the agent
+/// started: right after an agent update the old process may hold the port for a few seconds,
+/// so for the first `startup_grace` the bind is tried again quickly, as if nothing had failed
+/// (no `bind_failed`, the PC's DNS settings untouched). None: the normal bind-failure path.
+pub(super) fn startup_retry_delay(timing: &Timing, since_start: Duration) -> Option<Duration> {
+    (since_start < timing.startup_grace).then_some(timing.startup_retry)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +224,8 @@ struct Live {
 
 pub struct Worker {
     parts: Parts,
+    /// When this worker (the agent) started: see `startup_retry_delay`.
+    started: Instant,
     status: SharedStatus,
     last_epoch: u64,
     probing: Arc<AtomicBool>,
@@ -223,7 +241,7 @@ pub struct Worker {
 impl Worker {
     pub fn new(parts: Parts, status: SharedStatus) -> Self {
         let last_epoch = (parts.epoch)();
-        Self { parts, status, last_epoch, probing: Arc::new(AtomicBool::new(false)), said: HashSet::new(),
+        Self { parts, started: Instant::now(), status, last_epoch, probing: Arc::new(AtomicBool::new(false)), said: HashSet::new(),
             last_report: None, report_busy: Arc::new(AtomicBool::new(false)), report_unsupported: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -613,6 +631,11 @@ impl Worker {
     }
 
     fn bind_failed(&mut self, l: &mut Live, now: Instant, why: String) {
+        if let Some(retry) = startup_retry_delay(&self.parts.timing, now.saturating_duration_since(self.started)) {
+            self.warn_once(format!("{why}; an old agent process may still hold the port, trying again every {} ms", retry.as_millis()));
+            l.next_bind = now + retry;
+            return;
+        }
         self.warn_once(format!("{why}; the PC's DNS is left alone, trying again in {} s", self.parts.timing.bind_retry.as_secs()));
         l.next_bind = now + self.parts.timing.bind_retry;
         // A resolver of an earlier run may have left the adapters pointing at nobody. fail_open:

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, Request, status
 from pydantic import BaseModel, ValidationError
@@ -28,8 +28,8 @@ from smp.core.context import Ctx, require
 from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import Device, DeviceStatus, Policy, PolicyAssignment, Room
-from smp.modules.agent.api import _audit, authenticate_agent
-from smp.modules.tunnel import allocator, effective_subnet, load_settings, tunnel_enabled, wg
+from smp.modules.agent.api import _agent_online, _audit, authenticate_agent
+from smp.modules.tunnel import Resolved, allocator, effective_subnet, load_settings, resolved_values, tunnel_enabled, wg
 from smp.modules.tunnel.models import TunnelPeer
 from smp.modules.tunnel.service import TunnelService, make_plan, unit_problem
 
@@ -151,6 +151,40 @@ async def register(request: Request) -> RegisterOut:
 # --------------------------------------------------------------------------- status
 
 
+# How long a computer may go without a WireGuard handshake before its tunnel counts as not working. A healthy
+# tunnel handshakes again about every 2 minutes (the agent's REKEY_AFTER is 120 s), but only when a packet is
+# sent: the persistent keep-alive (`keepalive` setting, 5-600 s, default 25) is that packet. So the age of the
+# newest handshake stays under 120 s + keepalive, plus up to 70 s until the server has read it (the gateway
+# writes status.json every 10 s, the server stores it at most every 60 s). 10 minutes covers the default with a
+# wide margin; a slower keep-alive widens it.
+HANDSHAKE_GRACE_S = 600
+
+
+def handshake_grace(keepalive: int) -> timedelta:
+    return timedelta(seconds=max(HANDSHAKE_GRACE_S, keepalive + 300))
+
+
+def tunnel_state(*, gateway_running: bool, registered: bool, online: bool, last_handshake: datetime | None,
+                 changed_at: datetime | None, grace: timedelta, now: datetime) -> str:
+    """One word for a computer whose tunnel is on: gateway_down (no gateway running: nothing can connect),
+    unregistered (no key given yet), connected (handshake within `grace`), no_handshake (online, but no
+    handshake within `grace`, never or no more, and not just registered: the tunnel doesn't work: a closed UDP
+    port, say), offline (it had handshakes, but the computer is off now), registered (the rest: registered
+    within `grace`, or never connected and off)."""
+    if not gateway_running:
+        return "gateway_down"
+    if not registered:
+        return "unregistered"
+    if last_handshake is not None and now - last_handshake <= grace:
+        return "connected"
+    if not online:
+        return "offline" if last_handshake is not None else "registered"
+    # `changed_at` is when the row last changed: the registration, a key change or a new handshake
+    if changed_at is not None and now - changed_at <= grace:
+        return "registered"
+    return "no_handshake"
+
+
 class DeviceTunnel(BaseModel):
     device_id: uuid.UUID
     enabled: bool  # the tunnel is on for it by policy
@@ -158,6 +192,8 @@ class DeviceTunnel(BaseModel):
     address: str | None = None
     last_handshake_at: datetime | None = None
     route: str | None = None  # how its agent reaches the server (lan / public), as it reported in its last heartbeat
+    # "off" (not enabled), else tunnel_state(): gateway_down, unregistered, registered, connected, no_handshake, offline
+    state: str = "off"
 
 
 @router.get("/status", response_model=list[DeviceTunnel])
@@ -173,17 +209,26 @@ async def tunnel_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))
         select(PolicyAssignment.id).join(Policy, Policy.id == PolicyAssignment.policy_id)
         .where(PolicyAssignment.org_id == ctx.org_id, Policy.kind == "tunnel").limit(1)
     ) is not None
+    gateway_running = wg.is_running(wg.read_status())
+    grace = handshake_grace((await load_settings(ctx.db, ctx.org_id)).keepalive)
+    now = datetime.now(UTC)
     out: list[DeviceTunnel] = []
     for d in devices:
         peer = peers.get(d.id)
         registered = net is not None and peer is not None and allocator.in_pool(net, peer.address)
+        enabled = net is not None and any_policy and await tunnel_enabled(ctx.db, d)
         out.append(DeviceTunnel(
             device_id=d.id,
-            enabled=net is not None and any_policy and await tunnel_enabled(ctx.db, d),
+            enabled=enabled,
             registered=registered,
             address=peer.address if registered and peer else None,
             last_handshake_at=peer.last_handshake_at if registered and peer else None,
             route=d.route,
+            state=tunnel_state(
+                gateway_running=gateway_running, registered=registered, online=_agent_online(d),
+                last_handshake=peer.last_handshake_at if registered and peer else None,
+                changed_at=peer.updated_at if registered and peer else None, grace=grace, now=now,
+            ) if enabled else "off",
         ))
     return out
 
@@ -191,33 +236,96 @@ async def tunnel_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))
 # --------------------------------------------------------------------------- gateway
 
 
+class GatewayPortsOut(BaseModel):
+    """How the gateway container is published, as it reports it (what `port` and `public_port` should match)."""
+
+    lan: int | None  # SMP_WG_PORT
+    public_udp: int | None  # SMP_WG_PUBLIC_UDP_PORT (the frp route's UDP port); null: none
+    route: str | None  # "frp", "direct" or "local"
+
+
+class AutoValueOut(BaseModel):
+    """What a tunnel setting is while it is empty, and where that comes from."""
+
+    value: str | int | None  # null: nothing (no LAN address in .env, no public route)
+    # "env" (.env: SMP_SINKHOLE_IP, SMP_PUBLIC_HOSTNAME, SMP_WG_PORT), "unit" (this school's own public host name),
+    # "gateway" (what the gateway reports), "port" (the same as the port), "default"; null when value is null
+    source: str | None
+
+
+class TunnelAutoOut(BaseModel):
+    """The values the four overridable settings take while empty (Settings shows them read-only)."""
+
+    endpoint_lan: AutoValueOut
+    endpoint_public: AutoValueOut
+    port: AutoValueOut
+    public_port: AutoValueOut
+
+
+def _auto_out(values: Resolved) -> TunnelAutoOut:
+    return TunnelAutoOut(
+        endpoint_lan=AutoValueOut(value=values.auto_lan or None, source=values.auto_lan_source),
+        endpoint_public=AutoValueOut(value=values.auto_public or None, source=values.auto_public_source),
+        port=AutoValueOut(value=values.auto_port, source=values.auto_port_source),
+        public_port=AutoValueOut(value=values.auto_public_port, source=values.auto_public_port_source),
+    )
+
+
 class GatewayOut(BaseModel):
     gateway_public_key: str | None  # null until the gateway has written its status
     peers_total: int  # computers the gateway is told about (registered and allowed)
     peers_with_handshake: int  # ... of which have connected at least once
-    shared_dir_present: bool  # false: no gateway container on this install
-    # Why this school has no tunnel network although the install could give it one (several schools share
-    # the gateway): "no_subnet" (it has no `subnet` of its own in its settings), "subnet_overlap" (another
-    # school's network overlaps it: the gateway's list is not updated for anyone until one is changed),
-    # "unit_id" (its slug can't be a gateway unit id), "no_endpoint" (neither endpoint is set, so no PC gets a tunnel).
-    # null: nothing wrong.
+    # Why this school has no working tunnel although it may want one. The first that applies: "no_gateway" (no
+    # gateway container running: no status.json, no key in it, or it has not been updated for a minute),
+    # "no_subnet" (several schools share the gateway and this one has no `subnet` of its own in its settings),
+    # "subnet_overlap" (another school's network overlaps it: the gateway's list is not updated for anyone until
+    # one is changed), "unit_id" (its slug can't be a gateway unit id), "no_endpoint" (neither endpoint is set,
+    # so no PC gets a tunnel: neither the settings nor .env give one). null: nothing wrong.
     problem: str | None = None
+    # Things that are set, but will not work, in no particular order (the tunnel itself is not blocked); they
+    # compare the effective values (an empty setting is automatic and never differs from the gateway):
+    # "port_mismatch" (the port PCs are told is not the port the gateway is published on), "no_public_udp" (a
+    # public endpoint is in effect and the public route is frp, but frpc forwards no UDP port:
+    # SMP_WG_PUBLIC_UDP_PORT is empty) and "public_port_mismatch" (the public port PCs are told is not the one
+    # frpc forwards). Empty without a gateway, or when the gateway is too old to report its ports.
+    warnings: list[str] = []
+    ports: GatewayPortsOut | None = None  # null: no gateway, or an older one that does not report them
+    auto: TunnelAutoOut  # what the endpoint and port settings are while empty
 
 
-async def _endpoint_problem(s, org_id: uuid.UUID) -> str | None:
+def _endpoint_problem(values: Resolved) -> str | None:
     """Without an endpoint agent_config() sends no tunnel section at all: say so where the endpoints are set."""
-    settings = await load_settings(s, org_id)
-    return None if settings.endpoint_lan or settings.endpoint_public else "no_endpoint"
+    return None if values.lan or values.public else "no_endpoint"
+
+
+def _port_warnings(values: Resolved, ports: wg.GatewayPorts) -> list[str]:
+    """What PCs are told (the effective values) against how the gateway is published. The public checks apply
+    to the frp route only: with `direct` the school's router forwards whatever public port it likes."""
+    found: list[str] = []
+    if ports.lan is not None and values.port != ports.lan:
+        found.append("port_mismatch")
+    if ports.route == "frp" and values.public:
+        if ports.public_udp is None:
+            found.append("no_public_udp")
+        elif values.public_port != ports.public_udp:
+            found.append("public_port_mismatch")
+    return found
 
 
 @router.get("/gateway", response_model=GatewayOut)
 async def gateway(ctx: Ctx = Depends(require(READ_SETTINGS))) -> GatewayOut:
     gw = wg.read_status()
+    running = wg.is_running(gw)
     plan = await make_plan(ctx.db, ctx.org_id)
+    ports = gw.ports if running else None
+    values = await resolved_values(ctx.db, ctx.org_id, gw)
     return GatewayOut(
         gateway_public_key=gw.public_key,
         peers_total=len(plan.peers),
         peers_with_handshake=sum(1 for p in plan.peers if (stat := gw.peers.get(p.public_key)) and stat.last_handshake > 0),
-        shared_dir_present=wg.dir_present(),
-        problem=await unit_problem(ctx.db, ctx.org_id) or await _endpoint_problem(ctx.db, ctx.org_id),
+        problem=(None if running else "no_gateway")
+        or await unit_problem(ctx.db, ctx.org_id) or _endpoint_problem(values),
+        warnings=_port_warnings(values, ports) if ports is not None else [],
+        ports=GatewayPortsOut(lan=ports.lan, public_udp=ports.public_udp, route=ports.route) if ports is not None else None,
+        auto=_auto_out(values),
     )

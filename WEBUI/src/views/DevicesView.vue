@@ -103,35 +103,59 @@ function routeOf(d: Device): { label: string; title: string } | null {
   return null
 }
 
-// A handshake is repeated about every 2 minutes while the tunnel carries traffic, and the
-// keep-alive makes the PC send something every 25 s.
-const HANDSHAKE_FRESH_MS = 3 * 60 * 1000
-type TunnelState = 'unregistered' | 'registered' | 'connected' | 'stale'
+// The server decides the state (api.py tunnel_state): a healthy tunnel handshakes about every 2 minutes
+// (more rarely with a slow keep-alive), so it only warns after 10 minutes without one, and only while
+// the PC is online.
+type TunnelState = 'gateway_down' | 'unregistered' | 'registered' | 'connected' | 'no_handshake' | 'offline'
 /** The tunnel as the Devices page shows it; null = the tunnel is not on for this PC. */
 function tunnelOf(d: Device): { state: TunnelState; info: DeviceTunnel } | null {
   const info = tunnels.value.get(d.id)
   if (!info?.enabled) return null
-  if (!info.registered) return { state: 'unregistered', info }
-  if (!info.last_handshake_at) return { state: 'registered', info }
-  const fresh = Date.now() - new Date(info.last_handshake_at).getTime() < HANDSHAKE_FRESH_MS
-  return { state: fresh ? 'connected' : 'stale', info }
+  return { state: info.state as TunnelState, info }
 }
-const TUNNEL_BADGE: Record<TunnelState, string> = { unregistered: 'warning', registered: 'info', connected: 'ok', stale: 'warning' }
+const TUNNEL_BADGE: Record<TunnelState, string> = {
+  gateway_down: 'warning',
+  unregistered: 'warning',
+  registered: 'info',
+  connected: 'ok',
+  no_handshake: 'warning',
+  offline: 'info',
+}
 function tunnelText(d: Device): string {
   const tu = tunnelOf(d)
   if (!tu) return ''
   const since = fmtRelative(tu.info.last_handshake_at)
-  if (tu.state === 'unregistered') return t('devices.tunnel_unregistered')
-  if (tu.state === 'registered') return t('devices.tunnel_registered')
-  return t(tu.state === 'connected' ? 'devices.tunnel_connected' : 'devices.tunnel_stale', { since })
+  switch (tu.state) {
+    case 'gateway_down':
+      return t('devices.tunnel_gateway_down')
+    case 'unregistered':
+      return t('devices.tunnel_unregistered')
+    case 'registered':
+      return t('devices.tunnel_registered')
+    case 'connected':
+      return t('devices.tunnel_connected', { since })
+    case 'offline':
+      return t('devices.tunnel_offline', { since })
+    default:
+      return tu.info.last_handshake_at ? t('devices.tunnel_stale', { since }) : t('devices.tunnel_never')
+  }
 }
 /** Compact form for the table row (the full sentence is the tooltip). */
 function tunnelShort(d: Device): string {
-  const state = tunnelOf(d)?.state
-  if (state === 'connected') return t('devices.tunnel_short_connected')
-  if (state === 'stale') return t('devices.tunnel_short_stale')
-  if (state === 'registered') return t('devices.tunnel_short_registered')
-  return t('devices.tunnel_short_unregistered')
+  switch (tunnelOf(d)?.state) {
+    case 'gateway_down':
+      return t('devices.tunnel_short_gateway_down')
+    case 'connected':
+      return t('devices.tunnel_short_connected')
+    case 'no_handshake':
+      return t('devices.tunnel_short_stale')
+    case 'offline':
+      return t('devices.tunnel_short_offline')
+    case 'registered':
+      return t('devices.tunnel_short_registered')
+    default:
+      return t('devices.tunnel_short_unregistered')
+  }
 }
 
 // ---------------------------------------------------------------- domain join (optional extra)

@@ -7,7 +7,7 @@
    "name": "AGPL-3.0-or-later",
    "identifier": "AGPL-3.0-or-later"
   },
-  "version": "1.1.1 D"
+  "version": "1.1.2 E"
  },
  "paths": {
   "/api/v1/auth/login": {
@@ -6278,6 +6278,42 @@
     ],
     "title": "AuditOut"
    },
+   "AutoValueOut": {
+    "properties": {
+     "value": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Value"
+     },
+     "source": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Source"
+     }
+    },
+    "type": "object",
+    "required": [
+     "value",
+     "source"
+    ],
+    "title": "AutoValueOut",
+    "description": "What a tunnel setting is while it is empty, and where that comes from."
+   },
    "BuildingIn": {
     "properties": {
      "name": {
@@ -6866,6 +6902,11 @@
        }
       ],
       "title": "Route"
+     },
+     "state": {
+      "type": "string",
+      "title": "State",
+      "default": "off"
      }
     },
     "type": "object",
@@ -7391,10 +7432,6 @@
       "type": "integer",
       "title": "Peers With Handshake"
      },
-     "shared_dir_present": {
-      "type": "boolean",
-      "title": "Shared Dir Present"
-     },
      "problem": {
       "anyOf": [
        {
@@ -7405,6 +7442,27 @@
        }
       ],
       "title": "Problem"
+     },
+     "warnings": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Warnings",
+      "default": []
+     },
+     "ports": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/GatewayPortsOut"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "auto": {
+      "$ref": "#/components/schemas/TunnelAutoOut"
      }
     },
     "type": "object",
@@ -7412,9 +7470,54 @@
      "gateway_public_key",
      "peers_total",
      "peers_with_handshake",
-     "shared_dir_present"
+     "auto"
     ],
     "title": "GatewayOut"
+   },
+   "GatewayPortsOut": {
+    "properties": {
+     "lan": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Lan"
+     },
+     "public_udp": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Public Udp"
+     },
+     "route": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Route"
+     }
+    },
+    "type": "object",
+    "required": [
+     "lan",
+     "public_udp",
+     "route"
+    ],
+    "title": "GatewayPortsOut",
+    "description": "How the gateway container is published, as it reports it (what `port` and `public_port` should match)."
    },
    "GroupIn": {
     "properties": {
@@ -11027,6 +11130,31 @@
      "revoked_at"
     ],
     "title": "TokenOut"
+   },
+   "TunnelAutoOut": {
+    "properties": {
+     "endpoint_lan": {
+      "$ref": "#/components/schemas/AutoValueOut"
+     },
+     "endpoint_public": {
+      "$ref": "#/components/schemas/AutoValueOut"
+     },
+     "port": {
+      "$ref": "#/components/schemas/AutoValueOut"
+     },
+     "public_port": {
+      "$ref": "#/components/schemas/AutoValueOut"
+     }
+    },
+    "type": "object",
+    "required": [
+     "endpoint_lan",
+     "endpoint_public",
+     "port",
+     "public_port"
+    ],
+    "title": "TunnelAutoOut",
+    "description": "The values the four overridable settings take while empty (Settings shows them read-only)."
    },
    "UnlockIn": {
     "properties": {

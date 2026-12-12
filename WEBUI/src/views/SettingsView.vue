@@ -58,8 +58,31 @@ const loadGateway = async () => {
   gateway.value = await api.get<TunnelGateway>('/tunnel/gateway').catch(() => null)
 }
 // The subnet problems exist only in an install with several units: there each unit must name its tunnel network.
-// "no_endpoint" is about the endpoints (either one will do), so it marks nothing as required.
-const tunnelRequired = computed(() => (gateway.value?.problem && gateway.value.problem !== 'no_endpoint' ? ['subnet'] : []))
+// "no_endpoint" is about the endpoints (either one will do) and "no_gateway" about the install, so they mark nothing as required.
+const tunnelRequired = computed(() => {
+  const problem = gateway.value?.problem
+  return problem && problem !== 'no_endpoint' && problem !== 'no_gateway' ? ['subnet'] : []
+})
+// The gateway's real ports as the text of a warning or the status line shows them.
+const gatewayPorts = computed(() => ({
+  lan: gateway.value?.ports?.lan ?? '?',
+  public_udp: gateway.value?.ports?.public_udp ?? t('settings.tunnel.gateway_ports_none'),
+}))
+
+// What the four endpoint/port settings are while empty, as a read-only line under each field.
+const tunnelHints = computed<Record<string, string>>(() => {
+  const auto = gateway.value?.auto
+  if (!auto) return {}
+  const out: Record<string, string> = {}
+  for (const key of ['endpoint_lan', 'endpoint_public', 'port', 'public_port'] as const) {
+    const a = auto[key]
+    out[key] =
+      a.value === null || a.value === undefined
+        ? t(`settings.tunnel.auto_none.${key}`)
+        : t('settings.tunnel.auto', { value: a.value, source: tOr(`settings.tunnel.auto_source.${a.source}`, a.source ?? '') })
+  }
+  return out
+})
 
 // Bumped when the directory settings were saved, so its status block looks again.
 const directoryReload = ref(0)
@@ -130,8 +153,11 @@ async function revoke(token: Token) {
     <form v-for="m in withSettings" :key="m.name" class="card stack" @submit.prevent="saveSettings(m.name)">
       <h2>{{ moduleTitle(m) }} <span class="badge mono">{{ m.name }}</span></h2>
       <div v-if="status[m.name]" class="alert" :class="status[m.name]!.ok ? 'ok' : 'err'">{{ status[m.name]!.text }}</div>
-      <div v-if="m.name === 'tunnel' && gateway?.problem" class="alert err">{{ tOr(`settings.tunnel.problem.${gateway.problem}`, gateway.problem) }}</div>
-      <SchemaForm v-if="values[m.name]" v-model="values[m.name]!" :schema="formSchema(m)" :disabled="!canWrite(m)" :i18n-prefix="`settings.${m.name}`" :required="m.name === 'tunnel' ? tunnelRequired : []" />
+      <div v-if="m.name === 'tunnel' && gateway?.problem" class="alert" :class="gateway.problem === 'no_gateway' ? 'warn' : 'err'">{{ tOr(`settings.tunnel.problem.${gateway.problem}`, gateway.problem) }}</div>
+      <template v-if="m.name === 'tunnel' && gateway">
+        <div v-for="w in gateway.warnings" :key="w" class="alert warn">{{ tOr(`settings.tunnel.warning.${w}`, w, gatewayPorts) }}</div>
+      </template>
+      <SchemaForm v-if="values[m.name]" v-model="values[m.name]!" :schema="formSchema(m)" :disabled="!canWrite(m)" :i18n-prefix="`settings.${m.name}`" :required="m.name === 'tunnel' ? tunnelRequired : []" :hints="m.name === 'tunnel' ? tunnelHints : undefined" />
       <div v-if="hasBlockLang(m) && values[m.name]" class="field">
         <span class="muted small">{{ t('settings.dns.block_page_language') }}</span>
         <div>
@@ -148,19 +174,20 @@ async function revoke(token: Token) {
       <!-- not a setting field: its own upload, saved at once (the buttons don't submit this form) -->
       <LockLogoSettings v-if="m.name === 'classroom'" :disabled="!canWrite(m)" />
       <DirectoryStatus v-if="m.name === 'directory' && can('directory.manage')" :reload="directoryReload" />
-      <div v-if="m.name === 'tunnel' && gateway" class="stack">
+      <div v-if="m.name === 'tunnel' && gateway && gateway.problem !== 'no_gateway'" class="stack">
         <h3>{{ t('settings.tunnel.gateway') }}</h3>
-        <p v-if="!gateway.shared_dir_present" class="muted small">{{ t('settings.tunnel.gateway_none') }}</p>
-        <template v-else>
-          <div class="small">
-            {{ t('settings.tunnel.gateway_key') }}:
-            <span v-if="gateway.gateway_public_key" class="mono">{{ gateway.gateway_public_key }}</span>
-            <span v-else class="muted">{{ t('settings.tunnel.gateway_no_key') }}</span>
-          </div>
-          <div class="small">
-            {{ t('settings.tunnel.gateway_peers', { connected: gateway.peers_with_handshake, total: gateway.peers_total }) }}
-          </div>
-        </template>
+        <div class="small">
+          {{ t('settings.tunnel.gateway_key') }}:
+          <span v-if="gateway.gateway_public_key" class="mono">{{ gateway.gateway_public_key }}</span>
+          <span v-else class="muted">{{ t('settings.tunnel.gateway_no_key') }}</span>
+        </div>
+        <div v-if="gateway.ports" class="small">
+          {{ t('settings.tunnel.gateway_ports', gatewayPorts) }}
+          <span v-if="gateway.ports.route" class="muted">({{ tOr(`settings.tunnel.route.${gateway.ports.route}`, gateway.ports.route) }})</span>
+        </div>
+        <div class="small">
+          {{ t('settings.tunnel.gateway_peers', { connected: gateway.peers_with_handshake, total: gateway.peers_total }) }}
+        </div>
       </div>
     </form>
   </div>

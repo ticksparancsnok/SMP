@@ -6,11 +6,11 @@
 #                          old release still builds exactly the Samba it was tested with
 #   PACKAGE=VERSION        installed as `apt-get install PACKAGE=VERSION` (their dependencies from the same
 #                          source package follow at the same version; other libraries are the mirror's newest)
-snapshot 20261207T083805Z
-samba=2:4.22.11+dfsg-0+deb13u1
-samba-ad-dc=2:4.22.11+dfsg-0+deb13u1
-samba-ad-provision=2:4.22.11+dfsg-0+deb13u1
-winbind=2:4.22.11+dfsg-0+deb13u1
-smbclient=2:4.22.11+dfsg-0+deb13u1
-ldb-tools=2:2.11.0+samba4.22.11+dfsg-0+deb13u1
-tdb-tools=2:1.4.13+samba4.22.11+dfsg-0+deb13u1
+snapshot 20261211T203604Z
+samba=2:4.22.11+dfsg-0+deb13u2
+samba-ad-dc=2:4.22.11+dfsg-0+deb13u2
+samba-ad-provision=2:4.22.11+dfsg-0+deb13u2
+winbind=2:4.22.11+dfsg-0+deb13u2
+smbclient=2:4.22.11+dfsg-0+deb13u2
+ldb-tools=2:2.11.0+samba4.22.11+dfsg-0+deb13u2
+tdb-tools=2:1.4.13+samba4.22.11+dfsg-0+deb13u2

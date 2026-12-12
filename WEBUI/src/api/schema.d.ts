@@ -2054,6 +2054,16 @@ export interface components {
             /** Ip */
             ip: string | null;
         };
+        /**
+         * AutoValueOut
+         * @description What a tunnel setting is while it is empty, and where that comes from.
+         */
+        AutoValueOut: {
+            /** Value */
+            value: string | number | null;
+            /** Source */
+            source: string | null;
+        };
         /** BuildingIn */
         BuildingIn: {
             /** Name */
@@ -2259,6 +2269,11 @@ export interface components {
             last_handshake_at?: string | null;
             /** Route */
             route?: string | null;
+            /**
+             * State
+             * @default off
+             */
+            state: string;
         };
         /** DeviceUpdate */
         DeviceUpdate: {
@@ -2455,10 +2470,27 @@ export interface components {
             peers_total: number;
             /** Peers With Handshake */
             peers_with_handshake: number;
-            /** Shared Dir Present */
-            shared_dir_present: boolean;
             /** Problem */
             problem?: string | null;
+            /**
+             * Warnings
+             * @default []
+             */
+            warnings: string[];
+            ports?: components["schemas"]["GatewayPortsOut"] | null;
+            auto: components["schemas"]["TunnelAutoOut"];
+        };
+        /**
+         * GatewayPortsOut
+         * @description How the gateway container is published, as it reports it (what `port` and `public_port` should match).
+         */
+        GatewayPortsOut: {
+            /** Lan */
+            lan: number | null;
+            /** Public Udp */
+            public_udp: number | null;
+            /** Route */
+            route: string | null;
         };
         /** GroupIn */
         GroupIn: {
@@ -3839,6 +3871,16 @@ export interface components {
             last_used_at: string | null;
             /** Revoked At */
             revoked_at: string | null;
+        };
+        /**
+         * TunnelAutoOut
+         * @description The values the four overridable settings take while empty (Settings shows them read-only).
+         */
+        TunnelAutoOut: {
+            endpoint_lan: components["schemas"]["AutoValueOut"];
+            endpoint_public: components["schemas"]["AutoValueOut"];
+            port: components["schemas"]["AutoValueOut"];
+            public_port: components["schemas"]["AutoValueOut"];
         };
         /** UnlockIn */
         UnlockIn: {

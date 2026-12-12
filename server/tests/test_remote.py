@@ -230,7 +230,12 @@ async def test_control_ends_when_the_right_to_it_does(app, admin, monkeypatch):
     await admin.patch(f"/api/v1/devices/{device_id}", json={"room_id": other["id"]})
     assert await ws.close_code() == (4000, "classroom.remote_access_lost")
 
-    reasons = [e["details"]["reason"] for e in (await admin.get("/api/v1/audit", params={"action": "classroom.remote.stop"})).json()]
+    # The view is closed before its classroom.remote.stop entry is written: wait for the last one.
+    for _ in range(50):
+        reasons = [e["details"]["reason"] for e in (await admin.get("/api/v1/audit", params={"action": "classroom.remote.stop"})).json()]
+        if len(reasons) >= 3:
+            break
+        await asyncio.sleep(0.05)
     assert sorted(reasons) == ["access lost", "access lost", "signed out"]
 
 

@@ -50,11 +50,12 @@ Two files in the `wgshared` Docker volume (`/wg-shared` in the `server` containe
   "updated": 1795872915,
   "peers_version": 12,
   "dc_route": "172.31.255.7",
+  "ports": {"lan": 51820, "public_udp": 51820, "route": "frp"},
   "peers": {"<public_key>": {"last_handshake": 1795872910, "rx": 2948, "tx": 1612}}
 }
 ```
 
-`last_handshake` is a Unix time (0 = never); `rx`/`tx` are bytes received from / sent to that peer. `peers_version` is the `version` of the last `peers.json` the gateway applied (0 before the first). `dc_route` is the address of the domain controller container that the DC route currently points to (see below), or `null` when there is none or the DC feature is off. Both fields are additions: a reader that does not know them ignores them. The container's health check requires `wg0` to exist and `status.json` to be less than 40 seconds old.
+`last_handshake` is a Unix time (0 = never); `rx`/`tx` are bytes received from / sent to that peer. `peers_version` is the `version` of the last `peers.json` the gateway applied (0 before the first). `dc_route` is the address of the domain controller container that the DC route currently points to (see below), or `null` when there is none or the DC feature is off. `ports` tells how the gateway is published, from its environment: `lan` is `SMP_WG_PORT`; `public_udp` is `SMP_WG_PUBLIC_UDP_PORT`, the VPS port `frpc` forwards to the gateway (`null`: none); `route` is `frp` or `direct` (`SMP_PUBLIC_ROUTE`, on a hybrid or online install) or `local` (no public route). The three fields are additions: a reader that does not know them ignores them, and the server treats a gateway without `ports` (an older one) as "unknown" and skips the port checks below. The container's health check requires `wg0` to exist and `status.json` to be less than 40 seconds old.
 
 ## Several units on one gateway (`peers.json` v2)
 
@@ -265,6 +266,34 @@ docker compose --profile tunnel exec wg nft list ruleset
 docker compose --profile tunnel exec wg cat /shared/peers.json /shared/status.json
 ```
 
+## Where the endpoints and ports come from
+
+A parameter is set where it is owned; Settings → Device tunnel only overrides it. **An empty field is automatic, a value in it wins.** The installer no longer writes these settings (`smp tunnel-seed` does nothing); values saved earlier stay as overrides.
+
+| Setting | Empty means |
+|---|---|
+| `endpoint_lan` | this server's LAN address, `SMP_SINKHOLE_IP` in `.env` |
+| `endpoint_public` | the unit's public host name (its own, else `SMP_PUBLIC_HOSTNAME`), only when `SMP_ACCESS_MODE` is `hybrid` or `online`; otherwise none, and the tunnel works inside the school only. With several units each gets its own name (a subdomain of the base), not the base's |
+| `port` | the port the gateway reports (`ports.lan` in `status.json`, `SMP_WG_PORT`), else `SMP_WG_PORT` as the server sees it, else 51820 |
+| `public_port` | with the `frp` route the UDP port frpc forwards (`ports.public_udp`, `SMP_WG_PUBLIC_UDP_PORT`), else the effective `port` |
+
+Settings shows the automatic value read-only under each field, and `GET /api/v1/tunnel/gateway` returns it as `auto` (`{endpoint_lan, endpoint_public, port, public_port}`, each `{value, source}` with `source` one of `env`, `unit`, `gateway`, `port`, `default`; `value` is `null` when there is none). The `tunnel` section the agents get does not change: the same `endpoints` list (`kind`, `host`, `port`), only the values are derived. `SMP_ACCESS_MODE` and `SMP_WG_PORT` are passed to the `server` container for this (`docker-compose.yml`). A server on a gateway too old to report its ports uses `SMP_WG_PORT`; a gateway whose status went stale keeps its last reported ports, so the PCs' config does not change while it restarts.
+
+A setting saved before is kept as an override, `port` included: the old form stored the whole settings object, so a stored 51820 may only be the old default, and the server cannot tell it from a deliberate one. An install on a different `SMP_WG_PORT` with such a row shows `port_mismatch`; clear the field to make it automatic.
+
+## What Settings and the Devices page check
+
+Settings → Device tunnel and `GET /api/v1/tunnel/gateway` compare what the PCs are told (the effective values: the settings, else the automatic ones above) with what the gateway reports in `status.json`, so a parameter that does not take effect is shown instead of failing silently.
+
+- **`problem`** (one, it blocks the tunnel; the first that applies): `no_gateway` (there is no `status.json`, it holds no key, or `updated` is more than 60 seconds old: the gateway container is not running. Add `tunnel` to `COMPOSE_PROFILES` in `.env`, run `docker compose up -d`, and make sure the host has the `wireguard` kernel module), then `no_subnet`, `subnet_overlap`, `unit_id` (several schools) and `no_endpoint` (neither the settings nor `.env` give an endpoint).
+- **`warnings`** (a list; they don't block, but something configured will not work; checked only while the gateway runs and reports its `ports`):
+  - `port_mismatch`: the effective port differs from the port the gateway is published on (`ports.lan`, `SMP_WG_PORT`): only an override can.
+  - `no_public_udp`: the route is `frp`, a public gateway host name is in effect (set, or automatic), but `SMP_WG_PUBLIC_UDP_PORT` is empty, so frpc forwards no UDP port and PCs outside the school cannot connect.
+  - `public_port_mismatch`: the route is `frp` and the public port PCs are told (`public_port`; automatic is the port frpc forwards, so only an override can) differs from it (`ports.public_udp`).
+
+  With the `direct` route (or a `local` install) the public checks are skipped: the school's router forwards whatever public port it likes, so it can legitimately differ. The API also returns the gateway's `ports`, and Settings shows them read-only.
+- **Devices page** (`GET /api/v1/tunnel/status`, `state` per computer whose tunnel is on): `gateway_down` (no gateway running: the same test as `no_gateway`, shown instead of "not registered"), `unregistered`, `registered` (no handshake yet; info), `connected` (a handshake within the grace time below), `no_handshake` (warning: the computer is online, but has had no handshake within the grace time and was not registered or changed in that time either: never, or no more) and `offline` (it had handshakes, but the computer is off now, so nothing to warn about). The grace time is 10 minutes, or the keep-alive plus 5 minutes if that is longer. A healthy tunnel handshakes again every 2 minutes or so while the keep-alive packets flow (`keepalive` setting, default 25 s, at most 600 s), so its newest handshake is at most 120 s + keep-alive old, plus up to 70 s until the server has read it (the gateway writes `status.json` every 10 s, the server stores handshakes about once a minute): an idle but healthy tunnel never reaches the warning. A computer that starts after a long time off shows the warning until its first handshake, normally within a minute or two.
+
 ## Troubleshooting
 
 - **`NOT STARTED: ...`** in the logs: the message says what is wrong and the fix; then `docker compose --profile tunnel up -d` recreates the container.
@@ -273,7 +302,7 @@ docker compose --profile tunnel exec wg cat /shared/peers.json /shared/status.js
   - *SMP_WG_SUBNET overlaps ...*: pick another range.
   - *the firewall could not be loaded*: `sudo modprobe nf_tables` on the host.
 - **No peers, "waiting for /shared/peers.json"**: the SMP server has not written the file (tunnel not enabled in SMP, or no approved device yet). Check `ls -l /wg-shared` in the `server` container. The server runs as an unprivileged user, so its image must own `/wg-shared`.
-- **No peers although a tunnel policy applies; no PC ever registers**: neither endpoint is set in Settings → Device tunnel, so the server sends the agents no tunnel section at all. Settings shows it ("no computer gets a tunnel"; `problem: "no_endpoint"` in `GET /api/v1/tunnel/gateway`). The installer fills them in at the first-time setup (`smp tunnel-seed`, only while the tunnel settings were never saved): the LAN address on a local or hybrid install, and the public host name on hybrid or online when the WireGuard port reaches the server from outside (`direct`, or frp with `SMP_WG_PUBLIC_UDP_PORT`, which becomes the public port). With several schools each sets its own.
+- **No peers although a tunnel policy applies; no PC ever registers**: no endpoint is known, so the server sends the agents no tunnel section at all: nothing in Settings → Device tunnel, and no `SMP_SINKHOLE_IP` in `.env` (nor a public name with `SMP_ACCESS_MODE` hybrid or online). Settings shows it ("no computer gets a tunnel"; `problem: "no_endpoint"` in `GET /api/v1/tunnel/gateway`). Set `SMP_SINKHOLE_IP` (the installer does) or enter an endpoint in Settings.
 - **"ignoring /shared/peers.json ... : <reason>"**: the file was refused; the old state is still in force. Fix what the server writes.
 - **A PC has no handshake** (`last_handshake` 0): the UDP port is not reachable (school firewall, VPS `allowPorts`/firewall, wrong `SMP_WG_PUBLIC_UDP_PORT`), or the PC uses a key that is not in `peers.json`. The gateway never answers an unknown key. (A server restored from a backup older than a key change holds an old key for the PC: the agent's tunnel config has carried `peer_public_key`, the key the server holds, since 1.1.1, and an agent that sees a different one registers its own again, so the PC repairs itself at its next heartbeat; agents before 1.1.1 ignore the field and need their key reset: delete `tunnel.json` in the agent's state folder and restart the service.) Off-site PCs only, after `wg` was recreated by hand (`docker compose up -d wg`, `rm` + `up`): `frpc` resolves `wg` once for its UDP forward and may still send to the old address; `docker compose restart frpc`. A plain `docker compose up -d` that recreates `wg` restarts `frpc` by itself (`depends_on` … `restart: true`).
 - **Handshake but no ping to the gateway address**: the PC's tunnel address must equal the file's `address`, and its allowed IPs must include the gateway address.

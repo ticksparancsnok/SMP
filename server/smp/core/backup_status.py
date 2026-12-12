@@ -18,6 +18,7 @@ from smp.core.module import Widget
 
 BACKUP_KEY = "backup_status"  # ModuleSetting key (not a module: no generic settings endpoint)
 PERIODS = {"hourly": timedelta(hours=1), "daily": timedelta(days=1), "weekly": timedelta(days=7)}
+EVERY = {"hourly": "hour", "daily": "day", "weekly": "week"}  # "expected every day"
 STALE_AFTER = 2  # a warning once the last good backup is older than this many intervals
 MESSAGE_MAX = 300
 
@@ -62,12 +63,12 @@ def card(d: dict[str, Any], now: datetime) -> Widget | None:
     run = d.get("last_run") or {}
     ago = _ago(now - ok_at) if ok_at else None
     state = "ok"
-    if run.get("result") == "failed":
+    if interval == "off":  # switched off: nothing runs, so no earlier result (and no growing age) is news any more
+        state = "off"
+    elif run.get("result") == "failed":
         state = "failed"
     elif ok_at is None:
-        if interval == "off":
-            state = "off"
-        elif conf_at is not None and period is not None and now - conf_at <= STALE_AFTER * period:
+        if conf_at is not None and period is not None and now - conf_at <= STALE_AFTER * period:
             return None
         else:
             state = "never"
@@ -89,9 +90,9 @@ def card(d: dict[str, Any], now: datetime) -> Widget | None:
         "ok": last + (", copied off the server" if d.get("remote") == "ok" else ""),
         "remote_failed": f"{last}; the copy off the server failed",
         "failed": f"the last run failed: {run.get('message') or 'see the journal'}" + (f" ({last})" if last else ""),
-        "stale": f"{last} (expected every {interval}): check the schedule",
+        "stale": f"{last} (expected every {EVERY.get(interval, interval)}): check the schedule",
         "never": "no backup recorded: see docs/operations.md",
-        "off": "scheduled backups are off: see docs/operations.md",
+        "off": "scheduled backups are off: see docs/operations.md" + (f" ({last})" if last else ""),
     }[state]
     good = state in ("ok", "off")
     return Widget(id="core.backup", title="Backups", value="OK" if state == "ok" else "–" if state == "off" else "!",

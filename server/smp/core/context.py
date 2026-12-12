@@ -260,7 +260,7 @@ class Ctx:
                 target_type=target_type,
                 target_id=str(target_id) if target_id is not None else None,
                 details=details or {},
-                building_ids=_audit_building_ids(target, building_ids),  # type: ignore[arg-type]
+                building_ids=audit_building_ids(target, building_ids),  # type: ignore[arg-type]
                 ip=client_ip(self.request),
                 user_agent=(self.request.headers.get("user-agent") or "")[:400] or None,
             )
@@ -277,7 +277,7 @@ class Ctx:
             await self.bus.publish(ev)
 
 
-def _audit_building_ids(target: Any, explicit: list[uuid.UUID] | None) -> Any:
+def audit_building_ids(target: Any, explicit: list[uuid.UUID] | None) -> Any:
     """The AuditLog.building_ids value for a target: a list, a SQL expression that
     yields one when the row is inserted, or None (an org-level entry)."""
     if explicit is not None:

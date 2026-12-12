@@ -6,8 +6,12 @@
 
 from __future__ import annotations
 
+import uuid
+from typing import Any
+
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core.api import (
     auth,
@@ -21,6 +25,7 @@ from smp.core.api import (
 )
 from smp.core.context import Ctx
 from smp.core.dashboard import core_widgets
+from smp.core.errors import AppError
 from smp.core.module import EventSubject, Module, Permission, UiRoute, Widget
 
 ADMIN = ()  # admin implicitly has every permission
@@ -31,7 +36,12 @@ MANAGER = ("manager",)
 UNIT_MANAGER = ("unit_manager",)
 
 
+SCHOOL_NAME_MAX = 200  # Organization.name is a String(200)
+
+
 class CoreSettings(BaseModel):  # ruff: ignore[undocumented-public-class]
+    # The school's name: saving it renames the unit (Organization.name, which the portal and `smp status` show),
+    # and reading it gives the unit's current name (api/platform.py). The stored copy is only a mirror.
     school_name: str = ""
     audit_retention_days: int = Field(365, ge=30, le=3650)
     otp_valid_days: int = Field(
@@ -112,6 +122,16 @@ class CoreModule(Module):  # ruff: ignore[undocumented-public-class]
     )
 
     settings_model = CoreSettings
+
+    async def validate_settings(self, db: AsyncSession, org_id: uuid.UUID, body: dict[str, Any]) -> None:  # ruff: ignore[no-self-use, undocumented-public-method]
+        if "school_name" not in body:  # left out: the unit keeps its name
+            return
+        name = body["school_name"]
+        if not isinstance(name, str) or not name.strip():
+            raise AppError(422, "core.school_name_empty", "the school name can't be empty")
+        if len(name.strip()) > SCHOOL_NAME_MAX:
+            raise AppError(422, "core.school_name_too_long", f"the school name is at most {SCHOOL_NAME_MAX} characters",
+                           max=SCHOOL_NAME_MAX)
 
     async def dashboard(self, ctx: Ctx) -> list[Widget]:  # ruff: ignore[no-self-use, undocumented-public-method]
         return await core_widgets(ctx)

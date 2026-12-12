@@ -396,6 +396,25 @@ main() {
 # folder, which no upgrade replaces, so the answer is the same before, during and after one.
 is_replica() { [ "$(env_get SMP_DC_ROLE)" = replica ] || [ "$(env_get COMPOSE_FILE)" = docker-compose.dc-replica.yml ]; }
 
+# SMP_DC_IP must be an address of this host when the PCs reach the DC on the LAN (install.sh has the same check,
+# dc_ip_check, and runs it for the first DC). Docker starts the DC without it (net.ipv4.ip_nonlocal_bind), but nobody
+# answers ARP for the address and every domain logon fails. Only a warning: the upgrade worked.
+dc_ip_check() {
+    local ip addrs
+    case $(env_get SMP_DC_LAN_ACCESS) in on | allowlist) ;; *) return 0 ;; esac
+    ip=$(env_get SMP_DC_IP)
+    command -v ip >/dev/null 2>&1 && [ -n "$ip" ] || return 0
+    addrs=$(ip -o -4 addr 2>/dev/null || true)
+    [ -n "$addrs" ] || return 0  # (can't tell)
+    ! grep -qE "inet ${ip//./\\.}/" <<<"$addrs" || return 0
+    warn ""
+    warn "WARNING: the domain controller's address SMP_DC_IP=$ip is not an address of this server (ip -4 addr doesn't show it)."
+    warn "The DC is running, but nothing on this network answers for $ip: the PCs on the LAN can't reach the domain controller"
+    warn "and every domain logon fails (\"the domain isn't available\"). Add $ip to this server's LAN interface permanently"
+    warn "(e.g. in /etc/network/interfaces or netplan), or correct SMP_DC_IP in .env; then run: docker compose up -d samba-dc"
+    warn ""
+}
+
 # The replica's whole "install.sh --local": build first (the old container keeps serving the LAN), then swap, then wait
 # until it is healthy (up to 10 minutes: Samba may convert its database on this start). Returns 1 with the reason shown.
 replica_up() {
@@ -407,7 +426,7 @@ replica_up() {
         state=""
         [ -z "$cid" ] || state=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" 2>/dev/null </dev/null || true)
         case $state in
-            "running healthy" | "running none") say "the replica is up and healthy"; return 0 ;;
+            "running healthy" | "running none") say "the replica is up and healthy"; dc_ip_check; return 0 ;;
             exited* | dead*) break ;;
         esac
         sleep 2

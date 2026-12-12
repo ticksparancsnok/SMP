@@ -103,6 +103,11 @@ services:
       # Device tunnel (compose profile "tunnel"): the server hands the `wg` gateway its peer
       # list through this shared volume (peers.json) and reads its status (status.json).
       SMP_WG_SHARED_DIR: /wg-shared
+      # The tunnel's endpoints and ports in Settings are overrides of these (docs/tunnel-gateway.md):
+      # empty there = the server's LAN address (SMP_SINKHOLE_IP above), the public name (SMP_PUBLIC_HOSTNAME,
+      # when SMP_ACCESS_MODE is hybrid or online) and the gateway's reported port (SMP_WG_PORT as the fallback).
+      SMP_ACCESS_MODE: ${SMP_ACCESS_MODE:-local}
+      SMP_WG_PORT: ${SMP_WG_PORT:-51820}
       # Windows domain (compose profile "domain"): the AD domain's DNS name and the one
       # address PCs use for the domain controller. Empty = no domain.
       SMP_AD_DOMAIN: ${SMP_AD_DOMAIN:-}
@@ -291,6 +296,11 @@ services:
     entrypoint: ["/bin/sh", "/smp/entrypoint.sh"]
     environment:
       SMP_WG_PORT: ${SMP_WG_PORT:-51820}
+      # Only reported in status.json (Settings compares them with the ports PCs are told): the VPS's
+      # UDP port frpc forwards here, and whether the public route is frp (SMP_PUBLIC_ROUTE, hybrid/online).
+      SMP_WG_PUBLIC_UDP_PORT: ${SMP_WG_PUBLIC_UDP_PORT:-}
+      SMP_ACCESS_MODE: ${SMP_ACCESS_MODE:-local}
+      SMP_PUBLIC_ROUTE: ${SMP_PUBLIC_ROUTE:-frp}
       # only the gateway's address until the server's peers.json arrives; then the file wins
       SMP_WG_SUBNET: ${SMP_WG_SUBNET:-10.77.0.0/16}
       # DNS for the tunnel PCs: their queries to the gateway's address (UDP/TCP 53) go to this

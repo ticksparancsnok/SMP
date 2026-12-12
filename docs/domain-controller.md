@@ -92,6 +92,8 @@ With `SMP_DC_LAN_ACCESS=on` or `allowlist`, `install.sh` adds `COMPOSE_FILE=dock
 
 In LAN mode `SMP_DC_IP` must be a **free address of the host's LAN interface** (add it as a second address on the host, or use a reservation), not `10.77.0.2`. The tunnel keeps working: the gateway routes the same address to the container. Port 53 on `SMP_DC_IP` does not clash with the sinkhole, which binds only `SMP_SINKHOLE_IP:53`; keep the two addresses different.
 
+Docker starts the DC even when `SMP_DC_IP` is **not** on the host (`install.sh` sets `net.ipv4.ip_nonlocal_bind=1`, so a late network at boot does not stop the DNS filter), but then nothing answers ARP for that address: the PCs get it from DNS, cannot reach the DC and every domain logon fails ("the domain isn't available"). A typo in `/etc/network/interfaces`, or an address that was never added, has the same effect. So every run of `install.sh` (which an upgrade does too; on a replica host `upgrade.sh` does it itself) checks `ip -o -4 addr` in LAN mode and prints a warning when `SMP_DC_IP` is missing. It is only a warning: nothing stops. Add the address to the interface permanently (`/etc/network/interfaces` or netplan) or correct `SMP_DC_IP` in `.env`, then `docker compose up -d samba-dc`.
+
 ## Time
 
 Kerberos fails if a PC's clock is more than 5 minutes off. Windows domain members take their time from the DC through MS-SNTP, in which Samba signs the answers. The container runs `chronyd -x` next to Samba:
