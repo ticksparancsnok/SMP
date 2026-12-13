@@ -266,7 +266,7 @@ expect_eq "...in any case, with a trailing dot" "$(answer EXAMPLE-Blocked.TEST.)
 expect_eq "...over TCP too" "$(answer example-blocked.test A +tcp)" "$sinkhole"
 ttl=$(dig_ "@$sink_ip" +noall +answer example-blocked.test A | awk '{print $2}')
 expect_eq "...for 10 seconds (TTL), so an unblock takes effect quickly" "$ttl" 10
-expect_eq "AAAA of a blocked name: ::1" "$(answer example-blocked.test AAAA)" "::1"
+expect_eq "AAAA of a blocked name: :: (no IPv6 address, so the client uses IPv4 and the block page)" "$(answer example-blocked.test AAAA)" "::"
 expect_eq "HTTPS of a blocked name: no answer (no encrypted-hello or address hints around the block)" \
     "$(status_of example-blocked.test HTTPS)" "NOERROR answers=0"
 expect_eq "SVCB of a blocked name: no answer" "$(status_of example-blocked.test SVCB)" "NOERROR answers=0"
@@ -283,9 +283,11 @@ r=$(sync "$(sed "s/\"$upstream_ip:1053\"/\"$dead_ip:1053\", \"$upstream_ip:1053\
 expect_eq "a sync with a dead first upstream" "$(code "$r")" 200
 start=$(date +%s)
 expect_eq "...a name is still answered, by the second" "$(answer past-the-dead-one.test)" "$far"
-expect_eq "...and the next at once (the dead one is asked last for a while)" "$(answer next.test A +time=1)" "$far"
+expect_eq "...and the next" "$(answer second-past.test)" "$far"
+expect_eq "...and the next (three missed replies in a row)" "$(answer third-past.test)" "$far"
+expect_eq "...then the next at once (the dead one is asked last for a while)" "$(answer next.test A +time=1)" "$far"
 # shellcheck disable=SC2015  # ok always returns 0
-[ $(($(date +%s) - start)) -le 8 ] && ok "...both within 8 s" || bad "...both within 8 s" "$(($(date +%s) - start)) s"
+[ $(($(date +%s) - start)) -le 12 ] && ok "...all within 12 s" || bad "...all within 12 s" "$(($(date +%s) - start)) s"
 r=$(sync "$lists")
 expect_lacks "lookups are not logged (no per-PC browsing history in the container's log)" "$(docker logs "$sink" 2>&1)" \
     "example-blocked.test" "elsewhere.test" "$client_ip"
@@ -296,7 +298,8 @@ section "the block page"
 r=$(http example-blocked.test /)
 expect_eq "a blocked name: 200" "$(code "$r")" 200
 expect_contains "...in English (the synced blockPageLanguage)" "$r" "Content-Language: en" 'lang="en"' "Requested domain"
-expect_contains "...naming the domain, who blocked it and why" "$r" "example-blocked.test" "admin" "off topic"
+expect_contains "...naming the domain and why" "$r" "example-blocked.test" "off topic"
+expect_lacks "...but not who blocked it" "$r" "admin"
 expect_contains "...the reason escaped, not markup" "$r" "&lt;b&gt;off topic&lt;/b&gt;"
 expect_lacks "...(no raw tag)" "$r" "<b>off topic</b>"
 expect_contains "...not cached (it depends on the lists and ?lang=)" "$r" "Cache-Control: no-store"
@@ -320,7 +323,9 @@ r=$(api POST /api/blocklist/entries -H 'Content-Type: application/json' \
 expect_eq "POST /api/blocklist/entries: 201" "$(code "$r")" 201
 expect_eq "...the name is blocked at once" "$(answer added.test)" "$sinkhole"
 expect_eq "...with its subdomains (the default)" "$(answer www.added.test)" "$sinkhole"
-expect_contains "...and the block page names the teacher" "$(http added.test /)" "teacher1" "during the test"
+r=$(http added.test /)
+expect_contains "...and the block page gives the reason" "$r" "during the test"
+expect_lacks "...but not the teacher" "$r" "teacher1"
 r=$(api POST /api/blocklist/entries -H 'Content-Type: application/json' --data-binary '{"domain":"nobody.test"}')
 expect_eq "...no username: 400" "$(code "$r")" 400
 r=$(api POST /api/blocklist/entries -H 'Content-Type: application/json' -H 'X-Username: teacher2' \
@@ -337,7 +342,7 @@ expect_eq "...hosts lines, Adblock rules and plain names count; comments, localh
 expect_eq "...an imported name is blocked" "$(answer imported.test)" "$sinkhole"
 expect_eq "...an Adblock rule's domain too, with subdomains" "$(answer x.adblock.test)" "$sinkhole"
 expect_eq "...a cosmetic rule's site isn't" "$(answer example.test)" "$far"
-expect_contains "...the block page says who imported it" "$(http plain.test /)" "imported by: teacher1"
+expect_lacks "...the block page does not say who imported it" "$(http plain.test /)" "teacher1"
 expect_eq "...no hosts part: 400" "$(code "$(api POST /api/blocklist/import -F username=teacher1)")" 400
 expect_eq "...no username: 400" "$(code "$(api POST /api/blocklist/import -F hosts=@/tmp/hosts.txt)")" 400
 

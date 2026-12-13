@@ -305,7 +305,8 @@ wait_route() {  # wait_route WANT: until route_of prints WANT (a few polls)
     done
     return 1
 }
-docker run -d --name wgm-gw2 --network "$NET" --ip 172.29.77.11 --read-only --tmpfs /run/wg:mode=0700 \
+# A fixed address above the ones docker hands out to the stubs and PCs (from .2 up)
+docker run -d --name wgm-gw2 --network "$NET" --ip 172.29.77.250 --read-only --tmpfs /run/wg:mode=0700 \
     --cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_OVERRIDE --sysctl net.ipv4.ip_forward=1 \
     -e SMP_DC_IP=192.0.2.50 -e SMP_WG_DC_HOST=wgm-dclan -e SMP_WG_DNS_UPSTREAM= \
     -v "$here:/smp:ro" -v "$T/data2:/data" -v "$T/shared2:/shared" --entrypoint /bin/sh "$IMG" /smp/entrypoint.sh > /dev/null || exit 2
