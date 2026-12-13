@@ -395,6 +395,31 @@ async def test_audit_is_building_scoped(app, admin, anon):
         assert (await t.get(f"{API}/audit")).status_code == 403
 
 
+async def test_deleting_a_policy_audits_each_assignment(app, admin):
+    """A deleted policy's assignments are removed one by one, each audited for the buildings of its target,
+    so the manager of a room it applied to sees that it is gone."""
+    a, (ra,) = await make_building("Del A", ["Del A1"])
+    b, (rb,) = await make_building("Del B", ["Del B1"])
+    school = await new_policy(admin, "to-delete")
+    in_a = await assign(admin, school, "room", ra)
+    await assign(admin, school, "room", rb)
+    await assign(admin, school, "org")
+    assert (await admin.delete(f"{API}/policies/{school['id']}")).status_code == 204
+    assert [x for x in (await admin.get(f"{API}/policy-assignments")).json() if x["policy_id"] == school["id"]] == []
+
+    rows = (await admin.get(f"{API}/audit", params={"action": "core.policy."})).json()
+    gone = [e for e in rows if e["action"] == "core.policy.unassign"]
+    assert sorted((e["details"]["target_type"], e["details"]["target_id"]) for e in gone) == sorted(
+        [("room", ra), ("room", rb), ("org", None)])
+    assert all(e["details"]["reason"] == "policy deleted" and e["details"]["policy_name"] == "to-delete" for e in gone)
+    deleted = next(e for e in rows if e["action"] == "core.policy.delete")
+    assert deleted["details"]["removed_assignments"] == 3
+
+    async with login_scoped(app, "mgr_del_a", [{"role": "manager", "building_id": a}]) as m:
+        seen = (await m.get(f"{API}/audit", params={"action": "core.policy.unassign"})).json()
+        assert [(e["target_id"], e["details"]["target_id"]) for e in seen] == [(in_a["id"], ra)]
+
+
 # --------------------------------------------------------------------------- tokens
 
 

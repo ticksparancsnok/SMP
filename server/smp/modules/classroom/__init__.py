@@ -305,6 +305,8 @@ class ClassroomModule(Module):
         session = self.remote.get(device.id)
         if session is None or session.ended.is_set():
             return None
+        if not (await screen_params(db, device.org_id, device=device))["enabled"]:
+            return None  # the classroom policy switched monitoring off: no control either (the view ends it too)
         from smp.core.models import ModuleSetting
 
         row = await db.get(ModuleSetting, (device.org_id, "classroom"))

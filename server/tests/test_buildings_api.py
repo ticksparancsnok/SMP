@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from smp.core import db
 from smp.core.models import AuditLog
-from tests.conftest import login_as, login_scoped, make_building
+from tests.conftest import OWN_PW, login_as, login_scoped, make_building
 
 B = "/api/v1/buildings"
 
@@ -208,6 +208,46 @@ async def test_manager_room_writes_stay_in_own_building(app, admin):
         assert (await m.delete(f"/api/v1/rooms/{loose}")).status_code == 403
         assert (await m.delete(f"/api/v1/rooms/{a2}")).status_code == 204
         assert (await m.delete(f"/api/v1/rooms/{a1}")).status_code == 204
+
+
+async def test_a_room_with_roles_or_software_is_not_deleted(app, admin):
+    """Roles and software given for a room would vanish with it: the delete is refused until they are removed."""
+    from smp.core.models import Organization, RoleAssignment, User
+    from smp.core.security import hash_password
+    from smp.modules.software.models import SoftwareAssignment, SoftwarePackage, SoftwareUpload
+
+    _, (a1, a2) = await make_building("Del R", ["Del R1", "Del R2"])
+    async with db.sessionmaker()() as s:
+        org = (await s.execute(select(Organization))).scalar_one()
+        u = User(org_id=org.id, username="teach.only.r1", password_hash=hash_password(OWN_PW),
+                 roles=[RoleAssignment(org_id=org.id, role="teacher", room_id=uuid.UUID(a1))])
+        s.add(u)
+        await s.commit()
+        user_id = str(u.id)
+
+    r = await admin.delete(f"/api/v1/rooms/{a1}")
+    assert r.status_code == 409 and r.json()["code"] == "rooms.in_use", r.text
+    assert (r.json()["params"]["roles"], r.json()["params"]["software"]) == (1, 0)
+    assert (await admin.get(f"/api/v1/users/{user_id}")).json()["roles"]  # she keeps her role
+    r = await admin.put(f"/api/v1/users/{user_id}/roles", json=[{"role": "teacher", "room_id": a2}])
+    assert r.status_code == 200, r.text
+    assert (await admin.delete(f"/api/v1/rooms/{a1}")).status_code == 204
+
+    async with db.sessionmaker()() as s:
+        org = (await s.execute(select(Organization))).scalar_one()
+        up = SoftwareUpload(org_id=org.id, sha256="0" * 64, size=1, kind="msi", file_name="app.msi")
+        s.add(up)
+        await s.flush()
+        pkg = SoftwarePackage(org_id=org.id, name="Del R app", upload_id=up.id)
+        s.add(pkg)
+        await s.flush()
+        s.add(SoftwareAssignment(org_id=org.id, package_id=pkg.id, target_type="room", room_id=uuid.UUID(a2),
+                                 action="install"))
+        await s.commit()
+    r = await admin.put(f"/api/v1/users/{user_id}/roles", json=[{"role": "teacher"}])
+    assert r.status_code == 200, r.text
+    r = await admin.delete(f"/api/v1/rooms/{a2}")
+    assert r.status_code == 409 and (r.json()["params"]["roles"], r.json()["params"]["software"]) == (0, 1)
 
 
 async def test_manager_of_two_buildings_moves_between_them(app, admin):

@@ -223,6 +223,8 @@ const hu: Dictionary = {
   'code.buildings.name_taken': 'Már van „{name}” nevű épület.',
   'code.buildings.not_empty': (p) =>
     `Az épületben még van ${n(p, 'rooms')} terem, ${n(p, 'policies')} szabály és ${n(p, 'schedules')} időbeosztás: előbb helyezd át vagy töröld őket.`,
+  'code.rooms.in_use': (p) =>
+    `Ehhez a teremhez még ${n(p, 'roles')} szerepkör és ${n(p, 'software')} program-hozzárendelés tartozik: előbb vedd el őket (a szerepköröket a Felhasználóknál, a programokat a Programtelepítésnél).`,
   'code.rooms.subnets_unit_only': 'Egy terem alhálózatait csak az egységvezetők és az adminisztrátorok állíthatják be.',
   'code.agent.room_required': 'Válassz ehhez a géphez egyet a saját termeid közül.',
   'code.agent.room_out_of_scope': 'A gép hálózata nem a saját épületeid egyik terme; válassz inkább egy termet.',
@@ -1182,6 +1184,7 @@ const hu: Dictionary = {
   'classroom.remote_reason.classroom.remote_unsupported': 'A gép ügynöke túl régi a távvezérléshez; magától frissül arra a verzióra, amit az SMP kínál.',
   'classroom.remote_reason.classroom.remote_locked': 'A gép zárolva van: a vezérléshez oldd fel.',
   'classroom.remote_reason.classroom.remote_staff_session': 'A gépen egy tanár van bejelentkezve, ezért nem vezérelhető távolról.',
+  'classroom.remote_reason.classroom.remote_monitoring_off': 'Ezen a gépen ki van kapcsolva a monitorozás (szabályzat), ezért nem vezérelhető távolról.',
   'classroom.remote_reason.classroom.remote_busy': 'Ezt a gépet most valaki más vezérli.',
   'classroom.remote_reason.classroom.remote_taken_over': 'A távvezérlés egy másik ablakban folytatódik.',
   'classroom.remote_reason.classroom.remote_closed': 'A távvezérlés véget ért.',
@@ -1411,6 +1414,7 @@ const hu: Dictionary = {
   'audit.action.directory.sync': 'Címtár szinkronizálva',
   'audit.action.directory.sync.error': 'Címtár-szinkronizálás sikertelen',
   'audit.action.directory.external_sync': 'Külső címtár szinkronizálva',
+  'audit.action.directory.external_rebind': 'Felhasználó másik címtárobjektumhoz kötve',
   'audit.action.directory.user.activated': 'Címtárfiók aktiválva',
   'audit.action.directory.user.error': 'Címtárfiók hiba',
   'audit.action.dns.blocklist.import': 'Tiltólista importálva',

@@ -7,15 +7,19 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import column, func, select, table
 
 from smp.core.api import ORMModel
 from smp.core.context import Ctx, require
 from smp.core.errors import AppError
-from smp.core.models import Building, Device, Room, TargetType
+from smp.core.models import Building, Device, RoleAssignment, Room, TargetType
 from smp.core.policy import emit_policy_changed, remove_assignments_for
 
 router = APIRouter(prefix="/rooms", tags=["rooms"])
+
+# The software module's assignments (its table; core doesn't import module models). The table exists whether
+# or not the module is on, so a room with software assigned is never deleted from under it.
+_SOFTWARE_ASSIGNMENTS = table("software_assignments", column("room_id"))
 
 
 def _normalise_subnets(v: list[str] | None) -> list[str] | None:
@@ -174,6 +178,19 @@ async def update_room(
 async def delete_room(room_id: uuid.UUID, ctx: Ctx = Depends(require("core.rooms.write", any_room=True))):
     room = await ctx.get(Room, room_id)
     ctx.check("core.rooms.write", room_id=room.id)
+    # Roles and software given for this room would go with it (ON DELETE CASCADE) without a trace: a teacher
+    # whose only role it was would be left with none (and lose her domain account). So the delete is refused
+    # until they are removed.
+    roles = (await ctx.db.scalar(select(func.count()).where(RoleAssignment.room_id == room.id))) or 0
+    software = (await ctx.db.scalar(select(func.count()).where(_SOFTWARE_ASSIGNMENTS.c.room_id == room.id))) or 0
+    if roles or software:
+        raise AppError(
+            409,
+            "rooms.in_use",
+            "roles or software are still assigned for this room: remove them first",
+            roles=roles,
+            software=software,
+        )
     removed = await remove_assignments_for(ctx, TargetType.ROOM, room.id)
     ctx.audit("core.room.delete", room, {"name": room.name, "removed_assignments": removed})
     ctx.emit("core.room.deleted", _event(room))

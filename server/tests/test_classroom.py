@@ -97,9 +97,8 @@ async def test_frames_flow_only_while_watched(app, admin):
         assert thumb["width"] == 480 and thumb["screen_width"] == 1920 and 0 <= thumb["age_s"] < 5
         r = await t.get(f"/api/v1/classroom/devices/{view['devices'][0]['id']}/frame")
         assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg" and r.content == JPEG
-        again = await t.get(f"/api/v1/classroom/devices/{view['devices'][0]['id']}/frame",
-                            headers={"if-none-match": r.headers["etag"]})
-        assert again.status_code == 304 and again.content == b""  # unchanged: nothing re-sent
+        # never kept by the browser (not even in its disk cache): memory only, on both sides
+        assert r.headers["cache-control"] == "no-store" and "etag" not in r.headers
 
         # enlarge PC2: only it gets the full-size request
         await t.post(f"/api/v1/classroom/rooms/{room['id']}/watch", json={"session": sid, "detail_device_id": view["devices"][1]["id"]})

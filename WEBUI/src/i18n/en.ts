@@ -228,6 +228,8 @@ const en = {
   'code.buildings.name_taken': 'A building named {name} already exists.',
   'code.buildings.not_empty': (p) =>
     `The building still has ${plural(n(p, 'rooms'), 'room', 'rooms')}, ${plural(n(p, 'policies'), 'policy', 'policies')} and ${plural(n(p, 'schedules'), 'schedule', 'schedules')}: move or delete them first.`,
+  'code.rooms.in_use': (p) =>
+    `This room still has ${plural(n(p, 'roles'), 'role', 'roles')} and ${plural(n(p, 'software'), 'software assignment', 'software assignments')}: remove them first (roles under Users, software under Software deployment).`,
   'code.rooms.subnets_unit_only': "Only unit managers and administrators can set a room's subnets.",
   'code.agent.room_required': 'Choose one of your rooms for this computer.',
   'code.agent.room_out_of_scope': "This computer's network is not a room of your buildings; choose a room instead.",
@@ -1191,6 +1193,7 @@ const en = {
   'classroom.remote_reason.classroom.remote_unsupported': 'This computer\'s agent is too old for remote control; it updates itself to the version SMP offers.',
   'classroom.remote_reason.classroom.remote_locked': 'The computer is locked: unlock it to control it.',
   'classroom.remote_reason.classroom.remote_staff_session': 'A staff member is logged in at this computer: it can\'t be remote controlled.',
+  'classroom.remote_reason.classroom.remote_monitoring_off': 'Monitoring is switched off for this computer (policy): it can\'t be remote controlled.',
   'classroom.remote_reason.classroom.remote_busy': 'Someone else is controlling this computer.',
   'classroom.remote_reason.classroom.remote_taken_over': 'Remote control continues in another window.',
   'classroom.remote_reason.classroom.remote_closed': 'Remote control ended.',
@@ -1421,6 +1424,7 @@ const en = {
   'audit.action.directory.sync': 'Directory synced',
   'audit.action.directory.sync.error': 'Directory sync failed',
   'audit.action.directory.external_sync': 'External directory synced',
+  'audit.action.directory.external_rebind': 'User bound to another directory object',
   'audit.action.directory.user.activated': 'Directory account activated',
   'audit.action.directory.user.error': 'Directory account error',
   'audit.action.dns.blocklist.import': 'Blocklist imported',

@@ -239,6 +239,68 @@ async def test_control_ends_when_the_right_to_it_does(app, admin, monkeypatch):
     assert sorted(reasons) == ["access lost", "access lost", "signed out"]
 
 
+async def test_policy_without_monitoring_allows_no_control(app, admin, monkeypatch):
+    """A classroom policy with monitoring switched off (e.g. outside lessons) refuses remote control, gives
+    the PC no "remote" entry, and ends a session that is running when it takes effect."""
+    from smp.modules.classroom import api as classroom_api
+
+    monkeypatch.setattr(classroom_api, "REMOTE_RECHECK_S", 0.05)
+    room, (pc,), (device_id,) = await setup(app, admin)
+    path = f"/api/v1/classroom/devices/{device_id}/remote"
+    ws = await WsClient(app, path, cookie_of(admin)).connect()
+    assert (await ws.json())["type"] == "ready"
+    assert await remote_of(pc) is not None
+
+    off = (await admin.post("/api/v1/policies", json={"kind": "classroom", "name": "Off", "data": {"enabled": False}})).json()
+    r = await admin.post("/api/v1/policy-assignments", json={"policy_id": off["id"], "target_type": "room",
+                                                             "target_id": room["id"]})
+    assert r.status_code == 201, r.text
+    assert await remote_of(pc) is None  # not even before the view notices
+    assert await ws.close_code() == (4000, "classroom.remote_monitoring_off")
+    assert await (await WsClient(app, path, cookie_of(admin)).connect()).close_code() == (4409, "classroom.remote_monitoring_off")
+    assert await remote_of(pc) is None
+
+
+async def test_leaving_during_the_handshake_ends_control(app, admin, monkeypatch):
+    """A browser that goes before the session is set up (Stop pressed at once, the Wi-Fi drops) still ends
+    it: the PC stops, the end is audited, and someone else may take control."""
+    from smp.modules.classroom import api as classroom_api
+
+    room, (pc,), (device_id,) = await setup(app, admin)
+    path = f"/api/v1/classroom/devices/{device_id}/remote"
+
+    async def gone(websocket, data):
+        raise classroom_api.WebSocketDisconnect(1001)  # the browser left before "ready" reached it
+
+    with monkeypatch.context() as m:
+        m.setattr(classroom_api.WebSocket, "send_json", gone)
+        ws = WsClient(app, path, cookie_of(admin))
+        ws.task = asyncio.create_task(app(ws.scope, ws.to_app.get, ws.from_app.put))
+        await ws.to_app.put({"type": "websocket.connect"})
+        with pytest.raises(classroom_api.WebSocketDisconnect):
+            await asyncio.wait_for(ws.task, 5)
+    assert await remote_of(pc) is None
+    stops = (await admin.get("/api/v1/audit", params={"action": "classroom.remote.stop"})).json()
+    assert [e["details"]["reason"] for e in stops] == ["closed"]
+
+    async with login_as(app, admin, "teacher.h", [{"role": "teacher", "room_id": room["id"]}]) as t:
+        other = await WsClient(app, path, cookie_of(t)).connect()
+        assert (await other.json())["type"] == "ready"
+        await other.leave()
+
+
+def test_ended_sessions_are_forgotten():
+    from smp.modules.classroom.remote import RemoteSessions
+
+    sessions = RemoteSessions()
+    s = RemoteSession(uuid.uuid4(), None, uuid.uuid4(), "pc", uuid.uuid4(), "teacher")
+    sessions.start(s)
+    sessions.end_devices({s.device_id}, "locked")
+    assert s.ended.is_set() and s.end_reason == "locked" and sessions.get(s.device_id) is None
+    sessions.finish(s, "locked")  # its view finishing it afterwards changes nothing
+    assert sessions.get(s.device_id) is None
+
+
 async def test_old_agents_cant_be_controlled(app, admin):
     room, (pc,), (device_id,) = await setup(app, admin, capable=False)
     assert not (await admin.get(f"/api/v1/classroom/rooms/{room['id']}")).json()["devices"][0]["can_remote"]

@@ -267,7 +267,27 @@ async def update_policy(
 async def delete_policy(policy_id: uuid.UUID, ctx: Ctx = Depends(require("core.policies.write", any_room=True))):
     p = await ctx.get(Policy, policy_id)
     await _check_owner(ctx, p.building_id)
-    ctx.audit("core.policy.delete", p, {"kind": p.kind, "name": p.name})
+    # Its assignments go with it. Each is removed and audited here (not left to the database's cascade),
+    # with the buildings of its target, so the managers of the rooms it applied to see that it is gone.
+    assignments = (
+        await ctx.db.execute(select(PolicyAssignment).where(PolicyAssignment.org_id == ctx.org_id,
+                                                            PolicyAssignment.policy_id == p.id))
+    ).scalars().all()
+    for a in assignments:
+        target: Any = None
+        if a.target_type != TargetType.ORG and a.target_id is not None:
+            target = await ctx.db.get(_TARGET_MODELS[TargetType(a.target_type)], a.target_id)
+            if target is not None and target.org_id != ctx.org_id:
+                target = None
+        ctx.audit(
+            "core.policy.unassign",
+            a,
+            {"policy_id": str(p.id), "policy_name": p.name, "kind": p.kind, "target_type": a.target_type,
+             "target_id": _str_or_none(a.target_id), "reason": "policy deleted"},
+            building_ids=await _audit_buildings(ctx, TargetType(a.target_type), target),
+        )
+        await ctx.db.delete(a)
+    ctx.audit("core.policy.delete", p, {"kind": p.kind, "name": p.name, "removed_assignments": len(assignments)})
     emit_policy_changed(ctx, policy_id=p.id, kind=p.kind)
     await ctx.db.delete(p)
     await ctx.commit()

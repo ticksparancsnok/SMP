@@ -19,7 +19,7 @@ import pytest
 from sqlalchemy import select
 
 from smp.core import db
-from smp.core.models import AuthSession, ModuleSetting, RoleAssignment, User
+from smp.core.models import AuditLog, AuthSession, ModuleSetting, RoleAssignment, User
 from smp.core.orgs import unit_of
 from smp.modules.directory import ldapconn, lookup
 from smp.modules.directory.external import sync_external
@@ -230,6 +230,45 @@ async def test_roles_follow_the_groups_and_only_those_roles(app, org, ad):
     await sync(org)
     anna = await stored_user("anna")
     assert roles_of(anna) == {("manager", False), ("student", False)} and anna.disabled is False
+
+
+async def audits(action: str) -> list[AuditLog]:
+    async with db.sessionmaker()() as s:
+        return list((await s.execute(select(AuditLog).where(AuditLog.action == action).order_by(AuditLog.id))).scalars())
+
+
+async def test_the_audit_names_what_changed_for_each_user(app, org, ad):
+    anna = ad.user("anna", STUDENTS_DN)
+    bela = ad.user("bela", STUDENTS_DN)
+    ad.user("tanar3", STAFF_DN)
+    await settings(org)
+    await sync(org)
+    ad.groups[STUDENTS_DN]["members"].remove(anna)
+    ad.groups[STAFF_DN]["members"].append(anna)
+    ad.users[bela]["sam"] = "bela.k"
+    assert (await sync(org))["updated"] == 2
+    entry = (await audits("directory.external_sync"))[-1]
+    assert entry.details is not None and entry.details["updated"] == 2
+    assert sorted(entry.details["changes"], key=lambda c: c["user"]) == [
+        {"user": "anna", "roles_added": ["teacher"], "roles_removed": ["student"]},
+        {"user": "bela.k", "fields": ["username"], "old_username": "bela"},
+    ]
+
+
+async def test_an_account_bound_to_another_directory_object_gets_its_own_audit_entry(app, org, ad):
+    old_guid = str(uuid.uuid4())  # the object it followed is gone from the directory
+    boss = await mk_local(org, "boss", auth="ldap", external_id=old_guid, roles=[("unit_manager", None)])
+    dn = ad.user("boss", STUDENTS_DN)
+    await settings(org)
+    await sync(org)
+    new_guid = str(ad.users[dn]["guid"])
+    assert (await stored_user("boss")).external_id == new_guid
+    (entry,) = await audits("directory.external_rebind")
+    assert (entry.target_type, entry.target_id, entry.actor_name) == ("user", str(boss.id), "directory")
+    assert entry.details == {"user": "boss", "old_guid": old_guid, "new_guid": new_guid, "dn": dn,
+                             "roles": ["unit_manager"]}
+    await sync(org)
+    assert len(await audits("directory.external_rebind")) == 1  # once, not at every run
 
 
 async def test_a_user_who_left_both_groups_is_disabled_and_enabled_again(app, org, ad):

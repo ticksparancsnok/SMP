@@ -131,7 +131,9 @@ async def list_devices(
     if online:  # active and heard from lately, as the home page counts them
         stmt = stmt.where(Device.status == DeviceStatus.ACTIVE, Device.last_seen_at >= utcnow() - ONLINE_WINDOW)
     total = await ctx.db.scalar(stmt.with_only_columns(func.count()).order_by(None))
-    rows = await ctx.db.execute(stmt.order_by(Device.hostname).limit(limit).offset(offset))
+    # Hostnames repeat (a reinstalled or retired PC, a manual entry): the id makes the order total, so pages
+    # neither skip nor repeat devices.
+    rows = await ctx.db.execute(stmt.order_by(Device.hostname, Device.id).limit(limit).offset(offset))
     return Page(items=list(rows.scalars()), total=total or 0)
 
 

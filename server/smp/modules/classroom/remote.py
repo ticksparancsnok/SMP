@@ -126,8 +126,8 @@ class RemoteSessions:
 
     def end_devices(self, device_ids: set[uuid.UUID], reason: str) -> None:
         for device_id in device_ids:
-            if (s := self._by_device.get(device_id)) is not None:
-                s.end(reason)  # its WebSocket notices and finishes it
+            if (s := self._by_device.pop(device_id, None)) is not None:
+                s.end(reason)  # its WebSocket notices it and audits the end
 
     def end_org(self, org_id: uuid.UUID, reason: str) -> None:
         self.end_devices({d for d, s in self._by_device.items() if s.org_id == org_id}, reason)

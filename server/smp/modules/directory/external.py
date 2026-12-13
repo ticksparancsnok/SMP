@@ -146,18 +146,19 @@ def _read(unit: Unit, refs: dict[str, str]) -> _Read:
 # --------------------------------------------------------------------------- applying
 
 
-def _set_roles(u: User, want: dict[str, bool]) -> bool:
-    """Make the school-wide assignments of the roles in `want` match. Returns whether anything changed."""
+def _set_roles(u: User, want: dict[str, bool]) -> tuple[list[str], list[str]]:
+    """Make the school-wide assignments of the roles in `want` match. Returns the roles added and removed."""
     org_wide = {ra.role: ra for ra in u.roles if ra.room_id is None and ra.building_id is None}
-    changed = False
+    added: list[str] = []
+    removed: list[str] = []
     for role, wanted in want.items():
         if wanted and role not in org_wide:
             u.roles.append(RoleAssignment(org_id=u.org_id, role=role))
-            changed = True
+            added.append(role)
         elif not wanted and role in org_wide:
             u.roles.remove(org_wide[role])
-            changed = True
-    return changed
+            removed.append(role)
+    return added, removed
 
 
 async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read) -> dict[str, Any]:
@@ -168,6 +169,7 @@ async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read)
     ext_guids = set(people)
     created: list[str] = []
     changed_users: dict[uuid.UUID, tuple[str, str]] = {}  # id -> (event subject, username)
+    changes: dict[uuid.UUID, dict[str, Any]] = {}  # id -> what changed for an existing user (named in the audit entry)
     disabled: list[str] = []
     enabled: list[str] = []
     staff_sid: str | None | Literal[False] = False  # False: leave as is; None: no staff mapping any more
@@ -218,6 +220,18 @@ async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read)
             if u.id not in changed_users or subject == "core.user.created":
                 changed_users[u.id] = (subject, u.username)
 
+        def note_roles(u: User, added: list[str], removed: list[str]) -> bool:
+            """Record a role change of an existing user (for the audit entry); whether there was one."""
+            if added or removed:
+                change = changes.setdefault(u.id, {"user": u.username})
+                change |= {k: v for k, v in (("roles_added", added), ("roles_removed", removed)) if v}
+            return bool(added or removed)
+
+        def note_fields(u: User, fields: list[str], **extra: Any) -> None:
+            change = changes.setdefault(u.id, {"user": u.username})
+            change["fields"] = [*change.get("fields", []), *fields]
+            change |= extra
+
         async def set_disabled(u: User, off: bool, guid: str, why: str) -> None:
             row = rows.get(str(u.id)) or await put_row(KIND_USER, str(u.id), guid, None, None, "")
             if off and not u.disabled:
@@ -257,6 +271,16 @@ async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read)
                     counts["skipped"] += 1
                     continue
                 u = c
+                if u.external_id and u.external_id != guid:
+                    # The account was bound to another directory object, which is gone: it now follows this one,
+                    # keeping its SMP roles. Worth an entry of its own.
+                    s.add(AuditLog(
+                        org_id=org_id, actor_type="system", actor_name="directory", action="directory.external_rebind",
+                        target_type="user", target_id=str(u.id),
+                        details={"user": u.username, "old_guid": u.external_id, "new_guid": guid, "dn": p.dn,
+                                 "roles": sorted({ra.role for ra in u.roles})},
+                    ))
+                    log.info("directory: external user %s now follows another directory object", u.username)
                 u.external_id = guid
             ad_off = bool(p.uac & UAC_DISABLED)
             name = p.name or p.sam
@@ -281,13 +305,17 @@ async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read)
                 counts["created"] += 1
                 note(u, "core.user.created")
             else:
-                changed = _set_roles(u, want_of(guid))
+                changed = note_roles(u, *_set_roles(u, want_of(guid)))
                 if u.display_name != name[:200]:
                     u.display_name, changed = name[:200], True
+                    note_fields(u, ["display_name"])
                 if u.username != sam and named.get(sam) in (None, u):
+                    note_fields(u, ["username"], old_username=u.username)
                     u.username, changed = sam, True
+                    changes[u.id]["user"] = sam
                 if (mail := free_mail(p, u.id)) and (u.email or "").lower() != mail.lower():
                     u.email, changed = mail, True
+                    note_fields(u, ["email"])
                 if changed:
                     note(u, "core.user.updated")
             done.add(u.id)
@@ -299,7 +327,7 @@ async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read)
             for guid, u in synced.items():
                 if u.id in done or guid in ext_guids:
                     continue
-                if _set_roles(u, want_of(guid)):
+                if note_roles(u, *_set_roles(u, want_of(guid))):
                     note(u, "core.user.updated")
                 if not read.errors and not u.roles:
                     await set_disabled(u, True, guid, "left the groups")
@@ -316,7 +344,7 @@ async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read)
             s.add(AuditLog(
                 org_id=org_id, actor_type="system", actor_name="directory", action="directory.external_sync",
                 details={"created": created[:MAX_LISTED], "disabled": disabled[:MAX_LISTED], "enabled": enabled[:MAX_LISTED],
-                         "updated": counts["updated"], "errors": read.errors},
+                         "updated": counts["updated"], "changes": list(changes.values())[:MAX_LISTED], "errors": read.errors},
             ))
         await s.commit()
 

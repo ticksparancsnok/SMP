@@ -353,11 +353,8 @@ async def get_frame(device_id: uuid.UUID, request: Request, kind: Literal["thumb
     frame = _mod(request).frames.get(device.id, kind)
     if frame is None:
         raise AppError(status.HTTP_404_NOT_FOUND, "classroom.no_frame", "no current screen", entity="Frame")
-    etag = f'"{device.id.hex[:8]}-{kind}-{frame.at:.3f}"'
-    headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers=headers)  # the browser has it: no bytes sent
-    return Response(frame.jpeg, media_type="image/jpeg", headers=headers)
+    # no-store: a picture of a student's screen must not end up in the teacher's browser cache (on disk).
+    return Response(frame.jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 # --------------------------------------------------------------------------- layout
@@ -589,68 +586,79 @@ async def remote_control(websocket: WebSocket, device_id: uuid.UUID):
     JSON text message (sizes) followed by a binary message (the JPEG). Closing it ends
     control."""
     mod = websocket.app.state.registry.get("classroom")
-    async with db.sessionmaker()() as s:
-        ctx = await websocket_ctx(websocket, s)
-        if ctx is None:
-            return await _refuse(websocket, WS_NOT_SIGNED_IN, "auth.not_authenticated")
-        device = await s.get(Device, device_id)
-        if device is None or device.org_id != ctx.org_id or device.agent_id is None or device.room_id is None:
-            return await _refuse(websocket, WS_NOT_FOUND, "not_found")
-        if not ctx.principal.can(CONTROL, device.room_id):
-            return await _refuse(websocket, WS_FORBIDDEN, "permission.missing")
-        if "remote" not in (device.agent_capabilities or []):
-            return await _refuse(websocket, WS_UNSUPPORTED, "classroom.remote_unsupported")
-        if is_staff(device, await staff_exemption_enabled(s, ctx.org_id)):
-            return await _refuse(websocket, WS_CONFLICT, "classroom.remote_staff_session")
-        locked = await s.scalar(select(func.count()).where(ClassroomLock.device_id == device.id,
-                                                            ClassroomLock.room_id == device.room_id))
-        if locked:
-            return await _refuse(websocket, WS_CONFLICT, "classroom.remote_locked")
-        current = mod.remote.get(device.id)
-        if current is not None and current.user_id != ctx.principal.id:
-            return await _refuse(websocket, WS_CONFLICT, "classroom.remote_busy")
-        # The same teacher again (a second tab, a reload): the new view takes over.
-        session = RemoteSession(device.id, device.room_id, ctx.org_id, device.hostname, ctx.principal.id,
-                                ctx.principal.name)
-        mod.remote.start(session)
-        room = await s.get(Room, device.room_id)
-        ctx.audit("classroom.remote.start", room, {"device_id": str(device.id), "hostname": device.hostname,
-                                                    "user": device.logged_in_user})
-        await ctx.commit()
-        hostname, user = device.hostname, device.logged_in_user
-
-    await websocket.accept()
-    await _remote_config_changed(websocket, ctx.org_id, "remote control started")
-    await websocket.send_json({"type": "ready", "hostname": hostname, "user": user})
-    tasks = [asyncio.create_task(_forward_frames(websocket, session)),
-             asyncio.create_task(_receive_input(websocket, session)),
-             asyncio.create_task(_recheck(websocket, session)),
-             asyncio.create_task(session.ended.wait())]
+    session: RemoteSession | None = None
+    tasks: list[asyncio.Task] = []
     try:
+        async with db.sessionmaker()() as s:
+            ctx = await websocket_ctx(websocket, s)
+            if ctx is None:
+                return await _refuse(websocket, WS_NOT_SIGNED_IN, "auth.not_authenticated")
+            device = await s.get(Device, device_id)
+            if device is None or device.org_id != ctx.org_id or device.agent_id is None or device.room_id is None:
+                return await _refuse(websocket, WS_NOT_FOUND, "not_found")
+            if not ctx.principal.can(CONTROL, device.room_id):
+                return await _refuse(websocket, WS_FORBIDDEN, "permission.missing")
+            if "remote" not in (device.agent_capabilities or []):
+                return await _refuse(websocket, WS_UNSUPPORTED, "classroom.remote_unsupported")
+            if not (await screen_params(s, ctx.org_id, device=device))["enabled"]:
+                return await _refuse(websocket, WS_CONFLICT, "classroom.remote_monitoring_off")
+            if is_staff(device, await staff_exemption_enabled(s, ctx.org_id)):
+                return await _refuse(websocket, WS_CONFLICT, "classroom.remote_staff_session")
+            locked = await s.scalar(select(func.count()).where(ClassroomLock.device_id == device.id,
+                                                                ClassroomLock.room_id == device.room_id))
+            if locked:
+                return await _refuse(websocket, WS_CONFLICT, "classroom.remote_locked")
+            current = mod.remote.get(device.id)
+            if current is not None and not current.ended.is_set() and current.user_id != ctx.principal.id:
+                return await _refuse(websocket, WS_CONFLICT, "classroom.remote_busy")
+            # The same teacher again (a second tab, a reload): the new view takes over. From here on the
+            # `finally` below ends the session, whatever happens (the browser may leave during the handshake).
+            session = RemoteSession(device.id, device.room_id, ctx.org_id, device.hostname, ctx.principal.id,
+                                    ctx.principal.name)
+            mod.remote.start(session)
+            room = await s.get(Room, device.room_id)
+            ctx.audit("classroom.remote.start", room, {"device_id": str(device.id), "hostname": device.hostname,
+                                                        "user": device.logged_in_user})
+            await ctx.commit()
+            hostname, user = device.hostname, device.logged_in_user
+
+        await websocket.accept()
+        await _remote_config_changed(websocket, ctx.org_id, "remote control started")
+        await websocket.send_json({"type": "ready", "hostname": hostname, "user": user})
+        tasks = [asyncio.create_task(_forward_frames(websocket, session)),
+                 asyncio.create_task(_receive_input(websocket, session)),
+                 asyncio.create_task(_recheck(websocket, session)),
+                 asyncio.create_task(session.ended.wait())]
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
         for t in tasks:
             t.cancel()
-        reason = session.end_reason or "closed"
-        mod.remote.finish(session, reason)
-        with contextlib.suppress(Exception):  # the browser may be gone already
-            await websocket.close(code=WS_ENDED, reason=f"classroom.remote_{reason.replace(' ', '_')}")
-        async with db.sessionmaker()() as s:
-            s.add(AuditLog(org_id=session.org_id, actor_type="user", actor_id=str(session.user_id),
-                           actor_name=session.user_name, action="classroom.remote.stop", target_type="room",
-                           target_id=str(session.room_id), details={"device_id": str(session.device_id),
-                                                                    "hostname": session.hostname, "reason": reason,
-                                                                    "seconds": session.seconds()},
-                           building_ids=room_building_ids(session.room_id)))
-            await s.commit()
-        await _remote_config_changed(websocket, session.org_id, "remote control ended")
+        if session is not None:
+            await _remote_finished(websocket, mod.remote, session)
+
+
+async def _remote_finished(websocket: WebSocket, remote: RemoteSessions, session: RemoteSession) -> None:
+    """End a session that was started: forget it, close the view, audit the end and tell the PC."""
+    reason = session.end_reason or "closed"
+    remote.finish(session, reason)
+    with contextlib.suppress(Exception):  # the browser may be gone already
+        await websocket.close(code=WS_ENDED, reason=f"classroom.remote_{reason.replace(' ', '_')}")
+    async with db.sessionmaker()() as s:
+        s.add(AuditLog(org_id=session.org_id, actor_type="user", actor_id=str(session.user_id),
+                       actor_name=session.user_name, action="classroom.remote.stop", target_type="room",
+                       target_id=str(session.room_id), details={"device_id": str(session.device_id),
+                                                                "hostname": session.hostname, "reason": reason,
+                                                                "seconds": session.seconds()},
+                       building_ids=room_building_ids(session.room_id)))
+        await s.commit()
+    await _remote_config_changed(websocket, session.org_id, "remote control ended")
 
 
 async def _recheck(websocket: WebSocket, session: RemoteSession) -> None:
     """Control lasts only as long as the right to it: every REMOTE_RECHECK_S the checks made when the view
     opened are made again, so a teacher who is signed out, disabled or moved to another room, or whose PC
-    is moved to another room, loses control at once rather than when the tab closes. A check that can't be
-    made (the database unreachable) ends control too."""
+    is moved to another room or has monitoring switched off by its classroom policy, loses control at once
+    rather than when the tab closes. A check that can't be made (the database unreachable) ends control too."""
     while True:
         await asyncio.sleep(REMOTE_RECHECK_S)
         try:
@@ -673,6 +681,8 @@ async def _remote_denied(websocket: WebSocket, session: RemoteSession) -> str | 
         if (device is None or device.org_id != session.org_id or device.room_id is None
                 or device.room_id != session.room_id or not ctx.principal.can(CONTROL, device.room_id)):
             return "access lost"
+        if not (await screen_params(s, session.org_id, device=device))["enabled"]:
+            return "monitoring off"  # the room's classroom policy switched monitoring off (e.g. the lesson ended)
         if is_staff(device, await staff_exemption_enabled(s, session.org_id)):
             return "staff session"
     return None
