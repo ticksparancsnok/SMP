@@ -15,8 +15,22 @@
 //! | Brave   | `SOFTWARE\Policies\BraveSoftware\Brave` | `DnsOverHttpsMode` | REG_SZ `off` |
 //! | Brave   | the same | `TorDisabled` | REG_DWORD 1 (Tor windows resolve names at the exit node) |
 //! | Vivaldi | `SOFTWARE\Policies\Vivaldi` | `DnsOverHttpsMode` | REG_SZ `off` |
+//! | Chromium | `SOFTWARE\Policies\Chromium` | `DnsOverHttpsMode` | REG_SZ `off` (Chromium builds, also portable and ungoogled ones) |
 //!
-//! Opera reads no machine policy (no key to write): nothing is added for it.
+//! A proxy set in the browser or in the user's own Windows settings (no admin rights needed)
+//! resolves names at the proxy, around the resolver, so the browsers are told to connect directly:
+//!
+//! | browser | key | value | data |
+//! |---|---|---|---|
+//! | Chrome, Edge, Brave, Vivaldi, Chromium | their key above | `ProxyMode` | REG_SZ `direct` |
+//! | Firefox | `SOFTWARE\Policies\Mozilla\Firefox\Proxy` | `Mode` | REG_SZ `none` |
+//! | Firefox | the same | `Locked` | REG_DWORD 1 |
+//!
+//! A school whose browsers must use a proxy sets these by group policy: a value that exists is
+//! never touched (below). (A proxy bypasses the DNS filter anyway: names are resolved there.)
+//!
+//! Opera reads no machine policy (no key to write): nothing is added for it. Nor for browsers
+//! that ignore these keys (Opera GX, Yandex, Firefox forks, Tor Browser): see agent/README.md.
 //!
 //! The school's block list for the browsers (`apply_blocklist`): a site that is blocked by DNS
 //! alone and speaks HTTPS with HSTS shows the browser's certificate error, not SMP's block
@@ -31,8 +45,9 @@
 //! | Firefox | `SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter\Block` | `*://*.example.com/*` | `*://example.com/*` |
 //! | Brave   | `SOFTWARE\Policies\BraveSoftware\Brave\URLBlocklist` | `example.com` | `.example.com` |
 //! | Vivaldi | `SOFTWARE\Policies\Vivaldi\URLBlocklist` | `example.com` | `.example.com` |
+//! | Chromium | `SOFTWARE\Policies\Chromium\URLBlocklist` | `example.com` | `.example.com` |
 //!
-//! (Chrome, Edge, Brave and Vivaldi: a host without a leading dot also covers its subdomains, with the dot it is
+//! (Chrome, Edge, Brave, Vivaldi and Chromium: a host without a leading dot also covers its subdomains, with the dot it is
 //! that exact host only; at most 1000 entries. Firefox: a match pattern `*.host` is the host and
 //! its subdomains; at most 1000 entries.) A list key belongs to us only while it holds exactly
 //! what we wrote: `HKLM\SOFTWARE\SMP\AgentDnsPolicies` has one value per browser, `ok:<count>:
@@ -92,7 +107,7 @@ pub struct Policy {
 #[cfg_attr(not(windows), allow(dead_code))] // the registry key of the Windows backend
 pub const MARKER_KEY: &str = r"SOFTWARE\SMP\AgentDnsPolicies";
 
-pub const POLICIES: [Policy; 7] = [
+pub const POLICIES: [Policy; 15] = [
     Policy { mark: "chrome_doh_mode", key: r"SOFTWARE\Policies\Google\Chrome", name: "DnsOverHttpsMode", data: Data::s("off") },
     Policy { mark: "edge_doh_mode", key: r"SOFTWARE\Policies\Microsoft\Edge", name: "DnsOverHttpsMode", data: Data::s("off") },
     Policy { mark: "firefox_doh_enabled", key: r"SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS", name: "Enabled", data: Data::Dword(0) },
@@ -101,6 +116,14 @@ pub const POLICIES: [Policy; 7] = [
     Policy { mark: "brave_doh_mode", key: r"SOFTWARE\Policies\BraveSoftware\Brave", name: "DnsOverHttpsMode", data: Data::s("off") },
     Policy { mark: "brave_tor_disabled", key: r"SOFTWARE\Policies\BraveSoftware\Brave", name: "TorDisabled", data: Data::Dword(1) },
     Policy { mark: "vivaldi_doh_mode", key: r"SOFTWARE\Policies\Vivaldi", name: "DnsOverHttpsMode", data: Data::s("off") },
+    Policy { mark: "chromium_doh_mode", key: r"SOFTWARE\Policies\Chromium", name: "DnsOverHttpsMode", data: Data::s("off") },
+    Policy { mark: "chrome_proxy_mode", key: r"SOFTWARE\Policies\Google\Chrome", name: "ProxyMode", data: Data::s("direct") },
+    Policy { mark: "edge_proxy_mode", key: r"SOFTWARE\Policies\Microsoft\Edge", name: "ProxyMode", data: Data::s("direct") },
+    Policy { mark: "brave_proxy_mode", key: r"SOFTWARE\Policies\BraveSoftware\Brave", name: "ProxyMode", data: Data::s("direct") },
+    Policy { mark: "vivaldi_proxy_mode", key: r"SOFTWARE\Policies\Vivaldi", name: "ProxyMode", data: Data::s("direct") },
+    Policy { mark: "chromium_proxy_mode", key: r"SOFTWARE\Policies\Chromium", name: "ProxyMode", data: Data::s("direct") },
+    Policy { mark: "firefox_proxy_mode", key: r"SOFTWARE\Policies\Mozilla\Firefox\Proxy", name: "Mode", data: Data::s("none") },
+    Policy { mark: "firefox_proxy_locked", key: r"SOFTWARE\Policies\Mozilla\Firefox\Proxy", name: "Locked", data: Data::Dword(1) },
 ];
 
 /// One browser's block list.
@@ -122,12 +145,13 @@ fn match_pattern(b: &BrowserBlock) -> String {
     if b.exact { format!("*://{}/*", b.host) } else { format!("*://*.{}/*", b.host) }
 }
 
-pub const LISTS: [ListPolicy; 5] = [
+pub const LISTS: [ListPolicy; 6] = [
     ListPolicy { mark: "chrome_url_blocklist", key: r"SOFTWARE\Policies\Google\Chrome\URLBlocklist", entry: url_filter },
     ListPolicy { mark: "edge_url_blocklist", key: r"SOFTWARE\Policies\Microsoft\Edge\URLBlocklist", entry: url_filter },
     ListPolicy { mark: "firefox_website_filter", key: r"SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter\Block", entry: match_pattern },
     ListPolicy { mark: "brave_url_blocklist", key: r"SOFTWARE\Policies\BraveSoftware\Brave\URLBlocklist", entry: url_filter },
     ListPolicy { mark: "vivaldi_url_blocklist", key: r"SOFTWARE\Policies\Vivaldi\URLBlocklist", entry: url_filter },
+    ListPolicy { mark: "chromium_url_blocklist", key: r"SOFTWARE\Policies\Chromium\URLBlocklist", entry: url_filter },
 ];
 
 /// The registry (HKLM), as thin as it can be.
@@ -495,7 +519,7 @@ mod tests {
     fn nothing_there_all_values_are_written_and_recorded() {
         let reg = FakeRegistry::default();
         let report = on(&reg).unwrap();
-        assert_eq!(report.ours.len(), 7);
+        assert_eq!(report.ours.len(), 15);
         assert!(report.left_alone.is_empty());
         assert_eq!(reg.get(r"SOFTWARE\Policies\Google\Chrome", "DnsOverHttpsMode"), Some(Data::s("off")));
         assert_eq!(reg.get(r"SOFTWARE\Policies\Microsoft\Edge", "DnsOverHttpsMode"), Some(Data::s("off")));
@@ -504,12 +528,20 @@ mod tests {
         assert_eq!(reg.get(r"SOFTWARE\Policies\BraveSoftware\Brave", "DnsOverHttpsMode"), Some(Data::s("off")));
         assert_eq!(reg.get(r"SOFTWARE\Policies\BraveSoftware\Brave", "TorDisabled"), Some(Data::Dword(1)));
         assert_eq!(reg.get(r"SOFTWARE\Policies\Vivaldi", "DnsOverHttpsMode"), Some(Data::s("off")));
-        assert_eq!(reg.marks.borrow().len(), 7);
+        // Chromium builds (also portable and ungoogled ones) read their own key
+        assert_eq!(reg.get(r"SOFTWARE\Policies\Chromium", "DnsOverHttpsMode"), Some(Data::s("off")));
+        // no proxy of the user's own: names would be resolved there, around the resolver
+        for key in [r"SOFTWARE\Policies\Google\Chrome", r"SOFTWARE\Policies\Microsoft\Edge", r"SOFTWARE\Policies\BraveSoftware\Brave", r"SOFTWARE\Policies\Vivaldi", r"SOFTWARE\Policies\Chromium"] {
+            assert_eq!(reg.get(key, "ProxyMode"), Some(Data::s("direct")), "{key}");
+        }
+        assert_eq!(reg.get(r"SOFTWARE\Policies\Mozilla\Firefox\Proxy", "Mode"), Some(Data::s("none")));
+        assert_eq!(reg.get(r"SOFTWARE\Policies\Mozilla\Firefox\Proxy", "Locked"), Some(Data::Dword(1)));
+        assert_eq!(reg.marks.borrow().len(), 15);
         assert_eq!(reg.get_mark("brave_tor_disabled").as_deref(), Some("1"));
         assert_eq!(reg.get_mark("firefox_doh_locked").as_deref(), Some("1"));
         // again: the same, nothing new
         let again = on(&reg).unwrap();
-        assert_eq!((again.ours.len(), again.left_alone.len()), (7, 0));
+        assert_eq!((again.ours.len(), again.left_alone.len()), (15, 0));
     }
 
     #[test]
@@ -522,10 +554,10 @@ mod tests {
         assert_eq!(reg.get(POLICIES[0].key, POLICIES[0].name), Some(Data::s("secure")), "not overwritten");
         assert_eq!(reg.get_mark("chrome_doh_mode"), None, "and not recorded as ours");
         assert_eq!(reg.get_mark("firefox_doh_enabled"), None);
-        assert_eq!(reg.marks.borrow().len(), 5);
+        assert_eq!(reg.marks.borrow().len(), 13);
         // off: only what we wrote goes
         let report = off(&reg);
-        assert_eq!(report.ours.len(), 5);
+        assert_eq!(report.ours.len(), 13);
         assert_eq!(reg.get(POLICIES[0].key, POLICIES[0].name), Some(Data::s("secure")));
         assert_eq!(reg.get(POLICIES[2].key, POLICIES[2].name), Some(Data::Dword(0)), "still the school's");
         assert_eq!(reg.get(POLICIES[1].key, POLICIES[1].name), None, "Edge's was ours: gone");
@@ -544,11 +576,27 @@ mod tests {
         let report = off(&reg);
         assert_eq!(reg.get(POLICIES[1].key, POLICIES[1].name), Some(Data::s("automatic")), "left alone");
         assert_eq!(report.left_alone.len(), 2);
-        assert_eq!(report.ours.len(), 5);
+        assert_eq!(report.ours.len(), 13);
         assert!(reg.marks.borrow().is_empty(), "the records go either way");
         // off again: nothing recorded, nothing touched
         assert_eq!(off(&reg), Report::default());
         assert_eq!(reg.get(POLICIES[1].key, POLICIES[1].name), Some(Data::s("automatic")));
+    }
+
+    #[test]
+    fn a_proxy_the_school_sets_by_policy_is_left_alone() {
+        let reg = FakeRegistry::default();
+        let policies = POLICIES;
+        let chrome = policies.iter().find(|p| p.mark == "chrome_proxy_mode").unwrap();
+        let firefox = policies.iter().find(|p| p.mark == "firefox_proxy_mode").unwrap();
+        put(&reg, chrome, Data::s("fixed_servers"));
+        put(&reg, firefox, Data::s("manual"));
+        let report = on(&reg).unwrap();
+        assert_eq!(report.left_alone.len(), 2, "{report:?}");
+        off(&reg);
+        assert_eq!(reg.get(chrome.key, chrome.name), Some(Data::s("fixed_servers")));
+        assert_eq!(reg.get(firefox.key, firefox.name), Some(Data::s("manual")));
+        assert_eq!(reg.get(r"SOFTWARE\Policies\Microsoft\Edge", "ProxyMode"), None, "ours: gone");
     }
 
     #[test]
@@ -566,7 +614,7 @@ mod tests {
         let reg = FakeRegistry::default();
         on(&reg).unwrap();
         put(&reg, &POLICIES[0], Data::s("OFF"));
-        assert_eq!(off(&reg).ours.len(), 7);
+        assert_eq!(off(&reg).ours.len(), 15);
     }
 
     // ---- the browsers' block lists --------------------------------------------------------
@@ -594,6 +642,7 @@ mod tests {
     const FIREFOX: &str = r"SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter\Block";
     const BRAVE: &str = r"SOFTWARE\Policies\BraveSoftware\Brave\URLBlocklist";
     const VIVALDI: &str = r"SOFTWARE\Policies\Vivaldi\URLBlocklist";
+    const CHROMIUM: &str = r"SOFTWARE\Policies\Chromium\URLBlocklist";
 
     fn pair(n: &str, d: &str) -> (String, String) {
         (n.to_string(), d.to_string())
@@ -603,7 +652,7 @@ mod tests {
     fn a_block_list_is_written_as_numbered_values_in_each_browsers_format() {
         let reg = FakeRegistry::default();
         let report = apply_blocklist(&reg, &blocks(&["friv.com", ".exact.example.org", "poki.com"])).unwrap();
-        assert_eq!((report.ours.len(), report.left_alone.len()), (5, 0));
+        assert_eq!((report.ours.len(), report.left_alone.len()), (6, 0));
         assert_eq!(values_of(&reg, CHROME), vec![pair("1", "friv.com"), pair("2", ".exact.example.org"), pair("3", "poki.com")]);
         assert_eq!(values_of(&reg, EDGE), values_of(&reg, CHROME));
         assert_eq!(
@@ -612,13 +661,14 @@ mod tests {
         );
         assert_eq!(values_of(&reg, BRAVE), values_of(&reg, CHROME));
         assert_eq!(values_of(&reg, VIVALDI), values_of(&reg, CHROME));
-        assert_eq!(reg.marks.borrow().len(), 5);
+        assert_eq!(values_of(&reg, CHROMIUM), values_of(&reg, CHROME));
+        assert_eq!(reg.marks.borrow().len(), 6);
         assert!(reg.get_mark("chrome_url_blocklist").unwrap().starts_with("ok:3:"));
         // the secure-DNS values are another matter: nothing of them was written
         assert_eq!(reg.get(POLICIES[0].key, POLICIES[0].name), None);
         // again with the same list: nothing is written (fail_set would show it)
         *reg.fail_set.borrow_mut() = true;
-        assert_eq!(apply_blocklist(&reg, &blocks(&["friv.com", ".exact.example.org", "poki.com"])).unwrap().ours.len(), 5);
+        assert_eq!(apply_blocklist(&reg, &blocks(&["friv.com", ".exact.example.org", "poki.com"])).unwrap().ours.len(), 6);
     }
 
     #[test]
@@ -633,8 +683,8 @@ mod tests {
         assert_eq!(values_of(&reg, CHROME).len(), 3);
         // and it is still ours afterwards: off takes it all
         let off = off(&reg);
-        assert_eq!((off.ours.len(), off.left_alone.len()), (5, 0));
-        for key in [CHROME, EDGE, FIREFOX, BRAVE, VIVALDI] {
+        assert_eq!((off.ours.len(), off.left_alone.len()), (6, 0));
+        for key in [CHROME, EDGE, FIREFOX, BRAVE, VIVALDI, CHROMIUM] {
             assert!(reg.list(key).is_none(), "the keys are gone too");
         }
         assert!(reg.marks.borrow().is_empty());
@@ -645,7 +695,7 @@ mod tests {
         let reg = FakeRegistry::default();
         apply_blocklist(&reg, &blocks(&["a.com"])).unwrap();
         let report = apply_blocklist(&reg, &[]).unwrap();
-        assert_eq!(report.ours.len(), 5);
+        assert_eq!(report.ours.len(), 6);
         assert!(reg.values.borrow().is_empty() && reg.marks.borrow().is_empty());
         assert_eq!(apply_blocklist(&reg, &[]).unwrap(), Report::default(), "nothing there: nothing happens");
     }
@@ -657,14 +707,14 @@ mod tests {
         reg.values.borrow_mut().insert((CHROME.into(), "1".into()), Data::s("school-blocked.example"));
         let report = apply_blocklist(&reg, &blocks(&["a.com", "b.com"])).unwrap();
         assert_eq!(report.left_alone, vec![format!(r"HKLM\{CHROME}")]);
-        assert_eq!(report.ours.len(), 4);
+        assert_eq!(report.ours.len(), 5);
         assert_eq!(values_of(&reg, CHROME), vec![pair("1", "school-blocked.example")], "not even appended to");
         assert_eq!(reg.get_mark("chrome_url_blocklist"), None, "and not recorded as ours");
         // changing the list later does not touch it either, and off leaves it
         apply_blocklist(&reg, &blocks(&["a.com"])).unwrap();
         assert_eq!(values_of(&reg, CHROME), vec![pair("1", "school-blocked.example")]);
         let off = off(&reg);
-        assert_eq!(off.ours.len(), 4);
+        assert_eq!(off.ours.len(), 5);
         assert_eq!(values_of(&reg, CHROME), vec![pair("1", "school-blocked.example")]);
         assert!(reg.list(EDGE).is_none());
     }
@@ -685,7 +735,7 @@ mod tests {
         assert_eq!(reg.get_mark("edge_url_blocklist"), None);
         assert_eq!(reg.get_mark("firefox_website_filter"), None);
         let off = off(&reg);
-        assert_eq!(off.ours.len(), 3, "Chrome, Brave, Vivaldi");
+        assert_eq!(off.ours.len(), 4, "Chrome, Brave, Vivaldi, Chromium");
         assert_eq!(values_of(&reg, EDGE), vec![pair("1", "gpo.example")]);
         assert_eq!(values_of(&reg, FIREFOX).len(), 3);
     }
@@ -698,7 +748,7 @@ mod tests {
             reg.values.borrow_mut().remove(&(key.into(), "1".into()));
         }
         let report = apply_blocklist(&reg, &blocks(&["a.com"])).unwrap();
-        assert_eq!((report.ours.len(), report.left_alone.len()), (5, 0));
+        assert_eq!((report.ours.len(), report.left_alone.len()), (6, 0));
         assert_eq!(values_of(&reg, CHROME), vec![pair("1", "a.com")]);
     }
 
@@ -714,7 +764,7 @@ mod tests {
         assert_eq!(values_of(&reg, CHROME), vec![pair("1", "x.com"), pair("2", "y.com"), pair("3", "c.com")]);
         // trying again finishes it (the half-written list isn't taken for someone else's)
         let report = apply_blocklist(&reg, &blocks(&["x.com", "y.com", "z.com"])).unwrap();
-        assert_eq!((report.ours.len(), report.left_alone.len()), (5, 0));
+        assert_eq!((report.ours.len(), report.left_alone.len()), (6, 0));
         assert_eq!(values_of(&reg, CHROME), vec![pair("1", "x.com"), pair("2", "y.com"), pair("3", "z.com")]);
         // and so would taking it away, from the half-written state
         *reg.fail_after.borrow_mut() = Some(1);
@@ -738,9 +788,9 @@ mod tests {
         let reg = FakeRegistry::default();
         on(&reg).unwrap();
         apply_blocklist(&reg, &blocks(&["a.com"])).unwrap();
-        assert_eq!(reg.marks.borrow().len(), 12);
+        assert_eq!(reg.marks.borrow().len(), 21);
         let report = off(&reg);
-        assert_eq!((report.ours.len(), report.left_alone.len()), (12, 0));
+        assert_eq!((report.ours.len(), report.left_alone.len()), (21, 0));
         assert!(reg.values.borrow().is_empty() && reg.marks.borrow().is_empty());
     }
 
@@ -766,20 +816,20 @@ mod tests {
         let marks_before = reg.marks.borrow().clone();
 
         let report = on(&reg).unwrap();
-        assert_eq!((report.ours.len(), report.left_alone.len()), (7, 0), "{report:?}");
+        assert_eq!((report.ours.len(), report.left_alone.len()), (15, 0), "{report:?}");
         assert_eq!(reg.get_mark("brave_doh_mode").as_deref(), Some("off"));
         assert_eq!(reg.get_mark("vivaldi_doh_mode").as_deref(), Some("off"));
         assert_eq!(reg.get(r"SOFTWARE\Policies\Vivaldi", "DnsOverHttpsMode"), Some(Data::s("off")));
 
         let report = apply_blocklist(&reg, &blocks(&["a.com", ".b.com"])).unwrap();
-        assert_eq!((report.ours.len(), report.left_alone.len()), (5, 0), "{report:?}");
+        assert_eq!((report.ours.len(), report.left_alone.len()), (6, 0), "{report:?}");
         assert_eq!(values_of(&reg, CHROME), chrome_list, "Chrome's list is as it was");
         assert_eq!(values_of(&reg, BRAVE), vec![pair("1", "a.com"), pair("2", ".b.com")]);
         assert_eq!(values_of(&reg, VIVALDI), values_of(&reg, BRAVE));
         for (mark, text) in &marks_before {
             assert_eq!(reg.get_mark(mark).as_ref(), Some(text), "{mark} unchanged");
         }
-        assert_eq!(reg.marks.borrow().len(), 12);
+        assert_eq!(reg.marks.borrow().len(), 21);
     }
 
     #[test]
@@ -821,17 +871,17 @@ mod tests {
         *reg.fail_set.borrow_mut() = true;
         let report = apply_blocklist(&reg, &first).unwrap();
         *reg.fail_set.borrow_mut() = false;
-        assert_eq!((report.ours.len(), report.left_alone.len()), (5, 0), "{report:?}");
-        assert_eq!(reg.marks.borrow().len(), 5);
+        assert_eq!((report.ours.len(), report.left_alone.len()), (6, 0), "{report:?}");
+        assert_eq!(reg.marks.borrow().len(), 6);
         // a changed list reaches every browser
         let second = as_blocks(&hosts(11, "b"));
         let report = apply_blocklist(&reg, &second).unwrap();
-        assert_eq!((report.ours.len(), report.left_alone.len()), (5, 0), "{report:?}");
+        assert_eq!((report.ours.len(), report.left_alone.len()), (6, 0), "{report:?}");
         assert_eq!(values_of(&reg, CHROME).len(), 11);
         assert!(values_of(&reg, CHROME).contains(&pair("10", "b10.example")));
         assert!(values_of(&reg, FIREFOX).contains(&pair("8", "*://b8.example/*")));
         // and an empty one takes them all away
-        assert_eq!(apply_blocklist(&reg, &[]).unwrap().ours.len(), 5);
+        assert_eq!(apply_blocklist(&reg, &[]).unwrap().ours.len(), 6);
         assert!(reg.values.borrow().is_empty() && reg.marks.borrow().is_empty());
     }
 
@@ -847,7 +897,7 @@ mod tests {
             reg.set_mark(l.mark, &fingerprint(&view)).unwrap();
         }
         let report = apply_blocklist(&reg, &as_blocks(&hosts(10, "b"))).unwrap();
-        assert_eq!((report.ours.len(), report.left_alone.len()), (5, 0), "{report:?}");
+        assert_eq!((report.ours.len(), report.left_alone.len()), (6, 0), "{report:?}");
         assert!(values_of(&reg, EDGE).contains(&pair("10", "b10.example")));
     }
 
@@ -858,11 +908,11 @@ mod tests {
             apply_blocklist(&reg, &as_blocks(&hosts(12, "a"))).unwrap();
             reg.marks.borrow_mut().clear(); // what earlier agents did to a list of 10 or more
             if empty {
-                assert_eq!(apply_blocklist(&reg, &[]).unwrap().ours.len(), 5);
+                assert_eq!(apply_blocklist(&reg, &[]).unwrap().ours.len(), 6);
                 assert!(reg.values.borrow().is_empty() && reg.marks.borrow().is_empty());
             } else {
                 let report = apply_blocklist(&reg, &as_blocks(&hosts(3, "b"))).unwrap();
-                assert_eq!((report.ours.len(), report.left_alone.len()), (5, 0), "{report:?}");
+                assert_eq!((report.ours.len(), report.left_alone.len()), (6, 0), "{report:?}");
                 assert_eq!(values_of(&reg, VIVALDI), vec![pair("1", "b1.example"), pair("2", "b2.example"), pair("3", "b3.example")]);
             }
         }
@@ -870,7 +920,7 @@ mod tests {
         let reg = FakeRegistry::default();
         apply_blocklist(&reg, &as_blocks(&hosts(10, "a"))).unwrap();
         reg.marks.borrow_mut().clear();
-        assert_eq!(off(&reg).ours.len(), 5);
+        assert_eq!(off(&reg).ours.len(), 6);
         assert!(reg.values.borrow().is_empty());
     }
 

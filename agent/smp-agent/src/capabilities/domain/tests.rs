@@ -121,6 +121,27 @@ fn nothing_happens_without_join_data() {
 }
 
 #[test]
+fn a_pc_the_server_has_as_joined_but_in_a_workgroup_says_so_and_joins_again_with_new_data() {
+    // reinstalled from an image and approved as the same device: the server still has it joined
+    let mut rig = Rig::new();
+    for server_state in ["joined", "joined_pending_reboot", "trust_broken"] {
+        let mut s = section(false);
+        s["state"] = json!(server_state);
+        rig.engine.apply(config::parse(Some(&s)));
+        rig.step(1);
+    }
+    assert_eq!(rig.api.states(), ["failed"], "reported once (the message is the same)");
+    let error = rig.api.with(|a| a.reports[0].error.clone()).unwrap();
+    assert!(error.contains("not in the domain"), "{error}");
+    assert_eq!((rig.api.with(|a| a.fetches), rig.restarts()), (0, 0), "no join without join data");
+    // the server makes new join data: the PC joins
+    rig.configure(true);
+    rig.step(1);
+    assert_eq!(rig.api.with(|a| a.fetches), 1);
+    assert_eq!(rig.api.states(), ["failed", "joined_pending_reboot"]);
+}
+
+#[test]
 fn off_and_unusable_sections_do_nothing_at_all() {
     let mut rig = Rig::new();
     rig.engine.apply(Parsed::Off);
@@ -179,7 +200,7 @@ fn the_join_data_never_reaches_the_disk_or_the_log_state() {
         let text = String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap()).to_string();
         assert!(!text.contains(&wire(&blob())[..40]) && !text.contains(&STANDARD.encode(blob())[..40]));
     }
-    assert_eq!(seen, 1, "only domainjoin.json");
+    assert_eq!(seen, 2, "only domainjoin.json and its backup");
 }
 
 #[test]

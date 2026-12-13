@@ -219,6 +219,7 @@ fn base_config() -> DnsConfig {
         browser_blocklist: vec![],
         browser_blocklist_truncated: false,
         browser_list_problem: None,
+        place_blocklist: vec![],
         unfiltered: false,
         stop_port_holders: false,
         lists_version: String::new(),
@@ -319,23 +320,23 @@ fn the_lan_answers_first_and_its_answer_is_returned_with_the_clients_id() {
 fn a_dead_lan_falls_through_to_the_tunnel_and_the_choice_sticks() {
     let env = Env::new(Fake::timing_out(), Fake::serving([5, 5, 5, 5]), Fake::serving([6, 6, 6, 6]));
     assert_eq!(env.ask("one.example.org", A).rdata(A), vec![vec![5, 5, 5, 5]]);
-    assert_eq!((env.lan.calls(), env.tunnel.calls(), env.doh.calls()), (1, 1, 0), "LAN timed out, then the tunnel");
+    assert_eq!((env.lan.calls(), env.tunnel.calls(), env.doh.calls()), (2, 1, 0), "LAN timed out (and so did the probe query), then the tunnel");
     assert_eq!(env.resolver.current_route(), Some(Route::Tunnel));
 
     // the next name goes straight to the tunnel: the LAN isn't asked while it is "down", nor
     // after that, because the sticky route goes first
     env.ask("two.example.org", A);
-    assert_eq!((env.lan.calls(), env.tunnel.calls()), (1, 2));
+    assert_eq!((env.lan.calls(), env.tunnel.calls()), (2, 2));
     env.advance(10);
     env.ask("three.example.org", A);
-    assert_eq!((env.lan.calls(), env.tunnel.calls()), (1, 3), "sticky: the tunnel first, no LAN attempt");
+    assert_eq!((env.lan.calls(), env.tunnel.calls()), (2, 3), "sticky: the tunnel first, no LAN attempt");
 }
 
 #[test]
 fn doh_is_the_last_resort() {
     let env = Env::new(Fake::timing_out(), Fake::dead(), Fake::serving([6, 6, 6, 6]));
     assert_eq!(env.ask("x.example.org", A).rdata(A), vec![vec![6, 6, 6, 6]]);
-    assert_eq!((env.lan.calls(), env.tunnel.calls(), env.doh.calls()), (1, 1, 1));
+    assert_eq!((env.lan.calls(), env.tunnel.calls(), env.doh.calls()), (2, 1, 1), "the LAN's timeout is checked with the probe query");
     assert_eq!(env.resolver.current_route(), Some(Route::Doh));
 }
 
@@ -344,13 +345,13 @@ fn all_routes_dead_is_a_servfail_that_does_not_hang_and_is_remembered_for_a_mome
     let env = Env::new(Fake::dead(), Fake::timing_out(), Fake::dead());
     let r = env.ask("x.example.org", A);
     assert_eq!((r.rcode(), r.parsed.header.id), (packet::RCODE_SERVFAIL, 0x4242));
-    assert_eq!((env.lan.calls(), env.tunnel.calls(), env.doh.calls()), (1, 1, 1));
+    assert_eq!((env.lan.calls(), env.tunnel.calls(), env.doh.calls()), (1, 2, 1), "the tunnel's timeout is checked with the probe query");
     // the same name again: from the short negative cache
     env.ask("x.example.org", A);
     // another name: every route is skipped while it is "down": no new attempts, SERVFAIL at once
     let r = env.ask("y.example.org", A);
     assert_eq!(r.rcode(), packet::RCODE_SERVFAIL);
-    assert_eq!((env.lan.calls(), env.tunnel.calls(), env.doh.calls()), (1, 1, 1));
+    assert_eq!((env.lan.calls(), env.tunnel.calls(), env.doh.calls()), (1, 2, 1));
     // after the pause the routes are tried again (and now one works)
     env.advance(6);
     env.lan.set(|q, _| Ok(answer_msg(q, 0, 0, &[a([1, 1, 1, 1], 60)], &[], true)));
@@ -393,6 +394,77 @@ fn a_probe_that_gets_servfail_does_not_count_and_dead_routes_are_marked() {
     env.advance(31);
     env.resolver.probe(&env.abort);
     assert_eq!(env.resolver.current_route(), Some(Route::Tunnel));
+}
+
+fn name_of(query: &[u8]) -> String {
+    packet::parse_query(query).map(|q| q.question.name.to_text()).unwrap_or_default()
+}
+
+/// A sinkhole-like upstream that answers every name except those under `slow.example`, whose
+/// own name servers never answer: it times out for them.
+fn slow_for_one_domain() -> Arc<Fake> {
+    Fake::new(|q, _| {
+        if name_of(q).ends_with("slow.example") {
+            return Err(UpstreamError::Timeout);
+        }
+        let answers = if qtype_of(q) == packet::TYPE_A { vec![a([1, 2, 3, 4], 300)] } else { vec![] };
+        Ok(answer_msg(q, 0, 0, &answers, &[], true))
+    })
+}
+
+#[test]
+fn one_name_that_times_out_does_not_take_the_routes_away_from_the_other_names() {
+    let env = Env::new(slow_for_one_domain(), slow_for_one_domain(), slow_for_one_domain());
+    assert_eq!(env.ask("www.example.org", A).rcode(), packet::RCODE_NOERROR);
+    // a program asks for names under the slow domain over and over, the PC idle otherwise
+    for i in 0..8 {
+        assert_eq!(env.ask(&format!("n{i}.slow.example"), A).rcode(), packet::RCODE_SERVFAIL, "that name fails");
+        env.advance(2);
+    }
+    // every other name is still asked of the LAN and answered: no route was given up
+    let before = env.lan.calls();
+    let r = env.ask("www.youtube.com", A);
+    assert_eq!(r.rcode(), packet::RCODE_NOERROR);
+    assert_eq!(r.rdata(A), vec![vec![1, 2, 3, 4]]);
+    assert_eq!(env.lan.calls(), before + 1, "asked of the LAN at once");
+    assert_eq!(env.resolver.current_route(), Some(Route::Lan));
+    assert!(!env.resolver.probe_due(), "nothing to look into: the LAN works");
+    assert_eq!(env.resolver.unreachable_for(), None);
+}
+
+#[test]
+fn the_default_timeouts_outlast_the_sinkholes_own() {
+    // the sinkhole gives up on a name's servers after 2 s per server and answers SERVFAIL: a
+    // route timeout longer than that gets its answer instead of giving up first
+    let timing = resolver::Timing::default();
+    assert!(timing.route_timeout > Duration::from_secs(2), "{timing:?}");
+    assert!(timing.doh_timeout >= timing.route_timeout, "{timing:?}");
+}
+
+#[test]
+fn routes_count_as_unreachable_only_while_none_replies_not_even_to_the_probe() {
+    let env = Env::new(Fake::timing_out(), Fake::dead(), Fake::dead());
+    assert_eq!(env.resolver.unreachable_for(), None, "nothing was tried yet");
+    assert_eq!(env.ask("x.example.org", A).rcode(), packet::RCODE_SERVFAIL);
+    assert!(env.resolver.probe_due());
+    env.resolver.probe(&env.abort);
+    assert_eq!(env.resolver.unreachable_for(), Some(Duration::ZERO));
+    assert!(!env.resolver.probe_due());
+    env.advance(31);
+    assert!(env.resolver.probe_due(), "every 30 s while none replies");
+    env.resolver.probe(&env.abort);
+    assert_eq!(env.resolver.unreachable_for(), Some(Duration::from_secs(31)));
+    // a SERVFAIL is a reply: the route is there, only what is behind it isn't
+    env.tunnel.set(|q, _| Ok(answer_msg(q, packet::RCODE_SERVFAIL, 0, &[], &[], false)));
+    env.advance(31);
+    env.resolver.probe(&env.abort);
+    assert_eq!(env.resolver.unreachable_for(), None);
+    // and a real answer to the probe makes that route the one in use
+    env.lan.set(|q, _| Ok(answer_msg(q, packet::RCODE_NXDOMAIN, 0, &[], &[soa(60, 60)], true)));
+    env.advance(301);
+    env.resolver.probe(&env.abort);
+    assert_eq!(env.resolver.current_route(), Some(Route::Lan));
+    assert_eq!(env.resolver.unreachable_for(), None);
 }
 
 #[test]
@@ -797,6 +869,47 @@ fn a_new_list_takes_effect_for_a_name_already_cached() {
     env.resolver = Resolver::new(&config, &conn, no_public(), env.clock.clock(), resolver::Timing::default());
     assert_eq!(env.ask("friv.com", A).rdata(A), vec![vec![0, 0, 0, 0]], "no route known yet in the new resolver");
     assert_eq!(lan.calls(), 1);
+}
+
+/// A server that answers every name as an alias of `target` (a CNAME, then its address).
+fn aliasing(target: &'static str) -> Arc<Fake> {
+    Fake::new(move |q, _| {
+        let cname = (5u16, 60u32, Name::from_text(target).unwrap().wire().to_vec());
+        let answers = match qtype_of(q) {
+            packet::TYPE_A => vec![cname, a([5, 6, 7, 8], 60)],
+            _ => vec![cname],
+        };
+        Ok(answer_msg(q, 0, 0, &answers, &[], false))
+    })
+}
+
+#[test]
+fn an_alias_of_a_place_blocked_name_is_blocked_and_not_cached() {
+    let mut config = listed(&["games.example.org"]);
+    config.place_blocklist = vec![config::BrowserBlock { host: "games.example.org".into(), exact: false }];
+    let env = Env::with(aliasing("cdn.games.example.org"), Fake::dead(), Fake::dead(), config, no_public());
+    for _ in 0..2 {
+        let r = env.ask("mirror.example.net", A);
+        assert_eq!((r.rcode(), r.rdata(A)), (packet::RCODE_NOERROR, vec![vec![10, 0, 0, 9]]), "the block page, no CNAME");
+        assert_eq!(r.parsed.header.an, 1);
+    }
+    assert_eq!(env.lan.calls(), 2, "never cached: asked again (a list change applies at once)");
+    let mx = env.ask("mirror.example.net", 15);
+    assert_eq!((mx.rcode(), mx.parsed.header.an), (packet::RCODE_NOERROR, 0), "any other type: empty");
+}
+
+#[test]
+fn an_alias_of_a_school_listed_name_is_left_to_the_sinkhole() {
+    // only the place's own names are checked here: the school's allowlist, which the agent
+    // doesn't get, may let the alias through, and the sinkhole has checked it already
+    let env = Env::with(aliasing("cdn.friv.com"), Fake::dead(), Fake::dead(), listed(&["friv.com"]), no_public());
+    assert_eq!(env.ask("mirror.example.net", A).rdata(A), vec![vec![5, 6, 7, 8]]);
+    // and an unfiltered session has no list at all
+    let mut config = listed(&["games.example.org"]);
+    config.place_blocklist = vec![config::BrowserBlock { host: "games.example.org".into(), exact: false }];
+    config.unfiltered = true;
+    let env = Env::with(aliasing("cdn.games.example.org"), Fake::dead(), Fake::dead(), config, no_public());
+    assert_eq!(env.ask("mirror.example.net", A).rdata(A), vec![vec![5, 6, 7, 8]]);
 }
 
 fn sinkhole_via_tunnel() -> Arc<Fake> {
@@ -1310,6 +1423,7 @@ fn fast() -> worker::Timing {
         selftest_timeout: Duration::from_millis(800),
         selftest_retry: Duration::from_millis(100),
         report_every: Duration::from_millis(300),
+        fallback_after: Duration::from_secs(60),
     }
 }
 
@@ -1332,6 +1446,10 @@ impl Rig {
     }
 
     fn in_dir_timed(dir: tempfile::TempDir, port: u16, timing: worker::Timing, setup: impl FnOnce(&FakeBackend)) -> Rig {
+        Rig::in_dir_full(dir, port, timing, resolver::Timing::default(), setup)
+    }
+
+    fn in_dir_full(dir: tempfile::TempDir, port: u16, timing: worker::Timing, resolver_timing: resolver::Timing, setup: impl FnOnce(&FakeBackend)) -> Rig {
         let fake = FakeBackend::default();
         fake.with(|s| s.probe_port = Some(port));
         setup(&fake);
@@ -1348,7 +1466,7 @@ impl Rig {
             public: no_public(),
             clock: Arc::new(Instant::now),
             epoch: Arc::new(move || epoch_for_parts.load(Ordering::SeqCst)),
-            resolver_timing: resolver::Timing::default(),
+            resolver_timing,
             timing,
             limits: Limits::default(),
             kill_listeners: kill.clone(),
@@ -1415,10 +1533,9 @@ fn the_adapters_are_set_only_after_the_resolver_listens_and_answers() {
         _ => true,
     }), "only loopback addresses, never 0.0.0.0");
     assert!(calls.contains(&Call::Browser(true)));
-    // fail_open: ours first, the old servers behind
+    // fail_open too: ours alone, never the old servers behind (Windows would go there when one name is slow)
     let servers = rig.fake.servers();
-    assert!(loopback_first(&servers));
-    assert!(servers.contains(&ORIGINAL_SERVERS[0]), "the previous servers stay as a fallback: {servers:?}");
+    assert!(servers.iter().all(|ip| ip.is_loopback()), "{servers:?}");
     // it really answers (a forwarded query and the self-test's kind)
     assert!(rig.ask("www.example.org").is_some());
     assert!(rig.saved(), "dns.json is written");
@@ -1433,7 +1550,6 @@ fn fail_closed_leaves_no_fallback_server() {
     rig.wait_state(State::Active);
     let servers = rig.fake.servers();
     assert!(servers.iter().all(|ip| ip.is_loopback()), "{servers:?}");
-    assert!(matches!(rig.fake.calls().iter().find(|c| matches!(c, Call::Point(..))), Some(Call::Point(_, FailureMode::FailClosed))));
     rig.dns.stop();
 }
 
@@ -1452,6 +1568,20 @@ fn stopping_restores_the_adapters_first_and_then_closes_the_listeners_promptly()
     assert!(TcpListener::bind(("127.0.0.1", rig.port)).is_ok());
     assert!(rig.saved(), "stopping the agent keeps dns.json for the next boot");
     assert_eq!(rig.state(), State::Off);
+}
+
+#[test]
+fn turning_off_takes_away_browser_policies_this_run_never_set() {
+    // the resolver can't start this time (its port is taken), so this run sets no browser policy;
+    // an earlier run's may still be there, and turning the resolver off must take them away
+    let port = free_port();
+    let mut rig = Rig::in_dir(tempfile::tempdir().unwrap(), port, |fake| fake.with(|s| s.busy_ports.push(port)));
+    rig.dns.apply_config(Some(&section(port, "fail_closed")));
+    rig.wait_state(State::BindFailed);
+    assert!(!rig.fake.calls().contains(&Call::Browser(true)));
+    rig.dns.apply_config(None);
+    eventually("the policies are taken away", Duration::from_secs(5), || rig.fake.calls().contains(&Call::Browser(false)).then_some(()));
+    rig.dns.stop();
 }
 
 #[test]
@@ -1521,6 +1651,59 @@ fn by_default_a_users_program_on_the_port_is_only_named_in_the_report() {
     assert!(error.contains("held by squatter.exe (pid 4242, session 1)"), "{error}");
     assert_eq!(rig.points(), 0);
     rig.dns.stop();
+}
+
+#[test]
+fn a_program_on_the_ipv6_loopback_port_is_handled_like_one_on_ipv4() {
+    let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0));
+    // only [::1]:<port> is taken: without the policy, bind_failed naming it, the adapters untouched
+    let port = free_port();
+    let mut rig = Rig::in_dir(tempfile::tempdir().unwrap(), port, |fake| {
+        fake.with(|s| {
+            s.busy_addrs.push(SocketAddr::new(v6.ip(), port));
+            s.squatted_ports.push(port);
+        })
+    });
+    rig.dns.apply_config(Some(&section(port, "fail_closed")));
+    rig.wait_state(State::BindFailed);
+    let error = rig.status.lock().unwrap().last_error.clone().unwrap_or_default();
+    assert!(error.contains(&format!("[::1]:{port}")) && error.contains("held by squatter.exe"), "{error}");
+    assert!(rig.fake.calls().contains(&Call::PortHolder(port, false)));
+    assert_eq!(rig.points(), 0, "the adapters (their IPv6 servers too) are not pointed at a port somebody else has");
+    rig.dns.stop();
+    // with the policy: stopped, and the resolver starts
+    let port = free_port();
+    let mut rig = Rig::in_dir(tempfile::tempdir().unwrap(), port, |fake| {
+        fake.with(|s| {
+            s.busy_addrs.push(SocketAddr::new(v6.ip(), port));
+            s.squatted_ports.push(port);
+        })
+    });
+    let mut cfg = section(port, "fail_closed");
+    cfg["stop_port_holders"] = json!(true);
+    rig.dns.apply_config(Some(&cfg));
+    rig.wait_state(State::Active);
+    assert!(rig.fake.calls().contains(&Call::PortHolder(port, true)));
+    rig.dns.stop();
+}
+
+#[test]
+fn a_port_holder_is_stopped_only_when_it_is_surely_a_users_program() {
+    use super::backend::{classify_holder, Holder};
+    let (me, socket) = (100, 5_000);
+    assert_eq!(classify_holder(me, me, Some(0), Some(1), socket), Holder::Us);
+    assert_eq!(classify_holder(7, me, Some(1), Some(4_000), socket), Holder::User);
+    assert_eq!(classify_holder(7, me, Some(0), Some(4_000), socket), Holder::Service);
+    assert_eq!(classify_holder(7, me, Some(1), Some(socket), socket), Holder::User, "made the socket as it started");
+    // the process that made the socket is gone (the socket may live on in a child): not a service
+    assert_eq!(classify_holder(7, me, None, None, socket), Holder::Unknown);
+    assert_eq!(classify_holder(7, me, Some(1), None, socket), Holder::Unknown, "can't be opened");
+    assert_eq!(classify_holder(7, me, Some(0), None, socket), Holder::Unknown);
+    // its id now belongs to a process that started after the socket was made: never stopped
+    assert_eq!(classify_holder(7, me, Some(2), Some(6_000), socket), Holder::Unknown);
+    assert_eq!(classify_holder(7, me, Some(0), Some(6_000), socket), Holder::Unknown);
+    // no timestamp in the table: the session decides, as before
+    assert_eq!(classify_holder(7, me, Some(1), Some(6_000), 0), Holder::User);
 }
 
 #[test]
@@ -1644,10 +1827,10 @@ fn a_changed_config_is_applied_without_restarting_the_sockets_and_a_new_port_reb
     rig.wait_state(State::Active);
     let binds = |rig: &Rig| rig.fake.calls().iter().filter(|c| matches!(c, Call::BindUdp(_))).count();
     let before = binds(&rig);
-    // the failure mode changed: same sockets, adapters pointed again
-    let points = rig.points();
+    // the failure mode changed: same sockets, the adapters stay as they are (ours alone either way)
+    let flushes = rig.fake.with(|s| s.flushes);
     rig.dns.apply_config(Some(&section(rig.port, "fail_closed")));
-    eventually("re-pointed", Duration::from_secs(5), || (rig.points() > points).then_some(()));
+    eventually("applied", Duration::from_secs(5), || (rig.fake.with(|s| s.flushes) > flushes).then_some(()));
     assert_eq!(binds(&rig), before, "no rebind");
     assert!(rig.fake.servers().iter().all(|ip| ip.is_loopback()), "fail_closed now: {:?}", rig.fake.servers());
     // another port: restore, close, bind the new one
@@ -1676,6 +1859,49 @@ fn if_the_listeners_die_fail_open_restores_at_once_and_it_comes_back() {
     rig.dns.stop();
 }
 
+/// A rig whose resolver probes every 100 ms while no route replies, and whose `fail_open` gives
+/// up on the routes after 300 ms; its LAN route works until the test breaks it.
+fn fallback_rig() -> Rig {
+    let timing = worker::Timing { fallback_after: Duration::from_millis(300), ..fast() };
+    let resolver_timing = resolver::Timing { failover_reprobe: Duration::from_millis(100), ..resolver::Timing::default() };
+    Rig::in_dir_full(tempfile::tempdir().unwrap(), free_port(), timing, resolver_timing, |_| {})
+}
+
+#[test]
+fn fail_open_gives_the_pc_its_own_dns_while_no_route_replies_and_takes_it_back_after() {
+    let mut rig = fallback_rig();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    assert!(rig.ask("www.example.org").is_some());
+    // the network to the sinkhole is gone
+    rig.lan.set(|_, _| Err(UpstreamError::Failed("network unreachable".into())));
+    let restores = rig.restores();
+    assert!(rig.ask("other.example.org").is_some(), "a SERVFAIL");
+    rig.wait_state(State::Degraded);
+    assert_eq!(rig.fake.servers(), ORIGINAL_SERVERS.to_vec(), "the PC's own DNS servers while no route replies");
+    assert!(rig.restores() > restores);
+    // back: the resolver is the PC's DNS again
+    rig.lan.set(|q, _| Ok(answer_msg(q, packet::RCODE_NXDOMAIN, 0, &[], &[soa(60, 60)], true)));
+    rig.wait_state(State::Active);
+    assert!(rig.fake.servers().iter().all(|ip| ip.is_loopback()), "{:?}", rig.fake.servers());
+    rig.dns.stop();
+}
+
+#[test]
+fn fail_closed_keeps_the_resolver_as_the_only_dns_even_when_no_route_replies() {
+    let mut rig = fallback_rig();
+    rig.dns.apply_config(Some(&section(rig.port, "fail_closed")));
+    rig.wait_state(State::Active);
+    rig.lan.set(|_, _| Err(UpstreamError::Failed("network unreachable".into())));
+    let restores = rig.restores();
+    assert!(rig.ask("other.example.org").is_some());
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(rig.fake.servers().iter().all(|ip| ip.is_loopback()), "{:?}", rig.fake.servers());
+    assert_eq!(rig.restores(), restores);
+    assert_eq!(rig.state(), State::Active);
+    rig.dns.stop();
+}
+
 #[test]
 fn if_the_listeners_die_fail_closed_leaves_the_adapters_as_they_are() {
     let mut rig = Rig::new();
@@ -1700,7 +1926,7 @@ fn a_leftover_from_a_crashed_run_is_restored_when_fail_open_cannot_bind() {
         fake.with(|s| s.busy_ports.push(port));
         use super::backend::DnsBackend;
         let mut os = fake.clone();
-        os.point_adapters(&["127.0.0.1".parse().unwrap()], FailureMode::FailOpen).unwrap();
+        os.point_adapters(&["127.0.0.1".parse().unwrap()]).unwrap();
         assert!(os.adapters_ok());
     });
     rig.wait_state(State::BindFailed);
@@ -1753,7 +1979,7 @@ fn a_leftover_is_kept_during_the_grace_period_and_restored_after_it_with_fail_op
         fake.with(|s| s.busy_ports.push(port));
         use super::backend::DnsBackend;
         let mut os = fake.clone();
-        os.point_adapters(&["127.0.0.1".parse().unwrap()], FailureMode::FailOpen).unwrap();
+        os.point_adapters(&["127.0.0.1".parse().unwrap()]).unwrap();
     });
     std::thread::sleep(Duration::from_millis(300));
     assert!(loopback_first(&rig.fake.servers()), "within the grace the old process's adapters are left alone");
@@ -1772,7 +1998,7 @@ fn crashed_run_rig(port: u16) -> Rig {
         fake.with(|s| s.busy_ports.push(port));
         use super::backend::DnsBackend;
         let mut os = fake.clone();
-        os.point_adapters(&["127.0.0.1".parse().unwrap()], FailureMode::FailClosed).unwrap();
+        os.point_adapters(&["127.0.0.1".parse().unwrap()]).unwrap();
         assert!(os.adapters_ok());
     })
 }
@@ -1887,7 +2113,7 @@ fn post_bytes_signs_posts_and_returns_the_raw_answer() {
 fn pointed_before_start(fake: &FakeBackend) {
     use super::backend::DnsBackend;
     let mut os = fake.clone();
-    os.point_adapters(&["127.0.0.1".parse().unwrap()], FailureMode::FailOpen).unwrap();
+    os.point_adapters(&["127.0.0.1".parse().unwrap()]).unwrap();
     assert!(os.adapters_ok());
 }
 
@@ -1977,13 +2203,17 @@ fn a_resolver_that_never_had_a_list_does_not_ask_for_one_to_be_taken_away_at_the
 }
 
 #[test]
-fn a_list_the_agent_cannot_use_is_dropped_and_the_resolver_runs_on() {
+fn entries_the_agent_cannot_use_are_dropped_one_by_one_and_reported() {
     let mut rig = Rig::new();
-    rig.dns.apply_config(Some(&with_list(rig.port, json!(["friv.com", "not a domain", "*.evil.com"]))));
+    rig.dns.apply_config(Some(&with_list(rig.port, json!(["friv.com", "not a domain", "*.evil.com", "poki.com", "friv.com"]))));
     rig.wait_state(State::Active);
     assert!(rig.ask("www.example.org").is_some());
-    eventually("the browsers get an empty list", Duration::from_secs(5), || (!block_calls(&rig).is_empty()).then_some(()));
-    assert!(block_calls(&rig).iter().all(|l| l.is_empty()), "none of it was used: {:?}", block_calls(&rig));
+    let lists = eventually("the browsers get a list", Duration::from_secs(5), || Some(block_calls(&rig)).filter(|l| !l.is_empty()));
+    assert_eq!(lists[0], ["friv.com", "poki.com"], "the good ones are used, once each");
+    // the school's admins see what was dropped
+    let report = eventually("a report naming them", Duration::from_secs(5), || rig.reports().into_iter().find(|r| r["browser_list_problem"].is_string()));
+    let problem = report["browser_list_problem"].as_str().unwrap();
+    assert!(problem.contains("2 entries dropped") && problem.contains("\"not a domain\"") && problem.contains("\"*.evil.com\""), "{problem}");
     rig.dns.stop();
 }
 

@@ -6,7 +6,8 @@
 //!
 //! For a usable config, in this order:
 //!  1. bind 127.0.0.1:<port> (UDP and TCP; both are needed) and, when the PC has IPv6,
-//!     [::1]:<port>; a failure is `bind_failed`, the adapters are left alone, and it is
+//!     [::1]:<port>; a failure (on either: [::1] that another program holds counts too, a PC
+//!     without an IPv6 loopback doesn't) is `bind_failed`, the adapters are left alone, and it is
 //!     tried again every 60 s (in the first 30 s after the agent started: every 1.5 s, and
 //!     only then `bind_failed`, because after an agent update the old process may hold the port
 //!     for a moment);
@@ -15,6 +16,15 @@
 //!  3. only then `point_adapters` (retried with a growing pause, 5 s ... 5 minutes, while
 //!     the resolver keeps serving), and `browser_policies(true)`;
 //!  4. every 60 s (and when the network changed) `adapters_ok()`, else point them again.
+//!
+//! The adapters get the resolver's address alone, in both failure modes (adapters.rs): never
+//! the servers they had as a second one, which Windows would go to whenever one name is slow.
+//! What `fail_open` means instead: while the resolver can't work, the PC's own DNS settings are
+//! put back. That is when the listeners die or can't be bound (below), and when no route to the
+//! sinkhole has replied to anything for `fallback_after`, not even to the resolver's probe of
+//! every route (`Resolver::unreachable_for`: a reply of any kind, SERVFAIL too, counts, so a
+//! slow name can't bring this about). The probe goes on meanwhile, and the adapters are pointed
+//! at the resolver again as soon as a route replies (or the network or the config changes).
 //!
 //! The school's block list for the browsers (`browser_blocklist` in the config) is handed to
 //! the backend while the listeners run, whenever it differs from what was handed over last
@@ -42,7 +52,7 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, RwLock};
@@ -85,6 +95,9 @@ pub struct Timing {
     pub selftest_retry: Duration,
     /// Between repeats of an unchanged state report (the server keeps it in memory only).
     pub report_every: Duration,
+    /// `fail_open`: how long no route may have replied before the PC's own DNS settings are put
+    /// back (see the top of this file).
+    pub fallback_after: Duration,
 }
 
 impl Default for Timing {
@@ -101,6 +114,7 @@ impl Default for Timing {
             selftest_timeout: Duration::from_millis(800),
             selftest_retry: Duration::from_secs(5),
             report_every: Duration::from_secs(600),
+            fallback_after: Duration::from_secs(45),
         }
     }
 }
@@ -164,6 +178,10 @@ pub struct StateReport {
     pub route: Option<&'static str>,
     pub unfiltered: bool,
     pub config_version: Option<String>,
+    /// Entries of the browsers' block list that were dropped, and why (config.rs). Left out when
+    /// there is nothing to say; an older server ignores it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_list_problem: Option<String>,
 }
 
 /// Sends a report to the server (`Client::post_no_answer`; a test double in tests).
@@ -197,6 +215,8 @@ enum Adapters {
     Pending(Instant),
     /// Ours: look again at this time.
     Set(Instant),
+    /// `fail_open` and no route replies: the PC's own settings are back until one does.
+    Fallback,
 }
 
 struct Live {
@@ -316,9 +336,9 @@ impl Worker {
             State::Degraded => "adapter_failed",
             State::Starting => return,
         };
-        let (unfiltered, config_version) = match desired {
-            Parsed::On(cfg) => (cfg.unfiltered, Some(cfg.version.clone())),
-            _ => (false, None),
+        let (unfiltered, config_version, browser_list_problem) = match desired {
+            Parsed::On(cfg) => (cfg.unfiltered, Some(cfg.version.clone()), cfg.browser_list_problem.clone()),
+            _ => (false, None, None),
         };
         let error = match desired {
             Parsed::Invalid(why) => Some(why.clone()),
@@ -330,6 +350,7 @@ impl Worker {
             route: route.map(Route::label),
             unfiltered,
             config_version,
+            browser_list_problem: browser_list_problem.map(|e| e.chars().take(500).collect()),
         };
         // an agent whose resolver was never on has nothing to say
         let nothing_yet = self.last_report.is_none() && state == State::Off;
@@ -426,7 +447,6 @@ impl Worker {
             }
             Some(l) if l.cfg != *cfg => {
                 log::info!("dns: the server's DNS settings changed; applying them");
-                let mode_changed = l.cfg.failure_mode != cfg.failure_mode;
                 l.cfg = cfg.clone();
                 // a new resolver has an empty cache: an answer cached under the old settings (a
                 // student's blocked one, a teacher's unfiltered one) is never served under these
@@ -434,9 +454,6 @@ impl Worker {
                 // and Windows' own DNS cache may hold them too (until their TTL runs out)
                 log::info!("dns: flushing Windows' DNS cache");
                 self.parts.backend.flush_dns_cache();
-                if mode_changed && l.listeners.is_some() {
-                    l.adapters = Adapters::Pending(Instant::now());
-                }
             }
             Some(_) => {}
         }
@@ -484,6 +501,7 @@ impl Worker {
         }
         self.sync_browser_list(l, now);
         self.status.lock().unwrap().route = resolver.current_route();
+        self.fallback(l, &resolver, now);
 
         match l.adapters {
             Adapters::Pending(at) if now >= at => self.point(l, now),
@@ -502,10 +520,32 @@ impl Worker {
         }
     }
 
+    /// `fail_open`: the PC's own DNS settings while no route replies, the resolver's again as
+    /// soon as one does (see the top of this file).
+    fn fallback(&mut self, l: &mut Live, resolver: &Resolver, now: Instant) {
+        let fail_open = l.cfg.failure_mode == FailureMode::FailOpen;
+        let unreachable = resolver.unreachable_for();
+        if matches!(l.adapters, Adapters::Fallback) {
+            // (a new resolver, after a config or network change, starts with nothing unreachable)
+            if !fail_open || unreachable.is_none() {
+                log::info!("dns: a route to the sinkhole replies again; pointing the PC's DNS at the resolver");
+                l.adapters = Adapters::Pending(now);
+            }
+        } else if fail_open && l.pointed_once && unreachable.is_some_and(|d| d >= self.parts.timing.fallback_after) {
+            log::warn!("dns: no route to the sinkhole replies; fail_open: the PC uses its own DNS servers until one does");
+            self.parts.backend.restore_adapters();
+            l.pointed_once = false;
+            l.adapters_set = false;
+            l.adapters = Adapters::Fallback;
+            self.set_adapters_set(false);
+            self.set_state(State::Degraded, Some("no route to the sinkhole replies; the PC uses its own DNS servers (fail_open)".into()));
+        }
+    }
+
     fn point(&mut self, l: &mut Live, now: Instant) {
         l.pointed_once = true;
         let timing = self.parts.timing;
-        match self.parts.backend.point_adapters(&l.listen_ips, l.cfg.failure_mode) {
+        match self.parts.backend.point_adapters(&l.listen_ips) {
             Ok(report) => {
                 if !l.adapters_set {
                     log::info!("dns: the PC's DNS now goes to the local resolver ({}; adapters: {:?})", l.cfg.failure_mode.label(), report.adapters);
@@ -544,7 +584,8 @@ impl Worker {
             return;
         }
         if let Some(why) = l.cfg.browser_list_problem.clone() {
-            self.warn_once(format!("the server's block list for the browsers can't be used ({why}); the browsers get none"));
+            // also in the state report (`browser_list_problem`), for the school's admins
+            self.warn_once(format!("the server's block list for the browsers has entries that can't be used ({why}); the browsers get the others"));
         }
         if l.cfg.browser_blocklist_truncated {
             self.warn_once("the school's block list is longer than the browsers' policies take; the server sent only part of it".into());
@@ -569,26 +610,7 @@ impl Worker {
         let port = l.cfg.listen_port;
         let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
-        let backend = &self.parts.backend;
-        let bind_v4 = || backend.bind_udp(v4).and_then(|u| backend.bind_tcp(v4).map(|t| (u, t)));
-        let first = match bind_v4() {
-            // Taken (or refused: an exclusive bind against a shared holder fails with "access
-            // denied" on Windows): a signed-in user's program may hold it, to keep the filter off
-            // while the agent restarts. The policy decides: stop it and try again at once, or name
-            // it in the error the server is told, so the school's admins see who holds the port.
-            Err(e) if matches!(e.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied) => {
-                match backend.port_holder(port, l.cfg.stop_port_holders) {
-                    Some(h) if h.stopped => {
-                        log::warn!("dns: stopped {}, which held port {port} (DNS filter tampering?)", h.what);
-                        bind_v4()
-                    }
-                    Some(h) => Err(io::Error::new(e.kind(), format!("{e}; the port is held by {}", h.what))),
-                    None => Err(e),
-                }
-            }
-            other => other,
-        };
-        let (udp4, tcp4) = match first {
+        let (udp4, tcp4) = match self.bind_pair(v4, l.cfg.stop_port_holders) {
             Ok(pair) => pair,
             Err(e) => {
                 self.bind_failed(l, now, format!("can't listen on {v4}: {e}"));
@@ -597,12 +619,20 @@ impl Worker {
         };
         let mut sockets = Sockets { udp: vec![udp4], tcp: vec![tcp4] };
         let mut listen_ips: Vec<IpAddr> = vec![v4.ip()];
-        match backend.bind_udp(v6).and_then(|u| backend.bind_tcp(v6).map(|t| (u, t))) {
+        match self.bind_pair(v6, l.cfg.stop_port_holders) {
             Ok((udp6, tcp6)) => {
                 sockets.udp.push(udp6);
                 sockets.tcp.push(tcp6);
                 listen_ips.push(v6.ip());
             }
+            // Somebody else has [::1]:<port>: as with 127.0.0.1 (Windows asks the adapters' IPv6
+            // servers too, so they can't be left to a program of a user's, nor to the router's).
+            Err(e) if taken(&e) => {
+                self.bind_failed(l, now, format!("can't listen on {v6}: {e}"));
+                return; // (the IPv4 sockets close here)
+            }
+            // No IPv6 loopback on this PC: nobody can listen there. `point_adapters` then puts the
+            // adapters' IPv6 servers on ::1 too, where nothing answers (adapters.rs).
             Err(e) => log::debug!("dns: not listening on {v6}: {e}"),
         }
         let test_addr = sockets.udp[0].local_addr().unwrap_or(v4);
@@ -628,6 +658,27 @@ impl Worker {
         l.backoff = self.parts.timing.adapter_backoff_min;
         self.set_state(State::Starting, None);
         self.try_browser(l);
+    }
+
+    /// A UDP socket and a TCP listener on `addr`. When the address is taken (or refused: an
+    /// exclusive bind against a shared holder fails with "access denied" on Windows), a signed-in
+    /// user's program may hold it, to keep the filter off while the agent restarts. The policy
+    /// decides: stop it and try again at once, or name it in the error the server is told, so the
+    /// school's admins see who holds the port.
+    fn bind_pair(&self, addr: SocketAddr, stop_holders: bool) -> io::Result<(UdpSocket, TcpListener)> {
+        let backend = &self.parts.backend;
+        let bind = || backend.bind_udp(addr).and_then(|u| backend.bind_tcp(addr).map(|t| (u, t)));
+        match bind() {
+            Err(e) if taken(&e) => match backend.port_holder(addr.port(), stop_holders) {
+                Some(h) if h.stopped => {
+                    log::warn!("dns: stopped {}, which held port {} (DNS filter tampering?)", h.what, addr.port());
+                    bind()
+                }
+                Some(h) => Err(io::Error::new(e.kind(), format!("{e}; the port is held by {}", h.what))),
+                None => Err(e),
+            },
+            other => other,
+        }
     }
 
     fn bind_failed(&mut self, l: &mut Live, now: Instant, why: String) {
@@ -678,10 +729,10 @@ impl Worker {
         if l.pointed_once || self.parts.backend.adapters_ok() {
             self.parts.backend.restore_adapters();
         }
-        if l.browser_on {
-            if let Err(why) = self.parts.backend.browser_policies(false) {
-                log::warn!("dns: can't take the browsers' DNS policies away: {why}");
-            }
+        // always, not only when this run set them: an earlier run (the agent restarted with the
+        // resolver on, then it couldn't start) may have left them; only values recorded as ours go
+        if let Err(why) = self.parts.backend.browser_policies(false) {
+            log::warn!("dns: can't take the browsers' DNS policies away: {why}");
         }
         if l.browser_list_touched {
             if let Err(why) = self.parts.backend.browser_blocklist(&[]) {
@@ -695,6 +746,11 @@ impl Worker {
         self.status.lock().unwrap().route = None;
         log::info!("dns: the resolver is stopped");
     }
+}
+
+/// The bind failed because something else has the address (see `Worker::bind_pair`).
+fn taken(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied)
 }
 
 /// Ask the resolver itself (over the real socket) a question it answers without help.

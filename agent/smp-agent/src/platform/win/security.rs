@@ -75,9 +75,33 @@ unsafe fn take_blob(blob: CRYPT_INTEGER_BLOB) -> Vec<u8> {
     bytes
 }
 
-/// Only SYSTEM and administrators may use the folder (and what's created in it).
+/// Only SYSTEM and administrators may use the folder, what's created in it, and what is in it
+/// already: the folder's new permissions are passed on to the files and folders inside (a folder
+/// made by an older version, or by someone else, may hold files with looser ones). Files with
+/// permissions of their own (agent.json, `restrict_file`) keep them. Called once per start.
 pub fn restrict_dir(dir: &Path) -> Result<()> {
-    set_acl(dir, DIR_ACL)
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows::Win32::Security::{GetSecurityDescriptorDacl, ACL};
+
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: Windows allocates `sd` from the SDDL text; the DACL points into it; freed after use.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(DIR_ACL), SDDL_REVISION_1, &mut sd, None)
+            .context("building the ACL")?;
+        let (mut present, mut defaulted) = (windows::core::BOOL::default(), windows::core::BOOL::default());
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let result = GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted).map(|()| {
+            // (SetNamedSecurityInfoW, unlike SetFileSecurityW, also applies the inheritable entries to the contents)
+            SetNamedSecurityInfoW(&wide(dir), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                  None, None, Some(dacl.cast_const()), None)
+        });
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        match result.context("reading the ACL")? {
+            err if err == ERROR_SUCCESS => Ok(()),
+            err => bail!("setting permissions on {}: {err:?}", dir.display()),
+        }
+    }
 }
 
 /// Only SYSTEM and administrators may read `path` (and its folder).

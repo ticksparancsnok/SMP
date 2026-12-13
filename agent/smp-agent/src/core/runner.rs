@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use serde_json::Value;
 
 use crate::core::api::{ApiError, Client, HeartbeatIn, HeartbeatOut, AGENT_VERSION, PLATFORM};
 use crate::core::capability::Registry;
@@ -62,6 +63,12 @@ pub struct Agent {
 
 impl Agent {
     /// Load the saved identity, or (first run, `server` given) create a new one.
+    ///
+    /// `server` is given by the commands an admin runs at the PC (`install`, `join`): only
+    /// those may trust the server's certificate on first use, while nothing is pinned yet
+    /// (tls.rs, rule 3). Everything else (the service) accepts only a certificate a trusted
+    /// CA vouches for or the pinned one, so an unattended first contact, hours after an
+    /// install that couldn't reach SMP, can't pin an impostor.
     pub fn open(state_path: &Path, server: Option<&str>) -> Result<Self> {
         let state = match State::load(state_path)? {
             Some(state) => {
@@ -88,6 +95,7 @@ impl Agent {
             }
         };
         let client = Arc::new(Client::new(&state.server, state.identity()?, state.server_cert_sha256.clone()));
+        client.set_trust_on_first_use(server.is_some());
         client.set_building(state.building.clone());
         // Hybrid HTTPS: the LAN address the server named last time, tried before the first
         // config arrives (it is replaced or cleared by every config, see `apply_routes`).
@@ -98,7 +106,7 @@ impl Agent {
 
     /// After a successful request: pin the server's certificate (first contact), or
     /// follow it when it changed to one this computer trusts (see tls.rs).
-    fn remember_certificate(&mut self) {
+    pub fn remember_certificate(&mut self) {
         let seen = self.client.certificate_seen();
         if seen.is_some() && seen != self.state.server_cert_sha256 {
             if self.state.server_cert_sha256.is_none() {
@@ -260,7 +268,14 @@ impl Agent {
     /// Heartbeats until `stop` is set; capabilities get every config change.
     pub fn run(&mut self, registry: &mut Registry, stop: &AtomicBool) -> Result<()> {
         log::info!("smp-agent {AGENT_VERSION}, capabilities: {:?}", registry.names());
+        if self.state.server_cert_sha256.is_none() {
+            log::warn!(
+                "no server certificate is pinned yet: only a certificate this computer trusts is accepted. \
+                 For a self-signed one, run `smp-agent install` again while SMP is reachable"
+            );
+        }
         let mut version: Option<String> = None; // the config we're running with
+        let mut last_config: Option<Value> = None; // (only to log what changed)
         let mut approved = false; // checked with the server since this run started
         let mut delay = 1; // retry delay after errors, doubles up to MAX_RETRY_DELAY_S
         let mut confirmed = false; // a pending update to this version is confirmed once per run
@@ -316,8 +331,13 @@ impl Agent {
                         confirmed = true;
                     }
                     if version.as_deref() != Some(resp.config_version.as_str()) {
-                        log::info!("config {}: {}", resp.config_version, resp.config);
+                        // Configs change with every lock, staff logon or teacher action and can be
+                        // large (the browsers' block lists): the sections that changed, in full only
+                        // with RUST_LOG=debug.
+                        log::info!("config {}: {}", resp.config_version, changed_sections(last_config.as_ref(), &resp.config));
+                        log::debug!("config {}: {}", resp.config_version, resp.config);
                         registry.apply(&resp.config);
+                        last_config = Some(resp.config.clone());
                         version = Some(resp.config_version);
                     }
                     delay = 1;
@@ -392,6 +412,25 @@ fn wait_for_answer(
     }
 }
 
+/// For the log: which sections of the config are new, changed or gone since `before`
+/// (the first config: all of them), e.g. "changed: classroom, lock; gone: software".
+fn changed_sections(before: Option<&Value>, after: &Value) -> String {
+    let empty = serde_json::Map::new();
+    let old = before.and_then(Value::as_object).unwrap_or(&empty);
+    let new = after.as_object().unwrap_or(&empty);
+    let mut changed: Vec<&str> = new.iter().filter(|(k, v)| old.get(*k) != Some(*v)).map(|(k, _)| k.as_str()).collect();
+    let gone: Vec<&str> = old.keys().filter(|k| !new.contains_key(*k)).map(String::as_str).collect();
+    changed.sort_unstable();
+    let mut parts = Vec::new();
+    if !changed.is_empty() {
+        parts.push(format!("{}: {}", if before.is_none() { "sections" } else { "changed" }, changed.join(", ")));
+    }
+    if !gone.is_empty() {
+        parts.push(format!("gone: {}", gone.join(", ")));
+    }
+    if parts.is_empty() { "no section changed".into() } else { parts.join("; ") }
+}
+
 /// How long to wait before retrying after an error, with `ceiling_s` the backoff (1, 2, 4, ...
 /// 30 s): a random time up to it, plus up to `TRANSPORT_JITTER` after a network error. An outage
 /// starts at the same moment for every PC; without the random part they would all come back in
@@ -440,6 +479,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_log_names_the_sections_that_changed() {
+        let first = serde_json::json!({"lock": {"on": false}, "dns": {"blocklist": ["a.example"]}});
+        assert_eq!(changed_sections(None, &first), "sections: dns, lock");
+        let next = serde_json::json!({"lock": {"on": true}, "dns": {"blocklist": ["a.example"]}, "software": {}});
+        assert_eq!(changed_sections(Some(&first), &next), "changed: lock, software");
+        assert_eq!(changed_sections(Some(&next), &first), "changed: lock; gone: software");
+        assert_eq!(changed_sections(Some(&first), &first), "no section changed");
+    }
+
+    #[test]
     fn retries_after_errors_wait_a_random_time_up_to_the_backoff() {
         let pauses: Vec<Duration> = (0..200).map(|_| retry_pause(8, false)).collect();
         assert!(pauses.iter().all(|p| *p <= Duration::from_secs(8)), "{pauses:?}");
@@ -485,6 +534,34 @@ mod tests {
         agent.client.test_set_route(Route::Public);
         agent.remember_certificate();
         assert_eq!(agent.state.server_cert_sha256.as_deref(), Some("abc"), "the public route pins as before");
+    }
+
+    /// Installed while SMP was unreachable: the service must not pin whatever answers
+    /// later. The installer, run again while SMP is reachable, pins it; then the service
+    /// accepts it.
+    #[test]
+    fn only_install_and_join_trust_a_certificate_on_first_use() {
+        use crate::core::tls::testpki;
+        let server = testpki::serve(testpki::SELF_CERT, testpki::SELF_KEY, r#"{"status":"pending","fingerprint_display":"AA"}"#);
+        let url = format!("https://localhost:{}", server.addr.port());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.json");
+        Agent::open(&path, Some(&url)).unwrap(); // the identity, but no contact
+
+        let service = Agent::open(&path, None).unwrap();
+        assert!(service.client.join_status().is_err(), "the service doesn't trust a self-signed certificate on first use");
+        assert_eq!(service.client.certificate_seen(), None);
+        assert_eq!(server.answered(), 0);
+
+        let mut installer = Agent::open(&path, Some(&url)).unwrap();
+        installer.client.join_status().unwrap();
+        installer.remember_certificate();
+        let pinned = installer.state.server_cert_sha256.clone();
+        assert!(pinned.is_some(), "the installer pins it");
+        assert_eq!(State::load(&path).unwrap().unwrap().server_cert_sha256, pinned, "and saves it");
+
+        let service = Agent::open(&path, None).unwrap();
+        assert!(service.client.join_status().is_ok(), "the service accepts the pinned certificate");
     }
 
     #[test]

@@ -15,6 +15,7 @@
 //!   policies     HKLM registry values (capabilities/dns/policies.rs)
 //!   squatters    GetExtendedUdpTable / GetExtendedTcpTable name the process on our port when
 //!                the bind fails (`port_holder`): named in the report, or stopped when the policy says so
+//!                (only when it is surely the program that made the socket: `backend::classify_holder`)
 //!
 //! `SetInterfaceDnsSettings` (Windows 10 2004 and later) and `DnsFlushResolverCache` are
 //! looked up when used, never linked: an older Windows must still start the agent; there
@@ -30,10 +31,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use windows::core::{GUID, PCSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, NO_ERROR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, FILETIME, HANDLE, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GetExtendedTcpTable, GetExtendedUdpTable, GetIfEntry2, MIB_TCP6TABLE_OWNER_PID,
-    MIB_TCPTABLE_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6,
+    GetAdaptersAddresses, GetExtendedTcpTable, GetExtendedUdpTable, GetIfEntry2, MIB_TCP6TABLE_OWNER_MODULE,
+    MIB_TCPTABLE_OWNER_MODULE, MIB_UDP6TABLE_OWNER_MODULE, MIB_UDPTABLE_OWNER_MODULE, TCP_TABLE_OWNER_MODULE_LISTENER, UDP_TABLE_OWNER_MODULE, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6,
     DNS_SETTING_NAMESERVER, GET_ADAPTERS_ADDRESSES_FLAGS, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
@@ -46,13 +47,13 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD
 use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 
 use crate::capabilities::dns::adapters::{self, AdapterInfo, AdapterOps};
-use crate::capabilities::dns::backend::{AdapterReport, DnsBackend, PortHolder};
-use crate::capabilities::dns::config::{BrowserBlock, FailureMode};
+use crate::capabilities::dns::backend::{classify_holder, AdapterReport, DnsBackend, Holder, PortHolder};
+use crate::capabilities::dns::config::BrowserBlock;
 use crate::capabilities::dns::policies::{self, Data, PolicyOps};
 
 use super::registry;
@@ -85,8 +86,8 @@ impl DnsBackend for WindowsDnsBackend {
         port_holder(port, stop)
     }
 
-    fn point_adapters(&mut self, listen: &[IpAddr], mode: FailureMode) -> Result<AdapterReport, String> {
-        adapters::point(&WinOps, &self.state_dir, listen, mode)
+    fn point_adapters(&mut self, listen: &[IpAddr]) -> Result<AdapterReport, String> {
+        adapters::point(&WinOps, &self.state_dir, listen)
     }
 
     fn adapters_ok(&self) -> bool {
@@ -236,7 +237,7 @@ fn ip_table(get: impl Fn(Option<*mut core::ffi::c_void>, &mut u32) -> u32) -> Op
     (get(Some(buf.as_mut_ptr().cast()), &mut size) == NO_ERROR.0).then_some(buf)
 }
 
-/// The rows of a table `ip_table` read, as `$table` (a MIB_*TABLE_OWNER_PID).
+/// The rows of a table `ip_table` read, as `$table` (a MIB_*TABLE_OWNER_MODULE).
 macro_rules! table_rows {
     ($buf:expr, $table:ty) => {
         // SAFETY: `ip_table` succeeded, so the aligned buffer holds a `$table` with dwNumEntries rows.
@@ -247,81 +248,116 @@ macro_rules! table_rows {
     };
 }
 
-/// The ids of the processes holding UDP or listening TCP `port` where it takes 127.0.0.1 from us:
-/// on 127.0.0.1 or 0.0.0.0, else (only when no IPv4 holder is found) on [::] or [::1], as a
-/// dual-stack socket on [::] holds 127.0.0.1 too but is listed in the IPv6 tables only.
-fn port_owners(port: u16) -> Vec<u32> {
+/// The processes holding UDP or listening TCP `port` where it takes a loopback address from us:
+/// 127.0.0.1 or 0.0.0.0, [::1] or [::] (a dual-stack socket on [::] holds 127.0.0.1 too). Per
+/// process id the table names (the one that made the socket), the creation time of its newest such
+/// socket (FILETIME; 0 when the table gives none). This process's own sockets are in the list too.
+fn port_owners(port: u16) -> Vec<(u32, i64)> {
     let (v4, v6) = (u32::from(AF_INET.0), u32::from(AF_INET6.0));
-    let mut pids = Vec::new();
+    let mut owners = Vec::new();
     // SAFETY (each call): `buf`/`size` come from `ip_table`, which sizes the buffer for them.
-    if let Some(buf) = ip_table(|buf, size| unsafe { GetExtendedUdpTable(buf, size, false, v4, UDP_TABLE_OWNER_PID, 0) }) {
-        let rows = table_rows!(buf, MIB_UDPTABLE_OWNER_PID);
-        pids.extend(rows.iter().filter(|r| row_port(r.dwLocalPort) == port && blocks_loopback(r.dwLocalAddr)).map(|r| r.dwOwningPid));
+    if let Some(buf) = ip_table(|buf, size| unsafe { GetExtendedUdpTable(buf, size, false, v4, UDP_TABLE_OWNER_MODULE, 0) }) {
+        let rows = table_rows!(buf, MIB_UDPTABLE_OWNER_MODULE);
+        owners.extend(rows.iter().filter(|r| row_port(r.dwLocalPort) == port && blocks_loopback(r.dwLocalAddr)).map(|r| (r.dwOwningPid, r.liCreateTimestamp)));
     }
-    if let Some(buf) = ip_table(|buf, size| unsafe { GetExtendedTcpTable(buf, size, false, v4, TCP_TABLE_OWNER_PID_LISTENER, 0) }) {
-        let rows = table_rows!(buf, MIB_TCPTABLE_OWNER_PID);
-        pids.extend(rows.iter().filter(|r| row_port(r.dwLocalPort) == port && blocks_loopback(r.dwLocalAddr)).map(|r| r.dwOwningPid));
+    if let Some(buf) = ip_table(|buf, size| unsafe { GetExtendedTcpTable(buf, size, false, v4, TCP_TABLE_OWNER_MODULE_LISTENER, 0) }) {
+        let rows = table_rows!(buf, MIB_TCPTABLE_OWNER_MODULE);
+        owners.extend(rows.iter().filter(|r| row_port(r.dwLocalPort) == port && blocks_loopback(r.dwLocalAddr)).map(|r| (r.dwOwningPid, r.liCreateTimestamp)));
     }
-    if pids.is_empty() {
-        if let Some(buf) = ip_table(|buf, size| unsafe { GetExtendedUdpTable(buf, size, false, v6, UDP_TABLE_OWNER_PID, 0) }) {
-            let rows = table_rows!(buf, MIB_UDP6TABLE_OWNER_PID);
-            pids.extend(rows.iter().filter(|r| row_port(r.dwLocalPort) == port && blocks_loopback6(r.ucLocalAddr)).map(|r| r.dwOwningPid));
+    if let Some(buf) = ip_table(|buf, size| unsafe { GetExtendedUdpTable(buf, size, false, v6, UDP_TABLE_OWNER_MODULE, 0) }) {
+        let rows = table_rows!(buf, MIB_UDP6TABLE_OWNER_MODULE);
+        owners.extend(rows.iter().filter(|r| row_port(r.dwLocalPort) == port && blocks_loopback6(r.ucLocalAddr)).map(|r| (r.dwOwningPid, r.liCreateTimestamp)));
+    }
+    if let Some(buf) = ip_table(|buf, size| unsafe { GetExtendedTcpTable(buf, size, false, v6, TCP_TABLE_OWNER_MODULE_LISTENER, 0) }) {
+        let rows = table_rows!(buf, MIB_TCP6TABLE_OWNER_MODULE);
+        owners.extend(rows.iter().filter(|r| row_port(r.dwLocalPort) == port && blocks_loopback6(r.ucLocalAddr)).map(|r| (r.dwOwningPid, r.liCreateTimestamp)));
+    }
+    owners.sort_unstable();
+    let mut out: Vec<(u32, i64)> = Vec::new();
+    for (pid, created) in owners {
+        match out.last_mut() {
+            Some(last) if last.0 == pid => last.1 = last.1.max(created),
+            _ => out.push((pid, created)),
         }
-        if let Some(buf) = ip_table(|buf, size| unsafe { GetExtendedTcpTable(buf, size, false, v6, TCP_TABLE_OWNER_PID_LISTENER, 0) }) {
-            let rows = table_rows!(buf, MIB_TCP6TABLE_OWNER_PID);
-            pids.extend(rows.iter().filter(|r| row_port(r.dwLocalPort) == port && blocks_loopback6(r.ucLocalAddr)).map(|r| r.dwOwningPid));
-        }
     }
-    pids.sort_unstable();
-    pids.dedup();
-    pids
+    out
+}
+
+/// When the process started (FILETIME, as the tables' socket timestamps).
+fn process_started(process: HANDLE) -> Option<i64> {
+    let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    // SAFETY: a process handle we hold; plain out-parameters.
+    unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+    Some(((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)) as i64)
 }
 
 /// The programs of signed-in users (session 1 and up) that hold `port`, and with `stop` they are
-/// stopped: a student's program taking 127.0.0.1:53 while the agent restarts would otherwise keep
-/// the filter off for good. Services (session 0) are left alone, and so is this process. None when
-/// no such program holds the port.
+/// stopped: a student's program taking 127.0.0.1:53 (or [::1]:53) while the agent restarts would
+/// otherwise keep the filter off for good. Services (session 0) are left alone, and so is this
+/// process. A holder that can't be told for sure (the process that made the socket is gone, or
+/// its id is a newer process's now: `classify_holder`) is named but never stopped. None when no
+/// such program holds the port.
 fn port_holder(port: u16, stop: bool) -> Option<PortHolder> {
     let mut found = Vec::new();
     let mut stopped = 0usize;
-    for pid in port_owners(port) {
-        if pid == std::process::id() {
-            continue;
-        }
+    for (pid, socket_created) in port_owners(port) {
         let mut session = 0u32;
         // SAFETY: plain out-parameter.
-        if unsafe { ProcessIdToSessionId(pid, &mut session) }.is_err() || session == 0 {
-            log::info!("dns: port {port} is held by process {pid}, a service; left alone");
-            continue;
-        }
-        let access = if stop { PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION } else { PROCESS_QUERY_LIMITED_INFORMATION };
+        let session = unsafe { ProcessIdToSessionId(pid, &mut session) }.is_ok().then_some(session);
         // SAFETY: a handle we close below.
-        let Ok(process) = (unsafe { OpenProcess(access, false, pid) }) else {
-            found.push(format!("process {pid} (session {session})"));
-            continue;
-        };
-        let mut name = [0u16; 512];
-        let mut len = name.len() as u32;
-        // SAFETY: `name` holds `len` UTF-16 units.
-        let exe = match unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut len) } {
-            Ok(()) => String::from_utf16_lossy(&name[..len as usize]),
-            Err(_) => "?".into(),
-        };
-        // SAFETY: our handle, opened with PROCESS_TERMINATE when `stop`.
-        let killed = stop && unsafe { TerminateProcess(process, 1) }.is_ok();
-        if killed {
-            // The port is freed when the process is gone: wait for that (briefly).
-            // SAFETY: our handle.
-            unsafe { WaitForSingleObject(process, 2000) };
-            stopped += 1;
-        } else if stop {
-            log::warn!("dns: port {port} is held by {exe} (pid {pid}, session {session}), which couldn't be stopped");
+        let query = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok();
+        let started = query.and_then(process_started);
+        let holder = classify_holder(pid, std::process::id(), session, started, socket_created);
+        match holder {
+            Holder::Us => {}
+            Holder::Service => log::info!("dns: port {port} is held by process {pid}, a service; left alone"),
+            Holder::Unknown => {
+                log::warn!("dns: port {port} is held by a socket of process {pid}, which has exited or is another program now; nothing is stopped");
+                found.push(format!("an unknown program (the socket was made by process {pid}, which has exited or is another program now)"));
+            }
+            Holder::User => {
+                let session = session.unwrap_or_default();
+                let exe = query.map(image_name).unwrap_or_else(|| "?".into());
+                // SAFETY: a handle we close below.
+                let killable = if stop { unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok() } else { None };
+                // the same process still (not one that took its id meanwhile)?
+                let same = killable.is_some_and(|p| process_started(p) == started);
+                // SAFETY: our handle, opened with PROCESS_TERMINATE.
+                let killed = same && killable.is_some_and(|p| unsafe { TerminateProcess(p, 1) }.is_ok());
+                if killed {
+                    // The port is freed when the process is gone: wait for that (briefly).
+                    if let Some(p) = killable {
+                        // SAFETY: our handle.
+                        unsafe { WaitForSingleObject(p, 2000) };
+                    }
+                    stopped += 1;
+                } else if stop {
+                    log::warn!("dns: port {port} is held by {exe} (pid {pid}, session {session}), which couldn't be stopped");
+                }
+                if let Some(p) = killable {
+                    // SAFETY: our handle, not used again.
+                    let _ = unsafe { CloseHandle(p) };
+                }
+                found.push(format!("{exe} (pid {pid}, session {session})"));
+            }
         }
-        // SAFETY: our handle, not used again.
-        let _ = unsafe { CloseHandle(process) };
-        found.push(format!("{exe} (pid {pid}, session {session})"));
+        if let Some(p) = query {
+            // SAFETY: our handle, not used again.
+            let _ = unsafe { CloseHandle(p) };
+        }
     }
     (!found.is_empty()).then(|| PortHolder { what: found.join(", "), stopped: stopped > 0 && stopped == found.len() })
+}
+
+/// The full path of a process's program ("?" when it can't be read).
+fn image_name(process: HANDLE) -> String {
+    let mut name = [0u16; 512];
+    let mut len = name.len() as u32;
+    // SAFETY: `name` holds `len` UTF-16 units.
+    match unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut len) } {
+        Ok(()) => String::from_utf16_lossy(&name[..len as usize]),
+        Err(_) => "?".into(),
+    }
 }
 
 // ------------------------------------------------------------------------------ adapters
@@ -362,6 +398,21 @@ impl AdapterOps for WinOps {
         for (servers, ipv6) in [(v4, false), (v6, true)] {
             if let Some(servers) = servers {
                 set_interface_dns(guid, servers, ipv6)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn known(&self, guid: &str) -> bool {
+        registry::list_values(HKEY_LOCAL_MACHINE, &format!(r"{TCPIP4}\{guid}")).is_some()
+    }
+
+    fn store_servers(&self, guid: &str, v4: &str, v6: &str) -> Result<(), String> {
+        for (base, servers) in [(TCPIP4, v4), (TCPIP6, v6)] {
+            let key = format!(r"{base}\{guid}");
+            // only into settings that are there (an adapter without IPv6 has no Tcpip6 key)
+            if registry::list_values(HKEY_LOCAL_MACHINE, &key).is_some() {
+                registry::set_string(HKEY_LOCAL_MACHINE, &key, "NameServer", servers)?;
             }
         }
         Ok(())

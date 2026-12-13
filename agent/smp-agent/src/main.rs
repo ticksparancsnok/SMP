@@ -174,6 +174,7 @@ fn real_main(cli: Cli) -> Result<()> {
             }
             if no_wait {
                 let r = agent.client.join(&core::sysinfo::SysInfo::collect())?;
+                agent.remember_certificate(); // an admin is here: pin it now (core/tls.rs)
                 if r.status == "rejected" {
                     println!("{REJECTED_NOTE}");
                 } else if r.status == "retired" {
@@ -198,6 +199,10 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("server:       {}", agent.state.server);
             println!("fingerprint:  {}", agent.client.identity().display_fingerprint());
             println!("device id:    {}", agent.state.device_id.as_deref().unwrap_or("(not approved yet)"));
+            match &agent.state.server_cert_sha256 {
+                Some(pin) => println!("server cert:  {} (SHA-256, pinned)", core::tls::display_fingerprint(pin)),
+                None => println!("server cert:  (none pinned: only a certificate this computer trusts is accepted)"),
+            }
             if let Some(building) = &agent.state.building {
                 println!("building:     {building}");
             }

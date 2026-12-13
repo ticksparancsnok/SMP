@@ -30,6 +30,11 @@ struct FakeState {
     /// detection rules (as JSON) or product codes that count as installed
     installed: BTreeSet<String>,
     exit_code: i32,
+    /// An .msi installation removes every other product code first, like a vendor's
+    /// "major upgrade" removes the old version (7-Zip, Chrome, VLC do).
+    major_upgrade: bool,
+    /// Bytes free on the "disk" (None: unknown, as before).
+    free_space: Option<u64>,
 }
 
 pub struct FakeInstaller {
@@ -62,6 +67,29 @@ impl FakeInstaller {
     pub fn mark_installed(&self, detection: &Detection) {
         let mut state = self.load();
         state.installed.insert(Self::key(detection, None));
+        self.save(&state);
+    }
+
+    /// The .msi products installed are now only this one (it upgraded the others away).
+    #[cfg(test)]
+    pub fn upgrade_msi_to(&self, product_code: &str) {
+        let mut state = self.load();
+        state.installed.retain(|k| !k.starts_with('{'));
+        state.installed.insert(product_code.to_string());
+        self.save(&state);
+    }
+
+    #[cfg(test)]
+    pub fn set_major_upgrade(&self, on: bool) {
+        let mut state = self.load();
+        state.major_upgrade = on;
+        self.save(&state);
+    }
+
+    #[cfg(test)]
+    pub fn set_free_space(&self, bytes: Option<u64>) {
+        let mut state = self.load();
+        state.free_space = bytes;
         self.save(&state);
     }
 
@@ -107,6 +135,9 @@ impl Installer for FakeInstaller {
                 _ => None,
             };
             let key = Self::key(&package.detection, code.as_deref());
+            if state.major_upgrade && invocation.args.first().is_some_and(|a| a == "/i") {
+                state.installed.retain(|k| !k.starts_with('{'));
+            }
             match package.action {
                 Action::Install => state.installed.insert(key),
                 Action::Remove => state.installed.remove(&key),
@@ -120,6 +151,10 @@ impl Installer for FakeInstaller {
         // Linux: "btime <unix seconds>" in /proc/stat
         let stat = std::fs::read_to_string("/proc/stat").ok()?;
         stat.lines().find_map(|l| l.strip_prefix("btime ")).and_then(|v| v.trim().parse().ok())
+    }
+
+    fn free_space(&self, _dir: &Path) -> Option<u64> {
+        self.load().free_space
     }
 
     fn schedule_restart(&self, after: Duration, programs: &[String]) -> Result<()> {

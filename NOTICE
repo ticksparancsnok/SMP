@@ -55,6 +55,10 @@ carries Wintun's prebuilt wintun.dll (under its own "Prebuilt Binaries License":
 used only through the wintun.h API, not part of this repository). THIRD-PARTY.md has their
 notices and the conditions SMP meets.
 
+The Windows agent includes Mozilla's list of trusted root certificates (the webpki-roots
+crate, data from the Common CA Database) under the Community Data License Agreement -
+Permissive - Version 2.0; THIRD-PARTY.md has the text of that agreement.
+
 The Windows agent (smp-agent.exe) includes the jpeg-encoder crate, which is based
 on the libjpeg code. As its license asks: this software is based in part on the work
 of the Independent JPEG Group.

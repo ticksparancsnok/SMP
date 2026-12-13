@@ -22,7 +22,8 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSActive, WTSDomainName, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
-    WTSQuerySessionInformationW, WTSQueryUserToken, WTSUserName, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTS_SESSION_INFOW,
+    WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfo, WTSUserName, WTSINFOW, WTS_CURRENT_SERVER_HANDLE,
+    WTS_INFO_CLASS, WTS_SESSION_INFOW,
 };
 use windows::Win32::System::Threading::{
     CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, CREATE_NO_WINDOW, PROCESS_INFORMATION,
@@ -60,7 +61,9 @@ fn sessions(only_active: bool) -> Vec<u32> {
     }
 }
 
-/// The user name logged in to a session (None: nobody, e.g. the login screen).
+/// The user name logged in to a session (None: nobody, e.g. the login screen), without
+/// surrounding blanks. Its letter case is Windows' (account names are matched without regard
+/// to case everywhere they are compared: core/session_guard.rs, the server).
 pub fn session_user(session: u32) -> Option<String> {
     session_string(session, WTSUserName)
 }
@@ -68,6 +71,34 @@ pub fn session_user(session: u32) -> Option<String> {
 /// The domain of the user logged in to a session: the PC's own name for a local account (None: nobody there).
 pub fn session_domain(session: u32) -> Option<String> {
     session_string(session, WTSDomainName)
+}
+
+/// Who is logged in to a session, as the per-session caches (mod.rs) tell logons apart: the
+/// account as "DOMAIN\name" (a local account's domain is the PC's name, so a local and a domain
+/// account of the same name differ) and when that logon began (so two logons one after the
+/// other in the same session differ too; 0 when Windows doesn't say). None: nobody there.
+pub fn session_logon(session: u32) -> Option<(String, i64)> {
+    let name = session_user(session)?;
+    let account = format!("{}\\{}", session_domain(session).unwrap_or_default(), name).to_lowercase();
+    let mut buf = PWSTR::null();
+    let mut bytes = 0u32;
+    // SAFETY: Windows allocates a WTSINFOW; we copy the one field out (unaligned read, the
+    // buffer is only as aligned as Windows made it) and free it.
+    let logon_time = unsafe {
+        match WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), session, WTSSessionInfo, &mut buf, &mut bytes) {
+            Ok(()) if !buf.is_null() => {
+                let time = if bytes as usize >= std::mem::size_of::<WTSINFOW>() {
+                    std::ptr::read_unaligned(buf.0.cast::<WTSINFOW>()).LogonTime
+                } else {
+                    0
+                };
+                WTSFreeMemory(buf.0.cast());
+                time
+            }
+            _ => 0,
+        }
+    };
+    Some((account, logon_time))
 }
 
 fn session_string(session: u32, class: WTS_INFO_CLASS) -> Option<String> {
@@ -78,7 +109,7 @@ fn session_string(session: u32, class: WTS_INFO_CLASS) -> Option<String> {
         WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), session, class, &mut buf, &mut bytes).ok()?;
         let name = buf.to_string().ok();
         WTSFreeMemory(buf.0.cast());
-        name.filter(|n| !n.is_empty())
+        name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
     }
 }
 
@@ -97,11 +128,12 @@ pub fn session_user_sid(session: u32) -> Option<String> {
 
 /// "S-1-5-21-..." of the user a token belongs to.
 pub fn token_user_sid(token: HANDLE) -> Option<String> {
-    // SAFETY: the buffer is big enough (we ask for the size first); `token` stays the caller's.
+    // SAFETY: the buffer is big enough (we ask for the size first) and 8-byte aligned (u64s),
+    // as TOKEN_USER (pointers) needs; `token` stays the caller's.
     unsafe {
         let mut size = 0u32;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut size);
-        let mut buf = vec![0u8; size as usize];
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
         GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), size, &mut size).ok()?;
         let user = &*(buf.as_ptr() as *const TOKEN_USER);
         let mut text = PWSTR::null();

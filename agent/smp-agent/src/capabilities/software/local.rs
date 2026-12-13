@@ -7,7 +7,10 @@
 //!   - an upgrade is recognised: the file we installed differs from the offered one,
 //!   - a failing installer isn't retried every half hour (and doesn't re-download),
 //!   - .msi product codes read from a file are known later (to detect and remove),
-//!   - "restart pending" is known until the computer actually restarted,
+//!   - "restart pending" is known until the computer actually restarted, and an
+//!     installation the detection rule couldn't find yet (it asked for a restart) isn't
+//!     repeated before that restart, and counts as a failure if the rule still can't
+//!     find it after it,
 //!   - a restart a package needs is asked for even when the round it installed in was cut
 //!     short (a new list, the agent stopping): a later round of the same boot asks for it.
 //!
@@ -17,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -51,6 +54,10 @@ pub struct Installed {
     /// Set when the installation needs a restart: the boot time it happened in. A
     /// different boot time later means the computer has restarted since.
     pub restart_pending_boot: Option<u64>,
+    /// The installer asked for a restart and the detection rule didn't find the program
+    /// yet (some only show after the restart). Cleared once the rule finds it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unconfirmed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,17 +85,15 @@ pub fn same_boot(a: u64, b: u64) -> bool {
 }
 
 impl Local {
-    /// A missing or unreadable file is an empty one (see the top of this file).
+    /// A missing file is an empty one; a damaged one is its backup, or empty without one
+    /// (see the top of this file).
     pub fn load(path: &Path) -> Self {
-        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        crate::core::state::read_file(path, |b| Ok(serde_json::from_slice(b)?)).ok().flatten().unwrap_or_default()
     }
 
-    /// Atomically (temp file + rename), readable by SYSTEM/administrators only.
+    /// Like agent.json (core/state.rs, write_file): readable by SYSTEM/administrators only.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        crate::platform::restrict_file(&tmp)?;
-        std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+        crate::core::state::write_file(path, &serde_json::to_vec_pretty(self)?)
     }
 
     /// Is a restart still owed for this package (it needed one, and the computer
@@ -122,12 +127,19 @@ impl Local {
         }
     }
 
-    /// The product code of an .msi, from what we know (installed record, or the file).
+    /// The product code of the .msi file `sha256`, from what we know: read from that file
+    /// before, or recorded when we installed that same file. (The record of an older file
+    /// has the older version's code: an upgrade usually comes with a new one.)
     pub fn known_product_code(&self, package_id: &str, sha256: &str) -> Option<String> {
-        self.product_codes
-            .get(sha256)
-            .cloned()
-            .or_else(|| self.installed.get(package_id).and_then(|i| i.product_code.clone()))
+        self.product_codes.get(sha256).cloned().or_else(|| {
+            self.installed.get(package_id).filter(|i| i.sha256 == sha256).and_then(|i| i.product_code.clone())
+        })
+    }
+
+    /// The product code recorded when an older file of the package was installed (None: none
+    /// recorded, or it was this same file). That version may still be what's on the computer.
+    pub fn older_product_code(&self, package_id: &str, sha256: &str) -> Option<String> {
+        self.installed.get(package_id).filter(|i| i.sha256 != sha256).and_then(|i| i.product_code.clone())
     }
 }
 
@@ -142,7 +154,7 @@ mod tests {
         assert_eq!(Local::load(&path), Local::default());
         let mut local = Local::default();
         local.installed.insert("p".into(), Installed {
-            sha256: "a".repeat(64), product_code: Some("{X}".into()), restart_pending_boot: Some(1000),
+            sha256: "a".repeat(64), product_code: Some("{X}".into()), restart_pending_boot: Some(1000), unconfirmed: false,
         });
         local.product_codes.insert("b".repeat(64), "{Y}".into());
         local.save(&path).unwrap();
@@ -153,7 +165,10 @@ mod tests {
         assert!(!loaded.restart_pending("p", None));
         assert!(!loaded.restart_pending("other", Some(1000)));
         assert_eq!(loaded.known_product_code("p", &"b".repeat(64)).as_deref(), Some("{Y}"));
-        assert_eq!(loaded.known_product_code("p", &"c".repeat(64)).as_deref(), Some("{X}"));
+        assert_eq!(loaded.known_product_code("p", &"a".repeat(64)).as_deref(), Some("{X}"), "the file we installed");
+        assert_eq!(loaded.known_product_code("p", &"c".repeat(64)), None, "a new file: not the old version's code");
+        assert_eq!(loaded.older_product_code("p", &"c".repeat(64)).as_deref(), Some("{X}"));
+        assert_eq!(loaded.older_product_code("p", &"a".repeat(64)), None);
         let mut local = loaded;
         local.owe_restart("A 1.0".into(), Some(1000));
         local.owe_restart("B 2.0".into(), Some(1010));
@@ -164,6 +179,9 @@ mod tests {
         assert!(loaded.restart_owed(Some(5000)).is_empty(), "restarted since: nothing owed");
         assert_eq!(loaded.restart_owed, None);
         std::fs::write(&path, b"garbage").unwrap();
+        assert_eq!(Local::load(&path), local, "damaged: its backup");
+        std::fs::write(&path, b"garbage").unwrap();
+        std::fs::remove_file(dir.path().join("software.json.bak")).unwrap();
         assert_eq!(Local::load(&path), Local::default());
     }
 }

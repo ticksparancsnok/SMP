@@ -347,6 +347,11 @@ impl Client {
         self.verifier.pin(fingerprint);
     }
 
+    /// May a certificate be trusted on first use while nothing is pinned (tls.rs, rule 3)?
+    pub fn set_trust_on_first_use(&self, allowed: bool) {
+        self.verifier.set_first_use(allowed);
+    }
+
     pub fn join(&self, info: &SysInfo) -> Result<JoinOut, ApiError> {
         let body = JoinIn {
             public_key: self.identity.public_key_b64(),
@@ -518,9 +523,9 @@ impl Client {
                 return Err(ApiError::Transport(format!("{path} is larger than the {max_bytes} bytes expected")));
             }
             hasher.update(&buf[..n]);
-            file.write_all(&buf[..n]).map_err(|e| io("writing", e))?;
+            file.write_all(&buf[..n]).map_err(|e| io("writing", full_disk(dest, e)))?;
         }
-        file.sync_all().map_err(|e| io("writing", e))?;
+        file.sync_all().map_err(|e| io("writing", full_disk(dest, e)))?;
         Ok((have, hex(&hasher.finalize())))
     }
 
@@ -747,6 +752,15 @@ fn new_http(routes: &Arc<Routes>, verifier: &Arc<PinningVerifier>, strict: &Arc<
     // several pictures a second); with ureq's default of one, each picture would
     // need a new TLS handshake.
     Pool { agent: builder.max_idle_connections_per_host(4).build(), route }
+}
+
+/// A download that filled the disk: its partial file goes (it would keep the disk full until the
+/// next try, and break whatever else needs room meanwhile); the next try starts over.
+fn full_disk(dest: &Path, error: std::io::Error) -> std::io::Error {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        let _ = std::fs::remove_file(dest);
+    }
+    error
 }
 
 /// The server's clock minus ours (seconds), from an answer's Date header, or None when

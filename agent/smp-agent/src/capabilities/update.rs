@@ -22,12 +22,17 @@
 //!      (platform/win/update.rs); elsewhere the process replaces itself.
 //!
 //! A download or check that fails is retried after 10 minutes (then 20, 40, up to 2 h).
-//! A version that installed but didn't come up waits 6 hours (FAILED_RETRY_AFTER_S).
+//! A version that installed but didn't come up waits 6 hours (FAILED_RETRY_AFTER_S), then
+//! 12, 24, at most 48 hours each time it fails again, and after the 5th failure in a row
+//! of that build it isn't tried again (core/update.rs, FAILED_GIVE_UP_AFTER). Another
+//! build of it (another SHA-256) or another version is tried at once; so is the same
+//! build when the server withdraws its offer and makes it again (an admin's rollout
+//! change: automatic updates off and on, the PC out of the pilots and back).
 //!
 //! No "update" key in the config (a server with a staged rollout that hasn't promoted the
 //! build to this PC yet, or no build) means "nothing to do": `offer` becomes None, which
-//! only clears the pending schedule. It never cancels an install that is already running
-//! and never downgrades.
+//! only clears the pending schedule (and a build given up on, see above). It never cancels
+//! an install that is already running and never downgrades.
 //!
 //! TODO(evaluate, issue #17): every check above trusts the SMP server: whoever controls it
 //! can install any code here, as SYSTEM, on every PC (also an older, vulnerable version:
@@ -123,7 +128,12 @@ fn worker(client: &Client, state_dir: &Path, offers: &mpsc::Receiver<Option<Offe
     let mut schedule: Option<Schedule> = None;
     loop {
         match offers.recv_timeout(Duration::from_secs(30)) {
-            Ok(latest) => offer = latest,
+            Ok(latest) => {
+                if latest.is_none() {
+                    forget_given_up(&state_path);
+                }
+                offer = latest;
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -132,7 +142,7 @@ fn worker(client: &Client, state_dir: &Path, offers: &mpsc::Receiver<Option<Offe
             schedule = None;
             continue;
         };
-        if !UpdateState::load(&state_path).wants(&o.version, unix_now()) {
+        if !UpdateState::load(&state_path).wants(&o.version, &o.sha256, unix_now()) {
             continue;
         }
         if schedule.as_ref().map(|s| s.version != o.version).unwrap_or(true) {
@@ -160,6 +170,17 @@ fn worker(client: &Client, state_dir: &Path, offers: &mpsc::Receiver<Option<Offe
     }
 }
 
+/// The server offers no build (any more): one given up on may be tried again when offered.
+fn forget_given_up(state_path: &Path) {
+    let mut state = UpdateState::load(state_path);
+    if state.retry() {
+        match state.save(state_path) {
+            Ok(()) => log::info!("SMP no longer offers the agent build that failed to come up too often; it is tried again if offered again"),
+            Err(e) => log::warn!("couldn't record that a failed update may be tried again: {e:#}"),
+        }
+    }
+}
+
 fn install(client: &Client, state_dir: &Path, state_path: &Path, offer: &Offer) -> Result<()> {
     let staging = crate::platform::update::staging_path(state_dir)?;
     if let Some(dir) = staging.parent() {
@@ -180,7 +201,8 @@ fn install(client: &Client, state_dir: &Path, state_path: &Path, offer: &Offer) 
         return Err(e);
     }
     let mut state = UpdateState::load(state_path);
-    state.pending = Some(Pending { from: AGENT_VERSION.into(), to: offer.version.clone(), since: unix_now(), confirmed: false });
+    // (the platform adds the boot it is installed in, platform/win/update.rs)
+    state.pending = Some(Pending { from: AGENT_VERSION.into(), to: offer.version.clone(), since: unix_now(), confirmed: false, boot: None, sha256: Some(offer.sha256.clone()) });
     state.save(state_path).context("recording the update")?;
     log::info!("agent {} checked; installing it (this agent {AGENT_VERSION} hands over)", offer.version);
     if let Err(e) = crate::platform::update::install(&staging, &offer.version, state_dir) {

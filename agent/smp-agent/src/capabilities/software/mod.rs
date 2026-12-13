@@ -22,7 +22,12 @@
 //!
 //! One package at a time: Windows Installer runs one installation at a time anyway.
 //! A failure waits 1, 2, 4, ... up to 24 hours before the next try (or until an admin
-//! changes the package). After the round, if a package asks for it (reboot: always,
+//! changes the package). Failures are also: a download that doesn't match the announced
+//! size and SHA-256, an installer file missing on the server, and too little disk space
+//! (the download must leave 1 GB free); a download that broke off continues later. An installer that asks for a restart (3010, 1641) may leave a
+//! program its rule only finds after the restart: it isn't run again before the restart,
+//! and if the rule still doesn't find the program after it, that is a failure.
+//! After the round, if a package asks for it (reboot: always,
 //! or if_required and the installer said so), Windows is asked to restart, with
 //! `reboot_warning_s` of warning for whoever is logged on. The restart is remembered in
 //! software.json as soon as the package is done, so a round cut short (a new list, the
@@ -69,6 +74,9 @@ const BUSY_RETRY: Duration = Duration::from_secs(5 * 60);
 const DOWNLOAD_RETRY: Duration = Duration::from_secs(2 * 60);
 /// Nobody logged on: restart after this short pause instead of the warning time.
 const RESTART_NOBODY_THERE: Duration = Duration::from_secs(30);
+const MB: u64 = 1024 * 1024;
+/// What a download must leave free on the disk (the installation itself needs room too).
+const KEEP_FREE: u64 = 1024 * MB;
 
 /// Where the doing happens (see the top of this file).
 pub trait Installer: Send {
@@ -80,8 +88,13 @@ pub trait Installer: Send {
     /// Run it and wait at most `timeout`. Ok(Some(exit code)), or Ok(None): it didn't
     /// finish in time and was stopped. `package` is only for logs (and the fake).
     fn run(&self, package: &Package, invocation: &Invocation, timeout: Duration) -> Result<Option<i32>>;
-    /// When this computer started (unix seconds, approximate).
+    /// When this computer started (unix seconds, approximate; Windows keeps the value it
+    /// gave first in this boot, so a later correction of the clock doesn't change it).
     fn boot_time(&self) -> Option<u64>;
+    /// Bytes free for us on the disk that holds `dir` (None: couldn't tell).
+    fn free_space(&self, _dir: &Path) -> Option<u64> {
+        None
+    }
     /// Ask the system to restart after `after`, telling whoever is logged on that
     /// `programs` were installed.
     fn schedule_restart(&self, after: Duration, programs: &[String]) -> Result<()>;
@@ -152,11 +165,14 @@ fn failed(action: Action, exit_code: Option<i64>, message: impl Into<String>) ->
 struct Done {
     state: &'static str,
     restart: bool,
+    /// Installed, but the rule finds it only after the restart (if at all): an earlier
+    /// failure isn't forgotten yet, so its pause keeps growing if it never shows.
+    unconfirmed: bool,
 }
 
 impl Done {
     fn state(state: &'static str) -> Self {
-        Self { state, restart: false }
+        Self { state, restart: false, unconfirmed: false }
     }
 }
 
@@ -242,6 +258,11 @@ impl Worker {
             log::warn!("software: can't create {}: {e}", self.dir.display());
         }
         self.boot = self.installer.boot_time();
+        // Packages this agent won't touch (config.rs): failed, with the reason, not "pending".
+        for s in &config.skipped {
+            let message = format!("this computer's agent refuses the package: {}", s.why);
+            self.reporter.set(Report { sha256: s.sha256.clone(), ..Report::new(&s.id, failed_state(s.action), "") }.with(None, &message));
+        }
         let (mut again, mut restart_for, mut keep) = (RECHECK, Vec::new(), HashSet::new());
         for p in &config.packages {
             // A new list while we were busy: start over with it (if it really changed).
@@ -275,6 +296,7 @@ impl Worker {
                 restart_for.push(program);
             }
         }
+        self.reporter.flush(&self.client, &config.status_path); // (the skipped ones, with an empty list)
         self.restart_if_needed(config, &restart_for);
         self.clean_up(config, &keep);
         self.save();
@@ -300,7 +322,9 @@ impl Worker {
         };
         match result {
             Ok(done) => {
-                self.local.failures.remove(&p.id);
+                if !done.unconfirmed {
+                    self.local.failures.remove(&p.id);
+                }
                 if done.restart {
                     self.local.owe_restart(p.label(), self.boot); // until Windows is asked (restart_if_needed)
                 }
@@ -339,9 +363,23 @@ impl Worker {
         };
         let installed = self.detect(p, code.as_deref())?;
         let ours = self.local.installed.get(&p.id).map(|i| i.sha256.clone());
+        if !installed && ours.as_deref() == Some(p.sha256.as_str()) && self.local.installed[&p.id].unconfirmed {
+            if self.local.restart_pending(&p.id, self.boot) {
+                // This file was installed in this boot and asked for a restart: not again before it.
+                return Ok(Done { state: "reboot_pending", restart: false, unconfirmed: true });
+            }
+            // The computer restarted and the rule still doesn't find it: a failure (with its
+            // pause), not a new installation and restart every half hour.
+            self.local.installed.remove(&p.id);
+            return Err(failed(Action::Install, None,
+                "the installer asked for a restart, but after the restart the detection rule still doesn't find the program: check the rule"));
+        }
         match plan::decide(Action::Install, installed, ours.as_deref(), &p.sha256) {
             Step::UpToDate => {
                 let pending = self.local.restart_pending(&p.id, self.boot);
+                if let Some(record) = self.local.installed.get_mut(&p.id) {
+                    record.unconfirmed = false; // the rule finds it
+                }
                 return Ok(Done::state(if pending { "reboot_pending" } else { "installed" }));
             }
             Step::Adopt => {
@@ -359,42 +397,70 @@ impl Worker {
         let log_file = self.log_path(p);
         log::info!("software: installing {}", p.label());
         let restart_needed = self.run_installer(p, &plan::install_invocation(p, &file, &log_file), &log_file)?;
-        // Removal later needs an .msi's product code even if the rule is a registry/file one.
-        let code = match (code, p.kind) {
-            (None, Kind::Msi) => self.installer.msi_product_code(&file).ok(),
-            (code, _) => code,
+        // Removal later needs an .msi's product code even if the rule is a registry/file one:
+        // this file's own (an upgrade usually changes it). Read from the file now that it's here,
+        // also when SMP sent it: what Windows Installer reads is what counts from now on.
+        let code = match (&p.detection, p.kind) {
+            (Detection::Msi { product_code: Some(_) }, _) | (_, Kind::Exe) => code,
+            (_, Kind::Msi) => self.installer.msi_product_code(&file).ok().inspect(|c| {
+                self.local.product_codes.insert(p.sha256.clone(), c.clone());
+            }).or(code).or_else(|| p.file_product_code.clone()),
         };
-        if !restart_needed && !self.detect(p, code.as_deref())? {
+        let found = self.detect(p, code.as_deref())?;
+        if !restart_needed && !found {
             return Err(failed(Action::Install, None,
                 "the installer finished without an error, but the detection rule doesn't find the program: check the rule"));
         }
         let restart = plan::wants_restart(p, Action::Install, restart_needed);
         let pending_boot = if restart_needed || restart { self.boot } else { None };
         self.remember_installed(p, code, pending_boot);
+        if let Some(record) = self.local.installed.get_mut(&p.id) {
+            record.unconfirmed = !found; // checked again after the restart
+        }
         let _ = std::fs::remove_file(&file);
         log::info!("software: installed {}{}", p.label(), if pending_boot.is_some() { " (restart pending)" } else { "" });
-        Ok(Done { state: if pending_boot.is_some() { "reboot_pending" } else { "installed" }, restart })
+        Ok(Done { state: if pending_boot.is_some() { "reboot_pending" } else { "installed" }, restart, unconfirmed: !found })
     }
 
     fn remove(&mut self, p: &Package, status_path: &str) -> Result<Done, Problem> {
         let mut file = None;
-        let mut code = match &p.detection {
-            Detection::Msi { .. } => Some(self.msi_code(p, &mut file, status_path)?),
-            _ => None,
+        // An .msi rule: the code of the package's file, and that of an older file we installed
+        // (an upgrade that never got here): it's installed if Windows Installer knows either.
+        let codes = match &p.detection {
+            Detection::Msi { .. } => self.msi_codes(p, &mut file, status_path)?,
+            _ => Vec::new(),
         };
-        if !self.detect(p, code.as_deref())? {
+        let mut code = None;
+        let installed = if codes.is_empty() {
+            self.detect(p, None)?
+        } else {
+            for c in &codes {
+                if self.detect(p, Some(c))? {
+                    code = Some(c.clone());
+                    break;
+                }
+            }
+            code.is_some()
+        };
+        if !installed {
             self.local.installed.remove(&p.id);
             return Ok(Done::state("removed"));
         }
         if code.is_none() && p.kind == Kind::Msi {
-            code = Some(self.msi_code(p, &mut file, status_path)?); // msiexec /x needs it
+            code = Some(self.installed_msi_code(p, &mut file, status_path)?); // msiexec /x needs it
         }
         self.progress(p, "removing", status_path);
         let log_file = self.log_path(p);
         let invocation = plan::uninstall_invocation(p, code.as_deref(), &log_file).map_err(|m| failed(Action::Remove, None, m))?;
         log::info!("software: removing {}", p.label());
         let restart_needed = self.run_installer(p, &invocation, &log_file)?;
-        if !restart_needed && self.detect(p, code.as_deref())? {
+        let mut still_there = false;
+        if !restart_needed {
+            for c in if codes.is_empty() { vec![code.clone()] } else { codes.iter().cloned().map(Some).collect() } {
+                still_there = still_there || self.detect(p, c.as_deref())?;
+            }
+        }
+        if still_there {
             return Err(failed(Action::Remove, None,
                 "the uninstaller finished without an error, but the detection rule still finds the program"));
         }
@@ -403,14 +469,17 @@ impl Worker {
             let _ = std::fs::remove_file(f);
         }
         log::info!("software: removed {}", p.label());
-        Ok(Done { state: "removed", restart: plan::wants_restart(p, Action::Remove, restart_needed) })
+        Ok(Done { state: "removed", restart: plan::wants_restart(p, Action::Remove, restart_needed), unconfirmed: false })
     }
 
     fn remember_installed(&mut self, p: &Package, product_code: Option<String>, restart_pending_boot: Option<u64>) {
-        self.local.installed.insert(p.id.clone(), Installed { sha256: p.sha256.clone(), product_code, restart_pending_boot });
+        self.local.installed.insert(p.id.clone(), Installed {
+            sha256: p.sha256.clone(), product_code, restart_pending_boot, unconfirmed: false,
+        });
     }
 
-    /// An .msi's product code: known already, or read from the file (downloaded for it).
+    /// An .msi's product code: known already (the rule's, read from this file before, or as
+    /// SMP read it at upload), or read from the file (downloaded for it).
     fn msi_code(&mut self, p: &Package, file: &mut Option<PathBuf>, status_path: &str) -> Result<String, Problem> {
         if let Detection::Msi { product_code: Some(code) } = &p.detection {
             return Ok(code.clone());
@@ -418,12 +487,38 @@ impl Worker {
         if let Some(code) = self.local.known_product_code(&p.id, &p.sha256) {
             return Ok(code);
         }
+        if let Some(code) = &p.file_product_code {
+            return Ok(code.clone());
+        }
         let f = self.fetch(p, status_path)?;
         let code = self.installer.msi_product_code(&f)
             .map_err(|e| failed(p.action, None, format!("couldn't read the product code from the .msi: {e:#}")))?;
         self.local.product_codes.insert(p.sha256.clone(), code.clone());
         *file = Some(f);
         Ok(code)
+    }
+
+    /// The product codes an .msi rule may find the package under: its own code (the rule's,
+    /// or the file's), then the one recorded for an older file of the package, if different.
+    fn msi_codes(&mut self, p: &Package, file: &mut Option<PathBuf>, status_path: &str) -> Result<Vec<String>, Problem> {
+        let mut codes = vec![self.msi_code(p, file, status_path)?];
+        if let Detection::Msi { product_code: None } = &p.detection {
+            codes.extend(self.local.older_product_code(&p.id, &p.sha256).filter(|old| *old != codes[0]));
+        }
+        Ok(codes)
+    }
+
+    /// For removing an .msi whose rule is a registry or file one: the code Windows Installer
+    /// knows of this file's and an older file's, else this file's.
+    fn installed_msi_code(&mut self, p: &Package, file: &mut Option<PathBuf>, status_path: &str) -> Result<String, Problem> {
+        let mine = self.msi_code(p, file, status_path)?;
+        let older = self.local.older_product_code(&p.id, &p.sha256).filter(|old| *old != mine);
+        for c in [Some(mine.clone()), older].into_iter().flatten() {
+            if self.installer.is_installed(&Detection::Msi { product_code: Some(c.clone()) }, None).unwrap_or(false) {
+                return Ok(c);
+            }
+        }
+        Ok(mine)
     }
 
     fn detect(&self, p: &Package, product_code: Option<&str>) -> Result<bool, Problem> {
@@ -457,18 +552,35 @@ impl Worker {
         if std::fs::metadata(&ready).is_ok_and(|m| m.len() == p.size) {
             return Ok(ready); // checked when it was downloaded (the folder is SYSTEM/admins only)
         }
-        self.progress(p, "downloading", status_path);
         let part = self.dir.join(format!("{}.part", p.sha256));
-        log::info!("software: downloading {} ({} MB)", p.label(), p.size / 1024 / 1024);
+        // The rest of the file, and room left for the installation and for Windows: a full
+        // disk breaks updates and logons. Not started at all then (a failure, with its pause).
+        let have = std::fs::metadata(&part).map_or(0, |m| m.len()).min(p.size);
+        if let Some(free) = self.installer.free_space(&self.dir) {
+            let needed = p.size - have + KEEP_FREE;
+            if free < needed {
+                let _ = std::fs::remove_file(&part);
+                return Err(failed(p.action, None, format!(
+                    "not enough disk space: the installer needs {} MB and {} MB must stay free, but only {} MB are free",
+                    (p.size - have).div_ceil(MB), KEEP_FREE / MB, free / MB,
+                )));
+            }
+        }
+        self.progress(p, "downloading", status_path);
+        log::info!("software: downloading {} ({} MB)", p.label(), p.size / MB);
         match self.client.download_resumable(&p.url, &part, p.size) {
             Ok((size, sha256)) if size == p.size && sha256 == p.sha256 => {
                 std::fs::rename(&part, &ready)
                     .map_err(|e| failed(p.action, None, format!("couldn't store the installer: {e}")))?;
                 Ok(ready)
             }
-            Ok(_) => {
+            Ok((size, _)) => {
+                // Not what SMP announced: downloading it again at once would most likely give
+                // the same file (a damaged upload, a proxy that changes it). A failure, with its pause.
                 let _ = std::fs::remove_file(&part);
-                Err(Problem::Busy { after: DOWNLOAD_RETRY, why: "the download didn't match what SMP announced; downloading it again".into() })
+                Err(failed(p.action, None, format!(
+                    "the downloaded installer doesn't match what SMP announced ({size} bytes, expected {}, or a different SHA-256)", p.size,
+                )))
             }
             Err(ApiError::Http { status: 503, retry_after, .. }) => Err(Problem::Busy {
                 after: Duration::from_secs(retry_after.unwrap_or(60).clamp(5, 600)),
@@ -477,6 +589,15 @@ impl Worker {
             Err(ApiError::Http { status: 416, .. }) => {
                 let _ = std::fs::remove_file(&part); // our partial file is wrong: start over
                 Err(Problem::Busy { after: Duration::from_secs(5), why: "restarting the download".into() })
+            }
+            Err(e @ ApiError::Http { status: 404, .. }) => {
+                let _ = std::fs::remove_file(&part);
+                let message = if e.code() == Some("software.file_missing") {
+                    "the installer file is missing on the SMP server: upload the package's file again".to_string()
+                } else {
+                    format!("SMP didn't give the installer ({e})")
+                };
+                Err(failed(p.action, None, message))
             }
             Err(e) => Err(Problem::Busy { after: DOWNLOAD_RETRY, why: format!("the download stopped ({e}); it continues later") }),
         }
@@ -679,6 +800,250 @@ mod tests {
         assert_eq!(w.local.restart_requested_boot, Some(boot), "Windows was asked to restart");
         assert_eq!(w.local.restart_owed, None);
         assert_eq!(Local::load(&local::path_in(dir.path())).restart_owed, None);
+    }
+
+    /// An .msi package (product code read from the file), its installer already downloaded.
+    fn msi_package(dir: &Path, action: &str, sha_byte: &str, content: u8) -> Package {
+        let mut v = package("7-Zip", action, "msi");
+        v["sha256"] = sha_byte.repeat(32).into();
+        let p: Package = serde_json::from_value(v).unwrap();
+        std::fs::create_dir_all(dir.join("software")).unwrap();
+        std::fs::write(dir.join("software").join(format!("{}.msi", p.sha256)), vec![content; p.size as usize]).unwrap();
+        p
+    }
+
+    fn code_of(dir: &Path, p: &Package) -> String {
+        FakeInstaller::new(dir.join("fake.json")).msi_product_code(&dir.join("software").join(format!("{}.msi", p.sha256))).unwrap()
+    }
+
+    #[test]
+    fn an_msi_upgrade_that_changes_the_product_code_is_installed_and_then_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(dir.path());
+        let fake = FakeInstaller::new(dir.path().join("fake.json"));
+        fake.set_major_upgrade(true); // the new version removes the old one, as most vendors' .msi do
+        let v1 = msi_package(dir.path(), "install", "ab", 1);
+        let old = code_of(dir.path(), &v1);
+        w.handle(&v1, "/s");
+        assert_eq!(w.reporter.queued().last().unwrap().state, "installed");
+        assert_eq!(w.local.installed[&v1.id].product_code.as_deref(), Some(old.as_str()));
+
+        let v2 = msi_package(dir.path(), "install", "cd", 2); // the admin uploads a new version
+        let new = code_of(dir.path(), &v2);
+        w.handle(&v2, "/s");
+        assert_eq!(w.reporter.queued().last().unwrap().state, "installed", "not failed");
+        assert!(!w.local.failures.contains_key(&v2.id));
+        assert_eq!(w.local.installed[&v2.id].sha256, v2.sha256);
+        assert_eq!(w.local.installed[&v2.id].product_code.as_deref(), Some(new.as_str()), "the new version's code");
+        assert!(!fake.is_installed(&v2.detection, Some(&old)).unwrap() && fake.is_installed(&v2.detection, Some(&new)).unwrap());
+
+        let mut remove = v2.clone();
+        remove.action = Action::Remove;
+        w.handle(&remove, "/s");
+        assert_eq!(w.reporter.queued().last().unwrap().state, "removed");
+        assert!(!fake.is_installed(&v2.detection, Some(&new)).unwrap(), "really gone");
+    }
+
+    #[test]
+    fn removing_finds_the_program_under_the_new_files_code_and_an_older_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(dir.path());
+        let fake = FakeInstaller::new(dir.path().join("fake.json"));
+        let v1 = msi_package(dir.path(), "install", "ab", 1);
+        let old = code_of(dir.path(), &v1);
+        w.handle(&v1, "/s");
+        // The newer version got installed without our record following (an older agent did
+        // that after an upgrade): the record still says v1 and its code.
+        let v2 = msi_package(dir.path(), "remove", "cd", 2);
+        let new = code_of(dir.path(), &v2);
+        fake.upgrade_msi_to(&new);
+        w.handle(&v2, "/s");
+        assert_eq!(w.reporter.queued().last().unwrap().state, "removed");
+        assert!(!fake.is_installed(&v2.detection, Some(&new)).unwrap(), "the version that is there was removed");
+        assert!(!fake.is_installed(&v2.detection, Some(&old)).unwrap());
+
+        // and the other way round: the record's older version is what's installed
+        let mut w = worker(dir.path());
+        let v1 = msi_package(dir.path(), "install", "ab", 1);
+        w.handle(&v1, "/s");
+        assert!(fake.is_installed(&v1.detection, Some(&old)).unwrap());
+        let v2 = msi_package(dir.path(), "remove", "cd", 2);
+        w.handle(&v2, "/s");
+        assert_eq!(w.reporter.queued().last().unwrap().state, "removed");
+        assert!(!fake.is_installed(&v1.detection, Some(&old)).unwrap(), "removed, not only reported so");
+    }
+
+    #[test]
+    fn removing_with_the_code_smp_read_needs_no_download_and_still_finds_an_older_version() {
+        // The server can't be reached here: anything that needs the installer would wait for it.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeInstaller::new(dir.path().join("fake.json"));
+        let removal = |w: &mut Worker, upgraded: bool| {
+            let v1 = msi_package(dir.path(), "install", "ab", 1);
+            let old = code_of(dir.path(), &v1);
+            w.handle(&v1, "/s");
+            assert!(fake.is_installed(&v1.detection, Some(&old)).unwrap());
+            // a newer file, whose code SMP sent: its installer isn't on this computer
+            let mut v2 = msi_package(dir.path(), "remove", "cd", 2);
+            let new = code_of(dir.path(), &v2);
+            std::fs::remove_file(dir.path().join("software").join(format!("{}.msi", v2.sha256))).unwrap();
+            v2.file_product_code = Some(new.clone());
+            if upgraded {
+                fake.upgrade_msi_to(&new); // the newer version got there without our record following
+            }
+            w.handle(&v2, "/s");
+            assert_eq!(w.reporter.queued().last().unwrap().state, "removed");
+            assert!(!fake.is_installed(&v2.detection, Some(&new)).unwrap(), "the newer version is gone");
+            assert!(!fake.is_installed(&v2.detection, Some(&old)).unwrap(), "the older version is gone too");
+            // and again, with nothing there: removed, no download either
+            w.handle(&v2, "/s");
+            assert_eq!(w.reporter.queued().last().unwrap().state, "removed");
+            assert!(!dir.path().join("software").join(format!("{}.part", v2.sha256)).exists());
+        };
+        removal(&mut worker(dir.path()), true);
+        removal(&mut worker(dir.path()), false);
+    }
+
+    #[test]
+    fn after_installing_the_code_windows_installer_reads_from_the_file_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(dir.path());
+        let mut p = msi_package(dir.path(), "install", "ab", 1);
+        let own = code_of(dir.path(), &p);
+        p.file_product_code = Some("{00000000-0000-0000-0000-000000000000}".into()); // as if misread
+        w.handle(&p, "/s");
+        assert_eq!(w.reporter.queued().last().unwrap().state, "installed");
+        assert_eq!(w.local.installed[&p.id].product_code.as_deref(), Some(own.as_str()));
+        assert_eq!(w.local.known_product_code(&p.id, &p.sha256).as_deref(), Some(own.as_str()));
+    }
+
+    #[test]
+    fn an_installer_asking_for_a_restart_is_not_run_again_and_fails_if_the_rule_never_finds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(dir.path());
+        let Some(boot) = w.installer.boot_time() else { return };
+        w.boot = Some(boot);
+        let fake = FakeInstaller::new(dir.path().join("fake.json"));
+        let tool = registry_package("install"); // reboot: if_required; the rule never matches here
+        let installer = dir.path().join("software").join(format!("{}.exe", tool.sha256));
+        std::fs::create_dir_all(dir.path().join("software")).unwrap();
+        let put_installer = || std::fs::write(&installer, vec![0u8; tool.size as usize]).unwrap();
+        put_installer();
+        fake.set_exit_code(3010);
+        assert!(w.handle(&tool, "/s").restart);
+        assert_eq!(w.reporter.queued().last().unwrap().state, "reboot_pending");
+
+        // half an hour later, same boot: waits for the restart, doesn't run the installer again
+        fake.set_exit_code(1603); // (it would fail if it ran)
+        let handled = w.handle(&tool, "/s");
+        assert!(!handled.restart);
+        assert_eq!(w.reporter.queued().last().unwrap().state, "reboot_pending");
+
+        // after the restart the rule still finds nothing: a failure with its pause
+        w.boot = Some(boot + 10_000);
+        let handled = w.handle(&tool, "/s");
+        let report = w.reporter.queued().last().unwrap().clone();
+        assert_eq!(report.state, "failed");
+        assert!(report.message.contains("after the restart"), "{}", report.message);
+        assert_eq!(handled.again, Some(Duration::from_secs(3600)));
+        assert!(!handled.restart);
+
+        // the pause is over: one more try, and the pause after it is longer
+        w.local.failures.get_mut(&tool.id).unwrap().retry_at = 0;
+        fake.set_exit_code(3010);
+        put_installer();
+        assert!(w.handle(&tool, "/s").restart);
+        assert_eq!(w.local.failures[&tool.id].attempts, 1, "not forgotten while unconfirmed");
+        w.boot = Some(boot + 20_000);
+        assert_eq!(w.handle(&tool, "/s").again, Some(Duration::from_secs(2 * 3600)));
+        assert_eq!(w.local.failures[&tool.id].attempts, 2);
+
+        // a program the rule finds after the restart is installed, and later misses reinstall it
+        w.local.failures.get_mut(&tool.id).unwrap().retry_at = 0;
+        put_installer();
+        w.handle(&tool, "/s");
+        fake.mark_installed(&tool.detection);
+        w.boot = Some(boot + 30_000);
+        w.handle(&tool, "/s");
+        assert_eq!(w.reporter.queued().last().unwrap().state, "installed");
+        assert!(!w.local.failures.contains_key(&tool.id));
+        assert!(!w.local.installed[&tool.id].unconfirmed);
+    }
+
+    /// A worker whose server answers every request with `body` (the download included).
+    fn worker_with_server(dir: &Path, body: &'static str) -> (Worker, crate::core::tls::testpki::TestServer) {
+        use crate::core::tls::testpki;
+        let server = testpki::serve(testpki::GOOD_CERT, testpki::GOOD_KEY, body);
+        let pin = hex(&Sha256::digest(testpki::der(testpki::GOOD_CERT)));
+        let url = format!("https://localhost:{}", server.addr.port());
+        let client = Arc::new(Client::new(&url, Identity::generate(), Some(pin)));
+        (Worker::new(client, dir, Box::new(FakeInstaller::new(dir.join("fake.json")))), server)
+    }
+
+    #[test]
+    fn a_download_that_doesnt_match_is_a_failure_with_its_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut w, server) = worker_with_server(dir.path(), "not the installer");
+        std::fs::create_dir_all(dir.path().join("software")).unwrap();
+        let tool = registry_package("install");
+        let handled = w.handle(&tool, "/s");
+        assert_eq!(handled.again, Some(Duration::from_secs(3600)), "not every 2 minutes");
+        let report = w.reporter.queued().last().unwrap().clone();
+        assert_eq!(report.state, "failed");
+        assert!(report.message.contains("doesn't match"), "{}", report.message);
+        assert!(!dir.path().join("software").join(format!("{}.part", tool.sha256)).exists());
+        // while it waits, nothing is downloaded again
+        let downloads = |server: &crate::core::tls::testpki::TestServer| server.paths.lock().unwrap().iter().filter(|p| **p == tool.url).count();
+        assert_eq!(downloads(&server), 1);
+        w.handle(&tool, "/s");
+        assert_eq!(downloads(&server), 1);
+        assert_eq!(w.local.failures[&tool.id].attempts, 1);
+    }
+
+    #[test]
+    fn a_download_needs_room_on_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut w, server) = worker_with_server(dir.path(), "x");
+        std::fs::create_dir_all(dir.path().join("software")).unwrap();
+        let tool = registry_package("install");
+        let part = dir.path().join("software").join(format!("{}.part", tool.sha256));
+        std::fs::write(&part, b"partial").unwrap();
+        let fake = FakeInstaller::new(dir.path().join("fake.json"));
+        fake.set_free_space(Some(KEEP_FREE + tool.size / 2));
+        let handled = w.handle(&tool, "/s");
+        assert_eq!(handled.again, Some(Duration::from_secs(3600)));
+        let report = w.reporter.queued().last().unwrap().clone();
+        assert_eq!(report.state, "failed");
+        assert!(report.message.contains("not enough disk space"), "{}", report.message);
+        assert_eq!(server.answered(), 0, "not even started (nor reported as downloading)");
+        assert!(!part.exists(), "the partial file doesn't keep the disk full");
+
+        // with room: it is downloaded (and here doesn't match: the test server's answer)
+        w.local.failures.clear();
+        fake.set_free_space(Some(KEEP_FREE + tool.size));
+        w.handle(&tool, "/s");
+        assert!(server.paths.lock().unwrap().contains(&tool.url));
+    }
+
+    #[test]
+    fn packages_this_agent_refuses_are_reported_as_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(dir.path());
+        let mut bad = package("Tool", "install", "msi");
+        bad["install_args"] = "/S\u{85}/D".into();
+        let mut remove = package("Old", "remove", "exe");
+        remove["id"] = "11111111-2222-3333-4444-555555555555".into();
+        remove["detection"] = serde_json::json!({"type": "file", "path": "C:\\x.exe"});
+        let config = SoftwareConfig::from_section(Some(&section(vec![bad, remove]))).unwrap();
+        assert!(config.packages.is_empty());
+        let (_tx, rx) = mpsc::channel();
+        w.round(&config, &rx);
+        let reports = w.reporter.queued();
+        assert_eq!(reports.len(), 2);
+        assert_eq!((reports[0].state, reports[0].sha256.as_deref()), ("failed", Some("ab".repeat(32).as_str())));
+        assert!(reports[0].message.contains("control characters"), "{}", reports[0].message);
+        assert_eq!(reports[1].state, "remove_failed");
+        assert!(reports[1].message.contains("without an uninstall command"), "{}", reports[1].message);
     }
 
     #[test]
