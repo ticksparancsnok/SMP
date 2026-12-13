@@ -22,6 +22,10 @@
 //!     that name only. The list is empty when the server sends none (old server, a teacher's
 //!     unfiltered session): then nothing happens here. (The resolver is rebuilt, with an empty
 //!     cache, whenever the config changes, `lists_version` included.)
+//!     **Allow only** (`allow_only` in the config, config.rs): the same answer for every name that
+//!     is not in the allowed set (a listed name or one of its parents; SMP's own name and the rule
+//!     zones are exempt), for the same query types, and a name that is both allowed and on the
+//!     block list stays blocked. An unusable `allow_only` is an empty set (fail closed).
 //!  4. The **cache** (cache.rs), TTLs counted down.
 //!  5. The **routes**, in the order LAN, tunnel, DNS over HTTPS (those the config has):
 //!     * sticky: the route that last answered goes first; if it fails (timeout, error, a
@@ -50,7 +54,7 @@
 //! the whole cache is also cleared when the sticky route changes kind and when the
 //! network changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -59,7 +63,7 @@ use std::time::{Duration, Instant};
 use rand_core::{OsRng, RngCore};
 
 use super::cache::{self, Cache, Clock, Key};
-use super::config::DnsConfig;
+use super::config::{AllowOnly, DnsConfig};
 use super::packet::{
     self, Name, Query, QueryError, CLASS_IN, FLAG_RA, FLAG_RD, RCODE_FORMERR, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED,
     RCODE_SERVFAIL, TYPE_A, TYPE_AAAA, TYPE_AXFR, TYPE_IXFR,
@@ -132,6 +136,8 @@ pub struct Resolver {
     block_ttl: u32,
     /// The wire form of each blocked host -> true when only that exact name is blocked.
     blocked: HashMap<Vec<u8>, bool>,
+    /// The wire form of each allowed name; None: the allow-only mode is off.
+    allowed: Option<HashSet<Vec<u8>>>,
     public: Arc<dyn PublicHost>,
     clock: Clock,
     timing: Timing,
@@ -167,7 +173,15 @@ impl Resolver {
         let blocked = if config.unfiltered {
             HashMap::new()
         } else {
-            config.browser_blocklist.iter().filter_map(|b| Some((Name::from_text(&b.host)?.wire().to_vec(), b.exact))).collect()
+            config.browser_blocklist.iter().filter(|b| b.is_school_block()).filter_map(|b| Some((Name::from_text(&b.host)?.wire().to_vec(), b.exact))).collect()
+        };
+        let allowed = match &config.allow_only {
+            AllowOnly::Names(names) if !config.unfiltered => Some(names.iter().filter_map(|n| Some(Name::from_text(n)?.wire().to_vec())).collect()),
+            AllowOnly::FailClosed(why) if !config.unfiltered => {
+                log::warn!("dns: the allow-only list can't be used ({why}); only the SMP server and the rule zones resolve");
+                Some(HashSet::new())
+            }
+            _ => None,
         };
         let now = clock();
         Self {
@@ -176,6 +190,7 @@ impl Resolver {
             block_ip: config.block_ip,
             block_ttl: config.block_ttl,
             blocked,
+            allowed,
             public,
             clock,
             timing,
@@ -264,10 +279,26 @@ impl Resolver {
         false
     }
 
-    /// The sinkhole's answer for a blocked name (None: not on the list, or a query type the
-    /// sinkhole forwards: then the routes are asked as for any name).
+    /// Allow-only mode on and `name` outside the allowed set: itself or a parent must be in it.
+    fn is_not_allowed(&self, name: &Name) -> bool {
+        let Some(allowed) = &self.allowed else { return false };
+        let wire = name.wire();
+        let mut pos = 0;
+        while let Some(&len) = wire.get(pos).filter(|len| **len != 0) {
+            if allowed.contains(&wire[pos..]) {
+                return false;
+            }
+            pos += 1 + len as usize;
+        }
+        true
+    }
+
+    /// The sinkhole's answer for a blocked name, or one outside the allow-only set (None: neither,
+    /// or a query type the sinkhole forwards: then the routes are asked as for any name).
     fn block_answer(&self, q: &Query) -> Option<Vec<u8>> {
-        if self.blocked.is_empty() || !matches!(q.question.qtype, TYPE_A | TYPE_AAAA | TYPE_HTTPS | TYPE_SVCB) || !self.is_blocked(&q.question.name) {
+        let name = &q.question.name;
+        let denied = (!self.blocked.is_empty() && self.is_blocked(name)) || self.is_not_allowed(name);
+        if !matches!(q.question.qtype, TYPE_A | TYPE_AAAA | TYPE_HTTPS | TYPE_SVCB) || !denied {
             return None;
         }
         // the SMP server's own name is never blocked here: the agent itself needs it

@@ -30,6 +30,14 @@ This module is the control plane for that:
   extra      kind "dns" (dns module, DnsListPolicy): extra blocked domains of a building, room or device. The winning
              policy replaces broader ones (no merging). Answered in the DoH path (proxy.blocked_answer) like the
              sinkhole answers a blocked name, and added to the PC's browser list; staff unfiltered skips it.
+             In its mode allow_only (exam rooms) the same policy lists the only names that resolve: an agent that reports
+             the feature dns_allow_only gets them as the config key `allow_only` {"names": [...], "bookmarks": [...]}
+             (never a staff PC) and enforces them itself, while `browser_blocklist` stays the school's block list for
+             every agent. `bookmarks` (at most 100) are the policy's own sites and the room's quick adds, not the
+             essentials: the agent puts them on the browsers' bookmarks bar while the mode lasts. The DoH relay
+             enforces the names for any agent (proxy.blocked_answer with allow_only=True), and a staff PC whose
+             unfiltered upstream failed gets the normal filter, not allow-only. Invalid allow_only data fails closed
+             (the essentials only, no bookmarks). dns/allowed.py builds the set and holds the teachers' quick add.
   agent      the "agentdns" section of the PC's config, only while the policy is on for it,
              with the school's blocked domains for the browsers' own policies
              ("browser_blocklist": a blocked HTTPS site can't show the block page through DNS
@@ -63,6 +71,7 @@ import logging
 import re
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from fastapi import APIRouter
@@ -80,6 +89,8 @@ from smp.core.orgs import module_on, unit_of
 from smp.core.policy import effective_policies
 from smp.core.roles import TEACHER, UNIT_MANAGER
 from smp.modules.dns import DnsListPolicy
+from smp.modules.dns.allowed import CAPABILITY as ALLOW_ONLY_CAPABILITY
+from smp.modules.dns.allowed import allowed_and_bookmarks, is_allow_only
 from smp.modules.dns.browser import BROWSER_LIST_MAX, BrowserList, browser_blocklist
 
 log = logging.getLogger(__name__)
@@ -341,17 +352,34 @@ async def agentdns_enabled(db: AsyncSession, device: Device) -> AgentDnsPolicy |
     return policy if policy is not None and policy.enabled else None
 
 
-async def extra_blocked(db: AsyncSession, device: Device) -> frozenset[str]:
-    """The extra domains blocked for this device by its winning `dns` policy (building / room / device list; a more
-    specific one replaces the broader, no merging). Empty: none, the dns module is off for the unit, or invalid data."""
+@dataclass(frozen=True)
+class DnsFilter:
+    """What the winning `dns` policy of a device asks for: extra blocked names, or (allow_only mode) the only names
+    that resolve. `blocked` is empty in allow_only mode."""
+
+    blocked: frozenset[str] = frozenset()
+    allowed: frozenset[str] | None = None  # None: not in allow_only mode
+    bookmarks: tuple[str, ...] = ()  # allow_only: the sites for the browsers' bookmarks bar (not the essentials)
+
+
+async def extra_filter(db: AsyncSession, device: Device) -> DnsFilter:
+    """The extra filter of this device's winning `dns` policy (building / room / device list; a more specific one
+    replaces the broader, no merging). Empty: none, the dns module is off for the unit, or invalid data in block mode
+    (fail open, as the sinkhole is when its list is unreadable). Invalid data in allow_only mode fails closed: the
+    essentials only."""
     effective = await effective_policies(db, device.org_id, device=device, kinds={"dns"})
     if (ep := effective.get("dns")) is None:
-        return frozenset()
+        return DnsFilter()
     try:
-        return frozenset(DnsListPolicy.model_validate(ep.policy.data).blocked)
+        policy = DnsListPolicy.model_validate(ep.policy.data)
     except ValidationError:
-        log.warning("agentdns: dns policy %s has invalid data; ignored", ep.policy.id)
-        return frozenset()
+        log.warning("agentdns: dns policy %s has invalid data; %s", ep.policy.id,
+                    "allowing the essentials only" if is_allow_only(ep.policy.data) else "ignored")
+        return DnsFilter(allowed=(await allowed_and_bookmarks(db, device, None))[0]) if is_allow_only(ep.policy.data) else DnsFilter()
+    if policy.mode == "allow_only":
+        allowed, bookmarks = await allowed_and_bookmarks(db, device, policy.allowed)
+        return DnsFilter(allowed=allowed, bookmarks=bookmarks)
+    return DnsFilter(blocked=frozenset(policy.blocked))
 
 
 def lan_route(settings: AgentDnsSettings) -> tuple[str, int] | None:
@@ -593,13 +621,21 @@ class AgentDnsModule(Module):
         # browser policy when the field is missing, and it comes back with the next config after the logoff.
         browser = await self.browser_lists.get(device.org_id)
         entries, truncated = list(browser.entries), browser.truncated
-        if extra := (await extra_blocked(db, device) if not unfiltered else frozenset()):
+        flt = await extra_filter(db, device) if not unfiltered else DnsFilter()
+        if flt.blocked:
             # The place's own domains come first (the browsers cut at 1000), and the version changes with them so the
             # agent drops its DNS cache when a list of this PC changes.
-            entries = sorted(extra) + [e for e in entries if e not in extra]
+            entries = sorted(flt.blocked) + [e for e in entries if e not in flt.blocked]
             if truncated := truncated or len(entries) > BROWSER_LIST_MAX:
                 entries = entries[:BROWSER_LIST_MAX]
-            section["lists_version"] += "." + hashlib.sha256("\n".join(sorted(extra)).encode()).hexdigest()[:8]
+            section["lists_version"] += "." + hashlib.sha256("\n".join(sorted(flt.blocked)).encode()).hexdigest()[:8]
+        if flt.allowed is not None and ALLOW_ONLY_CAPABILITY in (device.agent_capabilities or []):
+            # Only for agents that can enforce it (an older one would ignore the key and keep the normal list). The
+            # school's block list stays as it was; the version changes with the names, so the agent drops its DNS cache.
+            names = sorted(flt.allowed)
+            section["allow_only"] = {"names": names, "bookmarks": list(flt.bookmarks)}
+            digest = hashlib.sha256(("\n".join(names) + "\n--\n" + "\n".join(flt.bookmarks)).encode()).hexdigest()
+            section["lists_version"] += ".a" + digest[:8]
         if entries and not unfiltered:
             section["browser_blocklist"] = entries
         if truncated and not unfiltered:

@@ -913,6 +913,45 @@ export interface paths {
         patch: operations["update_link_api_v1_shortlinks_links__link_id__patch"];
         trace?: never;
     };
+    "/api/v1/dns/rooms/{room_id}/allowed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Room Allowed */
+        get: operations["list_room_allowed_api_v1_dns_rooms__room_id__allowed_get"];
+        put?: never;
+        /**
+         * Add Room Allowed
+         * @description Allow a site for the room: until the end of its allow-only window, else for `minutes`. Adding a name again
+         *     renews it. Wakes the room's agents.
+         */
+        post: operations["add_room_allowed_api_v1_dns_rooms__room_id__allowed_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dns/rooms/{room_id}/allowed/{item_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove Room Allowed */
+        delete: operations["remove_room_allowed_api_v1_dns_rooms__room_id__allowed__item_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/dns/blocklist": {
         parameters: {
             query?: never;
@@ -3275,6 +3314,47 @@ export interface components {
             pilot_devices: components["schemas"]["PilotDevice"][];
             /** Fleet */
             fleet: components["schemas"]["FleetVersion"][];
+        };
+        /** RoomAllowIn */
+        RoomAllowIn: {
+            /**
+             * Name
+             * @description A domain (it covers its subdomains)
+             */
+            name: string;
+            /**
+             * Minutes
+             * @description How long it counts when no allow-only window of the room ends it (default 45)
+             */
+            minutes?: number | null;
+        };
+        /** RoomAllowedItem */
+        RoomAllowedItem: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Created By */
+            created_by: string;
+        };
+        /** RoomAllowedOut */
+        RoomAllowedOut: {
+            /** Allow Only */
+            allow_only: boolean;
+            /** Ends At */
+            ends_at: string | null;
+            /** Items */
+            items: components["schemas"]["RoomAllowedItem"][];
+            /** Too Old */
+            too_old: string[];
         };
         /** RoomIn */
         RoomIn: {
@@ -6419,6 +6499,102 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["LinkOut"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_room_allowed_api_v1_dns_rooms__room_id__allowed_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                room_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomAllowedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_room_allowed_api_v1_dns_rooms__room_id__allowed_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                room_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomAllowIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomAllowedItem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_room_allowed_api_v1_dns_rooms__room_id__allowed__item_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                room_id: string;
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

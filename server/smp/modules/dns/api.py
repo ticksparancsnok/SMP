@@ -36,7 +36,7 @@ from smp.core.errors import AppError
 from smp.core.models import ModuleSetting, Organization
 from smp.core.orgs import iter_orgs
 from smp.core.uploads import read_limited
-from smp.modules.dns import imports
+from smp.modules.dns import allowed, imports
 from smp.modules.dns.domains import (
     BUILTIN_BLOCKLIST,
     BuiltinBlock,
@@ -54,6 +54,7 @@ from smp.modules.dns.models import DnsAllowlistEntry, DnsBlocklistEntry
 log = logging.getLogger(__name__)
 
 router = APIRouter()
+router.include_router(allowed.router)  # the teachers' quick add for a room (allow-only mode)
 
 # The same permissions cover both lists: whoever may block a site may also unblock one.
 READ = "dns.blocklist.read"

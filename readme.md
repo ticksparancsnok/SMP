@@ -12,7 +12,7 @@ Site blocking, users and classes, classroom screens, software deployment and a W
 domain, all from one web page, running on your own server.
 
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.0-informational)](Version.toml)
+[![Version](https://img.shields.io/badge/version-1.1.2-informational)](Version.toml)
 [![Server: Docker Compose](https://img.shields.io/badge/server-Docker%20Compose-2496ED)](docker-compose.yml)
 [![Agent: Windows 10/11](https://img.shields.io/badge/agent-Windows%2010%2F11-0078D6)](agent/README.md)
 

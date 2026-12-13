@@ -60,8 +60,8 @@ async def _read_body(request: Request, limit: int = MAX_QUERY) -> bytes:
 
 @router.post("/agent/query", include_in_schema=False)
 async def query(request: Request) -> Response:
-    """Answer is the sinkhole's, byte for byte (but for a name on the computer's own extra block list, answered here
-    like the sinkhole answers a blocked name). Errors: 401 not a known, signed device; 403 the
+    """Answer is the sinkhole's, byte for byte (but for a name on the computer's own extra block list, or outside its
+    allow-only set, answered here like the sinkhole answers a blocked name). Errors: 401 not a known, signed device; 403 the
     resolver is off for it; 400 not a single plain query; 415 wrong content type; 502/504 the
     sinkhole is unreachable / silent; 503 too many queries at once."""
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != CONTENT_TYPE:
@@ -79,8 +79,11 @@ async def query(request: Request) -> Response:
     answer = None
     if entry.unfiltered is not None:  # a staff PC: the unfiltered upstream, the filtered path when that fails
         answer = await proxy.resolve_unfiltered(entry.unfiltered, body)
-    if answer is None:  # not unfiltered (or the unfiltered path failed): the extra block list of its place, then the sinkhole
-        answer = blocked_answer(body, entry.extra_block) if entry.extra_block else None
+    if answer is None:  # not unfiltered (or the unfiltered path failed): allow-only (never for staff), the extra block list of its place, then the sinkhole
+        if entry.allow_only is not None and entry.unfiltered is None:
+            answer = blocked_answer(body, entry.allow_only, allow_only=True)
+        if answer is None and entry.extra_block:
+            answer = blocked_answer(body, entry.extra_block)
     if answer is None:
         answer = await proxy.resolve(entry.upstream, body)
     return Response(answer, media_type=CONTENT_TYPE, headers={"Cache-Control": "no-store"})

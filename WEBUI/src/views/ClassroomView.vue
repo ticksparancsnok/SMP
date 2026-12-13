@@ -31,8 +31,10 @@ import type {
 } from '../api/types'
 import Modal from '../components/Modal.vue'
 import RemoteControl from '../components/RemoteControl.vue'
+import RoomAllowedSites from '../components/RoomAllowedSites.vue'
 import { fmtRelative } from '../format'
 import { t } from '../i18n'
+import { can, hasModule } from '../session'
 
 const rooms = ref<ClassroomRoom[]>([])
 const roomId = ref<string>(localStorageGet('smp.classroom.room') ?? '')
@@ -41,6 +43,7 @@ const live = ref<Record<string, WatchDevice>>({})
 const status = ref<WatchOut | null>(null)
 const error = ref('')
 const enlarged = ref<ScreenDevice | null>(null)
+const allowedOpen = ref(false)
 const session = crypto.randomUUID()
 let timer: number | undefined
 let watching = '' // room id we told the server we watch
@@ -443,6 +446,9 @@ async function setMode(mode: 'auto' | 'grid') {
                   @click="setMode('grid')">{{ t('classroom.mode_grid') }}</button>
         </div>
         <button v-if="view.can_edit_layout" class="ghost small" @click="startEditing">{{ t('classroom.edit_layout') }}</button>
+        <button v-if="hasModule('dns') && can('dns.room_allow', roomId)" class="ghost small" @click="allowedOpen = true">
+          {{ t('classroom.allowed_sites') }}
+        </button>
       </template>
       <template v-else>
         <div class="field compact">
@@ -588,6 +594,7 @@ async function setMode(mode: 'auto' | 'grid') {
   </Teleport>
 
   <RemoteControl v-if="controlling" :device="controlling" @close="controlling = null" />
+  <RoomAllowedSites v-if="allowedOpen && view" :room-id="roomId" :room-name="view.name" @close="allowedOpen = false" />
 
   <Modal v-if="lockTarget" :title="lockTarget.device
            ? t('classroom.lock_title_one', { hostname: lockTarget.device.hostname })

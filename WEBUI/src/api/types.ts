@@ -106,3 +106,5 @@ export interface Manifest {
   settings_permission: string | null
   policy_schema: JsonSchema | null
 }
+export type RoomAllowedItem = S['RoomAllowedItem']
+export type RoomAllowed = S['RoomAllowedOut']

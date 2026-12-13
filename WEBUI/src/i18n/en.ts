@@ -114,6 +114,7 @@ const en = {
   'perm.dns.settings.manage': 'Change the Site blocker settings',
   'perm.dns.blocklist.read': 'View the DNS blocklist and allowlist',
   'perm.dns.blocklist.write': 'Edit the DNS blocklist and allowlist',
+  'perm.dns.room_allow': 'Allow a site for a room for a while (allow-only mode)',
   'perm.classroom.screens.view': "Watch the screens of a room's computers (room-scoped)",
   'perm.classroom.layout.edit': "Arrange a room's computers on the monitoring page (room-scoped)",
   'perm.classroom.screens.lock': "Lock the screens, keyboards and mice of a room's computers (room-scoped)",
@@ -751,7 +752,7 @@ const en = {
   'policies.kind_help.tunnel':
     'Switches the device tunnel on for the target. Tick "Enabled" to switch it on, or clear it to switch the tunnel off where a broader assignment switched it on. A computer without any tunnel assignment has no tunnel.',
   'policies.kind_help.dns':
-    'Extra blocked domains for a building, room or computer, on top of the school\'s DNS block list. The most specific assignment wins: a room\'s list replaces the building\'s, they are not added together.',
+    'Extra blocked domains for a building, room or computer, on top of the school\'s DNS block list. The most specific assignment wins: a room\'s list replaces the building\'s, they are not added together. Or, in "Allow only these" mode, the only sites that work (exam mode).',
   'policies.kind_help.agentdns':
     "Makes the agent on the computer resolve DNS through the school's sinkhole, so site blocking follows the computer. Tick \"Enabled\" to switch it on, or clear it to switch it off where another assignment switched it on. Choose what happens when no route to the sinkhole works. A computer without any Agent DNS assignment keeps its own DNS.",
   'policies.assign_help.tunnel':
@@ -796,7 +797,13 @@ const en = {
   'policies.field.tunnel.enabled.help': 'The tunnel is on for the computers this policy is assigned to. Switch it off to turn the tunnel off where a broader assignment turned it on.',
   'policies.field.dns.blocked': 'Extra blocked domains',
   'policies.field.dns.blocked.help':
-    'Blocked on top of the school\'s list on the computers this policy applies to: each domain with its subdomains, one per line, up to 500. Needs Agent DNS on the computer. A staff member\'s unfiltered session is not affected, and the school\'s allowlist does not lift these blocks.',
+    'Blocked on top of the school\'s list on the computers this policy applies to: each domain with its subdomains, one per line, up to 500. Needs Agent DNS on the computer. A staff member\'s unfiltered session is not affected, and the school\'s allowlist does not lift these blocks. Not used in "Allow only these" mode.',
+  'policies.field.dns.mode': 'Mode',
+  'policies.field.dns.mode.help': 'Block these: the listed domains are blocked, the rest works. Allow only these: only the allowed sites work (and the ones Windows and SMP need); everything else is blocked. Needs Agent DNS on the computer.',
+  'policies.field.dns.mode.block': 'Block these',
+  'policies.field.dns.mode.allow_only': 'Allow only these',
+  'policies.field.dns.allowed': 'Allowed domains',
+  'policies.field.dns.allowed.help': 'Used in "Allow only these" mode: each domain with its subdomains, one per line, up to 5000. The school\'s allowlist, Windows essentials and Microsoft sign-in always work. Computers with an older agent keep the normal filter.',
   'policies.field.agentdns.enabled': 'Enabled',
   'policies.field.agentdns.enabled.help':
     "The computer resolves its DNS through the school's sinkhole. Clear it to switch this off where another assignment switched it on.",
@@ -1216,6 +1223,21 @@ const en = {
   'classroom.lock_message': 'Message on the screen',
   'classroom.lock_default_hint': 'Empty: "{text}"',
   'classroom.lock_hint': 'Keyboard and mouse stop working until you unlock them; the screen shows your message with the school\'s logo. The lock stays when you close this page, and computers that are off lock when they come back. Ctrl+Alt+Del keeps working (Windows doesn\'t allow blocking it).',
+  'classroom.allowed_sites': 'Allowed sites',
+  'allowed_sites.title': 'Allowed sites: {room}',
+  'allowed_sites.on': 'This room is in "allow only" mode: only the sites of its DNS policy and the ones below work.',
+  'allowed_sites.on_until': 'This room is in "allow only" mode until {time}: only the sites of its DNS policy and the ones below work.',
+  'allowed_sites.off': 'This room is not in "allow only" mode now. A site added here is kept for the time you set and is allowed when allow-only mode runs.',
+  'allowed_sites.too_old': 'These PCs have an agent too old for allow-only; they keep the normal filter: {hosts}',
+  'allowed_sites.site': 'Site',
+  'allowed_sites.minutes': 'Minutes',
+  'allowed_sites.add': 'Add',
+  'allowed_sites.remove': 'Remove',
+  'allowed_sites.hint_on': 'The site, with its subdomains, is allowed until the allow-only time ends.',
+  'allowed_sites.hint_off': 'The site, with its subdomains, is allowed for this many minutes (at most 720).',
+  'allowed_sites.none': 'No sites added for this room.',
+  'allowed_sites.expires': 'Allowed until',
+  'allowed_sites.added_by': 'Added by',
   // ------------------------------------------------------------ software deployment
   'software.subtitle': 'Programs SMP installs on (or removes from) the school\'s Windows computers. Packages are installed silently as SYSTEM.',
   'software.new': '+ Upload a program',
@@ -1403,6 +1425,8 @@ const en = {
   'audit.action.dns.blocklist.delete': 'Blocked domain removed',
   'audit.action.dns.allowlist.create': 'Allowed domain added',
   'audit.action.dns.allowlist.delete': 'Allowed domain removed',
+  'audit.action.dns.room_allowed.add': 'Site allowed for a room',
+  'audit.action.dns.room_allowed.remove': 'Room site allowance removed',
   'audit.action.shortlinks.link.create': 'Short link created',
   'audit.action.shortlinks.link.update': 'Short link changed',
   'audit.action.shortlinks.link.delete': 'Short link deleted',

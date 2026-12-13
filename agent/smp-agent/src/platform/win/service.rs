@@ -219,6 +219,8 @@ pub fn uninstall() -> Result<()> {
     }
     super::app_entry::remove();
     super::tray_visibility::remove_windows10_policy();
+    super::cad_lock::release(); // a lock that was on when the service was stopped
+    super::cad_lock::remove_keyboard_filter();
     // the DNS resolver's changes: the adapters' servers and the browser policy values
     match super::dns::restore_all(&super::state_dir()) {
         Ok(what) => println!("{what}."),
@@ -442,6 +444,8 @@ fn run_service() -> Result<()> {
         log::warn!("couldn't refresh the service settings: {e:#}");
     }
     super::tray_visibility::ensure_windows10_policy(); // the tray icon must stay visible
+    super::cad_lock::release(); // fail-open: nothing of a lock from before a crash stays
+    super::cad_lock::ensure_keyboard_filter(); // Ctrl+Alt+Del can be blocked while locked (after a restart)
 
     let agent = std::thread::spawn(|| crate::run_agent(&state::default_path(), &STOP));
     // Until Windows asks us to stop, or the agent ends by itself (an error).
@@ -465,6 +469,7 @@ fn run_service() -> Result<()> {
         }
         _ => 0,
     };
+    super::cad_lock::release(); // the lock goes with the agent
     log::info!("service stopped");
     report(&status, ServiceState::Stopped, exit_code)?;
     Ok(())

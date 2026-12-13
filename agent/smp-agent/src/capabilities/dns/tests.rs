@@ -220,6 +220,7 @@ fn base_config() -> DnsConfig {
         browser_blocklist_truncated: false,
         browser_list_problem: None,
         unfiltered: false,
+        allow_only: config::AllowOnly::Off,
         stop_port_holders: false,
         lists_version: String::new(),
         session_user: None,
@@ -711,8 +712,8 @@ fn listed(entries: &[&str]) -> DnsConfig {
     config.browser_blocklist = entries
         .iter()
         .map(|e| match e.strip_prefix('.') {
-            Some(host) => config::BrowserBlock { host: host.into(), exact: true },
-            None => config::BrowserBlock { host: (*e).into(), exact: false },
+            Some(host) => config::BrowserBlock { host: host.into(), exact: true, allow: false, bookmark: false },
+            None => config::BrowserBlock { host: (*e).into(), exact: false, allow: false, bookmark: false },
         })
         .collect();
     config
@@ -1821,7 +1822,7 @@ fn the_capability_reads_the_agentdns_section_and_suspend_reaches_it_through_the_
     let (fake, port, dir) = (rig.fake.clone(), rig.port, rig.dir.path().to_path_buf());
     let status = rig.status.clone();
     let mut registry = Registry::new(vec![Box::new(rig.dns)]);
-    assert_eq!(registry.names(), ["dns"]);
+    assert_eq!(registry.names(), ["dns", "dns_allow_only"]);
     // a config where the resolver is called "dns" instead of "agentdns" is not for it
     registry.apply(&json!({"dns": section(port, "fail_open")}));
     std::thread::sleep(Duration::from_millis(150));
@@ -2154,4 +2155,122 @@ fn a_section_for_another_user_is_held_back_until_that_user_is_logged_on() {
     *rig.console.lock().unwrap() = Some("bela".into());
     eventually("back to the plain section", Duration::from_secs(5), || (rig.reports().last().unwrap()["unfiltered"] == false).then_some(()));
     rig.dns.stop();
+}
+
+// ---- allow only ---------------------------------------------------------------------------------
+
+fn allow_only(names: &[&str]) -> DnsConfig {
+    let mut config = base_config();
+    config.allow_only = config::AllowOnly::Names(names.iter().map(|n| n.to_string()).collect());
+    config
+}
+
+const HTTPS_TYPE: u16 = 65;
+
+#[test]
+fn allow_only_answers_a_name_outside_the_set_like_a_blocked_one_and_lets_the_set_and_its_subdomains_through() {
+    let env = Env::with(Fake::serving([1, 2, 3, 4]), Fake::dead(), Fake::dead(), allow_only(&["school.example.org", "allowed.com"]), no_public());
+    // the LAN becomes the sticky route, so the block page address is handed out
+    for name in ["school.example.org", "www.school.example.org", "a.b.allowed.com", "ALLOWED.com"] {
+        assert_eq!(env.ask(name, A).rdata(A), vec![vec![1, 2, 3, 4]], "{name}");
+    }
+    let asked = env.lan.calls();
+    for name in ["other.org", "notallowed.com", "com", "school.example.org.evil.net", "example.org"] {
+        let r = env.ask(name, A);
+        assert_eq!((r.rcode(), r.rdata(A)), (packet::RCODE_NOERROR, vec![vec![10, 0, 0, 9]]), "{name}");
+        assert_eq!(env.ask(name, AAAA).rdata(AAAA), vec![std::net::Ipv6Addr::LOCALHOST.octets().to_vec()], "{name}");
+        let r = env.ask(name, HTTPS_TYPE);
+        assert_eq!((r.rcode(), r.parsed.rrs.iter().filter(|x| x.section == packet::Section::Answer).count()), (packet::RCODE_NOERROR, 0), "{name}");
+    }
+    assert_eq!(env.lan.calls(), asked, "never asked of a route, never cached");
+    // other query types go on as before
+    env.ask("other.org", 16);
+    assert_eq!(env.lan.calls(), asked + 1);
+}
+
+#[test]
+fn allow_only_keeps_the_blocked_names_blocked_and_the_smp_name_and_the_rule_zones_open() {
+    let mut config = zone_config();
+    config.allow_only = config::AllowOnly::Names(vec!["example.com".into()]);
+    config.browser_blocklist = vec![config::BrowserBlock { host: "ads.example.com".into(), exact: false, allow: false, bookmark: false }];
+    let public = Arc::new(FakePublic { name: Name::from_text("smp.example.net"), addrs: Mutex::new(vec![]) });
+    let env = Env::with(Fake::serving([1, 1, 1, 1]), Fake::dead(), Fake::dead(), config, public);
+    env.zone.set(|q, _| Ok(answer_msg(q, 0, 0, &[a([10, 77, 0, 5], 600)], &[], false)));
+    assert_eq!(env.ask("www.example.com", A).rdata(A), vec![vec![1, 1, 1, 1]]);
+    // block wins where a name is both allowed and blocked
+    assert_eq!(env.ask("x.ads.example.com", A).rdata(A), vec![vec![10, 0, 0, 9]]);
+    // not in the set, but SMP's own name and the AD zone are always resolved
+    assert_eq!(env.ask("smp.example.net", A).rdata(A), vec![vec![1, 1, 1, 1]]);
+    assert_eq!(env.ask("dc1.ad.example.org", A).rdata(A), vec![vec![10, 77, 0, 5]]);
+    assert_eq!(env.ask("elsewhere.example.net", A).rdata(A), vec![vec![10, 0, 0, 9]]);
+}
+
+#[test]
+fn an_unusable_allow_only_lets_nothing_but_the_smp_name_and_the_rule_zones_through() {
+    let mut config = zone_config();
+    config.allow_only = config::AllowOnly::FailClosed("test".into());
+    let public = Arc::new(FakePublic { name: Name::from_text("smp.example.net"), addrs: Mutex::new(vec![]) });
+    let env = Env::with(Fake::serving([1, 1, 1, 1]), Fake::dead(), Fake::dead(), config, public);
+    env.zone.set(|q, _| Ok(answer_msg(q, 0, 0, &[a([10, 77, 0, 5], 600)], &[], false)));
+    assert_eq!(env.ask("smp.example.net", A).rdata(A), vec![vec![1, 1, 1, 1]]);
+    assert_eq!(env.ask("dc1.ad.example.org", A).rdata(A), vec![vec![10, 77, 0, 5]]);
+    assert_eq!(env.ask("www.example.com", A).rdata(A), vec![vec![10, 0, 0, 9]]);
+}
+
+#[test]
+fn allow_only_is_ignored_for_an_unfiltered_session_and_when_the_key_is_not_there() {
+    let mut config = allow_only(&["school.example.org"]);
+    config.unfiltered = true;
+    let env = Env::with(Fake::serving([1, 1, 1, 1]), Fake::dead(), Fake::dead(), config, no_public());
+    assert_eq!(env.ask("anything.example.net", A).rdata(A), vec![vec![1, 1, 1, 1]]);
+    let mut config = base_config();
+    config.allow_only = config::AllowOnly::FailClosed("x".into());
+    config.unfiltered = true;
+    let env = Env::with(Fake::serving([1, 1, 1, 1]), Fake::dead(), Fake::dead(), config, no_public());
+    assert_eq!(env.ask("anything.example.net", A).rdata(A), vec![vec![1, 1, 1, 1]]);
+    // no key: the resolver is what it always was
+    let env = Env::new(Fake::serving([1, 1, 1, 1]), Fake::dead(), Fake::dead());
+    assert_eq!(env.ask("anything.example.net", A).rdata(A), vec![vec![1, 1, 1, 1]]);
+}
+
+#[test]
+fn the_dns_capability_reports_allow_only() {
+    use crate::core::capability::Capability;
+    let rig = Rig::new();
+    assert_eq!(rig.dns.features(), &["dns_allow_only"]);
+}
+
+fn browser_lists(rig: &Rig) -> Vec<Vec<(String, bool)>> {
+    rig.fake
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::BrowserBlocklist(list) => Some(list.into_iter().map(|b| (b.host, b.allow)).collect()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn allow_only_hands_the_browsers_block_all_plus_the_names_and_takes_them_back_when_it_ends() {
+    let mut rig = Rig::new();
+    let mut s = section(rig.port, "fail_open");
+    s["browser_blocklist"] = json!(["friv.com"]);
+    s["allow_only"] = json!({"names": ["school.example.org", "example.com"]});
+    rig.dns.apply_config(Some(&s));
+    rig.wait_state(State::Active);
+    eventually("the list is handed over", Duration::from_secs(5), || (browser_lists(&rig).len() == 1).then_some(()));
+    let pair = |h: &str, a: bool| (h.to_string(), a);
+    assert_eq!(browser_lists(&rig)[0], vec![pair("*", false), pair("friv.com", false), pair("school.example.org", true), pair("example.com", true)]);
+    // the mode ends: the same call that carries the school's list drops the rest
+    s.as_object_mut().unwrap().remove("allow_only");
+    rig.dns.apply_config(Some(&s));
+    eventually("the list without allow-only", Duration::from_secs(5), || (browser_lists(&rig).len() == 2).then_some(()));
+    assert_eq!(browser_lists(&rig)[1], vec![pair("friv.com", false)]);
+    s["allow_only"] = json!({"names": ["example.com"]});
+    rig.dns.apply_config(Some(&s));
+    eventually("allow-only again", Duration::from_secs(5), || (browser_lists(&rig).len() == 3).then_some(()));
+    // stopping takes everything away
+    rig.dns.stop();
+    assert!(browser_lists(&rig).last().unwrap().is_empty());
 }

@@ -39,7 +39,8 @@ class Settings(BaseSettings):
     # Failed logins are counted per account, from any IP; unknown usernames are
     # throttled exactly like real ones (no enumeration oracle).
     login_max_failures: int = 5  # failed logins for one username ...
-    login_lockout_seconds: int = 60  # ... lock it for this long
+    login_lockout_seconds: int = 60  # ... lock it for this long; each lockout in a row doubles it ...
+    login_lockout_max_seconds: int = 900  # ... up to this
     login_ip_attempts_per_minute: int = 20  # all login attempts from one IP
 
     # Device agents: how long a heartbeat may wait for a config change (long-poll).

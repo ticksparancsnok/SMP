@@ -95,6 +95,7 @@ def create_app(  # ruff: ignore[complex-structure, undocumented-public-function]
     app.state.login_throttle = LoginThrottle(
         max_failures=settings.login_max_failures,
         lockout_seconds=settings.login_lockout_seconds,
+        lockout_max_seconds=settings.login_lockout_max_seconds,
         ip_per_minute=settings.login_ip_attempts_per_minute,
     )
 

@@ -27,10 +27,9 @@
 //!     back; one that is still there half a second later is ended (Windows starts it
 //!     again on demand).
 //!
-//! What the lock does NOT stop (Windows doesn't let any program): Ctrl+Alt+Del, and the
-//! secure screen it opens (lock, sign out, switch user, shut down, Task Manager). Signing
-//! out or shutting down ends the session; everything else comes back to the lock. Also
-//! the power button, of course. The lock is a classroom tool ("eyes to the front"), not
+//! What the lock does NOT fully stop (Windows doesn't let any program): Ctrl+Alt+Del. See
+//! cad_lock.rs: where the Keyboard Filter exists the key is blocked, everywhere the secure
+//! screen it opens is trimmed to little more than shutting down (the power button stays). The lock is a classroom tool ("eyes to the front"), not
 //! a security boundary; it goes away whenever the agent stops (fail-open, see
 //! capabilities/lock/mod.rs).
 //!

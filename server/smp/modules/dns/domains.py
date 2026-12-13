@@ -17,9 +17,9 @@ never be put on the blocklist or the allowlist, because one such entry would blo
 Suffix List bundled with `tldextract` (its offline snapshot, ICANN section only; the
 server never downloads it). Updating the `tldextract` package updates the list.
 
-TODO(evaluate, issue #3): total allowlist ("whitelist") control, i.e. step 3 becomes "blocked"
-for some rooms or schedules (exam mode, primary-school labs). The order above already
-supports it; it needs per-policy modes in the sinkhole (Site-blocker/readme.md, section 4).
+Total allowlist control ("allow only", issue #3) is not a step of this order: it is a mode of the `dns` policy
+(DnsListPolicy.mode), enforced by the agent's resolver and the server's DoH relay (allowed.py, agentdns/), because
+the sinkhole knows nothing per computer. PCs without an agent are not covered.
 """
 
 from __future__ import annotations

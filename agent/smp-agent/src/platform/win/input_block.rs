@@ -12,10 +12,9 @@
 //! helper, which is SYSTEM, so it also sees input meant for elevated programs.
 //!
 //! What it can't stop, by Windows' design: Ctrl+Alt+Del. It opens Windows' own secure
-//! screen, where a student can lock the PC, sign out, switch user or shut down. That's
-//! fine for a classroom: everything there ends the student's session or leaves the
-//! lock as it was (Task Manager opens behind the lock screen, and the hook keeps the
-//! mouse away from it). See lock_window.rs for the whole picture.
+//! screen. cad_lock.rs blocks the key where the Keyboard Filter exists and trims that
+//! screen everywhere (no Task Manager, lock, sign-out, user switching). See
+//! lock_window.rs for the whole picture.
 //!
 //! Two details that matter:
 //!   * The hook procedure must answer fast: Windows skips a hook that takes too long

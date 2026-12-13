@@ -16,7 +16,7 @@ from sqlalchemy import select
 
 from smp.core import db
 from smp.core.models import Device, Organization
-from smp.modules.agentdns import BLOCK_TTL, extra_blocked
+from smp.modules.agentdns import BLOCK_TTL, extra_filter
 from smp.modules.agentdns.proxy import blocked_answer
 from smp.modules.dns.browser import BROWSER_LIST_MAX
 from tests.conftest import make_building
@@ -72,7 +72,7 @@ async def extra(admin, target_type: str, target_id: str | None, *domains: str, p
 async def test_the_policy_normalises_and_validates_the_domains(admin):
     r = await admin.post("/api/v1/policies", json={"kind": "dns", "name": "n", "data": {"blocked": [" Ads.Example.COM. ", "ads.example.com", "tiktok.com"]}})
     assert r.status_code == 201, r.text
-    assert r.json()["data"] == {"blocked": ["ads.example.com", "tiktok.com"]}
+    assert r.json()["data"] == {"mode": "block", "blocked": ["ads.example.com", "tiktok.com"], "allowed": []}
     for bad in (["com"], ["co.uk"], ["10.0.0.1"], ["*.example.com"], ["a b.example.com"], ["localhost"], [""]):
         r = await admin.post("/api/v1/policies", json={"kind": "dns", "name": "b", "data": {"blocked": bad}})
         assert r.status_code == 422, bad
@@ -208,11 +208,11 @@ async def test_a_switched_off_dns_module_ignores_the_lists(app, admin, dns):  # 
     assert await ask(agent) == expected_block(wire("example.com"), "0.0.0.0")
     async with db.sessionmaker()() as s:
         device = (await s.execute(select(Device).where(Device.agent_id == agent.fingerprint))).scalar_one()
-        assert await extra_blocked(s, device) == {"example.com"}
+        assert (await extra_filter(s, device)).blocked == {"example.com"}
         org = await s.get(Organization, device.org_id)
         assert org is not None
         org.disabled_modules = [*(org.disabled_modules or []), "dns"]  # the generic gate of effective_policies
-        assert await extra_blocked(s, device) == frozenset()
+        assert (await extra_filter(s, device)).blocked == frozenset()
         await s.rollback()
 
 

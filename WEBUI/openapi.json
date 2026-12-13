@@ -3560,6 +3560,147 @@
     }
    }
   },
+  "/api/v1/dns/rooms/{room_id}/allowed": {
+   "get": {
+    "tags": [
+     "dns"
+    ],
+    "summary": "List Room Allowed",
+    "operationId": "list_room_allowed_api_v1_dns_rooms__room_id__allowed_get",
+    "parameters": [
+     {
+      "name": "room_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Room Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RoomAllowedOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "tags": [
+     "dns"
+    ],
+    "summary": "Add Room Allowed",
+    "description": "Allow a site for the room: until the end of its allow-only window, else for `minutes`. Adding a name again\nrenews it. Wakes the room's agents.",
+    "operationId": "add_room_allowed_api_v1_dns_rooms__room_id__allowed_post",
+    "parameters": [
+     {
+      "name": "room_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Room Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/RoomAllowIn"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RoomAllowedItem"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/dns/rooms/{room_id}/allowed/{item_id}": {
+   "delete": {
+    "tags": [
+     "dns"
+    ],
+    "summary": "Remove Room Allowed",
+    "operationId": "remove_room_allowed_api_v1_dns_rooms__room_id__allowed__item_id__delete",
+    "parameters": [
+     {
+      "name": "room_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Room Id"
+      }
+     },
+     {
+      "name": "item_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Item Id"
+      }
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "Successful Response"
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/dns/blocklist": {
    "get": {
     "tags": [
@@ -9512,6 +9653,107 @@
      "fleet"
     ],
     "title": "RolloutOut"
+   },
+   "RoomAllowIn": {
+    "properties": {
+     "name": {
+      "type": "string",
+      "maxLength": 253,
+      "title": "Name",
+      "description": "A domain (it covers its subdomains)"
+     },
+     "minutes": {
+      "anyOf": [
+       {
+        "type": "integer",
+        "maximum": 720.0,
+        "minimum": 1.0
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Minutes",
+      "description": "How long it counts when no allow-only window of the room ends it (default 45)"
+     }
+    },
+    "type": "object",
+    "required": [
+     "name"
+    ],
+    "title": "RoomAllowIn"
+   },
+   "RoomAllowedItem": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "name": {
+      "type": "string",
+      "title": "Name"
+     },
+     "expires_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Expires At"
+     },
+     "created_by": {
+      "type": "string",
+      "title": "Created By"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "name",
+     "expires_at",
+     "created_by"
+    ],
+    "title": "RoomAllowedItem"
+   },
+   "RoomAllowedOut": {
+    "properties": {
+     "allow_only": {
+      "type": "boolean",
+      "title": "Allow Only"
+     },
+     "ends_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Ends At"
+     },
+     "items": {
+      "items": {
+       "$ref": "#/components/schemas/RoomAllowedItem"
+      },
+      "type": "array",
+      "title": "Items"
+     },
+     "too_old": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Too Old"
+     }
+    },
+    "type": "object",
+    "required": [
+     "allow_only",
+     "ends_at",
+     "items",
+     "too_old"
+    ],
+    "title": "RoomAllowedOut"
    },
    "RoomIn": {
     "properties": {

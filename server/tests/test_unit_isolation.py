@@ -71,7 +71,7 @@ from smp.modules import all_modules
 from smp.modules.agent.crypto import signed_message
 from smp.modules.agent.models import AgentJoinRequest
 from smp.modules.classroom.models import ClassroomLayout, ClassroomLock, ClassroomLockLogo
-from smp.modules.dns.models import DnsAllowlistEntry, DnsBlocklistEntry
+from smp.modules.dns.models import DnsAllowlistEntry, DnsBlocklistEntry, DnsRoomAllowed
 from smp.modules.domainjoin.models import DomainJoin
 from smp.modules.shortlinks.models import ShortLink
 from smp.modules.software.models import SoftwareAssignment, SoftwareDeviceState, SoftwarePackage, SoftwareUpload
@@ -179,7 +179,7 @@ AGENT_ROUTE_LIST = [r for r in ROUTES if (r.method, r.path) in AGENT_ROUTES]
 PATH_KIND = {
     "user_id": "user", "group_id": "group", "building_id": "building", "room_id": "room", "device_id": "device",
     "policy_id": "policy", "schedule_id": "schedule", "token_id": "token", "link_id": "link", "package_id": "package",
-    "request_id": "join_request", "job_id": "dns_job",
+    "request_id": "join_request", "job_id": "dns_job", "item_id": "room_allowed",
 }
 GLOBAL_PATH_PARAMS = {"name": "classroom"}  # a module's name: the same in every unit, only its settings differ
 FIELD_KIND = {
@@ -367,8 +367,10 @@ async def seed_unit(app, org_id: uuid.UUID, note: str, *, admin_pw: str | None, 
         assign = PolicyAssignment(org_id=org_id, policy_id=policy.id, target_type="room", target_id=lab1.id, label=note)
         blocked = DnsBlocklistEntry(org_id=org_id, domain="evil.example", reason=note, added_by="admin", added_at=now)
         allowed = DnsAllowlistEntry(org_id=org_id, domain="good.example", reason=note, added_by="admin", added_at=now)
+        room_allowed = DnsRoomAllowed(org_id=org_id, room_id=lab1.id, name="quick.example", expires_at=now + timedelta(hours=1),
+                                      created_by="teacher1")
         s.add_all([
-            sw_assign, assign, blocked, allowed,
+            sw_assign, assign, blocked, allowed, room_allowed,
             GroupMember(org_id=org_id, group_id=group.id, user_id=student.id),
             GroupTeacher(org_id=org_id, group_id=group.id, user_id=teacher.id),
             GroupBuilding(org_id=org_id, group_id=group.id, building_id=main.id),
@@ -386,7 +388,7 @@ async def seed_unit(app, org_id: uuid.UUID, note: str, *, admin_pw: str | None, 
             building=main.id, room=lab1.id, group=group.id, user=teacher.id, student=student.id, device=device.id,
             device2=device2.id, schedule=schedule.id, policy=policy.id, assignment=assign.id, token=tok.id, link=link.id,
             own_link=own_link.id, package=pkg.id, upload=upload.id, sw_assignment=sw_assign.id, block_entry=blocked.id,
-            allow_entry=allowed.id, join_request=join_agent_row.id, room2=lab2.id,
+            allow_entry=allowed.id, join_request=join_agent_row.id, room2=lab2.id, room_allowed=room_allowed.id,
         )
         sd.ids = {k: str(v) for k, v in {**sd.ids, **seeded}.items()}
         await s.commit()

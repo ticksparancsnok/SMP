@@ -67,6 +67,9 @@ windows = { version = "0.62", features = [
     "Win32_System_Shutdown",                  # domain join: InitiateShutdownW (planned restart)
     "Win32_System_SystemInformation",         # boot time (software: restart pending?)
     "Win32_System_Threading",                 # start the helper in the user's session
+    "Win32_System_Ole",                       # (VARIANT needs it)
+    "Win32_System_Variant",                   # WMI property values (Keyboard Filter, cad_lock.rs)
+    "Win32_System_Wmi",                       # Keyboard Filter and optional features (WMI)
     "Win32_UI_Controls",                      # the window: edit control messages (EM_SETSEL, ...)
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",        # remote control: SendInput

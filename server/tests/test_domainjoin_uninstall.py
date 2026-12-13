@@ -47,6 +47,7 @@ async def test_a_joined_pc_leaves_the_domain_before_its_agent_is_told_to_uninsta
     assert (await agent.post(REPORT, {"state": "left"})).status_code == 200
     await settle(app)  # the leave pass must neither retire nor cancel it
     d = await device_of(device_id)
+    assert d is not None
     assert d.status == DeviceStatus.ACTIVE and d.retiring_at is not None and d.uninstall_requested_at is not None
     assert (await stored_row(device_id)).state == "left"
     assert (await agent_section(agent))["uninstall"] is True  # the agent is still served (no 401)
@@ -121,6 +122,7 @@ async def test_the_account_is_marked_for_deletion_when_the_device_goes_right_aft
     async with db.sessionmaker()() as s:
         for device_id in (left_id, stays_id):
             d = await s.get(Device, uuid.UUID(device_id))
+            assert d is not None
             s.add(DirectoryObject(org_id=d.org_id, kind=KIND_COMPUTER, smp_key=device_id, object_guid=str(uuid.uuid4()), data={"buildings": []}))
         await s.commit()
 
@@ -148,6 +150,7 @@ async def test_a_self_uninstall_before_the_restart_still_marks_the_account_and_a
     agent, device_id = await joined_pc(app, admin, "UNLEAVE9", CAPS)
     async with db.sessionmaker()() as s:
         d = await s.get(Device, uuid.UUID(device_id))
+        assert d is not None
         s.add(DirectoryObject(org_id=d.org_id, kind=KIND_COMPUTER, smp_key=device_id, object_guid=str(uuid.uuid4()), data={"buildings": []}))
         await s.commit()
     seen: list[Event] = []

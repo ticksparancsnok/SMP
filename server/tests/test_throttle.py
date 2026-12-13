@@ -101,3 +101,69 @@ def test_reset_clears_everything():
         t.record_failure("anna")
     t.reset()
     assert not t.locked("anna") and not t._attempts and not t._failures
+
+
+def lock(t: LoginThrottle, now: list[float], user: str = "anna") -> float:
+    """Fail until locked; returns how long the lockout is. Leaves the clock at its end."""
+    for _ in range(3):
+        t.record_failure(user)
+    length = t._locked_until[t._key(user)] - now[0]
+    now[0] += length
+    return length
+
+
+def test_lockouts_in_a_row_double_up_to_the_cap():
+    t, now = throttle(lockout_max_seconds=900.0)
+    assert [lock(t, now) for _ in range(7)] == [60, 120, 240, 480, 900, 900, 900]
+    assert not t.locked("anna")
+
+
+def test_a_success_resets_the_streak():
+    t, now = throttle()
+    assert [lock(t, now) for _ in range(3)] == [60, 120, 240]
+    t.record_success("anna")
+    assert lock(t, now) == 60
+
+
+def test_a_quiet_period_ends_the_streak():
+    t, now = throttle()
+    assert [lock(t, now) for _ in range(2)] == [60, 120]
+    now[0] += FAILURE_MEMORY_SECONDS - 1  # still inside the streak
+    assert lock(t, now) == 240
+    now[0] += FAILURE_MEMORY_SECONDS  # quiet for the whole memory
+    assert lock(t, now) == 60
+
+
+def test_failures_while_locked_do_not_escalate():
+    t, now = throttle()
+    lock(t, now)
+    now[0] -= 30  # half way through the lockout
+    for _ in range(6):
+        t.record_failure("anna")
+    now[0] += 30
+    assert lock(t, now) == 120
+
+
+def test_sweep_drops_expired_streaks():
+    t, now = throttle(ip_per_minute=10_000)
+    lock(t, now, "old")
+    now[0] += FAILURE_MEMORY_SECONDS + 1
+    lock(t, now, "live")
+    t._calls = 999
+    t.allowed("10.0.0.1", "x")
+    assert set(t._streak) == {"/live"}
+
+
+def test_replay_from_the_audit_log_rebuilds_the_streak():
+    # What seed_throttle_from_audit does: failures replayed oldest first, with their age.
+    t, now = throttle()
+    now[0] = 50.0  # a freshly started process: the replayed times are negative
+    for ago in (300.0, 240.0, 120.0):  # each burst right as the lockout (60, 120 s) ended
+        for _ in range(3):
+            t.record_failure("anna", seconds_ago=ago)
+    assert t._streak["/anna"][0] == 3
+    assert t.locked("anna")  # the third lockout (240 s) started 120 s ago and ends in 120 s
+    now[0] += 120
+    assert not t.locked("anna")
+    assert lock(t, now) == 480  # the restart didn't reset the streak
+    assert t.lookback_seconds() >= 5 * (900 + 2 * FAILURE_MEMORY_SECONDS)

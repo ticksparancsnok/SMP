@@ -18,6 +18,8 @@
 //!  "browser_blocklist": ["friv.com", ".exact.example.org"],            optional
 //!  "browser_blocklist_truncated": false,                              optional
 //!  "lists_version": "a1b2c3",                                         optional: changes on every list edit
+//!  "allow_only": {"names": ["example.com", "school.example.org"],     optional: the "allow only" mode
+//!                 "bookmarks": ["example.com"]},                      optional: sites for the bookmarks bar
 //!  "unfiltered": true, "session_user": "anna"}                        optional: a teacher's config
 //! ```
 //!
@@ -32,6 +34,18 @@
 //! name, a duplicate, more than `MAX_BROWSER_ENTRIES`) rejects the list, never half of it, and
 //! the browsers then get none. The rest of the section still works: the resolver in front of every
 //! lookup must not go down because of a list for a convenience page.
+//!
+//! `allow_only` (the agent reports the feature `dns_allow_only`): while the key is there, only the
+//! listed domains (each with its subdomains) and SMP's own name and the rule zones resolve, and the
+//! browsers get a block-everything policy plus the same names as exceptions (policies.rs). Unlike
+//! every list above it **fails closed**: a value that isn't `{"names": [<domain>, ...]}`, a doubtful
+//! name or more than `MAX_ALLOW_ENTRIES` names doesn't make the section invalid (the resolver stays
+//! up) but leaves nothing but SMP's name and the rule zones resolvable. An unfiltered (teacher)
+//! section ignores it.
+//!
+//! `allow_only.bookmarks` are the sites the students can't search for: while the mode has names, they go on the
+//! browsers' bookmarks bar (policies.rs). A doubtful entry (not a domain name, a duplicate) is dropped, not the
+//! mode; more than `MAX_BOOKMARKS` are cut. No key, `Off` and `FailClosed` mean no bookmarks.
 //!
 //! Unknown keys are ignored (the server may add fields). `failure_mode` is required, and
 //! at least one of `lan`, `tunnel`, `doh` must be there, otherwise the resolver would
@@ -55,6 +69,12 @@ const MAX_RULE_SERVERS: usize = 4;
 const MAX_PATH_LEN: usize = 200;
 /// What Chrome, Edge and Firefox take per policy ("limited to 1000 entries").
 pub const MAX_BROWSER_ENTRIES: usize = 1000;
+/// The most names `allow_only` may carry (the browsers take only `MAX_BROWSER_ENTRIES` of them).
+pub const MAX_ALLOW_ENTRIES: usize = 5000;
+/// The most bookmarks `allow_only` may carry (the server sends at most as many).
+pub const MAX_BOOKMARKS: usize = 100;
+/// The browsers' "everything": the host of the block-all entry.
+pub const ALL_URLS: &str = "*";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureMode {
@@ -80,12 +100,34 @@ pub struct Rule {
     pub servers: Vec<SocketAddr>,
 }
 
-/// One domain for the browsers to block: itself and its subdomains, or `exact` that name only.
+/// One entry of the browsers' lists: a domain to block (itself and its subdomains, or `exact`
+/// that name only) or, with `allow`, an exception to the block-all entry (host `ALL_URLS`), or,
+/// with `bookmark`, a site for the bookmarks bar (in no block or allow list).
 /// `host` is lower-case ASCII (punycode for international names).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserBlock {
     pub host: String,
     pub exact: bool,
+    pub allow: bool,
+    pub bookmark: bool,
+}
+
+impl BrowserBlock {
+    /// A domain of the school's block list (what the resolver blocks), not an allow-only entry.
+    pub fn is_school_block(&self) -> bool {
+        !self.allow && !self.bookmark && self.host != ALL_URLS
+    }
+}
+
+/// The "allow only" mode of the section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowOnly {
+    /// No key (or an unfiltered session): the mode is off.
+    Off,
+    /// The domains that resolve (lower-case, no duplicates).
+    Names(Vec<String>),
+    /// The key is there but unusable (why): only SMP's name and the rule zones resolve.
+    FailClosed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +142,7 @@ pub struct DnsConfig {
     pub listen_port: u16,
     pub rules: Vec<Rule>,
     /// For the browsers' policies, in the server's order. Empty: none (or `browser_list_problem`).
+    /// In allow-only mode the block-all entry comes first and the allowed names last (`allow`).
     pub browser_blocklist: Vec<BrowserBlock>,
     /// The server says the list is shorter than the school's block list (it didn't fit).
     pub browser_blocklist_truncated: bool,
@@ -107,6 +150,8 @@ pub struct DnsConfig {
     pub browser_list_problem: Option<String>,
     /// The server lets this PC's lookups through unfiltered (a teacher is logged on).
     pub unfiltered: bool,
+    /// Only the listed names resolve (never for an unfiltered session).
+    pub allow_only: AllowOnly,
     /// Stop a signed-in user's program that holds the resolver's port (else it is only reported).
     pub stop_port_holders: bool,
     /// Changes whenever the school's block/allow lists are edited ("" = the server doesn't
@@ -192,7 +237,7 @@ fn parse_enabled(section: &Value) -> Result<DnsConfig, String> {
         None | Some(Value::Null) => Vec::new(),
         Some(list) => parse_rules(list)?,
     };
-    let (browser_blocklist, browser_list_problem) = match section.get("browser_blocklist") {
+    let (mut browser_blocklist, browser_list_problem) = match section.get("browser_blocklist") {
         None | Some(Value::Null) => (Vec::new(), None),
         Some(list) => match parse_browser_list(list) {
             Ok(list) => (list, None),
@@ -201,6 +246,11 @@ fn parse_enabled(section: &Value) -> Result<DnsConfig, String> {
     };
     let browser_blocklist_truncated = section.get("browser_blocklist_truncated").and_then(Value::as_bool) == Some(true);
     let unfiltered = section.get("unfiltered").and_then(Value::as_bool) == Some(true);
+    let allow_only = if unfiltered { AllowOnly::Off } else { parse_allow_only(section.get("allow_only")) };
+    add_allow_only_entries(&mut browser_blocklist, &allow_only);
+    if matches!(allow_only, AllowOnly::Names(_)) {
+        browser_blocklist.extend(parse_bookmarks(section.get("allow_only")));
+    }
     let stop_port_holders = section.get("stop_port_holders").and_then(Value::as_bool) == Some(true);
     // anything but text counts as "not sent": a new key must never make the section invalid
     let lists_version = section.get("lists_version").and_then(Value::as_str).unwrap_or("").to_string();
@@ -208,7 +258,7 @@ fn parse_enabled(section: &Value) -> Result<DnsConfig, String> {
     let mut config = DnsConfig {
         failure_mode, lan, tunnel, doh_path, block_ip, block_ttl, listen_port, rules,
         browser_blocklist, browser_blocklist_truncated, browser_list_problem,
-        unfiltered, stop_port_holders, lists_version, session_user, version: String::new(),
+        unfiltered, allow_only, stop_port_holders, lists_version, session_user, version: String::new(),
     };
     // of what was understood, so that keys we ignore don't make a new version
     config.version = hex(&Sha256::digest(format!("{config:?}").as_bytes())[..8]);
@@ -231,6 +281,55 @@ fn parse_browser_list(list: &Value) -> Result<Vec<BrowserBlock>, String> {
         blocks.push(block);
     }
     Ok(blocks)
+}
+
+/// `{"names": [...]}`; absent or null is `Off`, anything doubtful `FailClosed`.
+fn parse_allow_only(value: Option<&Value>) -> AllowOnly {
+    let Some(value) = value.filter(|v| !v.is_null()) else { return AllowOnly::Off };
+    let names = match value.get("names").and_then(Value::as_array) {
+        Some(names) if names.len() <= MAX_ALLOW_ENTRIES => names,
+        Some(_) => return AllowOnly::FailClosed(format!("allow_only has more than {MAX_ALLOW_ENTRIES} names")),
+        None => return AllowOnly::FailClosed("allow_only is not {\"names\": [..]}".into()),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut hosts = Vec::with_capacity(names.len());
+    for entry in names {
+        // a name is a suffix (itself and its subdomains): the ".exact" form has no meaning here
+        let host = entry.as_str().and_then(browser_block).filter(|b| !b.exact).map(|b| b.host);
+        match host {
+            Some(host) if seen.insert(host.clone()) => hosts.push(host),
+            Some(_) => {} // twice: harmless
+            None => return AllowOnly::FailClosed(format!("allow_only: {entry} is not a domain name")),
+        }
+    }
+    AllowOnly::Names(hosts)
+}
+
+/// `allow_only.bookmarks` as entries for the browsers' policies (they travel with the lists, so a change
+/// reaches the backend like one of them): valid domains, no duplicates, the first `MAX_BOOKMARKS`.
+fn parse_bookmarks(allow_only: Option<&Value>) -> Vec<BrowserBlock> {
+    let Some(list) = allow_only.and_then(|v| v.get("bookmarks")).and_then(Value::as_array) else { return Vec::new() };
+    let mut seen = std::collections::HashSet::new();
+    list.iter()
+        .filter_map(|entry| entry.as_str().and_then(browser_block).filter(|b| !b.exact)) // a suffix: ".exact" has no meaning here
+        .filter(|b| seen.insert(b.host.clone()))
+        .take(MAX_BOOKMARKS)
+        .map(|b| BrowserBlock { bookmark: true, ..b })
+        .collect()
+}
+
+/// The browsers' side of allow-only: block everything, allow the names. More names than the
+/// browsers' lists take get no policy (a cut list would block sites the DNS lets through): the DNS
+/// alone enforces then.
+fn add_allow_only_entries(list: &mut Vec<BrowserBlock>, allow_only: &AllowOnly) {
+    let names = match allow_only {
+        AllowOnly::Off => return,
+        AllowOnly::FailClosed(_) => &[][..],
+        AllowOnly::Names(names) if names.len() <= MAX_BROWSER_ENTRIES => names,
+        AllowOnly::Names(_) => return,
+    };
+    list.insert(0, BrowserBlock { host: ALL_URLS.into(), exact: false, allow: false, bookmark: false });
+    list.extend(names.iter().map(|host| BrowserBlock { host: host.clone(), exact: false, allow: true, bookmark: false }));
 }
 
 /// "example.com" or ".example.com": a name of at least two labels (a single label such as
@@ -257,7 +356,7 @@ fn browser_block(text: &str) -> Option<BrowserBlock> {
     if labels.len() < 2 || !labels.iter().all(label_ok) || labels[labels.len() - 1].bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some(BrowserBlock { host: host.to_string(), exact })
+    Some(BrowserBlock { host: host.to_string(), exact, allow: false, bookmark: false })
 }
 
 /// A subsection that may be missing (or null); anything else is the caller's to check.
@@ -601,5 +700,107 @@ mod tests {
         // a damaged file is ignored
         std::fs::write(dir.path().join(STORE_FILE), b"{not json").unwrap();
         assert_eq!(load_saved(dir.path()), (None, Parsed::Off));
+    }
+
+    // ---- allow only ---------------------------------------------------------------------
+
+    fn with_allow(allow: Value) -> Value {
+        let mut s = full();
+        s["allow_only"] = allow;
+        s
+    }
+
+    #[test]
+    fn allow_only_names_are_parsed_and_the_browsers_get_block_all_plus_the_names() {
+        assert_eq!(on(&full()).allow_only, AllowOnly::Off, "no key: off");
+        assert_eq!(on(&with_allow(Value::Null)).allow_only, AllowOnly::Off);
+        let mut s = with_allow(json!({"names": ["example.com", "school.example.org", "example.com"]}));
+        s["browser_blocklist"] = json!(["friv.com"]);
+        let c = on(&s);
+        assert_eq!(c.allow_only, AllowOnly::Names(vec!["example.com".into(), "school.example.org".into()]));
+        let got: Vec<(&str, bool)> = c.browser_blocklist.iter().map(|b| (b.host.as_str(), b.allow)).collect();
+        assert_eq!(got, vec![("*", false), ("friv.com", false), ("example.com", true), ("school.example.org", true)]);
+        assert!(!c.browser_blocklist[0].is_school_block() && !c.browser_blocklist[2].is_school_block() && c.browser_blocklist[1].is_school_block());
+        // an empty set is a valid one (nothing but SMP's name and the zones)
+        assert_eq!(on(&with_allow(json!({"names": []}))).allow_only, AllowOnly::Names(vec![]));
+        // the names are part of the version: a change makes the worker rebuild the resolver (empty cache)
+        assert_ne!(on(&s).version, on(&with_allow(json!({"names": ["example.com"]}))).version);
+        assert_ne!(on(&full()).version, on(&with_allow(json!({"names": []}))).version);
+    }
+
+    #[test]
+    fn allow_only_bookmarks_are_validated_deduplicated_and_capped() {
+        let books = |c: &DnsConfig| -> Vec<String> { c.browser_blocklist.iter().filter(|b| b.bookmark).map(|b| b.host.clone()).collect() };
+        // no key: none; and the entries are in no list
+        let c = on(&with_allow(json!({"names": ["example.com"]})));
+        assert!(books(&c).is_empty());
+        // doubtful entries and duplicates are dropped, the mode and the other entries stay
+        let c = on(&with_allow(json!({"names": ["example.com"], "bookmarks": ["wikipedia.org", 5, "not a domain", "Wiki.ORG", ".exact.org", "*.x.org", "wikipedia.org", "khanacademy.org"]})));
+        assert_eq!(books(&c), vec!["wikipedia.org", "khanacademy.org"]);
+        assert_eq!(c.allow_only, AllowOnly::Names(vec!["example.com".into()]));
+        assert!(c.browser_blocklist.iter().filter(|b| b.bookmark).all(|b| !b.is_school_block() && !b.allow));
+        for bad in [json!("x.org"), json!({"a": 1}), Value::Null] {
+            assert!(books(&on(&with_allow(json!({"names": ["example.com"], "bookmarks": bad})))).is_empty());
+        }
+        // the cap: the first MAX_BOOKMARKS valid ones
+        let many: Vec<String> = (0..MAX_BOOKMARKS + 30).map(|i| format!("s{i}.example.com")).collect();
+        let c = on(&with_allow(json!({"names": ["example.com"], "bookmarks": many})));
+        assert_eq!(books(&c), many[..MAX_BOOKMARKS]);
+        // part of the version
+        assert_ne!(c.version, on(&with_allow(json!({"names": ["example.com"]}))).version);
+    }
+
+    #[test]
+    fn no_bookmarks_in_fail_closed_unfiltered_or_off() {
+        let any = |c: &DnsConfig| c.browser_blocklist.iter().any(|b| b.bookmark);
+        let c = on(&with_allow(json!({"names": ["not a domain"], "bookmarks": ["wikipedia.org"]})));
+        assert!(matches!(c.allow_only, AllowOnly::FailClosed(_)) && !any(&c));
+        let c = on(&with_allow(json!({"bookmarks": ["wikipedia.org"]})));
+        assert!(matches!(c.allow_only, AllowOnly::FailClosed(_)) && !any(&c));
+        let mut s = with_allow(json!({"names": ["example.com"], "bookmarks": ["wikipedia.org"]}));
+        s["unfiltered"] = json!(true);
+        assert!(!any(&on(&s)));
+        assert!(!any(&on(&full())));
+    }
+
+    #[test]
+    fn an_unusable_allow_only_fails_closed_and_never_invalidates_the_section() {
+        let too_many: Vec<String> = (0..=MAX_ALLOW_ENTRIES).map(|i| format!("d{i}.example.com")).collect();
+        for bad in [
+            json!("example.com"),
+            json!(["example.com"]),
+            json!({}),
+            json!({"names": "example.com"}),
+            json!({"names": ["example.com", 5]}),
+            json!({"names": ["example.com", "not a domain"]}),
+            json!({"names": ["Example.com"]}),
+            json!({"names": ["*.example.com"]}),
+            json!({"names": ["com"]}),
+            json!({"names": [".example.com"]}),
+            json!({"names": too_many}),
+        ] {
+            let c = on(&with_allow(bad.clone()));
+            assert!(matches!(c.allow_only, AllowOnly::FailClosed(_)), "{bad}");
+            // the browsers: block everything, allow nothing
+            assert_eq!(c.browser_blocklist.len(), 1, "{bad}");
+            assert_eq!((c.browser_blocklist[0].host.as_str(), c.browser_blocklist[0].allow), ("*", false));
+        }
+        let ok: Vec<String> = (0..MAX_ALLOW_ENTRIES).map(|i| format!("d{i}.example.com")).collect();
+        let c = on(&with_allow(json!({"names": ok})));
+        assert!(matches!(&c.allow_only, AllowOnly::Names(n) if n.len() == MAX_ALLOW_ENTRIES));
+        // more than the browsers' lists take: the DNS alone enforces, no half list for the browsers
+        assert!(c.browser_blocklist.is_empty());
+    }
+
+    #[test]
+    fn an_unfiltered_session_ignores_allow_only() {
+        let mut s = with_allow(json!({"names": ["example.com"]}));
+        s["unfiltered"] = json!(true);
+        let c = on(&s);
+        assert_eq!(c.allow_only, AllowOnly::Off);
+        assert!(c.browser_blocklist.is_empty());
+        let mut s = with_allow(json!("garbage"));
+        s["unfiltered"] = json!(true);
+        assert_eq!(on(&s).allow_only, AllowOnly::Off);
     }
 }

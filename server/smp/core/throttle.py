@@ -14,20 +14,21 @@ Two independent limits, both checked before any password hashing:
     account's sessions). While locked,
     every attempt is refused, even with the right password, so rotating source IPs
     (an IPv6 /64 is 2^64 addresses) gains an attacker nothing. Each lockout starts a
-    fresh count;
+    fresh count, but lockouts in a row escalate: each one doubles the last (60 s, 120 s,
+    240 s, 480 s, ...) up to `lockout_max_seconds` (15 min). A successful login ends the
+    streak; so does a quiet period of FAILURE_MEMORY_SECONDS after a lockout ended without
+    the next lockout starting (the failures that would cause it were forgotten by then
+    too, so the account is treated as fresh);
   * per IP: more than `ip_per_minute` attempts per minute from one address are
     refused (caps the CPU/RAM argon2 costs, and spraying many usernames).
 
 Both apply identically to existing and unknown usernames, so neither is an
 enumeration oracle. The price of the per-account limit: anyone can keep an account
-(e.g. the admin's) locked by failing 5 times a minute. The lockout is short (60 s by
-default) to keep that a nuisance rather than a denial of service.
-
-TODO(evaluate, issue #2): full user lockouts (account stays locked until an admin unlocks it)
-and, after repeated lockouts, resetting the password to a new one-time password that
-the class teacher/admin hands out. Both stop slow guessing completely but make
-lockout-DoS against staff accounts much worse; decide with the throttle's audit data
-(core.auth.login_failed per username) at hand.
+(e.g. the admin's) locked by failing 5 times per lockout. That is bounded: a lockout lasts at
+most 15 min at a time, and ends on its own, with no admin action. Full lockouts until an
+admin unlocks, or resetting to a one-time password, would stop slow guessing completely
+but make that denial of service against staff accounts far worse; they were considered
+(issue #2) and left out on purpose.
 
 State is in memory, per server process (SMP runs one process). It survives restarts
 because every counted attempt is also in the audit log, and the server re-seeds the
@@ -46,6 +47,8 @@ from sqlalchemy.ext.asyncio.session import AsyncSession
 
 # Failures older than this no longer count towards a lockout.
 FAILURE_MEMORY_SECONDS = 15 * 60
+# Most lockouts in a row that are counted (2^64 times the base is far past any cap).
+MAX_STREAK = 64
 
 
 class LoginThrottle:  # ruff: ignore[undocumented-public-class]
@@ -55,8 +58,10 @@ class LoginThrottle:  # ruff: ignore[undocumented-public-class]
         "_clock",
         "_failures",
         "_locked_until",
+        "_streak",
         "ip_per_minute",
         "lockout",
+        "lockout_max",
         "max_failures"
     )
 
@@ -65,14 +70,17 @@ class LoginThrottle:  # ruff: ignore[undocumented-public-class]
         max_failures: int,
         lockout_seconds: float,
         ip_per_minute: int,
-        clock: Callable[[], float] = time.monotonic
+        clock: Callable[[], float] = time.monotonic,
+        lockout_max_seconds: float = 900.0
     ) -> None:
         self.max_failures = max_failures
         self.lockout = lockout_seconds
+        self.lockout_max = lockout_max_seconds
         self.ip_per_minute = ip_per_minute
         self._clock = clock
         self._failures: dict[str, deque[float]] = {}  # username -> failure times  # ruff: ignore[line-too-long]
         self._locked_until: dict[str, float] = {}  # username -> end of lockout
+        self._streak: dict[str, tuple[int, float]] = {}  # username -> (lockouts in a row, end of the last)  # ruff: ignore[line-too-long]
         self._attempts: dict[str, deque[float]] = {}  # ip -> attempt times
         self._calls = 0
 
@@ -102,6 +110,16 @@ class LoginThrottle:  # ruff: ignore[undocumented-public-class]
         for k, until in list(self._locked_until.items()):
             if until <= now:
                 del self._locked_until[k]
+        for k, (_, ended) in list(self._streak.items()):
+            if ended + FAILURE_MEMORY_SECONDS <= now:
+                del self._streak[k]
+
+    def lookback_seconds(self) -> float:
+        """How far back the audit log must be replayed to rebuild every streak that still matters: enough lockouts to reach the cap (a lockout, its quiet gap and the next failures take at most lockout + 2 * memory each), plus one."""  # ruff: ignore[docstring-missing-returns, line-too-long]
+        steps, length = 1, self.lockout
+        while length < self.lockout_max and steps < MAX_STREAK:
+            length, steps = length * 2, steps + 1
+        return max(60.0, (steps + 1) * (self.lockout_max + 2 * FAILURE_MEMORY_SECONDS))
 
     def locked(self, username: str, org: object = None) -> bool:  # ruff: ignore[undocumented-public-method]
         until = self._locked_until.get(self._key(username, org))
@@ -123,19 +141,31 @@ class LoginThrottle:  # ruff: ignore[undocumented-public-class]
     def record_failure(self, username: str, seconds_ago: float = 0.0, org: object = None) -> None:  # ruff: ignore[undocumented-public-method]
         at = self._clock() - seconds_ago
         key = self._key(username, org)
+        until = self._locked_until.get(key)
+        if until is not None and at < until:
+            return  # refused while locked: such an attempt can't count (or a replay would escalate)
         q = self._failures.setdefault(key, deque())
         self._prune(q, at - FAILURE_MEMORY_SECONDS)
         q.append(at)
         if len(q) >= self.max_failures:
-            self._locked_until[key] = at + self.lockout
+            n, ended = self._streak.get(key, (0, 0.0))
+            if ended + FAILURE_MEMORY_SECONDS <= at:
+                n = 0  # quiet since the last lockout ended: a new streak
+            n = min(n + 1, MAX_STREAK)
+            length = min(self.lockout * 2 ** (n - 1), self.lockout_max)
+            self._locked_until[key] = at + length
+            self._streak[key] = (n, at + length)
             q.clear()  # a new count starts after the lockout
 
     def record_success(self, username: str, org: object = None) -> None:  # ruff: ignore[undocumented-public-method]
-        self._failures.pop(self._key(username, org), None)
+        key = self._key(username, org)
+        self._failures.pop(key, None)
+        self._streak.pop(key, None)
 
     def reset(self) -> None:  # ruff: ignore[undocumented-public-method]
         self._failures.clear()
         self._locked_until.clear()
+        self._streak.clear()
         self._attempts.clear()
 
 
@@ -149,7 +179,7 @@ async def seed_throttle_from_audit(throttle: LoginThrottle, db: AsyncSession) ->
     from smp.core.models import AuditLog
 
     now = utcnow()
-    since = now - timedelta(seconds=max(FAILURE_MEMORY_SECONDS, throttle.lockout, 60.0))  # ruff: ignore[line-too-long]
+    since = now - timedelta(seconds=throttle.lookback_seconds())
     rows = (
         await db.execute(
             select(AuditLog.action, AuditLog.ip, AuditLog.actor_name, AuditLog.at, AuditLog.org_id)

@@ -17,7 +17,8 @@ because a PC may send hundreds of lookups a minute:
     its own unit (several units can share a server, smp/core/orgs.py).
   * A staff PC (DeviceEntry.unfiltered) is forwarded to the unfiltered upstream, decided from the cached
     entry; the staff-session event clears the cache like the other changes. If that upstream fails the
-    query takes the filtered path (fails closed), see api.query.
+    query takes the filtered path (fails closed), see api.query. That fallback is the normal filter, never allow-only
+    (DeviceEntry.allow_only is skipped for a staff PC): allow-only is for the students' PCs.
   * No replay guard. A replayed query only gets the same public DNS answer back; the guard
     keeps every signature for 10 minutes and gets slow above ~10 000 entries, which one
     school's lookups would reach in a minute. The signature and the clock-skew check stay.
@@ -46,7 +47,7 @@ from smp.core.events import Event
 from smp.core.models import Device, DeviceStatus
 from smp.core.orgs import host_name, resolve_org
 from smp.modules.agent import crypto
-from smp.modules.agentdns import BLOCK_TTL
+from smp.modules.agentdns import BLOCK_TTL, DnsFilter
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +65,7 @@ class DeviceEntry:
     upstream: tuple[str, int]
     unfiltered: tuple[str, int] | None = None  # a staff PC's queries go here instead (agentdns.unfiltered_target)
     extra_block: frozenset[str] = frozenset()  # the building/room/device's own blocked domains (dns policy, DnsListPolicy)
+    allow_only: frozenset[str] | None = None  # allow_only mode of that policy: the only names that resolve (None: block mode)
 
 
 def unauthorized(why: str) -> AppError:
@@ -102,10 +104,11 @@ def query_name(wire: bytes) -> str:
 _TYPE_A, _TYPE_AAAA, _TYPE_SVCB, _TYPE_HTTPS = 1, 28, 64, 65
 
 
-def blocked_answer(wire: bytes, blocked: frozenset[str]) -> bytes | None:
+def blocked_answer(wire: bytes, blocked: frozenset[str], *, allow_only: bool = False) -> bytes | None:
     """The sinkhole's answer for a blocked name (schoolfilter.go ServeDNS), or None when the query is not for a
     blocked name (the name or a parent domain in `blocked`) or not of a type the sinkhole answers itself (A, AAAA,
-    HTTPS, SVCB; any other type goes on to the real resolver there too). A: 0.0.0.0 and AAAA: :: with BLOCK_TTL,
+    HTTPS, SVCB; any other type goes on to the real resolver there too). With `allow_only`, `blocked` is the set of
+    names that may resolve and every other name is blocked. A: 0.0.0.0 and AAAA: :: with BLOCK_TTL,
     which is what the agent turns the sinkhole's block page address and ::1 into on the DoH route; HTTPS/SVCB:
     an empty NOERROR. Authoritative, recursion available, the question copied.
     shortcut: no EDNS OPT record in the answer (the sinkhole's server adds one), the agent does not need it."""
@@ -113,7 +116,7 @@ def blocked_answer(wire: bytes, blocked: frozenset[str]) -> bytes | None:
     if name in ("?", "."):
         return None
     labels = name.split(".")
-    if not any(".".join(labels[i:]) in blocked for i in range(len(labels))):
+    if any(".".join(labels[i:]) in blocked for i in range(len(labels))) == allow_only:
         return None
     try:
         end = 12
@@ -200,7 +203,7 @@ class DohProxy:
 
     async def _load(self, fingerprint: str) -> DeviceEntry | None:
         """The one database lookup per device per ttl."""
-        from smp.modules.agentdns import agentdns_enabled, extra_blocked, load_settings, unfiltered_target, upstream_of
+        from smp.modules.agentdns import agentdns_enabled, extra_filter, load_settings, unfiltered_target, upstream_of
 
         async with db.sessionmaker()() as s:
             rows = (await s.execute(
@@ -214,7 +217,7 @@ class DohProxy:
                 return None
             policy = await agentdns_enabled(s, device)
             enabled, unfiltered = policy is not None, None
-            extra = await extra_blocked(s, device) if policy is not None else frozenset()
+            flt = await extra_filter(s, device) if policy is not None else DnsFilter()
             try:
                 settings = await load_settings(s, device.org_id)
                 upstream = upstream_of(settings)
@@ -224,7 +227,7 @@ class DohProxy:
                 log.warning("agentdns: SMP_DNS_UPSTREAM is not host:port")
                 enabled = False
                 upstream = ("", 0)
-            return DeviceEntry(device.id, device.org_id, parsed[0], enabled, upstream, unfiltered, extra)
+            return DeviceEntry(device.id, device.org_id, parsed[0], enabled, upstream, unfiltered, flt.blocked, flt.allowed)
 
     async def device(self, fingerprint: str) -> DeviceEntry | None:
         now = self.clock()

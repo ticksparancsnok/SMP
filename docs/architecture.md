@@ -80,7 +80,7 @@ This gives you:
 ### Auth
 - Browser: `POST /api/v1/auth/login` sets an HttpOnly, `SameSite=Strict` session cookie. Only the SHA-256 of the token is stored, so sessions are revocable. Cross-origin unsafe requests are rejected as CSRF defence.
 - Services (DNS container, gateway, scripts): API tokens (`Authorization: Bearer smpt_...`) with an explicit permission list. Create them with `smp create-token` or `POST /api/v1/tokens` (`core.tokens.manage`: unit managers and admins). A token can't hold more than its creator, and below an admin you can revoke only tokens that hold nothing you lack.
-- Brute force (`smp/core/throttle.py`): failed logins are counted **per account, from any IP**: `SMP_LOGIN_MAX_FAILURES` (5) failures within 15 minutes lock that username for `SMP_LOGIN_LOCKOUT_SECONDS` (60 s); while locked, even the right password gets 429, so rotating source IPs doesn't help an attacker. Separately an IP gets at most `SMP_LOGIN_IP_ATTEMPTS_PER_MINUTE` attempts. Both are checked before any hashing or DB work, and both behave identically for existing and unknown usernames, so they're no enumeration oracle. The cost: anyone can keep an account locked by failing 5 times a minute, which is why the lockout is short (full lockouts / OTP resets are marked `TODO(evaluate)` in throttle.py). The state is in memory, per process. Behind a reverse proxy, uvicorn must see the real client IP (`--forwarded-allow-ips`). Argon2 runs in a worker thread with a concurrency cap, so a login flood can't stall the event loop or exhaust RAM. Every non-throttled failed attempt is audited, and the throttle is rebuilt from those audit rows on restart. See [security.md](security.md).
+- Brute force (`smp/core/throttle.py`): failed logins are counted **per account, from any IP**: `SMP_LOGIN_MAX_FAILURES` (5) failures within 15 minutes lock that username for `SMP_LOGIN_LOCKOUT_SECONDS` (60 s); each lockout in a row doubles (60, 120, 240, 480 s, ...) up to `SMP_LOGIN_LOCKOUT_MAX_SECONDS` (900 s), and a successful login (or 15 quiet minutes after a lockout) starts over; while locked, even the right password gets 429, so rotating source IPs doesn't help an attacker. Separately an IP gets at most `SMP_LOGIN_IP_ATTEMPTS_PER_MINUTE` attempts. Both are checked before any hashing or DB work, and both behave identically for existing and unknown usernames, so they're no enumeration oracle. The cost: anyone can keep an account locked by failing 5 times per lockout; that is bounded (at most 15 minutes at a time, no admin action needed), which is why there are no full lockouts or OTP resets. The state is in memory, per process. Behind a reverse proxy, uvicorn must see the real client IP (`--forwarded-allow-ips`). Argon2 runs in a worker thread with a concurrency cap, so a login flood can't stall the event loop or exhaust RAM. Every non-throttled failed attempt is audited, and the throttle is rebuilt from those audit rows on restart. See [security.md](security.md).
 - **One-time passwords (OTPs)** (`smp/core/otp.py`): accounts someone else sets up get an *individual* random OTP (`xxxx-xxxx-xxxx`), never a shared default password. A shared one would let any student claim any not-yet-activated account.
   - **Where it comes from:** creating a user without a password, every imported student, and a reset without a password by someone who may edit that user.
   - **Validity:** `core.otp_valid_days` (Settings). An expired OTP fails login, and whoever manages the account generates a new one.
@@ -202,6 +202,28 @@ events and at the latest after 60 s. The same domains are added in front of the 
 (within the 1000 entries; `lists_version` gets a suffix, so the agent drops its DNS cache when a list changes). A staff PC resolving unfiltered
 skips the lists (it takes them again when the unfiltered upstream fails and the query falls back to the filtered path), and the unit's
 allowlist does not lift them. It only reaches PCs whose agent resolver is on (`agentdns` policy) and whose queries use the DoH route.
+
+**Allow only** (`DnsListPolicy.mode: "allow_only"`, issue #3; the default mode is `block`): the same policy kind can instead list the only
+names that resolve (`allowed`, up to 5000, normalised like `blocked`; `blocked` is ignored in this mode). The **allowed set** of a device
+(`dns/allowed.py` `allowed_names`) is the union of the winning policy's `allowed`, the school's allowlist, the Windows essentials
+(`dns/essentials.py`: Update/Store delivery, CRL/OCSP of Microsoft and the common CAs, `time.windows.com`, the connectivity check,
+Defender/SmartScreen, Microsoft sign-in), the unit's host name and AD domain, and the room's unexpired quick adds, cut to 5000. Invalid
+data in an allow_only policy fails **closed** (the essentials, host and AD domain only; `agentdns.extra_filter`). Transport: a new
+additive key `agentdns.allow_only = {"names": [...], "bookmarks": [...]}` in the agent config (`bookmarks`: the policy's own sites, then the room's quick adds, at most 100, not the essentials or the school allowlist; the agent puts them on the browsers' bookmarks bar while the mode lasts; none for invalid data; the `.a<hash>` also covers them), present only when the winning dns policy is allow_only, the
+agent reports the feature `dns_allow_only` and the session is not unfiltered staff; it also appends `.a<hash>` to `lists_version`.
+`browser_blocklist` is never reused for it and keeps meaning "blocked" for every agent. The DoH relay carries the mode and the set in
+`DeviceEntry.allow_only` and answers a name outside it with the block answer (`proxy.blocked_answer(..., allow_only=True)`; A/AAAA/HTTPS/SVCB,
+other types go on). Order in `agentdns/api.py` `query`: unfiltered staff upstream, then (when it failed: the normal filter, never allow-only)
+allow-only check, extra block list, sinkhole. An agent without the feature keeps the normal block list on the LAN route; the relay holds its DoH
+route. PCs without an agent are not covered.
+
+**Quick add for a room** (`dns` module, `dns/allowed.py`, table `dns_room_allowed`, migration 0036): permission `dns.room_allow` (teacher,
+room-scoped). `GET /api/v1/dns/rooms/{room_id}/allowed` -> `{"allow_only": bool, "ends_at": iso|null, "items": [{"id", "name", "expires_at",
+"created_by"}], "too_old": [hostname]}` (`allow_only`/`ends_at`: the room's winning dns policy and the end of its assignment; `too_old`: the
+room's active PCs whose agent lacks `dns_allow_only`, only while allow_only is on). `POST` `{"name", "minutes"?}` adds (a repeated name renews it):
+it expires with the room's allow-only assignment (`ends_at`), else after `minutes` (default 45, max 720); expired rows are ignored and deleted by the
+next add. `DELETE .../{id}`. Both audit (`dns.room_allowed.add` / `.remove`) and publish `agent.config.changed` after the commit, which wakes the
+room's agents and clears the relay's device cache at once; an expiry is only seen when the cache (60 s) or the agent's next config poll catches up.
 
 Staff exemption (`agentdns`): the server forwards a staff PC's queries to the setting `unfiltered_upstream`, an IP
 address or a **host name** (`resolver.school.local[:53]`). A name is resolved by the server's own resolver when it

@@ -20,7 +20,7 @@ use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CON
 
 use super::input_block::{self, InputBlock, Mode};
 use super::lock_window::LockWindow;
-use super::{capture, input_inject, tray, tray_visibility};
+use super::{cad_lock, capture, input_inject, tray, tray_visibility};
 use crate::capabilities::lock::picture::SMP_LOGO;
 use crate::capabilities::screen::encode::encode;
 use crate::platform::helper_protocol::{self as protocol, Request};
@@ -39,6 +39,7 @@ pub fn run(pipe_name: &str, input_pipe_name: &str, server_pid: u32) -> Result<()
     let input = open_pipe(input_pipe_name, server_pid)?;
     log::info!("connected to the service (process {server_pid})");
     std::thread::Builder::new().name("input".into()).spawn(move || replay_input(input))?;
+    cad_lock::release(); // nothing of an earlier lock stays (a crash, a user who logged off while locked)
 
     let mut reader = BufReader::new(pipe.try_clone()?);
     let mut writer: File = pipe;
@@ -84,6 +85,7 @@ pub fn run(pipe_name: &str, input_pipe_name: &str, server_pid: u32) -> Result<()
         }
     }
     log::info!("the service closed the pipe; exiting");
+    cad_lock::release();
     Ok(()) // dropping `lock` unlocks, dropping `tray` removes the icon
 }
 
@@ -95,11 +97,13 @@ pub fn run(pipe_name: &str, input_pipe_name: &str, server_pid: u32) -> Result<()
 ///
 /// The lock wins (a lock ends remote control on the server anyway). The hooks run
 /// while `block` exists; switching between the two modes keeps them running.
+/// Ctrl+Alt+Del (which no hook can stop) is trimmed or blocked (`cad_lock`) in both modes.
 #[derive(Default)]
 struct Blocking {
     locked: bool,
     only_teacher: bool,
     block: Option<InputBlock>,
+    cad_locked: bool,
 }
 
 impl Blocking {
@@ -121,6 +125,10 @@ impl Blocking {
                 log::info!("input: {}", if mode == Mode::All { "all blocked (lock)" } else { "only the teacher's" });
             }
             None => self.block = None, // dropping it removes the hooks
+        }
+        if mode.is_some() != self.cad_locked {
+            self.cad_locked = mode.is_some();
+            if self.cad_locked { cad_lock::lock() } else { cad_lock::release() }
         }
     }
 }

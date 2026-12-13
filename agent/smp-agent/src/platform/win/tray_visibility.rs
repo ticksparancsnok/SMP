@@ -68,13 +68,13 @@ pub fn keep_promoted(tray: TrayNotifier) {
 
 /// The registry of the user in front of the screen. The helper runs as SYSTEM, whose
 /// own HKEY_CURRENT_USER is not the user's: we go through HKEY_USERS\<user's SID>.
-struct UserHive {
-    root: HKEY,
-    prefix: String, // "<SID>\" under HKEY_USERS, or "" for HKEY_CURRENT_USER
+pub(super) struct UserHive {
+    pub(super) root: HKEY,
+    pub(super) prefix: String, // "<SID>\" under HKEY_USERS, or "" for HKEY_CURRENT_USER
 }
 
 impl UserHive {
-    fn of_this_session() -> Self {
+    pub(super) fn of_this_session() -> Self {
         match wts::session_user_sid(wts::current_session()) {
             Some(sid) => Self { root: HKEY_USERS, prefix: format!("{sid}\\") },
             // `smp-agent run` by hand: the helper runs as the user, HKCU is right

@@ -129,9 +129,26 @@ Monitoring page. A locked computer shows the teacher's message under the school'
 mouse do nothing until the teacher unlocks it. With an empty message it says "This
 computer was locked by the teacher" (Hungarian or English: the language of SMP's block
 page, set in SMP's DNS settings, so a PC with English Windows in a Hungarian school
-still shows Hungarian). What it doesn't stop, because Windows doesn't let any program: Ctrl+Alt+Del,
-whose screen offers sign out, switch user, lock and shut down (all of which end the
-session or come back to the lock). The lock goes away whenever the agent stops (service
+still shows Hungarian). Windows lets no program stop Ctrl+Alt+Del itself, so the lock limits
+what that screen offers (`platform/win/cad_lock.rs`), in two ways that add up:
+
+- **Every edition:** while locked, the Ctrl+Alt+Del screen loses Task Manager, lock, change
+  password, sign out (the logged-in user's policies `DisableTaskMgr`, `DisableLockWorkstation`,
+  `DisableChangePassword`, `NoLogoff`) and user switching (`HideFastUserSwitching`, machine-wide).
+  Only values that weren't set are touched (a school's own policy stays), and only those come
+  out again. The power button stays.
+- **Education, Enterprise, IoT Enterprise:** the Windows Keyboard Filter blocks Ctrl+Alt+Del and
+  Win+L while locked (predefined keys, WMI). The agent switches the optional feature
+  `Client-KeyboardFilter` on by itself where Windows has it (`dism.exe`, once per agent
+  version, at service start, so updated PCs get it too) and switches it off again on uninstall
+  if it was SMP that turned it on. It works after the next restart; until then, and on Pro and
+  Home, only the trimmed screen protects. The filter exempts administrator accounts by default
+  (students use standard accounts); SMP leaves that as it is.
+
+Unlocking, the start of the service and of the helper, and stopping the service all remove
+both again (fail-open: nothing stays after a crash). If a student logs off while locked, the
+values in their registry are removed the next time their session is up (the marks are under
+`HKLM\SOFTWARE\SMP\CadLockMarks`). The lock goes away whenever the agent stops (service
 stopped, uninstalled, or 15 minutes without the server: the watchdog restarts it
 unlocked), so a server outage can never leave a room unusable; logging off and on again
 doesn't unlock (the new session gets the lock too).
@@ -142,8 +159,8 @@ mouse and keyboard work on it, while the student can keep using it too. The tray
 in colour and its text says "remote control" for as long as it lasts; it ends when the
 teacher closes the view (or their connection drops), and any key or button still held
 is let go then. The teacher can also block the student's own keyboard and mouse for the
-session: then only the teacher's input works (Ctrl+Alt+Del still does; afterwards the
-block holds again), and if the agent loses SMP for 30 s it lets the student's input
+session: then only the teacher's input works (Ctrl+Alt+Del gets the same limits as in the
+screen lock above; afterwards the block holds again), and if the agent loses SMP for 30 s it lets the student's input
 through again by itself. A locked computer can't be controlled, and locking it ends control.
 Windows' own security screens (UAC prompts, Ctrl+Alt+Del) can't be shown or controlled.
 
@@ -552,6 +569,53 @@ server's CA key could then intercept HTTPS on every school PC). How it works and
   or portable copies that ignore machine policy are not covered. The browsers' page is theirs
   ("blocked by your organization", no SMP wording, no language switch). A user with
   administrator rights can undo the policy values (as they could undo the DNS settings).
+
+### Allow-only mode (`allow_only`)
+
+The agent reports the feature `dns_allow_only` (in the heartbeat's `capabilities`); the server sends the
+key only to agents that have it. Without the key nothing changes: the key is optional, `browser_blocklist`
+keeps its meaning, and an old server or an old agent never sees the other's part.
+
+- **The key.** The `agentdns` section may carry `"allow_only": {"names": ["example.com", ...]}`. Present
+  means the mode is on. A name is a domain suffix: it matches itself and its subdomains (same
+  normalisation as the block list: lower-case, at least two labels, no IP addresses). The server sends
+  the whole set, essentials (Windows Update, Microsoft sign-in, ...) included. The agent also always lets
+  through SMP's own server name and the rule zones (the AD zone), as it always exempted them.
+- **Resolver.** A query of type A, AAAA, HTTPS or SVCB for a name outside the set gets the block answer
+  (the same as a blocked name: the block page on the LAN, `0.0.0.0` / `::` elsewhere, never cached);
+  other types go on as before. The block list still applies inside the set: a name that is both allowed
+  and blocked stays blocked (so the built-in blocklist entries, e.g. `dns.google`, stay blocked). A
+  change of the names changes the section's `config_version`, so the resolver is rebuilt with an empty
+  cache and Windows' DNS cache is flushed, whatever `lists_version` does.
+- **Fail closed.** Unlike the lists, an unusable `allow_only` (not an object, `names` not a list of valid
+  domain names, more than 5000 names) is never taken as "off": only SMP's name and the rule zones
+  resolve (a warning is logged once per config), and the browsers get block-everything and no exceptions.
+  It does not make the section invalid, the resolver keeps running.
+- **Staff.** The server never sends the key to an unfiltered staff session, and the agent ignores it
+  when the section says `unfiltered` (a teacher's session is never in allow-only).
+- **Browsers.** While the mode is on the browsers' lists get block-everything plus the names as
+  exceptions, so an HTTPS site doesn't just show a certificate error: Chrome, Edge, Brave and Vivaldi
+  `URLBlocklist` `*` + `URLAllowlist` (`example.com` covers the host and its subdomains); Firefox
+  `WebsiteFilter\Block` `<all_urls>` + `WebsiteFilter\Exceptions` (`*://*.example.com/*`). The school's
+  block list stays in the block lists (a more specific block wins in the Chromium browsers). The values
+  use the marked-values mechanism above (marks `*_url_allowlist`, `firefox_website_exceptions`): a list
+  that isn't ours is never touched, and the values are removed when the mode ends, DNS goes off, the
+  agent stops or uninstalls, and by `smp-agent dns-restore`. The browsers take 1000 entries per list: with
+  more than 1000 names they get no allow-only policy at all (a cut list would block sites the DNS allows;
+  the DNS alone enforces), and a block list that fills 1000 entries loses its last entry to the `*`.
+  A school's own `URLAllowlist` / `Exceptions` (not ours) is left alone, and that browser then gets no
+  `*` either (it would block the allowed names there); the DNS alone enforces in it.
+- **Bookmarks.** The students can't search for the allowed sites, so the key may also carry
+  `"bookmarks": ["wikipedia.org", ...]` (the policy's own sites and the room's quick adds, at most 100,
+  not the essentials). While there is at least one, the browsers get a managed bookmarks folder "SMP" and a
+  bookmarks bar that is always shown: Chrome, Brave and Vivaldi `ManagedBookmarks` + `BookmarkBarEnabled` 1;
+  Edge `ManagedFavorites` + `FavoritesBarEnabled` 1; Firefox `ManagedBookmarks` + `DisplayBookmarksToolbar`
+  `always`. The list is JSON text (`[{"toplevel_name":"SMP"},{"name":"wikipedia.org","url":"https://wikipedia.org/"}]`).
+  An invalid or repeated entry is dropped, not the mode. Same ownership rules as the lists (marks
+  `*_managed_bookmarks`, `*_bookmark_bar`, `*_managed_favorites`, `*_favorites_bar`, `firefox_bookmarks_toolbar`): a value that
+  is the school's is left alone, a changed one is not deleted, and ours go when the mode ends, DNS goes
+  off, the agent stops or uninstalls, and by `smp-agent dns-restore`. No key, an unusable `allow_only` and
+  a teacher's session mean no bookmarks.
 
 ### DNS after an agent update
 

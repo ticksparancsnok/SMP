@@ -17,6 +17,7 @@
 //!                coloured = a teacher is watching. The icon is the GDPR notice.
 //!                It also shows the lock screen when a teacher locks the computer
 //!                (lock_window.rs, with keyboard and mouse blocked by input_block.rs).
+//!   cad_lock.rs  Ctrl+Alt+Del while locked: Keyboard Filter keys, a trimmed Ctrl+Alt+Del screen.
 //!   tray_visibility.rs  keeps that icon on the taskbar (not in the "^" overflow)
 //!   wts.rs       Windows sessions: which one is active, who is logged in, starting
 //!                a process in it.
@@ -34,6 +35,7 @@
 //!                rules (Windows Installer, registry), restarts (shutdown.exe).
 
 mod app_entry;
+mod cad_lock;
 mod capture;
 pub mod dns;
 mod domain;

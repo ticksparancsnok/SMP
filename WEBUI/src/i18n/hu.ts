@@ -110,6 +110,7 @@ const hu: Dictionary = {
   'perm.dns.settings.manage': 'A Webszűrő beállításainak módosítása',
   'perm.dns.blocklist.read': 'DNS blokk- és engedélylista megtekintése',
   'perm.dns.blocklist.write': 'DNS blokk- és engedélylista módosítása',
+  'perm.dns.room_allow': 'Oldal engedélyezése egy teremnek egy időre („csak ezek” mód)',
   'perm.classroom.screens.view': 'A terem gépeinek képernyőit nézheti (teremhez kötött)',
   'perm.classroom.layout.edit': 'A terem gépeinek elrendezése a monitorozás oldalon (teremhez kötött)',
   'perm.classroom.screens.lock': 'A terem gépeinek zárolása: képernyő, billentyűzet, egér (teremhez kötött)',
@@ -744,7 +745,7 @@ const hu: Dictionary = {
   'policies.kind_help.tunnel':
     'Bekapcsolja a gépalagutat a célnál. Jelöld be a „Bekapcsolva” mezőt a bekapcsoláshoz, vagy töröld a jelölést, ha ki kell kapcsolni ott, ahol egy tágabb hozzárendelés bekapcsolta. Amelyik gépnek nincs alagút-hozzárendelése, annak nincs alagútja.',
   'policies.kind_help.dns':
-    'További tiltott domainek egy épületre, teremre vagy gépre, az iskola DNS-tiltólistáján felül. A legszűkebb hozzárendelés érvényes: a terem listája leváltja az épületét, nem adódnak össze.',
+    'További tiltott domainek egy épületre, teremre vagy gépre, az iskola DNS-tiltólistáján felül. A legszűkebb hozzárendelés érvényes: a terem listája leváltja az épületét, nem adódnak össze. Vagy „Csak ezek engedélyezése” módban: csak ezek az oldalak működnek (vizsgamód).',
   'policies.kind_help.agentdns':
     'A számítógépen futó ügynök az iskola sinkhole-ján keresztül oldja fel a neveket, így a weboldal-tiltás követi a gépet. Jelöld be a „Bekapcsolva” mezőt a bekapcsoláshoz, vagy töröld a jelölést, ha ki kell kapcsolni ott, ahol egy másik hozzárendelés bekapcsolta. Válaszd ki, mi történjen, ha a sinkhole-hoz egyik útvonal sem működik. Amelyik gépnek nincs Ügynök DNS-hozzárendelése, az a saját DNS-ét használja.',
   'policies.assign_help.tunnel':
@@ -789,7 +790,13 @@ const hu: Dictionary = {
   'policies.field.tunnel.enabled.help': 'A gépalagút be van kapcsolva azokon a gépeken, amelyekhez ezt a szabályzatot hozzárendelték. Kikapcsolva ott is kikapcsolja az alagutat, ahol egy tágabb hozzárendelés bekapcsolta.',
   'policies.field.dns.blocked': 'További tiltott domainek',
   'policies.field.dns.blocked.help':
-    'Az iskola listáján felül tiltva azokon a gépeken, amelyekre a szabály vonatkozik: mindegyik domain az aldomainjeivel együtt, soronként egy, legfeljebb 500. A gépen Agent DNS kell. A munkatársak szűrés nélküli munkamenetére nem hat, és az iskola engedélylistája nem oldja fel ezeket a tiltásokat.',
+    'Az iskola listáján felül tiltva azokon a gépeken, amelyekre a szabály vonatkozik: mindegyik domain az aldomainjeivel együtt, soronként egy, legfeljebb 500. A gépen Agent DNS kell. A munkatársak szűrés nélküli munkamenetére nem hat, és az iskola engedélylistája nem oldja fel ezeket a tiltásokat. „Csak ezek engedélyezése” módban nem számít.',
+  'policies.field.dns.mode': 'Mód',
+  'policies.field.dns.mode.help': 'Ezek tiltása: a felsorolt domainek tiltottak, minden más működik. Csak ezek engedélyezése: csak az engedélyezett oldalak működnek (és amit a Windows és az SMP használ), minden más tiltott. A gépen Agent DNS kell hozzá.',
+  'policies.field.dns.mode.block': 'Ezek tiltása',
+  'policies.field.dns.mode.allow_only': 'Csak ezek engedélyezése',
+  'policies.field.dns.allowed': 'Engedélyezett domainek',
+  'policies.field.dns.allowed.help': 'A „Csak ezek engedélyezése” módban: minden domain az aldomainjeivel együtt, soronként egy, legfeljebb 5000. Az iskola engedélylistája, a Windows alapvető címei és a Microsoft-bejelentkezés mindig működik. A régebbi ügynökű gépeken a normál szűrés marad.',
   'policies.field.agentdns.enabled': 'Bekapcsolva',
   'policies.field.agentdns.enabled.help':
     'A gép az iskola sinkhole-ján keresztül oldja fel a neveket. Töröld a jelölést, ha ki kell kapcsolni ott, ahol egy másik hozzárendelés bekapcsolta.',
@@ -1206,6 +1213,21 @@ const hu: Dictionary = {
   'classroom.lock_message': 'Üzenet a képernyőn',
   'classroom.lock_default_hint': 'Üresen: „{text}”',
   'classroom.lock_hint': 'A billentyűzet és az egér a feloldásig nem működik; a képernyőn az üzeneted látszik az iskola logójával. A zárolás megmarad, ha bezárod ezt az oldalt, és a kikapcsolt gépek bekapcsoláskor zárolódnak. A Ctrl+Alt+Del továbbra is működik (a Windows nem engedi letiltani).',
+  'classroom.allowed_sites': 'Engedélyezett oldalak',
+  'allowed_sites.title': 'Engedélyezett oldalak: {room}',
+  'allowed_sites.on': 'A terem „csak ezek” módban van: csak a DNS-szabályzat oldalai és az alábbiak működnek.',
+  'allowed_sites.on_until': 'A terem „csak ezek” módban van eddig: {time}. Csak a DNS-szabályzat oldalai és az alábbiak működnek.',
+  'allowed_sites.off': 'A terem most nincs „csak ezek” módban. Az itt felvett oldal a megadott ideig megmarad, és engedélyezett lesz, amikor a mód elindul.',
+  'allowed_sites.too_old': 'Ezeken a gépeken túl régi az ügynök a „csak ezek” módhoz; a normál szűrés marad rajtuk: {hosts}',
+  'allowed_sites.site': 'Oldal',
+  'allowed_sites.minutes': 'Perc',
+  'allowed_sites.add': 'Hozzáadás',
+  'allowed_sites.remove': 'Eltávolítás',
+  'allowed_sites.hint_on': 'Az oldal az aldomainjeivel együtt engedélyezett, amíg a „csak ezek” mód tart.',
+  'allowed_sites.hint_off': 'Az oldal az aldomainjeivel együtt ennyi percig engedélyezett (legfeljebb 720).',
+  'allowed_sites.none': 'Ehhez a teremhez nincs felvett oldal.',
+  'allowed_sites.expires': 'Engedélyezve eddig',
+  'allowed_sites.added_by': 'Felvette',
   // ------------------------------------------------------------ software deployment
   'software.subtitle': 'Programok, amelyeket az SMP telepít az iskola Windowsos gépeire (vagy eltávolít róluk). A csomagok csendesen, SYSTEM-ként települnek.',
   'software.new': '+ Program feltöltése',
@@ -1393,6 +1415,8 @@ const hu: Dictionary = {
   'audit.action.dns.blocklist.delete': 'Blokkolt domain eltávolítva',
   'audit.action.dns.allowlist.create': 'Engedélyezett domain hozzáadva',
   'audit.action.dns.allowlist.delete': 'Engedélyezett domain eltávolítva',
+  'audit.action.dns.room_allowed.add': 'Oldal engedélyezve egy teremnek',
+  'audit.action.dns.room_allowed.remove': 'Terem oldalengedélye eltávolítva',
   'audit.action.shortlinks.link.create': 'Rövid link létrehozva',
   'audit.action.shortlinks.link.update': 'Rövid link módosítva',
   'audit.action.shortlinks.link.delete': 'Rövid link törölve',

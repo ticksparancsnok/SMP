@@ -29,7 +29,8 @@
 //! Whenever the agent stops (service stopped, crashed, restarted by the watchdog after
 //! 15 minutes without the server, uninstalled), the lock goes with it; a school's PCs
 //! can never stay locked because SMP is away. See platform/win/lock_window.rs for what
-//! the lock does and doesn't stop on Windows (Ctrl+Alt+Del always works).
+//! the lock does and doesn't stop on Windows, and platform/win/cad_lock.rs for what it does about
+//! Ctrl+Alt+Del (blocked by the Keyboard Filter where Windows has it; its screen is trimmed everywhere).
 //!
 //! The session guard (core/session_guard.rs): the config may also say which user it was
 //! decided for, `"session_user": "anna"`. The lock is applied only while nobody else is
@@ -46,6 +47,9 @@
 //! Threads: like the screen capability, `apply_config` only hands the config to a
 //! worker thread, which downloads the logo and talks to the platform.
 
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))] // only Windows uses it outside the tests
+pub mod ctrl_alt_del;
 pub mod picture;
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
