@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import lazyload
 
 from smp.core.db import Base
-from smp.core.models import Building, Device, Group, GroupMember, Room, User
+from smp.core.models import Building, Device, DeviceStatus, Group, GroupMember, Room, User
 from smp.core.roles import is_guest
 from smp.core.security import decrypt_secret
 from smp.modules.directory.models import KIND_COMPUTER, DirectoryObject
@@ -74,6 +74,9 @@ class SComputer:
     device_id: uuid.UUID
     name: str
     room_id: uuid.UUID | None
+    # The device is retired but its PC never reported that it left the domain (a forced retire: a dead or stolen PC that
+    # still holds the account's password): the account is disabled until the device is active again or another PC takes it.
+    disable: bool = False
 
 
 @dataclass
@@ -85,6 +88,8 @@ class Snapshot:
     # The devices that exist in SMP and have a computer account (joined, or mapped by an earlier sync). A mapped
     # computer whose device is not in this list was deleted in SMP.
     computers: list[SComputer] = field(default_factory=list)
+    # objectSid (upper case) -> the device whose domain join holds that computer account (domain_joins.computer_sid)
+    computer_sids: dict[str, uuid.UUID] = field(default_factory=dict)
 
 
 async def joined_devices(db: AsyncSession, org_id: uuid.UUID) -> dict[uuid.UUID, str | None]:
@@ -109,6 +114,45 @@ async def joined_devices(db: AsyncSession, org_id: uuid.UUID) -> dict[uuid.UUID,
     return {dev: name or None for dev, name, dn, state in found if dn or state in JOINED_STATES}
 
 
+async def computer_sids(db: AsyncSession, org_id: uuid.UUID) -> dict[str, uuid.UUID]:
+    """objectSid (upper case) -> the device whose domain join holds that computer account (`domain_joins.computer_sid`, as
+    `joined_devices` reads the table). A PC that took over a retired PC's account (Retry join) holds its SID, so the
+    retired device, which still has the name, doesn't adopt the account back by name. Empty without the module or on a
+    failure (then accounts are adopted by name alone, as before)."""
+    table = Base.metadata.tables.get("domain_joins")
+    if table is None or "computer_sid" not in table.c:
+        return {}
+    try:
+        c = table.c
+        stmt = (select(c.computer_sid, c.device_id).join(Device, Device.id == c.device_id)
+                .where(Device.org_id == org_id, c.computer_sid.is_not(None)))
+        if "updated_at" in c:
+            stmt = stmt.order_by(c.updated_at)  # held twice (should not happen): the latest holder wins
+        async with db.begin_nested():
+            found = (await db.execute(stmt)).all()
+    except Exception:  # noqa: BLE001
+        log.warning("directory: could not read the SIDs of the domain joins", exc_info=True)
+        return {}
+    return {sid.strip().upper(): dev for sid, dev in found if sid and sid.strip()}
+
+
+async def left_devices(db: AsyncSession, org_id: uuid.UUID) -> set[uuid.UUID]:
+    """Devices whose PC reported that it left the domain (`domain_joins.state` is "left", as `joined_devices` reads the
+    table): the PC no longer has the account's password. Empty without the module or on a failure (then every retired
+    device's account is disabled, the safe side)."""
+    table = Base.metadata.tables.get("domain_joins")
+    if table is None:
+        return set()
+    try:
+        c = table.c
+        stmt = select(c.device_id).join(Device, Device.id == c.device_id).where(Device.org_id == org_id, c.state == "left")
+        async with db.begin_nested():
+            return set((await db.execute(stmt)).scalars())
+    except Exception:  # noqa: BLE001
+        log.warning("directory: could not read which computers left the domain", exc_info=True)
+        return set()
+
+
 async def has_left(db: AsyncSession, device_id: uuid.UUID) -> bool:
     """Did this PC leave the domain cleanly: its domainjoin row says `left`, or `left_pending_reboot` (it has unjoined; only
     the restart is missing, and the PC may be wiped before it)? Read like joined_devices: by table name, False without
@@ -126,15 +170,23 @@ async def has_left(db: AsyncSession, device_id: uuid.UUID) -> bool:
 
 async def _load_computers(db: AsyncSession, org_id: uuid.UUID, joins: bool) -> list[SComputer]:
     """Devices with a computer account: those the domainjoin module says have one (`joins`), and those already mapped
-    (they stay managed even when the module is switched off or its row is gone: only deleting the device ends it)."""
+    (they stay managed even when the module is switched off or its row is gone: only deleting the device ends it).
+    A retired device whose PC did not leave the domain has its account disabled (SComputer.disable)."""
     joined = await joined_devices(db, org_id) if joins else {}
     mapped = {r for r in (await db.execute(select(DirectoryObject.smp_key).where(
         DirectoryObject.org_id == org_id, DirectoryObject.kind == KIND_COMPUTER))).scalars()}
+    left: set[uuid.UUID] | None = None
     out = []
-    for dev_id, hostname, room_id in (await db.execute(
-            select(Device.id, Device.hostname, Device.room_id).where(Device.org_id == org_id).order_by(Device.created_at, Device.id))):
+    for dev_id, hostname, room_id, dev_status in (await db.execute(
+            select(Device.id, Device.hostname, Device.room_id, Device.status)
+            .where(Device.org_id == org_id).order_by(Device.created_at, Device.id))):
         if dev_id in joined or str(dev_id) in mapped:
-            out.append(SComputer(dev_id, (joined.get(dev_id) or hostname or "").strip(), room_id))
+            disable = False
+            if dev_status == DeviceStatus.RETIRED:
+                if left is None:
+                    left = await left_devices(db, org_id)
+                disable = dev_id not in left
+            out.append(SComputer(dev_id, (joined.get(dev_id) or hostname or "").strip(), room_id, disable))
     return out
 
 
@@ -166,4 +218,5 @@ async def load_snapshot(db: AsyncSession, org_id: uuid.UUID, *, computers: bool 
                  for b in (await db.execute(select(Building).where(Building.org_id == org_id))).scalars()]
     rooms = [SRoom(r.id, r.name, r.building_id, r.created_at)
              for r in (await db.execute(select(Room).where(Room.org_id == org_id))).scalars()]
-    return Snapshot(users, groups, buildings, rooms, await _load_computers(db, org_id, joins) if computers else [])
+    return Snapshot(users, groups, buildings, rooms, await _load_computers(db, org_id, joins) if computers else [],
+                    await computer_sids(db, org_id) if computers and joins else {})

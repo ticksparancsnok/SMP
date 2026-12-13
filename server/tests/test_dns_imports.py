@@ -227,3 +227,56 @@ async def test_block_page_language_setting_goes_to_the_sinkhole(app, admin, sync
         # teachers see it on the Site blocker page, but it's a school setting (admins)
         assert (await teacher.get("/api/v1/dns/status")).json()["block_page_language"] == "en"
         assert (await teacher.put("/api/v1/modules/dns/settings", json={"block_page_language": "hu"})).status_code == 403
+
+
+async def test_the_blocklist_has_a_size_limit(admin, synced, monkeypatch):
+    """Hand-added entries and imports both stop at MAX_BLOCKLIST_ENTRIES (the sinkhole gets the whole list each time)."""
+    from smp.modules.dns import imports
+
+    monkeypatch.setattr(imports, "MAX_BLOCKLIST_ENTRIES", 5)
+    assert (await admin.get("/api/v1/dns/status")).json()["max_entries"] == 5
+    await run_import(admin, await upload(admin, hosts_file(3)))
+    # Too many when checked: the job fails and says by how much.
+    r = await admin.post("/api/v1/dns/blocklist/imports", content=hosts_file(3, prefix="more"), headers=HDR)
+    job = await wait_for(admin, r.json(), "ready")
+    assert job["state"] == "failed" and job["error"]["code"] == "dns.blocklist_full"
+    assert job["error"]["params"] == {"max": 5, "entries": 3, "new": 3}
+    # Fits when checked, but the list grew before it was confirmed: refused when saving, nothing saved.
+    job = await upload(admin, hosts_file(2, prefix="late"))
+    assert (await admin.post("/api/v1/dns/blocklist", json={"domain": "hand.example"})).status_code == 201
+    r = await admin.post(f"/api/v1/dns/blocklist/imports/{job['id']}/confirm")
+    done = await wait_for(admin, r.json(), "done")
+    assert done["state"] == "failed" and done["error"]["code"] == "dns.blocklist_full"
+    assert (await admin.post("/api/v1/dns/blocklist", json={"domain": "fifth.example"})).status_code == 201
+    r = await admin.post("/api/v1/dns/blocklist", json={"domain": "sixth.example"})
+    assert r.status_code == 422 and r.json()["code"] == "dns.blocklist_full" and r.json()["params"]["entries"] == 5
+    assert (await admin.get("/api/v1/dns/blocklist", params={"limit": 1})).json()["total"] == 5
+
+
+async def test_an_import_can_be_removed_as_a_whole(app, admin, synced):
+    await admin.post("/api/v1/dns/blocklist", json={"domain": "hand.example"})
+    await run_import(admin, await upload(admin, hosts_file(4, prefix="first")))
+    await run_import(admin, await upload(admin, hosts_file(2, prefix="second")))
+    batches = (await admin.get("/api/v1/dns/blocklist/import-batches")).json()
+    assert [b["entries"] for b in batches] == [2, 4]  # newest first; hand-added entries are no import
+    assert {b["addedBy"] for b in batches} == {"imported by: admin"}
+
+    async with login_as(app, admin, "dns.batch.s", [{"role": "student"}]) as student:
+        r = await student.delete("/api/v1/dns/blocklist/import-batches",
+                                 params={"added_by": batches[1]["addedBy"], "added_at": batches[1]["addedAt"]})
+        assert r.status_code == 403
+    synced.clear()
+    r = await admin.delete("/api/v1/dns/blocklist/import-batches",
+                           params={"added_by": batches[1]["addedBy"], "added_at": batches[1]["addedAt"]})
+    assert r.status_code == 200 and r.json() == {"deleted": 4}
+    assert sorted(e["domain"] for e in synced[0]["entries"]) == ["hand.example", "second0.example", "second1.example"]
+    assert [b["entries"] for b in (await admin.get("/api/v1/dns/blocklist/import-batches")).json()] == [2]
+    r = await admin.delete("/api/v1/dns/blocklist/import-batches",  # gone already
+                           params={"added_by": batches[1]["addedBy"], "added_at": batches[1]["addedAt"]})
+    assert r.status_code == 404
+    hand = (await admin.get("/api/v1/dns/blocklist", params={"q": "hand.example"})).json()["items"][0]
+    r = await admin.delete("/api/v1/dns/blocklist/import-batches",  # hand-added entries are never an import
+                           params={"added_by": hand["addedBy"], "added_at": hand["addedAt"]})
+    assert r.status_code == 404
+    (audit,) = (await admin.get("/api/v1/audit", params={"action": "dns.blocklist.import_delete"})).json()
+    assert audit["details"]["deleted"] == 4

@@ -19,7 +19,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::core::identity::{hex, Identity};
+use crate::core::identity::{display_fingerprint, hex, Identity};
 use crate::core::presence::PresenceProbe;
 use crate::core::route::{self, Route, RouteResolver, Routes, Why};
 use crate::core::sysinfo::SysInfo;
@@ -61,6 +61,8 @@ pub enum ApiError {
     Http { status: u16, code: Option<String>, message: String, retry_after: Option<u64> },
     /// Couldn't reach the server (network down, DNS, TLS, timeout, ...).
     Transport(String),
+    /// A join answer is about another key than this computer's own (both as shown to people).
+    OtherKey { mine: String, theirs: String },
 }
 
 impl fmt::Display for ApiError {
@@ -69,6 +71,11 @@ impl fmt::Display for ApiError {
             ApiError::Unauthorized => write!(f, "the server doesn't accept this device"),
             ApiError::Http { status, message, .. } => write!(f, "server error {status}: {message}"),
             ApiError::Transport(e) => write!(f, "can't reach the server: {e}"),
+            ApiError::OtherKey { mine, theirs } => write!(
+                f,
+                "the server's answer is about the key {theirs}, not this computer's own ({mine}); \
+                 something between this computer and SMP changed the request: don't approve {theirs} in SMP"
+            ),
         }
     }
 }
@@ -122,7 +129,10 @@ pub struct JoinOut {
     /// "pending" | "approved" | "retired" | "unknown" (rejected/expired: join again). Older
     /// servers never say "retired".
     pub status: String,
-    pub fingerprint_display: String,
+    /// The fingerprint of the key the server saw (hex). The fingerprint shown to the admin is
+    /// always this computer's own; an answer about another key is refused (`own_key`).
+    #[serde(default)]
+    fingerprint: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -350,6 +360,11 @@ impl Client {
         self.verifier.pin(fingerprint);
     }
 
+    /// May a certificate be trusted on first use while nothing is pinned (tls.rs, rule 3)?
+    pub fn set_trust_on_first_use(&self, allowed: bool) {
+        self.verifier.set_first_use(allowed);
+    }
+
     pub fn join(&self, info: &SysInfo) -> Result<JoinOut, ApiError> {
         let body = JoinIn {
             public_key: self.identity.public_key_b64(),
@@ -361,11 +376,22 @@ impl Client {
             address: PresenceProbe::with_routes(&self.server, self.routes.clone()).local_address().map(|a| a.to_string()),
             building: self.building.read().unwrap().clone(),
         };
-        self.post("/api/v1/agent/join", &body, Duration::from_secs(30))
+        self.own_key(self.post("/api/v1/agent/join", &body, Duration::from_secs(30))?)
     }
 
     pub fn join_status(&self) -> Result<JoinOut, ApiError> {
-        self.post("/api/v1/agent/join/status", &serde_json::json!({}), Duration::from_secs(30))
+        self.own_key(self.post("/api/v1/agent/join/status", &serde_json::json!({}), Duration::from_secs(30))?)
+    }
+
+    /// A join answer must be about this computer's key: the admin approves the key the server
+    /// saw, after comparing it with the fingerprint this computer shows (its own).
+    fn own_key(&self, out: JoinOut) -> Result<JoinOut, ApiError> {
+        match &out.fingerprint {
+            Some(theirs) if !theirs.eq_ignore_ascii_case(&self.identity.fingerprint()) => {
+                Err(ApiError::OtherKey { mine: self.identity.display_fingerprint(), theirs: display_fingerprint(theirs) })
+            }
+            _ => Ok(out),
+        }
     }
 
     /// `smp-agent uninstall` telling the server this PC no longer runs the agent (signed like
@@ -510,9 +536,9 @@ impl Client {
                 return Err(ApiError::Transport(format!("{path} is larger than the {max_bytes} bytes expected")));
             }
             hasher.update(&buf[..n]);
-            file.write_all(&buf[..n]).map_err(|e| io("writing", e))?;
+            file.write_all(&buf[..n]).map_err(|e| io("writing", full_disk(dest, e)))?;
         }
-        file.sync_all().map_err(|e| io("writing", e))?;
+        file.sync_all().map_err(|e| io("writing", full_disk(dest, e)))?;
         Ok((have, hex(&hasher.finalize())))
     }
 
@@ -741,6 +767,15 @@ fn new_http(routes: &Arc<Routes>, verifier: &Arc<PinningVerifier>, strict: &Arc<
     Pool { agent: builder.max_idle_connections_per_host(4).build(), route }
 }
 
+/// A download that filled the disk: its partial file goes (it would keep the disk full until the
+/// next try, and break whatever else needs room meanwhile); the next try starts over.
+fn full_disk(dest: &Path, error: std::io::Error) -> std::io::Error {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        let _ = std::fs::remove_file(dest);
+    }
+    error
+}
+
 /// The server's clock minus ours (seconds), from an answer's Date header, or None when
 /// the answer can't tell. Only quick answers count: the server (uvicorn) dates an
 /// answer when the request *arrived*, so a long-poll heartbeat held for 25 s says the
@@ -798,7 +833,36 @@ mod tests {
             r#"{"status": "retired", "fingerprint": "ab", "fingerprint_display": "AB:CD", "server_time": "t", "more": 1}"#,
         )
         .unwrap();
-        assert_eq!((out.status.as_str(), out.fingerprint_display.as_str()), ("retired", "AB:CD"));
+        assert_eq!((out.status.as_str(), out.fingerprint.as_deref()), ("retired", Some("ab")));
+    }
+
+    #[test]
+    fn a_join_answer_about_another_key_is_refused() {
+        use crate::core::tls::{testpki, PinningVerifier};
+        let server = testpki::serve(testpki::GOOD_CERT, testpki::GOOD_KEY, r#"{"status":"pending"}"#);
+        let verifier = PinningVerifier::with_roots(None, testpki::roots());
+        let identity = Identity::generate();
+        let (mine, mine_shown) = (identity.fingerprint(), identity.display_fingerprint());
+        let client = Client::test_with_verifier(&format!("https://localhost:{}", server.addr.port()), identity, verifier);
+        let answer = |fingerprint: &str| {
+            *server.body.lock().unwrap() =
+                format!(r#"{{"status":"pending","fingerprint":"{fingerprint}","fingerprint_display":"{mine_shown}"}}"#);
+        };
+        let other = Identity::generate();
+        answer(&other.fingerprint());
+        for result in [client.join_status(), client.join(&SysInfo::collect())] {
+            match result {
+                Err(ApiError::OtherKey { mine: m, theirs }) => {
+                    assert_eq!((m.as_str(), theirs), (mine_shown.as_str(), other.display_fingerprint()));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        answer(&mine.to_uppercase());
+        assert_eq!(client.join_status().unwrap().status, "pending");
+        // an answer that names no key (not from SMP's server) can't be compared: taken as it is
+        *server.body.lock().unwrap() = r#"{"status":"pending"}"#.into();
+        assert!(client.join(&SysInfo::collect()).is_ok());
     }
 
     #[test]

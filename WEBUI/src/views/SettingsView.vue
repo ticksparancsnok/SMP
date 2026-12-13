@@ -44,7 +44,8 @@ onMounted(async () => {
     }
   }
   if (can('core.tokens.manage')) loadTokens()
-  if (hasModule('tunnel')) {
+  // The gateway's status is for those who read the settings (core.settings.read): nobody else sees the tunnel form.
+  if (hasModule('tunnel') && can('core.settings.read')) {
     await loadGateway()
     // Several units and none of its own: the form would show the default network, which another unit may
     // take. Leave the field empty so the admin has to choose one.

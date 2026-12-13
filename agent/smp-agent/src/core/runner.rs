@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use serde_json::Value;
 
 use crate::core::api::{ApiError, Client, HeartbeatIn, HeartbeatOut, AGENT_VERSION, PLATFORM};
 use crate::core::capability::Registry;
@@ -37,8 +38,11 @@ use crate::core::sysinfo::{console_user_local_admin, SysInfo};
 use crate::core::update;
 use crate::core::watchdog::Contact;
 
-/// Retries after errors wait 1, 2, 4, ... seconds, at most this long.
+/// Retries after errors wait a random time up to 1, 2, 4, ... seconds, up to at most this
+/// long (`retry_pause`).
 const MAX_RETRY_DELAY_S: u64 = 30;
+/// After a network error, up to this much more (`retry_pause`).
+const TRANSPORT_JITTER: Duration = Duration::from_secs(5);
 /// How often a rejected computer checks whether it was allowed again (seconds).
 const REJECTED_CHECK_EVERY_S: u64 = 600;
 /// How often a retired computer asks again (seconds): a Reactivate brings it back within this.
@@ -59,6 +63,12 @@ pub struct Agent {
 
 impl Agent {
     /// Load the saved identity, or (first run, `server` given) create a new one.
+    ///
+    /// `server` is given by the commands an admin runs at the PC (`install`, `join`): only
+    /// those may trust the server's certificate on first use, while nothing is pinned yet
+    /// (tls.rs, rule 3). Everything else (the service) accepts only a certificate a trusted
+    /// CA vouches for or the pinned one, so an unattended first contact, hours after an
+    /// install that couldn't reach SMP, can't pin an impostor.
     pub fn open(state_path: &Path, server: Option<&str>) -> Result<Self> {
         let state = match State::load(state_path)? {
             Some(state) => {
@@ -85,6 +95,7 @@ impl Agent {
             }
         };
         let client = Arc::new(Client::new(&state.server, state.identity()?, state.server_cert_sha256.clone()));
+        client.set_trust_on_first_use(server.is_some());
         client.set_building(state.building.clone());
         // Hybrid HTTPS: the LAN address the server named last time, tried before the first
         // config arrives (it is replaced or cleared by every config, see `apply_routes`).
@@ -95,7 +106,7 @@ impl Agent {
 
     /// After a successful request: pin the server's certificate (first contact), or
     /// follow it when it changed to one this computer trusts (see tls.rs).
-    fn remember_certificate(&mut self) {
+    pub fn remember_certificate(&mut self) {
         let seen = self.client.certificate_seen();
         if seen.is_some() && seen != self.state.server_cert_sha256 {
             if self.state.server_cert_sha256.is_none() {
@@ -165,11 +176,14 @@ impl Agent {
     }
 
     /// Ask to be managed and wait until an admin approves (or `stop` is set).
-    /// `on_pending` is called with the fingerprint to show while waiting.
+    /// `on_pending` is called with the fingerprint to show while waiting: this computer's own
+    /// (an answer about another key is refused by the client and retried).
     pub fn wait_until_approved(&mut self, stop: &AtomicBool, mut on_pending: impl FnMut(&str)) -> Result<bool> {
+        let mine = self.client.identity().display_fingerprint();
         let mut asked = false;
         let mut delay = 5;
         while !stop.load(Ordering::Relaxed) {
+            let mut pause = None; // after an error: a random part of `delay`
             let status = self.client.join_status();
             if let Ok(s) = &status {
                 self.contact.touch();
@@ -184,7 +198,7 @@ impl Agent {
                 Ok(s) if s.status == "pending" => {
                     self.remember_certificate();
                     if !asked {
-                        on_pending(&s.fingerprint_display);
+                        on_pending(&mine);
                         asked = true;
                     }
                     delay = 5;
@@ -225,7 +239,7 @@ impl Agent {
                         Ok(r) => {
                             self.remember_certificate();
                             self.client.set_retired(false);
-                            on_pending(&r.fingerprint_display);
+                            on_pending(&mine);
                             asked = true;
                             delay = 5;
                             if r.status == "approved" {
@@ -237,14 +251,16 @@ impl Agent {
                 }
                 Err(e) => {
                     log::warn!("{e}");
-                    if matches!(e, ApiError::Transport(_)) {
+                    let transport = matches!(e, ApiError::Transport(_));
+                    if transport {
                         self.client.transport_failed();
                     }
                     delay = (delay * 2).min(MAX_RETRY_DELAY_S);
+                    pause = Some(retry_pause(delay, transport));
                 }
             }
             self.client.route_tick(); // (the next request uses the route it finds)
-            sleep_unless(stop, delay);
+            sleep_for(stop, pause.unwrap_or(Duration::from_secs(delay)));
         }
         Ok(false)
     }
@@ -252,7 +268,14 @@ impl Agent {
     /// Heartbeats until `stop` is set; capabilities get every config change.
     pub fn run(&mut self, registry: &mut Registry, stop: &AtomicBool) -> Result<()> {
         log::info!("smp-agent {AGENT_VERSION}, capabilities: {:?}", registry.names());
+        if self.state.server_cert_sha256.is_none() {
+            log::warn!(
+                "no server certificate is pinned yet: only a certificate this computer trusts is accepted. \
+                 For a self-signed one, run `smp-agent install` again while SMP is reachable"
+            );
+        }
         let mut version: Option<String> = None; // the config we're running with
+        let mut last_config: Option<Value> = None; // (only to log what changed)
         let mut approved = false; // checked with the server since this run started
         let mut delay = 1; // retry delay after errors, doubles up to MAX_RETRY_DELAY_S
         let mut confirmed = false; // a pending update to this version is confirmed once per run
@@ -308,8 +331,13 @@ impl Agent {
                         confirmed = true;
                     }
                     if version.as_deref() != Some(resp.config_version.as_str()) {
-                        log::info!("config {}: {}", resp.config_version, resp.config);
+                        // Configs change with every lock, staff logon or teacher action and can be
+                        // large (the browsers' block lists): the sections that changed, in full only
+                        // with RUST_LOG=debug.
+                        log::info!("config {}: {}", resp.config_version, changed_sections(last_config.as_ref(), &resp.config));
+                        log::debug!("config {}: {}", resp.config_version, resp.config);
                         registry.apply(&resp.config);
+                        last_config = Some(resp.config.clone());
                         version = Some(resp.config_version);
                     }
                     delay = 1;
@@ -321,14 +349,16 @@ impl Agent {
                     approved = false;
                 }
                 Err(e) => {
-                    log::warn!("{e}; retrying in {delay} s");
-                    if matches!(e, ApiError::Transport(_)) {
+                    let transport = matches!(e, ApiError::Transport(_));
+                    let pause = retry_pause(delay, transport);
+                    log::warn!("{e}; retrying in {:.1} s", pause.as_secs_f64());
+                    if transport {
                         // pooled connections may be dead (server restarted, network changed);
                         // and the LAN may be worth another try (only quickly probed)
                         self.client.transport_failed();
                     }
                     // ...or as soon as the network comes back with a (new) address
-                    sleep_until_change(&self.client, stop, delay, &mut probe, &presence);
+                    sleep_until_change(&self.client, stop, pause, &mut probe, &presence);
                     delay = (delay * 2).min(MAX_RETRY_DELAY_S);
                 }
             }
@@ -382,10 +412,41 @@ fn wait_for_answer(
     }
 }
 
-/// Sleep up to `seconds`, waking early on `stop` or when the user/address changes.
-fn sleep_until_change(client: &Client, stop: &AtomicBool, seconds: u64, probe: &mut PresenceProbe, presence: &Presence) {
-    for _ in 0..seconds {
-        sleep_unless(stop, 1);
+/// For the log: which sections of the config are new, changed or gone since `before`
+/// (the first config: all of them), e.g. "changed: classroom, lock; gone: software".
+fn changed_sections(before: Option<&Value>, after: &Value) -> String {
+    let empty = serde_json::Map::new();
+    let old = before.and_then(Value::as_object).unwrap_or(&empty);
+    let new = after.as_object().unwrap_or(&empty);
+    let mut changed: Vec<&str> = new.iter().filter(|(k, v)| old.get(*k) != Some(*v)).map(|(k, _)| k.as_str()).collect();
+    let gone: Vec<&str> = old.keys().filter(|k| !new.contains_key(*k)).map(String::as_str).collect();
+    changed.sort_unstable();
+    let mut parts = Vec::new();
+    if !changed.is_empty() {
+        parts.push(format!("{}: {}", if before.is_none() { "sections" } else { "changed" }, changed.join(", ")));
+    }
+    if !gone.is_empty() {
+        parts.push(format!("gone: {}", gone.join(", ")));
+    }
+    if parts.is_empty() { "no section changed".into() } else { parts.join("; ") }
+}
+
+/// How long to wait before retrying after an error, with `ceiling_s` the backoff (1, 2, 4, ...
+/// 30 s): a random time up to it, plus up to `TRANSPORT_JITTER` after a network error. An outage
+/// starts at the same moment for every PC; without the random part they would all come back in
+/// the same second, again and again, until each got through.
+fn retry_pause(ceiling_s: u64, transport: bool) -> Duration {
+    use rand_core::{OsRng, RngCore};
+    let random_up_to = |max: Duration| Duration::from_millis(OsRng.next_u64() % (max.as_millis() as u64 + 1));
+    let extra = if transport { random_up_to(TRANSPORT_JITTER) } else { Duration::ZERO };
+    random_up_to(Duration::from_secs(ceiling_s)) + extra
+}
+
+/// Sleep up to `pause`, waking early on `stop` or when the user/address changes.
+fn sleep_until_change(client: &Client, stop: &AtomicBool, pause: Duration, probe: &mut PresenceProbe, presence: &Presence) {
+    let until = Instant::now() + pause;
+    while let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+        sleep_for(stop, left.min(Duration::from_secs(1)));
         if stop.load(Ordering::Relaxed) {
             return;
         }
@@ -402,19 +463,55 @@ fn sleep_until_change(client: &Client, stop: &AtomicBool, seconds: u64, probe: &
     }
 }
 
-/// Sleep `seconds`, waking up early when `stop` is set.
-pub fn sleep_unless(stop: &AtomicBool, seconds: u64) {
-    for _ in 0..seconds * 10 {
+/// Sleep `pause`, waking up early when `stop` is set.
+fn sleep_for(stop: &AtomicBool, pause: Duration) {
+    let until = Instant::now() + pause;
+    while let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(left.min(Duration::from_millis(100)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_names_the_sections_that_changed() {
+        let first = serde_json::json!({"lock": {"on": false}, "dns": {"blocklist": ["a.example"]}});
+        assert_eq!(changed_sections(None, &first), "sections: dns, lock");
+        let next = serde_json::json!({"lock": {"on": true}, "dns": {"blocklist": ["a.example"]}, "software": {}});
+        assert_eq!(changed_sections(Some(&first), &next), "changed: lock, software");
+        assert_eq!(changed_sections(Some(&next), &first), "changed: lock; gone: software");
+        assert_eq!(changed_sections(Some(&first), &first), "no section changed");
+    }
+
+    #[test]
+    fn retries_after_errors_wait_a_random_time_up_to_the_backoff() {
+        let pauses: Vec<Duration> = (0..200).map(|_| retry_pause(8, false)).collect();
+        assert!(pauses.iter().all(|p| *p <= Duration::from_secs(8)), "{pauses:?}");
+        let distinct: std::collections::HashSet<u128> = pauses.iter().map(Duration::as_millis).collect();
+        assert!(distinct.len() > 50, "spread out, not in lockstep: {distinct:?}");
+        assert!(pauses.iter().any(|p| *p < Duration::from_secs(4)) && pauses.iter().any(|p| *p > Duration::from_secs(4)));
+        // a network error: up to 5 s more
+        let pauses: Vec<Duration> = (0..200).map(|_| retry_pause(1, true)).collect();
+        assert!(pauses.iter().all(|p| *p <= Duration::from_secs(6)), "{pauses:?}");
+        assert!(pauses.iter().any(|p| *p > Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_pause_ends_early_when_stopping() {
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        sleep_for(&stop, Duration::from_millis(250));
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        stop.store(true, Ordering::Relaxed);
+        let started = Instant::now();
+        sleep_for(&stop, Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
     use crate::core::route::Route;
     use serde_json::json;
 
@@ -437,6 +534,34 @@ mod tests {
         agent.client.test_set_route(Route::Public);
         agent.remember_certificate();
         assert_eq!(agent.state.server_cert_sha256.as_deref(), Some("abc"), "the public route pins as before");
+    }
+
+    /// Installed while SMP was unreachable: the service must not pin whatever answers
+    /// later. The installer, run again while SMP is reachable, pins it; then the service
+    /// accepts it.
+    #[test]
+    fn only_install_and_join_trust_a_certificate_on_first_use() {
+        use crate::core::tls::testpki;
+        let server = testpki::serve(testpki::SELF_CERT, testpki::SELF_KEY, r#"{"status":"pending","fingerprint_display":"AA"}"#);
+        let url = format!("https://localhost:{}", server.addr.port());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.json");
+        Agent::open(&path, Some(&url)).unwrap(); // the identity, but no contact
+
+        let service = Agent::open(&path, None).unwrap();
+        assert!(service.client.join_status().is_err(), "the service doesn't trust a self-signed certificate on first use");
+        assert_eq!(service.client.certificate_seen(), None);
+        assert_eq!(server.answered(), 0);
+
+        let mut installer = Agent::open(&path, Some(&url)).unwrap();
+        installer.client.join_status().unwrap();
+        installer.remember_certificate();
+        let pinned = installer.state.server_cert_sha256.clone();
+        assert!(pinned.is_some(), "the installer pins it");
+        assert_eq!(State::load(&path).unwrap().unwrap().server_cert_sha256, pinned, "and saves it");
+
+        let service = Agent::open(&path, None).unwrap();
+        assert!(service.client.join_status().is_ok(), "the service accepts the pinned certificate");
     }
 
     #[test]

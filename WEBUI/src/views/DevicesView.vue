@@ -6,7 +6,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, errorText } from '../api/client'
+import { ApiError, api, errorText } from '../api/client'
 import type { components } from '../api/schema'
 import type { AgentDownload, ApproveIn, Building, Device, DeviceJoin, DeviceStatus, DeviceTunnel, InstallCommand, JoinRequest, Page, Room } from '../api/types'
 import { copyText } from '../clipboard'
@@ -18,6 +18,7 @@ import RemotePicker from '../components/RemotePicker.vue'
 import { deviceStatusClass, deviceStatusLabel, fmtDate, fmtFingerprint, fmtRelative, isOnline } from '../format'
 import { t, tOr } from '../i18n'
 import { usePage, usePageSize } from '../paging'
+import { serverNow } from '../serverClock'
 import { can, canAnywhere, hasModule } from '../session'
 
 const limit = usePageSize('devices')
@@ -82,6 +83,18 @@ async function load() {
   loadDns()
 }
 
+// The status lists below are asked for the rows on screen only (not for every computer of the school), a
+// hundred ids per request: the server takes up to 200, and the URL stays short.
+const STATUS_CHUNK = 100
+async function statusOfShown<T extends { device_id: string }>(path: string): Promise<Map<string, T>> {
+  const ids = devices.value.map((d) => d.id)
+  const out = new Map<string, T>()
+  for (let i = 0; i < ids.length; i += STATUS_CHUNK) {
+    for (const s of await api.get<T[]>(path, { device_id: ids.slice(i, i + STATUS_CHUNK) })) out.set(s.device_id, s)
+  }
+  return out
+}
+
 // ---------------------------------------------------------------- device tunnel (optional extra)
 // Extra info on the same refresh as the list: if the module is absent or the request fails,
 // the page just shows no tunnel info.
@@ -89,7 +102,7 @@ const tunnels = shallowRef<Map<string, DeviceTunnel>>(new Map())
 async function loadTunnel() {
   if (!hasModule('tunnel')) return
   try {
-    tunnels.value = new Map((await api.get<DeviceTunnel[]>('/tunnel/status')).map((s) => [s.device_id, s]))
+    tunnels.value = await statusOfShown<DeviceTunnel>('/tunnel/status')
   } catch {
     tunnels.value = new Map()
   }
@@ -165,7 +178,7 @@ const joins = shallowRef<Map<string, DeviceJoin>>(new Map())
 async function loadJoin() {
   if (!hasModule('domainjoin')) return
   try {
-    joins.value = new Map((await api.get<DeviceJoin[]>('/domainjoin/status')).map((s) => [s.device_id, s]))
+    joins.value = await statusOfShown<DeviceJoin>('/domainjoin/status')
   } catch {
     joins.value = new Map()
   }
@@ -178,7 +191,7 @@ const dnss = shallowRef<Map<string, DeviceDns>>(new Map())
 async function loadDns() {
   if (!hasModule('agentdns')) return
   try {
-    dnss.value = new Map((await api.get<DeviceDns[]>('/agentdns/status')).map((s) => [s.device_id, s]))
+    dnss.value = await statusOfShown<DeviceDns>('/agentdns/status')
   } catch {
     dnss.value = new Map()
   }
@@ -191,6 +204,9 @@ function dnsLabel(i: DeviceDns): string {
   return t('devices.dns_state', { state: tOr(`devices.dns.${state}`, state), route: route ? ` · ${route}` : '' })
 }
 const dnsBadge = (i: DeviceDns) => (i.reported ? (DNS_BADGE[i.reported.state] ?? 'warning') : 'closed')
+/** Browser block list entries the agent dropped (newer agents; it keeps the rest of the list). */
+const dnsBrowserProblem = (i: DeviceDns): string =>
+  (i.reported as { browser_list_problem?: string | null } | null | undefined)?.browser_list_problem ?? ''
 
 // What a retry may start over from (the server decides too: 409 domainjoin.not_retryable).
 const JOIN_RETRYABLE = ['requested', 'ready', 'failed', 'invalid_name', 'name_taken', 'unsupported_edition', 'joined_other_domain']
@@ -291,7 +307,7 @@ async function repairTrust() {
 const JOIN_GUARD_MS = 30 * 60 * 1000
 function waitsForGuard(d: Device): boolean {
   const j = joinOf(d)
-  return j?.key === 'ready' && !!j.info.reported_at && Date.now() - new Date(j.info.reported_at).getTime() < JOIN_GUARD_MS
+  return j?.key === 'ready' && !!j.info.reported_at && serverNow() - new Date(j.info.reported_at).getTime() < JOIN_GUARD_MS
 }
 
 // A PC whose leave failed: ask it to try again (the agent also retries by itself, with a growing pause).
@@ -339,13 +355,14 @@ watch(statusFilter, firstPage)
 watch([limit, offset], load)
 
 onMounted(async () => {
+  // Started before anything is awaited: leaving the page meanwhile must still stop them.
+  document.addEventListener('visibilitychange', onVisibility)
+  refresher = window.setInterval(refresh, REFRESH_MS)
   load()
   loadJoinRequests()
   // the agent version SMP offers: PCs on another one are about to update themselves
   if (canWrite.value) download.value = await api.get<AgentDownload>('/agent/download').catch(() => null)
   rooms.value = await api.get<Room[]>('/rooms').catch(() => [])
-  document.addEventListener('visibilitychange', onVisibility)
-  refresher = window.setInterval(refresh, REFRESH_MS)
 })
 onBeforeUnmount(() => {
   window.clearInterval(refresher)
@@ -528,20 +545,27 @@ async function allowAgain(r: JoinRequest) {
 // is online right now: then this request is more likely another machine pretending to
 // be it (same hostname/MAC) than a reinstall, and replacing it needs a clear yes.
 const chosen = shallowRef<Device | null>(null)
+// The server found the chosen PC online (409 agent.device_online) although it looked offline here
+// (its own clock decides): ask for the same yes.
+const serverSaysOnline = ref(false)
 watch(
   () => approveForm.device_id,
   async (id) => {
     chosen.value = !id ? null : id === suggested.value?.id ? suggested.value : await api.get<Device>(`/devices/${id}`).catch(() => null)
     approveForm.replace_online = false
+    serverSaysOnline.value = false
   },
 )
 const chosenOnline = computed(
-  () => approveForm.as === 'existing' && !!chosen.value?.agent_id && isOnline(chosen.value.last_seen_at),
+  () =>
+    approveForm.as === 'existing' &&
+    (serverSaysOnline.value || (!!chosen.value?.agent_id && isOnline(chosen.value.last_seen_at))),
 )
 
 async function openApprove(r: JoinRequest) {
   approving.value = r
   approveError.value = ''
+  serverSaysOnline.value = false
   suggested.value = null
   if (r.suggested_device_id)
     suggested.value = await api.get<Device>(`/devices/${r.suggested_device_id}`).catch(() => null)
@@ -570,6 +594,7 @@ async function approve() {
     load()
   } catch (e) {
     approveError.value = errorText(e)
+    if (e instanceof ApiError && e.code === 'agent.device_online') serverSaysOnline.value = true
   }
 }
 
@@ -784,7 +809,7 @@ async function showPolicies(d: Device) {
             <br v-if="d.display_name" /><span class="muted small">{{ d.display_name }}</span>
             <template v-if="d.logged_in_user && isOnline(d.last_seen_at)">
               <br /><span class="muted small">👤 {{ d.logged_in_user }}</span>
-              <span v-if="d.staff_session" class="badge info" :title="t('classroom.staff_session_hint')">{{ t('classroom.staff_session') }}</span>
+              <span v-if="d.staff_session" class="badge info" :title="t('devices.staff_session_hint')">{{ t('classroom.staff_session') }}</span>
             </template>
           </td>
           <td v-if="cols.includes('room')" :data-label="t('common.room')">
@@ -906,7 +931,7 @@ async function showPolicies(d: Device) {
             {{ t('devices.agent_updating', { version: updatingTo(edit) ?? '' }) }}
           </span>
           <template v-if="edit.logged_in_user && isOnline(edit.last_seen_at)"> · 👤 {{ edit.logged_in_user }}
-            <span v-if="edit.staff_session" class="badge info" :title="t('classroom.staff_session_hint')">{{ t('classroom.staff_session') }}</span></template>
+            <span v-if="edit.staff_session" class="badge info" :title="t('devices.staff_session_hint')">{{ t('classroom.staff_session') }}</span></template>
         </span>
         <div><button type="button" class="danger small" @click="resetIdentity(edit)">{{ t('devices.reset_identity') }}</button></div>
       </div>
@@ -923,6 +948,8 @@ async function showPolicies(d: Device) {
           <span class="badge" :class="dnsBadge(dnsOf(edit)!)">{{ dnsLabel(dnsOf(edit)!) }}</span>
           <span v-if="dnsOf(edit)!.unfiltered" class="badge warning" :title="t('devices.dns_unfiltered_hint')">{{ t('devices.dns_unfiltered') }}</span>
           <template v-if="dnsOf(edit)!.reported?.error"> · {{ dnsOf(edit)!.reported!.error }}</template>
+          <template v-if="dnsBrowserProblem(dnsOf(edit)!)">
+            · {{ t('devices.dns_browser_list_problem', { problem: dnsBrowserProblem(dnsOf(edit)!) }) }}</template>
         </span>
       </div>
       <div v-if="edit" class="field">

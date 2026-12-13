@@ -8,10 +8,11 @@ tests/test_directory_support.py."""
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from smp.core import db
 from smp.core.db import utcnow
@@ -146,3 +147,102 @@ async def test_a_user_without_a_pending_password_is_untouched(app, org, dc):  # 
     await service.run(org.id, reason="timer")
     assert await state(u) == (False, None, None)
     assert not await audit(org, "directory.user.activated")
+
+
+# --------------------------------------------------------------------------- a one-time password that expired unused
+
+
+def filetime(when) -> str:
+    from datetime import UTC, datetime
+
+    return str(int((when - datetime(1601, 1, 1, tzinfo=UTC)).total_seconds()) * 10_000_000)
+
+
+async def expire(u: User, when) -> None:
+    async with db.sessionmaker()() as s:
+        await s.execute(update(User).where(User.id == u.id).values(otp_expires_at=when))
+        await s.commit()
+
+
+def password_of(dc, sam: str):  # noqa: F811
+    return dc.raw(dc.find(sam)[0]).get("unicodePwd")
+
+
+async def test_an_otp_that_expired_unused_stops_working_in_the_domain(app, org, dc):  # noqa: F811
+    u = await otp_user(org)
+    await service.run(org.id)
+    slip = password_of(dc, "anna")
+    when = utcnow() - timedelta(hours=1)
+    await expire(u, when)
+    await service.run(org.id, reason="timer")
+    assert password_of(dc, "anna") != slip and dc.find("anna")[1]["pwdLastSet"] == ["0"]  # a random one, still "must change"
+    must, secret, expires = await state(u)
+    assert must is True and secret is None and expires == when  # no login slip any more; shown as expired
+    (entry,) = await audit(org, "directory.user.otp_expired")
+    assert entry.target_id == str(u.id) and entry.details["reason"] == "the one-time password expired before it was used"
+    retired = password_of(dc, "anna")
+    await service.run(org.id, reason="timer")
+    assert password_of(dc, "anna") == retired and len(await audit(org, "directory.user.otp_expired")) == 1  # once
+    assert not await audit(org, "directory.user.activated")
+
+
+async def test_a_password_changed_at_the_pc_after_the_otp_expired_is_no_activation(app, org, dc):  # noqa: F811
+    u = await otp_user(org)
+    await service.run(org.id)
+    when = utcnow() - timedelta(hours=1)
+    await expire(u, when)
+    set_pwd_last_set(dc, "anna", filetime(when + timedelta(minutes=10)))
+    await service.run(org.id, reason="timer")
+    assert not await audit(org, "directory.user.activated")
+    (entry,) = await audit(org, "directory.user.otp_expired")
+    assert "after the one-time password expired" in entry.details["reason"]
+    assert dc.find("anna")[1]["pwdLastSet"] == ["0"] and (await state(u))[0] is True
+
+
+async def test_a_password_changed_at_the_pc_before_the_otp_expired_is_an_activation(app, org, dc):  # noqa: F811
+    u = await otp_user(org)
+    await service.run(org.id)
+    when = utcnow() - timedelta(hours=1)
+    await expire(u, when)
+    set_pwd_last_set(dc, "anna", filetime(when - timedelta(days=1)))
+    await service.run(org.id, reason="timer")
+    assert await state(u) == (False, None, None)
+    assert len(await audit(org, "directory.user.activated")) == 1 and not await audit(org, "directory.user.otp_expired")
+
+
+async def test_a_password_written_after_the_expiry_is_not_taken_away(app, org, dc):  # noqa: F811
+    """An admin's reset writes the new password first and commits the new OTP after: in between, the row still has the old
+    expired one, and the mapping row says when the password was written."""
+    from smp.modules.directory.models import DirectoryObject
+    from smp.modules.directory.passwords import PWD_SET_AT
+
+    u = await otp_user(org)
+    await service.run(org.id)
+    when = utcnow() - timedelta(hours=1)
+    await expire(u, when)
+    async with db.sessionmaker()() as s:
+        await s.execute(update(DirectoryObject).where(DirectoryObject.smp_key == str(u.id))
+                        .values(data={PWD_SET_AT: utcnow().isoformat()}))
+        await s.commit()
+    slip = password_of(dc, "anna")
+    await service.run(org.id, reason="timer")
+    assert password_of(dc, "anna") == slip and not await audit(org, "directory.user.otp_expired")
+
+
+async def test_a_user_row_locked_by_a_reset_is_left_to_the_next_run(app, org, dc):  # noqa: F811
+    """A password reset holds the user's row while it waits for the run: the run must neither wait for it (a deadlock) nor
+    change the user."""
+    u = await otp_user(org)
+    await service.run(org.id)
+    when = utcnow() - timedelta(hours=1)
+    await expire(u, when)
+    set_pwd_last_set(dc, "anna", FILETIME)
+    slip = password_of(dc, "anna")
+    async with db.sessionmaker()() as s:
+        await s.execute(select(User).where(User.id == u.id).with_for_update())
+        await asyncio.wait_for(service.run(org.id, reason="timer"), 30)
+        await s.rollback()
+    assert (await state(u))[0] is True and password_of(dc, "anna") == slip
+    assert not await audit(org, "directory.user.activated") and not await audit(org, "directory.user.otp_expired")
+    await service.run(org.id, reason="timer")  # the next run does it
+    assert len(await audit(org, "directory.user.activated")) == 1

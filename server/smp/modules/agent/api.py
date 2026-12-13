@@ -13,7 +13,7 @@ For agents (signed requests, see crypto.py; no user session involved):
 For admins and managers (core.devices.write; a manager only inside their buildings):
     GET  /join-requests                       pending machines
     POST /join-requests/{id}/approve          -> a new Device, or a new identity for one
-    POST /join-requests/{id}/reject           remembered: it can't ask again (key or MAC)
+    POST /join-requests/{id}/reject           remembered: this key can't ask again
     GET  /join-requests/rejected              those remembered rejections
     POST /join-requests/{id}/allow            forget a rejection
     POST /devices/{id}/reset-identity         forget the key: the agent must join again
@@ -48,6 +48,7 @@ import ipaddress
 import json
 import re
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -57,7 +58,7 @@ from fastapi import APIRouter, Depends, Request, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import Table, func, or_, select
+from sqlalchemy import Table, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core import db
@@ -70,6 +71,7 @@ from smp.core.events import Event
 from smp.core.models import AuditLog, Building, Device, DeviceStatus, ModuleSetting, Organization, Room
 from smp.core.orgs import module_on, require_org, unknown_unit
 from smp.core.policy import emit_policy_changed, room_for_ip
+from smp.core.uploads import read_limited
 from smp.modules.agent import AgentSettings, RolloutSettings, crypto, download
 from smp.modules.agent.models import AgentJoinRequest
 
@@ -81,8 +83,9 @@ RLWRITE, RLREAD = "agent.rollout.manage", "agent.rollout.read"
 ROLLOUT_KEY = "agent_rollout"  # ModuleSetting key of RolloutSettings (not a module: no generic settings endpoint)
 ROUTES = ("lan", "public")  # what an agent may report as the route it connects by (Device.route)
 JOIN_TTL = timedelta(days=7)
-# A rejected machine is remembered (by key and by MAC) this long after it last asked, so
+# A rejected machine is remembered (by its key) this long after it last asked, so
 # it doesn't come back with a new request every few seconds or after an IP change.
+# Not by MAC: anyone can claim a MAC, and rejecting the claim must not lock the real PC out.
 # "Allow again" in Devices forgets it at once.
 REJECT_TTL = timedelta(days=90)
 # Pending requests per network (one IPv4 address; an IPv6 /64, which a single machine
@@ -90,6 +93,11 @@ REJECT_TTL = timedelta(days=90)
 MAX_PENDING_PER_NETWORK = 20
 MAX_PENDING_TOTAL = 500
 _MAC_RE = re.compile(r"^[0-9a-f]{2}([:-][0-9a-f]{2}){5}$")
+# The largest body an agent sends is a classroom picture (3 MB, classroom/api.py MAX_FRAME_BYTES): anything bigger
+# is refused (413) before it is read. A request whose X-SMP-Key isn't a key fingerprint is refused before its
+# body is read at all, and authenticate_agent looks the key up before reading it too.
+MAX_BODY_BYTES = 4 * 1024 * 1024
+_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
 RoomMode = Literal["fixed", "network"]
 
 
@@ -258,8 +266,9 @@ class JoinOut(BaseModel):
 
 
 async def resolve_building(s: AsyncSession, org_id: uuid.UUID, hint: str | None) -> uuid.UUID | None:
-    """The building a hint names: its id, else its name (case-insensitive, exact), else
-    None. A name that fits two buildings only by case is taken as written, or not at all."""
+    """The building a hint names: its id, else its name (case-insensitive, exact, and whether its accents are typed
+    as one character or as a letter and a combining mark: NFC), else None. A name that fits two buildings only by
+    case is taken as written, or not at all."""
     if not hint:
         return None
     try:
@@ -269,17 +278,21 @@ async def resolve_building(s: AsyncSession, org_id: uuid.UUID, hint: str | None)
     else:
         if (found := (await s.execute(select(Building.id).where(Building.org_id == org_id, Building.id == wanted))).scalar_one_or_none()) is not None:
             return found
-    rows = (await s.execute(select(Building.id, Building.name).where(
-        Building.org_id == org_id, func.lower(Building.name) == hint.lower()))).all()
+    def nfc(text: str) -> str:
+        return unicodedata.normalize("NFC", text)
+
+    want = nfc(hint)
+    rows = [(b, nfc(name)) for b, name in (await s.execute(select(Building.id, Building.name).where(
+        Building.org_id == org_id))).all() if nfc(name).lower() == want.lower()]  # a unit has a handful of buildings
     if len(rows) == 1:
         return rows[0][0]
-    return next((b for b, name in rows if name == hint), None)
+    return next((b for b, name in rows if name == want), None)
 
 
 @router.post("/join", response_model=JoinOut)
 async def join(request: Request):
     """Signed with the key being registered, proving the agent holds it."""
-    raw = await request.body()
+    raw = await read_limited(request, MAX_BODY_BYTES)
     body: JoinIn = _json(raw, JoinIn)
     parsed = crypto.parse_public_key(body.public_key)
     if parsed is None:
@@ -299,19 +312,19 @@ async def join(request: Request):
             return JoinOut(status="rejected", fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp),
                            server_time=_server_time())
         if owner_row is not None:
-            state = "retired" if owner_row.status == DeviceStatus.RETIRED else "approved"
-            return JoinOut(status=state, fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp), server_time=_server_time())
+            return JoinOut(status=_device_state(owner_row.status), fingerprint=fp,
+                           fingerprint_display=crypto.display_fingerprint(fp), server_time=_server_time())
+        # One join at a time per unit: the limits below are counted, then a row is added (parallel joins can't each
+        # pass a count that only one of them may).
+        await s.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _unit_lock_key(org.id, _JOIN_LOCK)})
         await s.execute(_join_table().delete().where(AgentJoinRequest.expires_at <= now))
         mac = normalize_mac(body.mac)
         req = (
             await s.execute(select(AgentJoinRequest).where(AgentJoinRequest.org_id == org.id, AgentJoinRequest.fingerprint == fp))
         ).scalar_one_or_none()
-        # Rejected before: by this key, or this machine (MAC) with a new key (reinstalled).
+        # Rejected before: by this key. Not by MAC: anyone can send another PC's MAC, and a rejection must not lock
+        # that PC out (nor may a new request push its request off the list).
         rejected = req if req is not None and req.rejected_at is not None else None
-        if rejected is None and req is None and mac:
-            rejected = (await s.execute(select(AgentJoinRequest).where(
-                AgentJoinRequest.org_id == org.id, AgentJoinRequest.mac == mac, AgentJoinRequest.rejected_at.is_not(None),
-            ).limit(1))).scalar_one_or_none()
         if rejected is not None:
             rejected.expires_at = now + REJECT_TTL  # remembered while it keeps asking
             await s.commit()
@@ -321,9 +334,8 @@ async def join(request: Request):
         building_id = await resolve_building(s, org.id, hint)
         if req is None:
             pending = AgentJoinRequest.rejected_at.is_(None)
-            if mac:  # one request per machine: a reinstalled PC's new request replaces its old one
-                await s.execute(_join_table().delete().where(
-                    AgentJoinRequest.org_id == org.id, AgentJoinRequest.mac == mac, pending))
+            # A reinstalled PC's old request stays until it expires (or is rejected): the admin tells the two apart by
+            # the fingerprint the PC shows.
             # Don't let anyone flood the admins' approval list. Counted by where the
             # requests come from (what a script can't fake), not by key or MAC (it can).
             ips = (await s.execute(select(AgentJoinRequest.ip).where(AgentJoinRequest.org_id == org.id, pending))).scalars().all()
@@ -344,9 +356,23 @@ async def join(request: Request):
     return JoinOut(status="pending", fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp), server_time=_server_time())
 
 
+_JOIN_LOCK, _ROLLOUT_LOCK = 0x4A4F494E, 0x524F4C4C  # "JOIN", "ROLL"
+
+
+def _unit_lock_key(org_id: uuid.UUID, tag: int) -> int:
+    """A signed 64-bit key for an advisory lock of this module about one unit (`tag`: which one)."""
+    return int.from_bytes(org_id.bytes[:8], "big", signed=True) ^ tag
+
+
+def _device_state(status: str) -> Literal["approved", "pending", "retired"]:
+    """What a key's device answers to join and join/status: a device an admin set back to pending waits like a
+    request (its heartbeats are refused meanwhile)."""
+    return "retired" if status == DeviceStatus.RETIRED else "pending" if status == DeviceStatus.PENDING else "approved"
+
+
 @router.post("/join/status", response_model=JoinOut)
 async def join_status(request: Request):
-    raw = await request.body()
+    raw = await read_limited(request, MAX_BODY_BYTES)
     fp = request.headers.get("x-smp-key", "")
     async with db.sessionmaker()() as s:
         org = await _host_org(s, request)
@@ -367,8 +393,9 @@ async def join_status(request: Request):
         # Expired, forgotten ("allow again") or never asked: the agent should join (again).
         return JoinOut(status="unknown", fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp), server_time=_server_time())
     await _verify(request, key, raw)
+    state: Literal["approved", "pending", "retired", "rejected"]
     if device is not None:
-        state = "retired" if device.status == DeviceStatus.RETIRED else "approved"
+        state = _device_state(device.status)
     else:
         state = "rejected" if req is not None and req.rejected_at is not None else "pending"
     return JoinOut(status=state, fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp), server_time=_server_time())
@@ -389,17 +416,20 @@ class AgentDevice:
 
 async def authenticate_agent(request: Request) -> tuple[AgentDevice, bytes]:
     """For other modules' agent endpoints (e.g. classroom frame uploads): verify the
-    signature of an approved device's request. Returns the device and the raw body."""
-    raw = await request.body()
+    signature of an approved device's request. Returns the device and the raw body.
+    Approved means active: a device set back to pending (or retired) is refused like an unknown one."""
     fp = request.headers.get("x-smp-key", "")
+    if not _FINGERPRINT_RE.fullmatch(fp):
+        raise _unauthorized("unknown device")
     async with db.sessionmaker()() as s:
         device = (await s.execute(select(Device).where(Device.agent_id == fp, Device.agent_public_key.is_not(None)))).scalar_one_or_none()
-        if device is None or device.status == DeviceStatus.RETIRED:
+        if device is None or device.status != DeviceStatus.ACTIVE:  # retired, or set back to pending: not approved now
             raise _unauthorized("unknown device")
         await _check_unit(s, request, device)
         key = device.agent_public_key
         assert key is not None  # selected with agent_public_key IS NOT NULL
         found = AgentDevice(id=device.id, org_id=device.org_id, room_id=device.room_id, hostname=device.hostname)
+    raw = await read_limited(request, MAX_BODY_BYTES)  # only now: an unknown key never gets its body read
     await _verify(request, key, raw)
     return found, raw
 
@@ -499,8 +529,10 @@ async def heartbeat(request: Request):
     """Report the device's state and get its config. With wait=true and an unchanged
     config_version the answer is held until something changes or the long-poll time
     runs out. No database connection is held while waiting."""
-    raw = await request.body()
     fp = request.headers.get("x-smp-key", "")
+    if not _FINGERPRINT_RE.fullmatch(fp):
+        raise _unauthorized("unknown device")
+    raw = await read_limited(request, MAX_BODY_BYTES)
     body: HeartbeatIn = _json(raw, HeartbeatIn)
     mod = _module(request)
     registry, bus = request.app.state.registry, request.app.state.bus
@@ -510,8 +542,11 @@ async def heartbeat(request: Request):
     staff_changed = False
 
     async with db.sessionmaker()() as s:
-        device = (await s.execute(select(Device).where(Device.agent_id == fp, Device.agent_public_key.is_not(None)))).scalar_one_or_none()
-        if device is None or device.status == DeviceStatus.RETIRED:
+        # Locked: an admin's change of the same row (its room, how its room is chosen) waits for this heartbeat, or this
+        # heartbeat for it, instead of one silently undoing the other.
+        device = (await s.execute(select(Device).where(Device.agent_id == fp, Device.agent_public_key.is_not(None))
+                                  .with_for_update())).scalar_one_or_none()
+        if device is None or device.status != DeviceStatus.ACTIVE:
             raise _unauthorized("unknown device")
         await _check_unit(s, request, device)
         assert device.agent_public_key is not None  # selected with agent_public_key IS NOT NULL
@@ -530,6 +565,8 @@ async def heartbeat(request: Request):
         route = body.route if body.route in ROUTES else None
         if device.route != route:
             device.route = route
+        renamed = body.hostname is not None and body.hostname != device.hostname
+        changes: dict[str, Any] = {"old_hostname": device.hostname} if renamed else {}
         for field in ("hostname", "agent_version", "os_name", "os_version"):
             if (value := getattr(body, field)) is not None:
                 setattr(device, field, value)
@@ -538,8 +575,19 @@ async def heartbeat(request: Request):
             new_room = room.id if room else None
             if new_room != device.room_id:
                 room_changed = (device.room_id, new_room)
+                changes |= {"old_room_id": str(device.room_id) if device.room_id else None,
+                            "room_id": str(new_room) if new_room else None}
                 device.room_id = new_room
-        gen = mod.hub.generation
+        if changes:
+            # What the PC said about itself changed its name or (a "by network" laptop) its room, and with the room its
+            # building and policies. Recorded like an admin's change, the agent as the one who made it.
+            rooms = [r for r in (room_changed or (device.room_id,)) if r is not None]
+            buildings = set((await s.execute(select(Room.building_id).where(
+                Room.id.in_(rooms), Room.building_id.is_not(None)))).scalars()) if rooms else set()
+            _audit(s, device.org_id, "agent.device.update", request, device,
+                   {"hostname": device.hostname, **changes, "by": "heartbeat"},
+                   building_ids=sorted((b for b in buildings if b is not None), key=str) or None)
+        gen = mod.hub.generation_for(device.org_id, device.id)
         config, version = await agent_config(registry, s, device, body.platform)
         device_id, org_id = device.id, device.org_id
         await s.commit()
@@ -557,13 +605,13 @@ async def heartbeat(request: Request):
     deadline = time.monotonic() + get_settings().agent_longpoll_seconds
     while body.wait and version == body.config_version:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or not await mod.hub.wait(gen, remaining):
+        if remaining <= 0 or not await mod.hub.wait(gen, remaining, org_id, device_id):
             break
-        gen = mod.hub.generation
+        gen = mod.hub.generation_for(org_id, device_id)
         async with db.sessionmaker()() as s:
             device = await s.get(Device, device_id)
-            if device is None or device.agent_id != fp or device.status == DeviceStatus.RETIRED:
-                raise _unauthorized("unknown device")  # deleted, reset or retired while waiting
+            if device is None or device.agent_id != fp or device.status != DeviceStatus.ACTIVE:
+                raise _unauthorized("unknown device")  # deleted, reset, retired or set back to pending while waiting
             config, version = await agent_config(registry, s, device, body.platform)
 
     return HeartbeatOut(device_id=str(device_id), config=config, config_version=version, server_time=_server_time())
@@ -577,10 +625,10 @@ async def uninstalled(request: Request) -> None:
     found, _ = await authenticate_agent(request)
     async with db.sessionmaker()() as s:
         d = await s.get(Device, found.id)
-        if d is None or d.status == DeviceStatus.RETIRED:
+        if d is None or d.status != DeviceStatus.ACTIVE:
             raise _unauthorized("unknown device")  # deleted or retired since the signature was checked
         ctx = Ctx(request, s, None, d.org_id)
-        actor = ("agent", d.hostname)
+        actor = ("agent", "agent")  # like every agent entry: the device is the target (a PC names itself, so not "who")
         await remove_device(ctx, d, {"by": "agent_uninstall"}, actor)
 
 
@@ -655,8 +703,8 @@ async def list_join_requests(ctx: Ctx = Depends(require(WRITE, any_room=True))):
 
 @router.get("/join-requests/rejected", response_model=list[JoinRequestOut])
 async def list_rejected(ctx: Ctx = Depends(require(WRITE, any_room=True))):
-    """Machines an admin rejected: they can't ask again (also not with a new key from the
-    same MAC) until "allow again" or REJECT_TTL after they last tried."""
+    """Machines an admin rejected: their key can't ask again until "allow again" or
+    REJECT_TTL after it last tried."""
     return await _join_requests(ctx, rejected=True)
 
 
@@ -691,13 +739,25 @@ async def _join_requests(ctx: Ctx, rejected: bool) -> list[JoinRequestOut]:
     return out
 
 
+async def _locked_request(ctx: Ctx, request_id: uuid.UUID) -> AgentJoinRequest:
+    """The join request, locked until the commit: an approve, a reject and an "allow again" of the same request run
+    one after the other, and the later one sees what the first did (the request gone, or rejected)."""
+    req = (await ctx.db.execute(ctx.select(AgentJoinRequest).where(AgentJoinRequest.id == request_id)
+                                .with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
+    if req is None:
+        raise AppError(status.HTTP_404_NOT_FOUND, "not_found", "AgentJoinRequest not found", entity="AgentJoinRequest")
+    return req
+
+
 @router.post("/join-requests/{request_id}/approve")
 async def approve(request_id: uuid.UUID, body: ApproveIn, ctx: Ctx = Depends(require(WRITE, any_room=True))) -> dict[str, str]:
     """School-wide callers approve anything. A manager approves a request that named one
     of their buildings, into a room of their buildings (a new computer, or taking over
     one of theirs), whichever way the room is chosen."""
-    req = await ctx.get(AgentJoinRequest, request_id)
+    req = await _locked_request(ctx, request_id)
     _check_request(ctx, req)
+    if req.rejected_at is not None:  # e.g. rejected by a colleague a moment ago: "allow again" first
+        raise AppError(status.HTTP_409_CONFLICT, "agent.request_rejected", "this request was rejected; allow it again first")
     if body.room_id is not None:
         await ctx.get(Room, body.room_id)
     network: Room | None = None  # "by network": the room the computer's address belongs to
@@ -768,10 +828,12 @@ async def approve(request_id: uuid.UUID, body: ApproveIn, ctx: Ctx = Depends(req
 
 @router.post("/join-requests/{request_id}/reject", status_code=204)
 async def reject(request_id: uuid.UUID, ctx: Ctx = Depends(require(WRITE, any_room=True))):
-    """No. The machine is remembered (key and MAC), so it doesn't come straight back
-    with a new request, also not after an IP change or a reinstall."""
-    req = await ctx.get(AgentJoinRequest, request_id)
+    """No. The machine's key is remembered, so it doesn't come straight back with a new
+    request, also not after an IP change. (A reinstall makes a new key: a new request.)"""
+    req = await _locked_request(ctx, request_id)
     _check_request(ctx, req)
+    if req.rejected_at is not None:
+        return  # rejected already (by a colleague a moment ago): nothing more to do
     ctx.audit("agent.join.reject", req, {"hostname": req.hostname, "fingerprint": req.fingerprint, "ip": req.ip, "mac": req.mac})
     now = datetime.now(UTC)
     req.rejected_at, req.expires_at = now, now + REJECT_TTL
@@ -781,7 +843,7 @@ async def reject(request_id: uuid.UUID, ctx: Ctx = Depends(require(WRITE, any_ro
 @router.post("/join-requests/{request_id}/allow", status_code=204)
 async def allow_again(request_id: uuid.UUID, ctx: Ctx = Depends(require(WRITE, any_room=True))):
     """Forget a rejection: the machine's next request shows up as a normal one."""
-    req = await ctx.get(AgentJoinRequest, request_id)
+    req = await _locked_request(ctx, request_id)
     _check_request(ctx, req)
     if req.rejected_at is None:
         raise AppError(status.HTTP_409_CONFLICT, "agent.not_rejected", "this request wasn't rejected")
@@ -920,6 +982,15 @@ async def _rollout_out(ctx: Ctx) -> RolloutOut:
     )
 
 
+async def _lock_rollout(ctx: Ctx) -> RolloutSettings:
+    """The unit's rollout settings, read under a lock held until the commit: a change of the pilots and a promotion
+    made at the same moment both count (neither saves over the other with what it read before)."""
+    await ctx.db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _unit_lock_key(ctx.org_id, _ROLLOUT_LOCK)})
+    row = (await ctx.db.execute(select(ModuleSetting).where(ModuleSetting.org_id == ctx.org_id, ModuleSetting.module == ROLLOUT_KEY)
+                                .execution_options(populate_existing=True))).scalar_one_or_none()
+    return RolloutSettings.model_validate(row.data if row else {})
+
+
 async def _save_rollout(ctx: Ctx, new: RolloutSettings, action: str) -> None:
     row = await ctx.db.get(ModuleSetting, (ctx.org_id, ROLLOUT_KEY))
     if row is None:
@@ -946,7 +1017,7 @@ async def set_rollout(body: RolloutIn, ctx: Ctx = Depends(require(RLWRITE))):
         if await ctx.db.scalar(select(func.count()).where(model.org_id == ctx.org_id, model.id.in_(ids))) != len(ids):
             raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "agent.rollout_bad_target",
                            f"unknown {model.__name__.lower()} in the pilot list")
-    cfg = await rollout_settings(ctx.db, ctx.org_id)
+    cfg = await _lock_rollout(ctx)
     await _save_rollout(ctx, RolloutSettings(
         staged_rollout=body.staged_rollout, pilot_room_ids=sorted(rooms, key=str),
         pilot_device_ids=sorted(devices, key=str), promoted_version=cfg.promoted_version), "agent.rollout.update")
@@ -959,6 +1030,6 @@ async def promote_rollout(body: PromoteIn, ctx: Ctx = Depends(require(RLWRITE)))
     that saw an older one (a new release came meanwhile) doesn't promote what it never saw."""
     if body.version not in (await _builds()).values():
         raise AppError(status.HTTP_409_CONFLICT, "agent.rollout_stale", "the server's agent build is no longer that version")
-    cfg = await rollout_settings(ctx.db, ctx.org_id)
+    cfg = await _lock_rollout(ctx)
     await _save_rollout(ctx, cfg.model_copy(update={"promoted_version": body.version}), "agent.rollout.promote")
     return await _rollout_out(ctx)

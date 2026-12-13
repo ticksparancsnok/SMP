@@ -195,6 +195,28 @@ case $lockout_minutes in '' | *[!0-9]* | 0*) misconfigured "SMP_AD_LOCKOUT_MINUT
 [ -d "$data" ] && [ -w "$data" ] || misconfigured "$data is missing or not writable (docker-compose.yml mounts the sambadata volume there)"
 mkdir -p "$etc"
 
+# A first provisioning or replica join writes this file before it starts and removes it when it has
+# finished. A start that finds it was stopped in the middle (docker stop, a crash, a power cut): what
+# that attempt left is not a domain to run, so it is removed and the attempt starts again. A volume
+# without the file is done (also one made by an older version, which wrote no such file).
+incomplete=$data/.smp-setup-incomplete
+
+# wipe_state: remove what an unfinished or failed provisioning or join left, so that the next start
+# provisions (or joins) again. Only ever called when there was no finished domain in the volume.
+wipe_state() {
+    rm -rf "$data/private" "$data/sysvol" "$data/bind-dns" "$data/ntp_signd" "$etc" "$data"/*.tdb
+    mkdir -p "$etc"
+    rm -f "$incomplete"
+}
+if [ -e "$incomplete" ]; then
+    if [ "$role" = replica ]; then
+        warn "the volume holds a join to the domain that did not finish (the container was stopped during it): removing what it left; joining again"
+    else
+        warn "the volume holds a provisioning of the domain that did not finish (the container was stopped during it): removing what it left; provisioning again"
+    fi
+    wipe_state
+fi
+
 # What the volume already holds. A domain cannot be renamed: a different SMP_AD_DOMAIN or
 # SMP_AD_NETBIOS in .env must not start (or worse, re-provision) anything.
 provisioned=0
@@ -255,8 +277,17 @@ route_sync() {
 
 # ---- firewall ----------------------------------------------------------------------
 
+# The Docker host's own address in the docker network: its gateway (the default route; normally the first
+# address). It is not one of the network's containers: any program on the host, or every LAN client where
+# Docker does not keep client addresses (rootless Docker), arrives from it. So it is not let in with the
+# network below; it is treated like a LAN client (SMP_DC_LAN_ACCESS).
+docker_gw=$(ip -4 route show default 2> /dev/null | awk '$2 == "via" { print $3; exit }')
+if ! v4 "${docker_gw:-x}" || ! in_net "$docker_gw" "$dk_int" "$dk_mask"; then
+    docker_gw=$(int2ip $((dk_int + 1)))
+fi
+
 # Default drop for everything new. Let in: loopback; replies; this compose network (the SMP
-# server); the tunnel subnet, but only when it is addressed to SMP_DC_IP (so a spoofed
+# server; not the Docker host's address in it, above); the tunnel subnet, but only when it is addressed to SMP_DC_IP (so a spoofed
 # tunnel source cannot reach the published LAN ports, which are DNATed to the docker
 # address); the other domain controllers (SMP_DC_PEERS), on every port; and, as
 # SMP_DC_LAN_ACCESS says, anyone ("on") or the allow list. A replica has no tunnel (it serves
@@ -274,7 +305,7 @@ nft_rules() {
     echo "    iif \"lo\" accept"
     echo "    ct state invalid drop"
     echo "    ct state established,related accept"
-    echo "    ip saddr $docker_subnet accept"
+    echo "    ip saddr != $docker_gw ip saddr $docker_subnet accept"
     [ "$role" != primary ] || echo "    ip saddr $wg_subnet ip daddr $dc_ip accept"
     if [ -n "$peers" ]; then
         echo "    ip saddr @dc_peers accept"
@@ -297,7 +328,7 @@ case $lan_mode in
     allowlist) say "firewall: from the LAN only ${lan_allow:-nobody} (SMP_DC_LAN_ACCESS=allowlist)" ;;
     off)
         if [ "$role" = primary ]; then
-            say "firewall: only the docker network $docker_subnet and the tunnel subnet $wg_subnet (SMP_DC_LAN_ACCESS=off)"
+            say "firewall: only the docker network $docker_subnet (not the Docker host, $docker_gw) and the tunnel subnet $wg_subnet (SMP_DC_LAN_ACCESS=off)"
         else
             warn "firewall: SMP_DC_LAN_ACCESS=off: this replica serves nobody but the other domain controllers; set on or allowlist for the school LAN"
         fi
@@ -306,13 +337,6 @@ esac
 [ -z "$peers" ] || say "firewall: the other domain controller(s) $peers may reach every port (SMP_DC_PEERS${primary_ip:+, SMP_DC_PRIMARY_IP})"
 
 # ---- first start: provision the domain -----------------------------------------------
-
-# wipe_state: remove what a failed provisioning left (only ever called when there was no
-# database in the volume), so that the next start provisions again.
-wipe_state() {
-    rm -rf "$data/private" "$data/sysvol" "$data/bind-dns" "$data/ntp_signd" "$etc" "$data"/*.tdb
-    mkdir -p "$etc"
-}
 
 # write_hosts: this container resolves its own name to SMP_DC_IP, whatever DNS still says: after
 # SMP_DC_IP changed, the zone briefly names the OLD address, and Samba's own tools (samba_dnsupdate
@@ -363,6 +387,7 @@ join_replica() {
     [ "$(printf '%s' "$got" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$want_dn" | tr '[:upper:]' '[:lower:]')" ] \
         || misconfigured "the domain controller at SMP_DC_PRIMARY_IP $primary_ip serves the domain '$got', not $realm (SMP_AD_DOMAIN). A replica joins the domain of its primary only"
     say "no domain in the volume yet: joining $realm (NetBIOS $netbios) as the replica controller $dc_name through the primary at $primary_ip. This takes a few minutes."
+    : > "$incomplete" || misconfigured "cannot write $incomplete in the volume"
     rm -f "$smbconf"
     out=$(mktemp)
     # The password goes in through the environment of this one process, not argv.
@@ -385,6 +410,7 @@ sys.exit(samba_tool("domain", "join", sys.argv[1], "DC", "--server=" + sys.argv[
     fi
     rm -f "$out"
     unset pw
+    rm -f "$incomplete"
     say "joined $realm as $dc_name (replica); the domain is replicated from $primary_name.$domain"
 }
 
@@ -414,6 +440,7 @@ elif [ "$provisioned" = 0 ]; then
     { [ "${#pw}" -ge 8 ] && [ "$classes" -ge 3 ]; } \
         || misconfigured "the password in $pw_file does not meet the AD password rules: at least 8 characters, using at least 3 of upper case, lower case, digits and symbols (it is only read on the first start; the domain does not exist yet)"
     say "no domain in the volume yet: provisioning $realm (NetBIOS $netbios, domain controller $dc_name). This takes about a minute."
+    : > "$incomplete" || misconfigured "cannot write $incomplete in the volume"
     rm -f "$smbconf"
     out=$(mktemp)
     # The password goes in through the environment of this one process, not argv.
@@ -435,6 +462,7 @@ sys.exit(samba_tool("domain", "provision", "--server-role=dc", "--use-rfc2307",
     fi
     rm -f "$out"
     unset pw
+    rm -f "$incomplete"
     say "domain $realm provisioned"
     first_start=1
 else
@@ -455,6 +483,9 @@ fi
 # - acl_xattr:security_acl_name = user.NTACL: SYSVOL's Windows ACLs live in user.* extended
 #   attributes, so the container needs no SYS_ADMIN (security.* ones would). Must stay the
 #   same for the life of the volume.
+# - restrict anonymous = 2: a connection without an account (a "null session") gets nothing
+#   over SMB/RPC, not even the domain's SID or its list of accounts. (Anonymous LDAP is refused
+#   by Samba already; the PCs and the other controllers always sign in.)
 smbconf_new=$etc/smb.conf.new
 {
     echo "# Written by samba-dc/entrypoint.sh at every container start. Edit the script, not this file."
@@ -474,6 +505,7 @@ smbconf_new=$etc/smb.conf.new
     echo "	server min protocol = SMB2"
     echo "	server signing = mandatory"
     echo "	ldap server require strong auth = yes"
+    echo "	restrict anonymous = 2"
     echo "	log level = 1"
     echo
     echo "[sysvol]"
@@ -708,6 +740,73 @@ if [ "$role" = primary ]; then
     share_ca || true
 fi
 
+# ---- DNS: only administrators add names ----------------------------------------------
+
+# Samba provisions the AD zones so that every signed-in user may create records in them (the entry
+# (A;;CC;;;AU) on the zone). The PCs don't need that (the baseline Group Policy switches their DNS
+# self-registration off; the domain controllers register their own records as themselves), and it would
+# let any student claim a name such as wpad (Windows' proxy auto-detection: the PCs' web traffic through
+# their proxy) or the name of a server that does not exist yet. Removed from the domain zone and _msdcs at
+# every start (offline, like the above), so older and restored domains are put right too. A wpad or
+# isatap record that an account SMP manages (a user or PC below OU=SMP) made with that right is deleted;
+# one an administrator made stays. (A replica gets all of this from the primary.)
+dns_lockdown() {
+    _base=$(ldbsearch -H "$data/private/sam.ldb" -s base -b '' defaultNamingContext 2> /dev/null | sed -n 's/^defaultNamingContext: //p')
+    [ -n "$_base" ] || { warn "cannot read the domain's base DN from sam.ldb"; return 1; }
+    _rc=0
+    for _z in "$domain,CN=MicrosoftDNS,DC=DomainDnsZones" "_msdcs.$domain,CN=MicrosoftDNS,DC=ForestDnsZones"; do
+        _zdn="DC=$_z,$_base"
+        _acl=$(samba-tool dsacl get --objectdn="$_zdn" 2> /dev/null) || { warn "cannot read the permissions of the DNS zone ${_z%%,*}"; _rc=1; continue; }
+        case $_acl in *'(A;;CC;;;AU)'*) ;; *) continue ;; esac
+        if samba-tool dsacl delete --objectdn="$_zdn" --sddl='(A;;CC;;;AU)' > /dev/null 2>&1; then
+            say "DNS: only administrators may add names to the zone ${_z%%,*} now (signed-in users could)"
+        else
+            warn "cannot take the right to add names to the DNS zone ${_z%%,*} from the signed-in users"
+            _rc=1
+        fi
+    done
+    for _n in wpad isatap; do
+        _dn="DC=$_n,DC=$domain,CN=MicrosoftDNS,DC=DomainDnsZones,$_base"
+        # the record's owner, when it is an account of the domain (well-known owners such as the
+        # Administrator or Domain Admins are written as two letters, LA or DA)
+        _owner=$(samba-tool dsacl get --objectdn="$_dn" 2> /dev/null | sed -n 's/^O:\(S-1-5-21-[0-9-]*\)G:.*/\1/p')
+        [ -n "$_owner" ] || continue
+        _who=$(ldbsearch -H "$data/private/sam.ldb" -b "OU=SMP,$_base" "(objectSid=$_owner)" dn 2> /dev/null | sed -n 's/^dn: //p')
+        [ -n "$_who" ] || continue
+        if ldbdel -H "$data/private/sam.ldb" "$_dn" > /dev/null 2>&1; then
+            warn "DNS: removed the name $_n.$domain, which $_who had added"
+        else
+            warn "DNS: cannot remove the name $_n.$domain, which $_who had added: remove it with samba-tool dns delete"
+            _rc=1
+        fi
+    done
+    return "$_rc"
+}
+if [ "$role" = primary ]; then
+    dns_lockdown || warn "the DNS zones may still let every signed-in user add names (see above); the domain itself runs"
+fi
+
+# ---- computers: only SMP adds them ---------------------------------------------------
+
+# AD lets every signed-in user add up to ms-DS-MachineAccountQuota (10) computers to the domain, in
+# CN=Computers: outside SMP's OUs and their Group Policy. SMP's domain join never needs it (dc-jobs.py
+# makes the PCs' accounts as smp-sync, with its own rights on OU=SMP), so the quota is 0, set at every
+# start (offline, like the above; a replica gets it from the primary). Domain administrators can still
+# add computers.
+machine_quota() {
+    _base=$(ldbsearch -H "$data/private/sam.ldb" -s base -b '' defaultNamingContext 2> /dev/null | sed -n 's/^defaultNamingContext: //p')
+    [ -n "$_base" ] || { warn "cannot read the domain's base DN from sam.ldb"; return 1; }
+    _q=$(ldbsearch -H "$data/private/sam.ldb" -s base -b "$_base" ms-DS-MachineAccountQuota 2> /dev/null \
+        | awk -F': ' 'tolower($1) == "ms-ds-machineaccountquota" { print $2 }')
+    [ "$_q" != 0 ] || return 0
+    printf 'dn: %s\nchangetype: modify\nreplace: ms-DS-MachineAccountQuota\nms-DS-MachineAccountQuota: 0\n' "$_base" \
+        | ldbmodify -H "$data/private/sam.ldb" > /dev/null 2>&1 || return 1
+    say "computers: signed-in users may no longer add computers to the domain (ms-DS-MachineAccountQuota ${_q:-unset} -> 0)"
+}
+if [ "$role" = primary ]; then
+    machine_quota || warn "cannot set ms-DS-MachineAccountQuota to 0: every signed-in user may still add computers to the domain; the domain itself runs"
+fi
+
 # ---- baseline Group Policy ----------------------------------------------------------
 
 # gpo.py (roadmap Phase 10) works on the database and SYSVOL directly, like everything above:
@@ -716,7 +815,8 @@ fi
 # the SMP server's, made by its directory sync, which may run long after this start: exit
 # code 3 = something is still missing, so a background loop (below, next to Samba) asks again.
 # 2 = a wrong setting or a foreign GPO in the way (do not retry). Anything else only warns: logons matter more.
-# The SMP server tells gpo.py its "Repair the agent at boot" setting in /dc-jobs/settings/gpo.json (gpo.py reads it; no file = on).
+# The SMP server tells gpo.py its "Repair the agent at boot" setting in /dc-jobs/settings/gpo.json (gpo.py reads it; no file = on),
+# and the SIDs of the users it deleted for good lately in purged-sids.json next to it (their leftover profiles on the PCs go).
 # The folder is the server's, like requests/ (mode 700 there; this one holds nothing secret, so 755).
 gpo_settings=/dc-jobs/settings/gpo.json
 if [ "$role" = primary ] && [ -d /dc-jobs ]; then
@@ -724,7 +824,8 @@ if [ "$role" = primary ] && [ -d /dc-jobs ]; then
     mkdir -p "${gpo_settings%/*}" && chown "$server_uid:$server_uid" "${gpo_settings%/*}" && chmod 0755 "${gpo_settings%/*}" \
         || warn "cannot make ${gpo_settings%/*}: the agent repair setting of the SMP server does not reach the Group Policy (it stays on)"
 fi
-gpo_sig() { cksum < "$gpo_settings" 2>/dev/null || echo none; }
+# (read by gpo.py: a plain file only, never through a link, a FIFO or a device; the folder is the server's)
+gpo_sig() { python3 -I /smp/gpo.py sig 2> /dev/null || echo none; }
 gpo_rc=0
 [ "$role" != primary ] || python3 -I /smp/gpo.py settle "$domain" || gpo_rc=$?
 case $gpo_rc in

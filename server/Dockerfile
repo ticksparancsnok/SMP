@@ -6,7 +6,7 @@
 
 # ---- versions: each build stage gets only its own section of Version.toml, so a stage is
 # rebuilt when its own version changes, not on every release (the agent takes minutes)
-FROM python:3.15-slim AS versions
+FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS versions
 COPY Version.toml tools/version.sh /v/
 RUN for s in WEBUI agent; do \
         v=$(sh /v/version.sh "$s" /v/Version.toml) || exit 1; \
@@ -14,7 +14,7 @@ RUN for s in WEBUI agent; do \
     done
 
 # ---- web UI
-FROM node:24-alpine AS ui
+FROM node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4 AS ui
 WORKDIR /ui
 COPY WEBUI/package.json WEBUI/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -27,7 +27,7 @@ RUN nice -n 10 node_modules/.bin/vite build
 
 # ---- Windows agent (Rust, cross-compiled here; SMP offers it at /downloads/smp-agent.exe)
 # Same toolchain as agent/Dockerfile.build: keep the two versions in step.
-FROM rust:1.100.0-slim-trixie AS agent
+FROM rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67 AS agent
 # mingw links the exe; curl and unzip fetch Wintun (1b below). One apt-get: one package index.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 ca-certificates curl unzip \
@@ -50,12 +50,21 @@ RUN mkdir smp-agent/src && echo 'fn main() {}' > smp-agent/src/main.rs \
 # 1b) The prebuilt Wintun driver DLL for the agent's device tunnel: downloaded from
 #     wintun.net at the pinned version, checked against the pinned SHA-256 and embedded
 #     unmodified (tools/fetch-wintun.sh, THIRD-PARTY.md). Not committed to the repository.
-#     If the download or the check fails (no internet, wintun.net down), the build goes
-#     on WITHOUT it: the agent then runs as ever and its tunnel reports "wintun not
-#     available" and stays off.
+#     If the download or the check fails (no internet, wintun.net down), the build fails:
+#     a layer without it would stay cached across upgrades, and PCs that got an agent
+#     without the tunnel would never be offered the same version with it. Only with
+#     SMP_AGENT_NO_TUNNEL=1 (.env) does the build go on WITHOUT it: the agent then runs
+#     as ever and its tunnel reports "wintun not available" and stays off.
+ARG SMP_AGENT_NO_TUNNEL=
 COPY tools/fetch-wintun.sh /fetch-wintun.sh
-RUN sh /fetch-wintun.sh /agent/smp-agent/vendor/wintun \
-    || echo "WARNING: wintun.dll could not be fetched: this agent is built WITHOUT the device tunnel (see tools/fetch-wintun.sh)" >&2
+RUN if sh /fetch-wintun.sh /agent/smp-agent/vendor/wintun; then :; \
+    elif [ "$SMP_AGENT_NO_TUNNEL" = 1 ]; then \
+        echo "WARNING: wintun.dll could not be fetched: this agent is built WITHOUT the device tunnel (SMP_AGENT_NO_TUNNEL=1)" >&2; \
+    else \
+        echo "error: wintun.dll could not be fetched (see above; is www.wintun.net reachable?). Try again later, or set" \
+             "SMP_AGENT_NO_TUNNEL=1 in .env to build the agent without the device tunnel (tools/fetch-wintun.sh)" >&2; \
+        exit 1; \
+    fi
 # 2) The agent itself. Its version is [agent] of Version.toml: build.rs reads
 #    ../../Version.toml (here: /Version.toml, only the [agent] section), and the Devices
 #    page shows the same value from smp-agent.version.
@@ -77,7 +86,7 @@ RUN touch smp-agent/src/main.rs \
 # The sources are here only for that check (SMP's version is dynamic, so uv builds its metadata to
 # compare); while the lock is current, requirements.txt stays the same and the server stage below
 # keeps its dependency layer. uv itself comes from PyPI (the build needs PyPI anyway), pinned.
-FROM python:3.15-slim AS pydeps
+FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS pydeps
 ENV PIP_NO_CACHE_DIR=1 PIP_ROOT_USER_ACTION=ignore PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_RETRIES=10 PIP_DEFAULT_TIMEOUT=60 UV_NO_CACHE=1
 RUN pip install --quiet uv==0.13.13
@@ -91,7 +100,7 @@ RUN SMP_VERSION_FILE=/p/Version.toml uv export --locked --no-emit-project --form
 # Hashes are checked as below (for python-ldap: of its source archive).
 # Installed with uv (from stage pydeps), not pip: it downloads in parallel, ~2.5x as fast. Bytecode
 # compiled in advance (--compile-bytecode), as pip does: the server image doesn't write any.
-FROM python:3.15-slim AS pybuild
+FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS pybuild
 ENV UV_NO_CACHE=1 UV_PYTHON_DOWNLOADS=never UV_HTTP_RETRIES=10 UV_HTTP_TIMEOUT=60
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc libc6-dev libldap-dev libsasl2-dev \
@@ -101,7 +110,7 @@ COPY --from=pydeps /p/requirements.txt /tmp/requirements.txt
 RUN uv pip install --quiet --system --compile-bytecode --require-hashes --prefix=/install -r /tmp/requirements.txt
 
 # ---- server
-FROM python:3.15-slim
+FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
 # PIP_RETRIES / PIP_DEFAULT_TIMEOUT: a slow or briefly unreachable PyPI (school networks)
 # doesn't fail the build at once; pip also downloads setuptools for every build here.
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 \

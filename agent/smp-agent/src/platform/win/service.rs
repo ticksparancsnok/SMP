@@ -39,7 +39,7 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
-use crate::core::api::JoinOut;
+use crate::core::api::{ApiError, JoinOut};
 use crate::core::runner::Agent;
 use crate::core::state;
 use crate::core::sysinfo::SysInfo;
@@ -88,6 +88,7 @@ pub fn install(server: Option<String>, building: Option<String>, ask: bool) -> R
         agent.set_building(building)?; // given on the command line: wins over a stored one
     }
     let reply = send_first_join(&agent, &server);
+    show_certificate(&mut agent, reply.is_some());
     let waiting = reply.as_ref().is_none_or(|r| !matches!(r.status.as_str(), "approved" | "rejected" | "retired"));
     if ask && building.is_none() && agent.state.building.is_none() && agent.state.device_id.is_none() && waiting {
         if let Some(answer) = ask_building()? {
@@ -144,14 +145,34 @@ fn send_first_join(agent: &Agent, server: &str) -> Option<JoinOut> {
                 "approved" => println!("This computer is already approved in SMP."),
                 "rejected" => println!("{}", crate::REJECTED_NOTE),
                 "retired" => println!("{}", crate::RETIRED_NOTE),
-                _ => crate::show_fingerprint(&reply.fingerprint_display),
+                _ => crate::show_fingerprint(&agent.client.identity().display_fingerprint()),
             }
             Some(reply)
+        }
+        Err(e @ ApiError::OtherKey { .. }) => {
+            println!("Not joined: {e}. The service will keep asking, and refuses such answers too.");
+            None
         }
         Err(e) => {
             println!("Couldn't reach {server} now ({e}); the service will keep trying.");
             None
         }
+    }
+}
+
+/// The installer is the one moment an admin is at the PC: pin the certificate the server
+/// just answered with (core/tls.rs, the service never trusts one on first use), and show
+/// it so the admin can compare it with the server's. `reached`: the server answered.
+fn show_certificate(agent: &mut Agent, reached: bool) {
+    if reached {
+        agent.remember_certificate();
+    }
+    match &agent.state.server_cert_sha256 {
+        Some(pin) => println!("Server certificate (SHA-256): {}", crate::core::tls::display_fingerprint(pin)),
+        None => println!(
+            "No server certificate is pinned: the service accepts only a certificate this computer trusts. \
+             If SMP uses a self-signed certificate, run the installer again while SMP is reachable."
+        ),
     }
 }
 
@@ -307,14 +328,21 @@ pub fn start_remote_uninstall() -> Result<()> {
 }
 
 /// The program folder holds the exe running right now: let a detached `cmd` delete it
-/// after we ended (ping is the usual 3 s pause), then say so.
+/// after we ended (ping is the usual 3 s pause), then say so. cmd and ping by their full
+/// paths in System32, which is also the working folder (cmd looks for programs in the
+/// working folder first: a temporary folder could hold someone's ping.bat); /D: no AutoRun.
 fn delete_program_dir_later() {
     use std::os::windows::process::CommandExt;
     let dir = program_dir();
-    let comspec = std::env::var_os("ComSpec").unwrap_or_else(|| OsString::from("cmd.exe"));
-    let started = std::process::Command::new(comspec)
-        .raw_arg(format!("/C ping -n 4 127.0.0.1 >nul & rmdir /s /q \"{}\"", dir.display()))
-        .current_dir(std::env::temp_dir())
+    let system32 = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("System32");
+    // /C "<command>": cmd drops the outer quotes and runs what's between them as typed.
+    let started = std::process::Command::new(system32.join("cmd.exe"))
+        .raw_arg(format!(
+            "/D /C \"\"{}\" -n 4 127.0.0.1 >nul & rmdir /s /q \"{}\"\"",
+            system32.join("PING.EXE").display(),
+            dir.display()
+        ))
+        .current_dir(&system32)
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn();
     match started {

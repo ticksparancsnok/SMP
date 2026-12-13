@@ -32,7 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: sh wg/tests/ruleset-test.sh
       - name: in the gateway image (busybox sh, nft -c)
         run: |
@@ -44,7 +44,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       # the gateway and the test PCs create wg0 inside containers: load the module on the host
       - run: sudo modprobe wireguard
       - run: bash wg/tests/e2e.sh

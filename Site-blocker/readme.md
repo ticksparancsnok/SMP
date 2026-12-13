@@ -82,11 +82,15 @@ demo). Blocked HTTPS sites show the browser's certificate warning first; sites o
 browsers' HSTS preload lists (Google, YouTube, ...) can't show the page at all and
 just fail to load, which still blocks them.
 If `DNS_SYNC_TOKEN` is not set, the API answers `503` (disabled, not open);
-DNS filtering and the block page keep working.
+DNS filtering and the block page keep working. `DNS_SYNC_TOKEN_FILE` names a
+file to read the token from instead (used when `DNS_SYNC_TOKEN` is empty; a
+missing file counts as no token).
 
-Docker Compose configuration uses `SMP_DNS_SINKHOLE_URL`,
-`SMP_DNS_SYNC_TOKEN`, and the Go container's `DNS_SYNC_TOKEN`. Compose refuses
-to start without `SMP_DNS_SYNC_TOKEN` and passes the same value to both sides.
+Docker Compose configuration uses `SMP_DNS_SINKHOLE_URL` and
+`SMP_DNS_SYNC_TOKEN` from `.env`. The token reaches both sides as the Compose
+secret `dns_sync_token` (`secrets/dns_sync_token`, which `install.sh` writes
+from `.env`): the server reads it through `SMP_DNS_SYNC_TOKEN_FILE`, the Go
+container through `DNS_SYNC_TOKEN_FILE`, so it is not in `docker inspect`.
 
 ### Deploying with IntelliJ SFTP deployment
 
@@ -176,7 +180,12 @@ AAAA check:
 dig @127.0.0.1 -p 1053 example-blocked.com AAAA
 ```
 
-For a blocked `AAAA` query the MVP answers `::1`.
+For a blocked `AAAA` query the answer is `::` (no IPv6 address, so the browser uses IPv4 and
+the block page). Every other query type for a blocked name (`HTTPS`, `SVCB`, `CNAME`, `MX`,
+`TXT`, `ANY`, ...) gets an empty `NOERROR` answer: nothing about the real name is forwarded.
+A name that is not on the lists but whose answer is an alias (`CNAME`/`DNAME`) of a blocked
+name is answered as blocked too, unless the allowlist covers the name itself.
+Queries go upstream with a random DNS ID of their own; the client's ID is put back on the answer.
 
 ### Checking the block page
 
@@ -190,8 +199,9 @@ Checking the AI-classified example:
 curl -H 'Host: ai-flagged-example.org' http://127.0.0.1:8080/
 ```
 
-The admin entry shows the block reason and that an admin added it. The AI entry
-also shows its confidence value.
+The page shows the requested domain and the block reason; the AI entry also shows its
+confidence value. It never shows who added the entry (`addedBy`): the page is public,
+and staff login names are kept to SMP's own admin pages.
 
 **Language.** The block page exists in Hungarian (`blockpage.html`) and English
 (`blockpage.en.html`), with a HU | EN switch in its corner. It opens in the school's
@@ -299,16 +309,23 @@ classification".
 ```text
 .:1053 {
     schoolfilter ./blocklist.json 127.0.0.1 :8080
-    log
+    errors
     forward . 1.1.1.1
 }
 ```
 
-The `schoolfilter` plugin runs before `log` and `forward`. It answers blocked
-queries itself; all other queries are passed on.
+The `schoolfilter` plugin runs before `forward`. It answers blocked queries itself;
+all other queries are passed on.
 
-Only the CoreDNS plugins imported in `main.go` (`log`, `forward`, and `acl` for the
-open-resolver note in the Corefile) are compiled in, not all of CoreDNS's: a build of
+Lookups are **not logged**: CoreDNS's `log` plugin would write every query of every
+school PC (its address, the name, the time) to the container's log, which nobody
+needs and which would grow into a browsing history of each PC. `errors` logs only
+failed queries (the name and the error, not who asked). For a short debugging session
+add `log` to the Corefile (it is compiled in), rebuild, and remove it again. The block
+page (nginx in front of it, `nginx/snippets/blockpage.conf`) keeps no access log either.
+
+Only the CoreDNS plugins imported in `main.go` (`errors`, `forward`, `log` for
+debugging, and `acl` for the open-resolver note in the Corefile) are compiled in, not all of CoreDNS's: a build of
 all of them takes about 4x the time and memory. Any other directive added here needs its
 import there too (`_ "github.com/coredns/coredns/plugin/<name>"`), or the server stops at
 startup with `no action found for directive '<name>' with server type 'dns' (missing a plugin?)`.
@@ -323,7 +340,7 @@ go test ./...
 ```
 
 The tests cover exact and subdomain matching, default private-DNS blocks, empty
-HTTPS/SVCB responses for blocked domains, common import formats, and API
+answers for blocked domains' other query types, aliases of blocked names, common import formats, and API
 authentication. The resolution benchmark compares lookups in 1,000-entry and
 100,000-entry blocklists:
 

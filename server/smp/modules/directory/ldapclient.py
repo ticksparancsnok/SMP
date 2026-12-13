@@ -42,6 +42,7 @@ from typing import Any
 import ldap
 import ldap.dn
 import ldap.filter
+from ldap.controls import LDAPControl
 from ldap.controls.libldap import SimplePagedResultsControl  # encoded by libldap itself
 
 SCOPE_BASE = ldap.SCOPE_BASE
@@ -52,6 +53,7 @@ MODIFY_DELETE = ldap.MOD_DELETE
 MODIFY_REPLACE = ldap.MOD_REPLACE
 
 RC_SUCCESS = 0
+TREE_DELETE_OID = "1.2.840.113556.1.4.805"  # AD's Tree Delete control: the object and everything below it
 
 # {attribute: [(MODIFY_*, values), ...]}: the changes of one modify, applied in this order
 Changes = dict[str, list[tuple[int, Any]]]
@@ -125,7 +127,9 @@ class Connection:
         removes the attribute."""
         raise NotImplementedError
 
-    def delete(self, dn: str) -> bool:
+    def delete(self, dn: str, *, tree: bool = False) -> bool:
+        """`tree`: with what is below the object too (AD's Tree Delete control); else an object with children is
+        refused."""
         raise NotImplementedError
 
     def modify_dn(self, dn: str, new_rdn: str, new_superior: str | None = None) -> bool:
@@ -328,7 +332,9 @@ class LdapConnection(Connection):
         mods = [(op, attr, encode_values(values) or None) for attr, ops in changes.items() for op, values in ops]
         return self._do(self._conn().modify_s, dn, mods)
 
-    def delete(self, dn: str) -> bool:
+    def delete(self, dn: str, *, tree: bool = False) -> bool:
+        if tree:
+            return self._do(self._conn().delete_ext_s, dn, [LDAPControl(TREE_DELETE_OID, True, None)])
         return self._do(self._conn().delete_s, dn)
 
     def modify_dn(self, dn: str, new_rdn: str, new_superior: str | None = None) -> bool:

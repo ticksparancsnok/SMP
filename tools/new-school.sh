@@ -321,7 +321,7 @@ print_direct_notes() {
     say ""
     say "Check from outside:  curl -sS https://$hostname$([ -z "$public_port" ] || [ "$public_port" = 443 ] || printf ':%s' "$public_port")/healthz   (once the certificate is in place)"
     say "Monitoring (tools/monitor.conf.example), add on the monitoring host:"
-    say "   url  school-$slug  https://$hostname$([ -z "$public_port" ] || [ "$public_port" = 443 ] || printf ':%s' "$public_port")/healthz"
+    say "   url  school-$slug  https://$hostname$([ -z "$public_port" ] || [ "$public_port" = 443 ] || printf ':%s' "$public_port")/readyz"
     say "and on this host:"
     say "   stack  school-$slug  $dir"
 }
@@ -339,7 +339,7 @@ print_operator_notes() {
     ppsuffix=$([ -z "$public_port" ] || [ "$public_port" = 443 ] || printf ':%s' "$public_port")
     say "Check from outside:  curl -sS --resolve $hostname:${public_port:-443}:<VPS IP> https://$hostname$ppsuffix/healthz   (once the certificate is in place)"
     say "Monitoring (tools/monitor.conf.example), add on the VPS / the monitoring host:"
-    say "   url  school-$slug  https://$hostname$ppsuffix/healthz"
+    say "   url  school-$slug  https://$hostname$ppsuffix/readyz"
     say "and on this host:"
     say "   stack  school-$slug  $dir"
 }

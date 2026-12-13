@@ -10,8 +10,9 @@ A run (`run`) loads a snapshot of SMP, reads the directory over LDAPS in a threa
   events    the core.user/group/room/building events and this module's settings; a burst collapses
             into one run after a short debounce
   timer     every `reconcile_interval_minutes` (events are in-process and are lost on a crash or a
-            restart, and someone may have changed the directory by hand), and a retry after a minute
-            when a run failed
+            restart, and someone may have changed the directory by hand), a retry after a minute
+            when a run could not run at all, and a retry that backs off (next_delay) when a run went through
+            with errors of single objects
   start     a first run in the background shortly after the server starts
   people    POST /api/v1/directory/sync and `smp directory-sync`
 
@@ -59,7 +60,7 @@ from smp.modules.directory.ldapdir import LdapDir, LdapOpError
 from smp.modules.directory.lookup import forget_group_sids, guest_group_sid, guest_sids, staff_group_sid, unit_of_org_id
 from smp.modules.directory.models import KIND_OU, KIND_USER, STATE_ACTIVE, DirectoryObject
 from smp.modules.directory.snapshot import Snapshot, load_snapshot
-from smp.modules.directory.sync import MapEntry, Outcome, Reconciler
+from smp.modules.directory.sync import MapEntry, Outcome, Reconciler, current_names
 
 log = logging.getLogger(__name__)
 
@@ -113,6 +114,7 @@ class OrgState:
     not_managed_users: list[dict[str, str]] = field(default_factory=list)
     kept: list[str] = field(default_factory=list)
     reported: set[str] = field(default_factory=set)  # errors already audited; cleared by a clean run
+    error_runs: int = 0  # full runs in a row that went through with errors of single objects (next_delay)
 
 
 def _staff_roles(registry: ModuleRegistry, snap: Snapshot) -> frozenset[str]:
@@ -187,9 +189,23 @@ async def directory_lock(org_id: uuid.UUID) -> AsyncIterator[None]:
                 await s.invalidate()  # a broken connection drops its locks
 
 
+async def mapped_elsewhere(s: AsyncSession, org_id: uuid.UUID, unit: Unit) -> dict[str, str]:
+    """The accounts and groups (objectGUID -> unit slug) that another unit in the same domain has mapped. Each unit needs a
+    domain of its own (`smp unit add` refuses a second one in a domain), but two units made before that may share one: the
+    sync of one never takes over what the other has (sync.py)."""
+    domain = unit.ad_domain.strip().lower().rstrip(".")
+    others = {o.id: o.slug for o in await iter_orgs(s)
+              if o.id != org_id and domain and unit_of(o).ad_domain.strip().lower().rstrip(".") == domain}
+    if not others:
+        return {}
+    rows = await s.execute(select(DirectoryObject.object_guid, DirectoryObject.org_id).where(
+        DirectoryObject.org_id.in_(list(others)), DirectoryObject.kind != KIND_OU))
+    return {guid: others[oid] for guid, oid in rows}
+
+
 def _work(info: DirInfo, snap: Snapshot, mapping: dict[tuple[str, str], MapEntry], staff_roles: frozenset[str],
           retention_days: int, only_users: set[str] | None, now: datetime, only_ous: set[str] | None = None,
-          unit: Unit | None = None) -> Outcome:
+          unit: Unit | None = None, elsewhere: dict[str, str] | None = None) -> Outcome:
     """The blocking part, in a thread: read the directory of `unit`'s DC (None: the install-wide one), compute the desired
     state, reconcile."""
     try:
@@ -200,12 +216,27 @@ def _work(info: DirInfo, snap: Snapshot, mapping: dict[tuple[str, str], MapEntry
             ctx = BuildContext(
                 domain=info.domain, staff_roles=staff_roles, taken_sam=foreign.sam, taken_upn=foreign.upn,
                 mapped_sam={m.key: m.sam for m in mapping.values() if m.kind == KIND_USER and m.state == STATE_ACTIVE and m.sam},
+                current=current_names(tree, mapping),
             )
             desired = build(snap, ctx)
             return Reconciler(ld, desired, tree, foreign, mapping, now=now, retention_days=retention_days,
-                              domain=info.domain, only_users=only_users, only_ous=only_ous).run()
+                              domain=info.domain, only_users=only_users, only_ous=only_ous, elsewhere=elsewhere).run()
     except LdapOpError as e:  # a refused search: the account cannot read OU=SMP, or the OU is missing
         raise DirectoryError("directory.unavailable", f"the directory refused to be read: {e}") from e
+
+
+def next_delay(ok: bool, fatal: bool, error_runs: int, interval_minutes: int) -> timedelta:
+    """When the timer runs the sync again: after the interval when it went well; after RETRY_S when it could not run at all
+    (the DC unreachable, the sync account refused: soon back, probably); and when it went through but some objects failed
+    (an account whose name is taken, one moved out of OU=SMP: such a thing tends to stay until someone fixes it) after
+    RETRY_S, doubled for each such run in a row, at most the interval. Every run reads the whole directory: a lasting error
+    of one object must not make that every minute. Changes in SMP still start a run of their own at once."""
+    interval = timedelta(minutes=interval_minutes)
+    if ok:
+        return interval
+    if fatal:
+        return timedelta(seconds=RETRY_S)
+    return min(interval, timedelta(seconds=RETRY_S * 2 ** min(max(error_runs, 1) - 1, 16)))
 
 
 class DirectoryService:
@@ -463,16 +494,18 @@ class DirectoryService:
                                            joins=await _domainjoin_on(registry, s, org_id))
                 # Before the directory is read (see _clear_activated for why that order matters).
                 pending = await _pending_passwords(s, org_id) if only_users is None else {}
+                elsewhere = await mapped_elsewhere(s, org_id, unit)
             only = {str(u) for u in only_users} if only_users is not None else None
             sids_before = await _agent_sids(org_id)
             outcome = await asyncio.to_thread(_work, info, snap, mapping, _staff_roles(registry, snap),
-                                              settings.deleted_retention_days, only, now, only_ous, unit)
+                                              settings.deleted_retention_days, only, now, only_ous, unit, elsewhere)
             failure = outcome.fatal
             await self._persist(org_id, outcome, mapping, reason, only_users is not None, st)
             sids_after = await _agent_sids(org_id)
             sids_changed = sids_before is not None and sids_after is not None and sids_before != sids_after
             if pending and outcome.fatal is None:
                 await _clear_activated(org_id, pending, outcome)
+                await _retire_expired(org_id, unit, pending, outcome, mapping)
         except DirectoryError as e:
             failure = e
         duration = time.monotonic() - started
@@ -485,7 +518,8 @@ class DirectoryService:
         )
         st.last_run = info_out
         if only_users is None:  # a one-user run (Phase 8) must not postpone the full reconcile, nor count as one
-            st.next_due_at = utcnow() + (timedelta(minutes=settings.reconcile_interval_minutes) if ok else timedelta(seconds=RETRY_S))
+            st.error_runs = 0 if ok or failure is not None else st.error_runs + 1
+            st.next_due_at = utcnow() + next_delay(ok, failure is not None, st.error_runs, settings.reconcile_interval_minutes)
         if outcome is not None and only_users is None:
             st.unmanaged = outcome.unmanaged[:MAX_LISTED]
             st.not_managed_users = outcome.not_managed_users[:MAX_LISTED]
@@ -648,13 +682,20 @@ async def _clear_activated(org_id: uuid.UUID, pending: dict[uuid.UUID, datetime]
     todo = {u: (v, b) for k, (v, b) in outcome.pwd_last_set.items() if v > 0 and (u := _as_uuid(k)) in pending}
     if not todo:
         return
+    from smp.modules.directory.passwords import filetime_to_datetime
     try:
         async with db.sessionmaker()() as s:
-            users = (await s.execute(select(User).where(User.org_id == org_id, User.id.in_(list(todo))).with_for_update())).scalars()
+            # skip_locked: a row someone is changing now is looked at by the next run (a password reset holds the user's
+            # row while it waits for this run to end: waiting for it here would deadlock).
+            users = (await s.execute(select(User).where(User.org_id == org_id, User.id.in_(list(todo)))
+                                     .with_for_update(skip_locked=True))).scalars()
             for user in users:
                 if (user.updated_at != pending[user.id] or user.auth_source != LDAP_SOURCE or user.local_only
                         or not (user.must_change_password or user.otp_secret is not None)):
                     continue
+                changed = filetime_to_datetime(todo[user.id][0])
+                if user.otp_expires_at is not None and (changed is None or changed > user.otp_expires_at):
+                    continue  # changed after the one-time password had expired: no activation (_retire_expired)
                 user.must_change_password = False
                 clear_otp(user)
                 s.add(AuditLog(
@@ -664,6 +705,73 @@ async def _clear_activated(org_id: uuid.UUID, pending: dict[uuid.UUID, datetime]
             await s.commit()
     except Exception:  # noqa: BLE001 - a missed clearing is tried again by the next run; it must not fail this one
         log.exception("directory: could not clear the one-time passwords of users who changed them in the domain")
+
+
+OTP_RETIRED = "otp_retired"  # mapping row data: the expiry (ISO time) of the one-time password _retire_expired took away
+
+
+async def _retire_expired(org_id: uuid.UUID, unit: Unit, pending: dict[uuid.UUID, datetime], outcome: Outcome,
+                          mapping: dict[tuple[str, str], MapEntry]) -> None:
+    """A one-time password that expired before it was used must stop working in the domain too, not only in the portal
+    (whose login checks the expiry): domain passwords never expire on their own, so a found login slip would still open a
+    PC's logon screen, which then asks for a new password. So the account of a user whose OTP expired gets a random
+    password (still "must change at next logon"; passwords.retire_expired_otp), when the domain says either that it still
+    has the OTP (pwdLastSet 0, as read at the start of this run), or that it was changed after the expiry (somebody who
+    had the expired slip; _clear_activated does not count that as the activation). Once per OTP; audited. The admin
+    gives the user a new one-time password.
+
+    Not when the password was written after the expiry (`pwd_set_at` in the mapping row: an admin's reset whose new OTP
+    is not committed yet), nor when the user's row changed since `pending` was read or is being changed now (the next
+    run looks again)."""
+    from smp.modules.directory.passwords import PWD_SET_AT, filetime_to_datetime, retire_expired_otp
+
+    now = utcnow()
+    todo = {u: (v, b) for k, (v, b) in outcome.pwd_last_set.items() if (u := _as_uuid(k)) in pending}
+    if not todo:
+        return
+    try:
+        async with db.sessionmaker()() as s:
+            users = (await s.execute(select(User).where(
+                User.org_id == org_id, User.id.in_(list(todo)), User.otp_expires_at.is_not(None), User.otp_expires_at <= now,
+            ).with_for_update(skip_locked=True))).scalars().all()
+            for user in users:
+                m = mapping.get((KIND_USER, str(user.id)))
+                expires = user.otp_expires_at
+                if (expires is None or m is None or m.drop or m.state != STATE_ACTIVE or user.updated_at != pending[user.id]
+                        or user.auth_source != LDAP_SOURCE or user.local_only
+                        or (m.data or {}).get(OTP_RETIRED) == expires.isoformat()):
+                    continue
+                written = (m.data or {}).get(PWD_SET_AT)
+                if written and datetime.fromisoformat(written) > expires:
+                    continue
+                value, buildings = todo[user.id]
+                changed = filetime_to_datetime(value)
+                if value != 0 and (changed is None or changed <= expires):
+                    continue  # changed in time: an activation (_clear_activated)
+                try:
+                    await retire_expired_otp(unit, m.dn, m.guid)
+                except DirectoryError as e:
+                    log.warning("directory: could not take away the expired one-time password of %s: %s", user.username,
+                                e.message)
+                    continue
+                m.data = {**(m.data or {}), OTP_RETIRED: expires.isoformat()}
+                row = (await s.execute(select(DirectoryObject).where(
+                    DirectoryObject.org_id == org_id, DirectoryObject.kind == KIND_USER,
+                    DirectoryObject.smp_key == str(user.id)))).scalar_one_or_none()
+                if row is not None:
+                    row.data = {**(row.data or {}), OTP_RETIRED: expires.isoformat()}
+                user.must_change_password = True
+                user.otp_secret = None  # no login slip of it any more (the expiry stays: the OTP shows as expired)
+                s.add(AuditLog(
+                    org_id=org_id, actor_type="system", actor_name="directory", action="directory.user.otp_expired",
+                    target_type="user", target_id=str(user.id), building_ids=_uuids(buildings),
+                    details={"username": user.username, "reason": "the one-time password expired before it was used"
+                             if value == 0 else "the password was changed in the domain after the one-time password expired"}))
+            # Once, at the end: a commit lets the rows' locks go, and a row changed meanwhile could not be written then
+            # without waiting for whoever changes it (who may be waiting for this run's lock).
+            await s.commit()
+    except Exception:  # noqa: BLE001 - tried again by the next run; it must not fail this one
+        log.exception("directory: could not take away expired one-time passwords")
 
 
 def _as_uuid(value: str) -> uuid.UUID | None:

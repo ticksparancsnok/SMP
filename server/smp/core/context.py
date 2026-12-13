@@ -66,6 +66,34 @@ _ALLOWED_DURING_PASSWORD_CHANGE = {
     "/api/v1/modules",
 }
 _TOUCH_INTERVAL = timedelta(minutes=1)
+# Sent by the portal on requests it makes on its own (a page refreshing itself, the classroom keep-alive) while
+# nobody has used the page for a while: they don't keep the session from ending when idle.
+BACKGROUND_HEADER = "x-smp-background"
+
+
+def session_cookie_name() -> str:
+    """The name of the session cookie: "__Host-smp_session" over HTTPS (the browser only takes a cookie of that
+    name from this very host name with Secure and Path=/, so another host of the same parent domain can't plant
+    one), the plain name for local development over http."""
+    settings = get_settings()
+    return f"__Host-{settings.session_cookie_name}" if settings.cookie_secure else settings.session_cookie_name
+
+
+def legacy_session_cookie_name() -> str | None:
+    """The cookie's name before the __Host- prefix, still read for the sessions started before it (see
+    session_token); None when that is the current name anyway."""
+    name = get_settings().session_cookie_name
+    return None if name == session_cookie_name() else name
+
+
+def session_token(conn: HTTPConnection) -> tuple[str, bool] | None:
+    """The session token the browser sent, and whether it came under the old unprefixed name. That one is
+    only honoured for sessions started before the upgrade (AuthSession.unprefixed_cookie), so it ends with them."""
+    if token := conn.cookies.get(session_cookie_name()):
+        return token, False
+    if (legacy := legacy_session_cookie_name()) and (token := conn.cookies.get(legacy)):
+        return token, True
+    return None
 
 
 class ScopedRole(NamedTuple):
@@ -85,9 +113,10 @@ class Principal:
       global_perms    everywhere ("*" = everything: admin)
       room_perms      per room (room-scoped permissions of room- and building-scoped roles;
                       a building's room-scoped permissions are expanded to its rooms)
-      building_perms  per building (building-level permissions of building-scoped roles)
-      room_buildings  room -> building for the rooms of the buildings the user is assigned
-                      to, so a building grant can be checked for a room
+      building_perms  per building (building-level permissions of building-scoped roles,
+                      and of room-scoped roles for the building their room is in)
+      room_buildings  room -> building for the rooms of the buildings in building_perms,
+                      so a building grant can be checked for a room
     """
 
     kind: str  # "user" | "token"
@@ -127,6 +156,11 @@ class Principal:
             if room_building is not None and perm in self.building_perms.get(room_building, frozenset()):
                 return True
         return building_id is not None and perm in self.building_perms.get(building_id, frozenset())
+
+    def holds_all(self, perms: frozenset[str] | set[str]) -> bool:
+        """Is every one of `perms` granted org-wide? Permissions of a module the unit
+        switched off don't count: nobody here has them."""
+        return all(self.can(p) for p in perms if self._on(p))
 
     def can_anywhere(self, perm: str) -> bool:
         return (
@@ -316,6 +350,7 @@ async def principal_for_user(db: AsyncSession, user: User, registry: ModuleRegis
     room_perms: dict[uuid.UUID, set[str]] = {}
     building_perms: dict[uuid.UUID, set[str]] = {}
     building_roles: list[tuple[uuid.UUID, frozenset[str]]] = []
+    room_roles: list[tuple[uuid.UUID, frozenset[str]]] = []
     for ra in user.roles:
         perms = registry.role_permissions(ra.role)
         if ra.building_id is not None:
@@ -331,16 +366,33 @@ async def principal_for_user(db: AsyncSession, user: User, registry: ModuleRegis
         elif ra.room_id is None:
             global_perms |= perms
         else:
-            # Room assignment: room-scoped permissions only for that room, the rest org-wide.
-            scoped = {p for p in perms if registry.is_room_scoped(p)}
-            room_perms.setdefault(ra.room_id, set()).update(scoped)
-            global_perms |= perms - scoped
+            room_roles.append((ra.room_id, perms))
+    if room_roles:
+        # Room assignment: room-scoped permissions only for that room, school-wide data
+        # org-wide, and the rest (reading users, groups, policies...) inside the room's
+        # building, as from a building assignment: a room of building A is no way to the
+        # data of building B. Only a room in no building leaves the rest org-wide.
+        rows = await db.execute(
+            select(Room.id, Room.building_id).where(Room.org_id == user.org_id, Room.id.in_({r for r, _ in room_roles}))
+        )
+        building_of: dict[uuid.UUID, uuid.UUID | None] = {room_id: building_id for room_id, building_id in rows}
+        for room_id, perms in room_roles:
+            room_perms.setdefault(room_id, set()).update(p for p in perms if registry.is_room_scoped(p))
+            building_id = building_of.get(room_id)
+            for p in perms:
+                if registry.is_room_scoped(p):
+                    continue
+                if building_id is None or registry.is_org_wide(p):
+                    global_perms.add(p)
+                else:
+                    building_perms.setdefault(building_id, set()).add(p)
     room_buildings: dict[uuid.UUID, uuid.UUID] = {}
-    if building_roles:
+    if building_perms or building_roles:
         # Rooms are looked up now, so a room moved into a building is covered at once.
         rows = await db.execute(
             select(Room.id, Room.building_id).where(
-                Room.org_id == user.org_id, Room.building_id.in_({b for b, _ in building_roles})
+                Room.org_id == user.org_id,
+                Room.building_id.in_({b for b, _ in building_roles} | set(building_perms)),
             )
         )
         rooms_of: dict[uuid.UUID, list[uuid.UUID]] = {}
@@ -380,10 +432,34 @@ def check_origin(request: Request) -> None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "cross-origin request rejected")
 
 
+# How many tokens deep a token minted by a token may be found (a longer chain is refused).
+_MAX_TOKEN_CHAIN = 16
+
+
+async def _creator_ok(db: AsyncSession, token: ApiToken) -> bool:
+    """Does whoever created the token still stand behind it? Up the chain of tokens that
+    minted tokens, none may be revoked, and the user at its top must exist and not be
+    disabled. A token made with the `smp` command has no creator."""
+    creator = token.created_by
+    for _ in range(_MAX_TOKEN_CHAIN):
+        if creator is None:
+            return True
+        if (parent := await db.get(ApiToken, creator)) is not None:
+            if parent.revoked_at is not None:
+                return False
+            creator = parent.created_by
+            continue
+        user = await db.get(User, creator)
+        return user is not None and not user.disabled
+    return False
+
+
 async def _principal_from_bearer(db: AsyncSession, token: str, registry: ModuleRegistry) -> Principal | None:
     row = (await db.execute(select(ApiToken).where(ApiToken.token_hash == hash_token(token)))).scalar_one_or_none()
     now = utcnow()
     if row is None or row.revoked_at is not None or (row.expires_at and row.expires_at <= now):
+        return None
+    if not await _creator_ok(db, row):
         return None
     if row.last_used_at is None or now - row.last_used_at > _TOUCH_INTERVAL:
         row.last_used_at = now
@@ -395,17 +471,24 @@ async def _principal_from_bearer(db: AsyncSession, token: str, registry: ModuleR
     )
 
 
-async def _principal_from_cookie(db: AsyncSession, token: str, registry: ModuleRegistry) -> Principal | None:
+async def _principal_from_cookie(
+    db: AsyncSession, token: str, registry: ModuleRegistry, *, legacy: bool = False, active: bool = True
+) -> Principal | None:
+    """The user of a session cookie (see session_token). `active`: the request is someone using the page, so
+    the session's idle time starts again; a background request doesn't do that."""
     sess = (
         await db.execute(select(AuthSession).where(AuthSession.token_hash == hash_token(token)))
     ).scalar_one_or_none()
     now = utcnow()
-    if sess is None or sess.expires_at <= now:
+    if sess is None or sess.expires_at <= now or (legacy and not sess.unprefixed_cookie):
+        return None
+    idle = get_settings().session_idle_minutes
+    if idle > 0 and now - sess.last_seen_at > timedelta(minutes=idle):
         return None
     user = await db.get(User, sess.user_id)
     if user is None or user.disabled:
         return None
-    if now - sess.last_seen_at > _TOUCH_INTERVAL:
+    if active and now - sess.last_seen_at > _TOUCH_INTERVAL:
         sess.last_seen_at = now
         await db.commit()
     return await principal_for_user(db, user, registry)
@@ -435,9 +518,11 @@ async def get_principal(request: Request, db: AsyncSession = Depends(get_session
     principal: Principal | None = None
     if auth.lower().startswith("bearer "):
         principal = await _principal_from_bearer(db, auth[7:].strip(), registry)
-    elif cookie := request.cookies.get(get_settings().session_cookie_name):
+    elif cookie := session_token(request):
         check_origin(request)
-        principal = await _principal_from_cookie(db, cookie, registry)
+        principal = await _principal_from_cookie(
+            db, cookie[0], registry, legacy=cookie[1], active=request.headers.get(BACKGROUND_HEADER) != "1"
+        )
     if principal is None:
         raise AppError(status.HTTP_401_UNAUTHORIZED, "auth.not_authenticated", "not authenticated")
     if not await _belongs_to_host(request, db, principal):
@@ -472,10 +557,10 @@ async def websocket_ctx(websocket: Any, db: AsyncSession) -> Ctx | None:
     Starlette WebSocket: it has the headers, cookies, client and app a Ctx uses."""
     if not websocket_origin_ok(websocket):
         return None
-    cookie = websocket.cookies.get(get_settings().session_cookie_name)
+    cookie = session_token(websocket)
     if not cookie:
         return None
-    principal = await _principal_from_cookie(db, cookie, websocket.app.state.registry)
+    principal = await _principal_from_cookie(db, cookie[0], websocket.app.state.registry, legacy=cookie[1])
     if principal is None or principal.must_change_password:
         return None
     org = await resolve_org(db, websocket.headers.get("host"))

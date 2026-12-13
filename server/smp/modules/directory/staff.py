@@ -220,7 +220,10 @@ class StaffTracker:
                 for device in devices:
                     if user is None and not device.staff_session:
                         continue  # nobody owns this SID (a deleted user): only a staff flag can be stale
-                    if await self.update(db, self._registry, device, device.logged_in_user, sid):
+                    # A PC whose flag is the local-administrator rule keeps what its last heartbeat reported (a local
+                    # account's SID has a domain SID's shape and belongs to nobody): an edit of some user must not clear it.
+                    local_admin = True if device.id in self.local_admins else None
+                    if await self.update(db, self._registry, device, device.logged_in_user, sid, local_admin):
                         changed.append(device.id)
             await db.commit()
         if changed:

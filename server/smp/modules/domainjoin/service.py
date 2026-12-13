@@ -379,13 +379,15 @@ class DomainJoinService:
                 await s.commit()
                 try:
                     ou_dn = await computer_ou(s, device)
+                # The stored error is shown to whoever may see the computer: our own words and the error's code, not the
+                # directory's text (it can carry LDAP details and DNs); that goes to the server log.
                 except DirectoryError as e:  # not configured, DC not ready, sync off...: not ready, nothing was asked
                     log.info("domainjoin: no OU for %s yet: %s", name, e)
-                    await self._requeue(device_id, f"the domain directory is not ready: {e.message}")
+                    await self._requeue(device_id, f"the domain directory is not ready ({e.code})")
                     return "timeout"
                 except Exception as e:  # noqa: BLE001  (a bug or an unexpected refusal: a failure, tried again later)
                     log.warning("domainjoin: no OU for %s: %s", name, e)
-                    await self._failed(device_id, f"the domain's OU for the computer is not available: {e}", reuse)
+                    await self._failed(device_id, "the domain's OU for the computer is not available (see the server log)", reuse)
                     return "failed"
             try:
                 # owner: the DC tags an account it makes with it, so this PC (and no other) can get it again

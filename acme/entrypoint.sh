@@ -15,7 +15,9 @@
 #    ./upgrade.sh and tools/release.sh never touch. Keys are mode 600.
 #  - Issues when there is no certificate yet, then checks for renewal every 12 hours
 #    (lego renews when 30 days or less are left). A failed attempt is retried after 1 hour.
-#  - The Cloudflare token arrives as CF_DNS_API_TOKEN (from CLOUDFLARE_API_TOKEN in .env);
+#  - The Cloudflare token (CLOUDFLARE_API_TOKEN in .env) arrives as the file CF_DNS_API_TOKEN_FILE (a compose
+#    secret, not in `docker inspect`, secrets/cloudflare_api_token, written from .env by install.sh; lego reads it),
+#    or as CF_DNS_API_TOKEN from an older compose file;
 #    it needs Zone:Read and DNS:Edit on the zone of the hostname, nothing else.
 #  - SMP_ACME_STAGING=1 is a DRY RUN: it requests a certificate from Let's Encrypt's staging
 #    CA (state in nginx/certs/acme-staging/) to test the Cloudflare token and the DNS
@@ -40,11 +42,11 @@ say() { echo "smp-acme: $*"; }
 
 # A configuration problem is not a crash: say what is wrong, then wait (restarting would
 # only repeat the message). `docker compose ps` shows the container unhealthy meanwhile.
-# Fix .env, then `docker compose --profile acme up -d` recreates it.
+# Fix .env, then `./install.sh --local` writes the token's file again and restarts it.
 misconfigured() {
     while :; do
         echo "smp-acme: NOT STARTED: $*" >&2
-        echo "smp-acme: fix .env, then run: docker compose --profile acme up -d" >&2
+        echo "smp-acme: fix .env, then run: ./install.sh --local" >&2
         [ "${SMP_ACME_ONCE:-0}" = 1 ] && exit 1
         sleep 3600
     done
@@ -60,7 +62,12 @@ staging=${SMP_ACME_STAGING:-0}
     || misconfigured "SMP_CERT_MODE is '$mode', not 'letsencrypt-cloudflare': leaving the certificates in nginx/certs/ alone"
 [ -n "$host$names" ] || misconfigured "SMP_PUBLIC_HOSTNAME (the name to get a certificate for) is not set"
 [ -n "$email" ] || misconfigured "SMP_ACME_EMAIL (Let's Encrypt's contact address) is not set"
-[ -n "${CF_DNS_API_TOKEN:-}" ] || misconfigured "CLOUDFLARE_API_TOKEN (DNS edit rights on the zone) is not set"
+if [ -n "${CF_DNS_API_TOKEN:-}" ]; then
+    unset CF_DNS_API_TOKEN_FILE  # (lego refuses both)
+else
+    [ -n "${CF_DNS_API_TOKEN_FILE:-}" ] && [ -s "$CF_DNS_API_TOKEN_FILE" ] \
+        || misconfigured "CLOUDFLARE_API_TOKEN (DNS edit rights on the zone) is not set"
+fi
 # The names on the certificate: SMP_CERT_NAMES, else the one SMP_PUBLIC_HOSTNAME.
 if [ -z "$names" ]; then
     case $host in

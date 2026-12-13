@@ -33,9 +33,10 @@ async def test_resolve_is_scoped(app, admin):
         assert (await bt.get(f"{API}/policies-resolve", params={"device_id": dev_a["id"]})).status_code == 200
         assert (await bt.get(f"{API}/policies-resolve", params={"device_id": dev_b["id"]})).status_code == 403
 
-    # A room assignment grants core.policies.read org-wide (it lists every assignment too).
+    # A room assignment grants core.policies.read in the room's building, as a building assignment does.
     async with login_scoped(app, "rt", [{"role": "teacher", "room_id": ra}]) as rt:
-        assert (await rt.get(f"{API}/policies-resolve", params={"device_id": dev_b["id"]})).status_code == 200
+        assert (await rt.get(f"{API}/policies-resolve", params={"device_id": dev_a["id"]})).status_code == 200
+        assert (await rt.get(f"{API}/policies-resolve", params={"device_id": dev_b["id"]})).status_code == 403
 
 
 async def test_me_has_scope_names(app, admin):

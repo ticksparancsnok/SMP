@@ -19,6 +19,9 @@ env_logger = { version = "0.11", default-features = false, features = ["auto-col
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 rustls-native-certs = "0.8"                    # the OS's trusted CAs (Windows certificate store)
+# Mozilla's trusted CAs built in, next to the OS's (core/tls.rs). Already brought by ureq. The list
+# is under the CDLA-Permissive-2.0 (a data licence), see THIRD-PARTY.md.
+webpki-roots = "1"
 # Device identity: ECDSA P-256 (TPM-compatible), SHA-256 fingerprints.
 p256 = { version = "0.13", features = ["ecdsa"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
@@ -65,6 +68,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Registry",                  # Windows version
     "Win32_System_RemoteDesktop",             # sessions, logged-in user (WTS)
     "Win32_System_Shutdown",                  # domain join: InitiateShutdownW (planned restart)
+    "Win32_System_StationsAndDesktops",       # keyboard/mouse block: back to the user's own desktop
     "Win32_System_SystemInformation",         # boot time (software: restart pending?)
     "Win32_System_Threading",                 # start the helper in the user's session
     "Win32_System_Ole",                       # (VARIANT needs it)

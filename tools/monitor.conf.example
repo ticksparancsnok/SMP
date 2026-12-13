@@ -39,7 +39,7 @@
 # udp      school-iskola-wg  127.0.0.1 7002
 
 # Every school, seen from outside, through the VPS and frp (run this from the VPS or any machine elsewhere)
-# url      school-iskola   https://smp.iskola.hu/healthz           # HTTP 200, certificate verified
+# url      school-iskola   https://smp.iskola.hu/readyz            # HTTP 200 (503 while its database is down), certificate verified
 # cert     school-iskola   smp.iskola.hu 443 14                    # at least 14 days of certificate left
 
 # On a school host: one `stack` per school folder, and its backups

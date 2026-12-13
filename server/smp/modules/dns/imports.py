@@ -23,6 +23,10 @@ States: checking -> ready -> (confirm) saving -> syncing -> done; or failed.
             transaction.
   syncing   the sinkhole gets the full lists (api.sync_org: off the event loop too).
 
+An import that would take the unit's blocklist over MAX_BLOCKLIST_ENTRIES fails (when checking, and again when
+saving). What an import added can be removed as a whole (api.py, /blocklist/import-batches): its rows share
+`added_by` and `added_at`.
+
 Jobs live in this server process's memory (like monitoring state: SMP runs one
 process), belong to the user who started them, and are forgotten 30 minutes after
 they were last looked at.
@@ -47,6 +51,11 @@ from smp.modules.dns.domains import by_domain, is_public_suffix, match, parse_ho
 from smp.modules.dns.models import DnsAllowlistEntry, DnsBlocklistEntry
 
 MAX_IMPORT_BYTES = 50 * 1024 * 1024  # nginx allows 64 MB; the biggest common lists are ~10 MB
+# Entries a unit's blocklist may hold in all (hand-added and imported). The sinkhole gets the whole list in every sync,
+# about 200 bytes an entry (500 000: ~100 MB, built in the server's memory), so a list that grows without a bound
+# would at some point be refused by the sinkhole and stop every later change from reaching it. The big public lists
+# are 100-300 000 domains.
+MAX_BLOCKLIST_ENTRIES = 500_000
 CHUNK = 10_000
 KEEP_FOR_S = 30 * 60
 # `added_by` of every row an import saves ("imported by: <name>"): what tells them from hand-added
@@ -145,6 +154,13 @@ class ImportJobs:
         task.add_done_callback(self._tasks.discard)
 
 
+def fail_full(job: ImportJob, entries: int) -> None:
+    """The import would take the blocklist (now `entries`) over MAX_BLOCKLIST_ENTRIES."""
+    job.fail("dns.blocklist_full",
+             f"the blocklist would have {entries + len(job.new)} entries; at most {MAX_BLOCKLIST_ENTRIES} are allowed",
+             max=MAX_BLOCKLIST_ENTRIES, entries=entries, new=len(job.new))
+
+
 # --------------------------------------------------------------------------- checking
 
 
@@ -182,6 +198,9 @@ async def check(job: ImportJob, content: bytes) -> None:
                 job.progress = 1.0
 
         await run_in_threadpool(work)
+        if len(on_list) + len(job.new) > MAX_BLOCKLIST_ENTRIES:
+            fail_full(job, len(on_list))
+            return
         job.state, job.progress = "ready", 1.0
     except Exception as e:  # noqa: BLE001 - reported to the user, logged
         import logging
@@ -204,6 +223,14 @@ async def save(job: ImportJob, actor: Actor, bus, sync_org) -> None:
             pg = (await (await s.connection()).get_raw_connection()).driver_connection  # asyncpg
             assert pg is not None
             assert pg.is_in_transaction()
+            # Checked again here: the list may have grown since the check (another import, hand-added entries).
+            # The lock makes two imports of the unit that are saved at once count each other's rows.
+            await pg.execute("SELECT pg_advisory_xact_lock(hashtext('dns_import'), hashtext($1))", str(job.org_id))
+            entries = await pg.fetchval(
+                f"SELECT count(*) FROM {DnsBlocklistEntry.__tablename__} WHERE org_id = $1", job.org_id)
+            if entries + len(job.new) > MAX_BLOCKLIST_ENTRIES:
+                fail_full(job, entries)
+                return
             await pg.execute("CREATE TEMP TABLE dns_import (domain varchar(253)) ON COMMIT DROP")
             for start in range(0, len(job.new), CHUNK):
                 chunk = job.new[start:start + CHUNK]

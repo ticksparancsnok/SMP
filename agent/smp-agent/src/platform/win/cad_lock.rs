@@ -31,6 +31,7 @@ use windows::Win32::System::Wmi::{IWbemClassObject, IWbemContext, IWbemLocator, 
 
 use super::registry::{delete_value, get_dword, get_string, list_subkeys, list_values, set_dword, set_string};
 use super::tray_visibility::UserHive;
+use super::wts;
 use crate::capabilities::lock::ctrl_alt_del::{
     items_of, mark_name, should_enable_feature, to_remove, Feature, Item, FEATURE, HKLM_OWNER, KEYS,
 };
@@ -49,8 +50,8 @@ const ERROR_SUCCESS_REBOOT_REQUIRED: i32 = 3010;
 
 /// The screen is locked: block the keys (A) and trim the Ctrl+Alt+Del screen (B). Safe to repeat.
 pub fn lock() {
-    let user = UserHive::of_this_session();
-    let sid = user.prefix.trim_end_matches('\\');
+    let user = UserHive::of_session(wts::current_session()); // None: the login screen, the machine's part only
+    let sid = user.as_ref().map_or("", |u| u.prefix.trim_end_matches('\\'));
     let mut owners = vec![HKLM_OWNER];
     if !sid.is_empty() {
         owners.push(sid); // empty: `smp-agent run` by hand, no user hive we can name

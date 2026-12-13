@@ -16,6 +16,9 @@
     smp unit add --slug a --name "X" --hostname a.smp.tools [--ad-domain --netbios --dc-ip --tunnel-subnet --timezone]
                                       add a school to this server (several share one stack, one host name each)
     smp unit list                     the schools on this server
+    smp unit remove --slug b --confirm b   erase a school and all its data (the newest one only)
+    smp unit set-hostname --slug a --hostname a.smp.tools | --clear
+                                      give a school its host name (the first one needs it before `unit add`), or change it
     smp unit compose [--network-base 172.30.0.0/16] [--list]
                                       the docker-compose.units.yml (an override: each extra school's DNS sinkhole and
                                       domain controller); tools/units.sh runs it. --list: what it would make, as KEY lines
@@ -43,13 +46,16 @@ import pathlib
 import re
 import sys
 import time
+from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from alembic.config import Config  # ruff: ignore[typing-only-third-party-import]
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from smp.core.models import Organization
 
 
@@ -109,6 +115,7 @@ async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-
         RoleAssignment,
         User,
     )
+    from smp.core.orgs import UNIT_SLUG_RE, UNIT_SLUG_RULE  # ruff: ignore[import-outside-top-level]
     from smp.core.otp import set_otp  # ruff: ignore[import-outside-top-level]
     from smp.core.passwords import password_problem  # ruff: ignore[import-outside-top-level]
     from smp.core.security import (  # ruff: ignore[import-outside-top-level]
@@ -132,7 +139,7 @@ async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-
         password = os.environ.get("SMP_BOOTSTRAP_PASSWORD") or getpass.getpass("Admin password: ")  # ruff: ignore[line-too-long]
         if problem := password_problem(password, args.admin_username):
             sys.exit(f"password rejected: {problem}")
-    from smp.core.usernames import check_username
+    from smp.core.usernames import check_username, username_key
 
     try:
         check_username(args.admin_username)
@@ -143,6 +150,8 @@ async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-
         slug = await _org_slug(s, args.org_slug)
         org = (await s.execute(select(Organization).where(Organization.slug == slug))).scalar_one_or_none()  # ruff: ignore[line-too-long]
         if org is None:
+            if not UNIT_SLUG_RE.fullmatch(slug):  # (an existing unit keeps the slug it has)
+                sys.exit(f"--org-slug: {UNIT_SLUG_RULE}")
             org = Organization(slug=slug, name=name, timezone=args.timezone)  # ruff: ignore[line-too-long]
             s.add(org)
             await s.flush()
@@ -151,8 +160,9 @@ async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-
             if not args.machine:
                 print(f"created organization {org.slug}: {org.name}")  # ruff: ignore[print]
         user = (
-            await s.execute(select(User).where(User.org_id == org.id, User.username == args.admin_username))  # ruff: ignore[line-too-long]
-        ).scalar_one_or_none()
+            # whatever the case: usernames don't differ by it (smp/core/usernames.py)
+            await s.execute(select(User).where(User.org_id == org.id, func.lower(User.username) == username_key(args.admin_username)))  # ruff: ignore[line-too-long]
+        ).scalars().first()
         if user is not None:
             print(f"user {args.admin_username!r} already exists in {org.slug}; refusing to overwrite", file=sys.stderr)  # ruff: ignore[line-too-long, print]
             sys.exit(EXIT_ALREADY_EXISTS)
@@ -191,7 +201,6 @@ async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-
             print(f"one-time password: {otp} (valid until {until}; must be changed at first login)")
 
 
-_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62})$")  # also a folder name (the unit's share with its DC)
 _HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
 _NETBIOS_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$")
 
@@ -201,15 +210,19 @@ async def _unit_add(args) -> None:
     the unit whose --hostname its Host header names (smp/core/orgs.py). Then `bootstrap
     --org-slug <slug> ...` makes its first admin."""
     from smp.core import db  # ruff: ignore[import-outside-top-level]
+    from smp.core.config import get_settings  # ruff: ignore[import-outside-top-level]
     from smp.core.core_module import CoreSettings  # ruff: ignore[import-outside-top-level]
     from smp.core.models import AuditLog, ModuleSetting, Organization  # ruff: ignore[import-outside-top-level]
+    from smp.core.orgs import UNIT_SLUG_RE, UNIT_SLUG_RULE, host_name, iter_orgs, unit_of  # ruff: ignore[import-outside-top-level]
+    from smp.modules import build_registry  # ruff: ignore[import-outside-top-level]
 
+    settings = get_settings()
     slug, name, hostname = args.slug.strip(), args.name.strip(), args.hostname.strip().lower().rstrip(".")
     ad_domain = (args.ad_domain or "").strip().lower().rstrip(".") or None
     netbios = (args.netbios or "").strip().upper() or None
     dc_ip = (args.dc_ip or "").strip() or None
-    if not _SLUG_RE.fullmatch(slug):
-        sys.exit("--slug: lower-case letters, digits and '-', at most 63 characters")
+    if not UNIT_SLUG_RE.fullmatch(slug):
+        sys.exit(f"--slug: {UNIT_SLUG_RULE}")
     if not name:
         sys.exit("the school name can't be empty")
     if not _HOSTNAME_RE.fullmatch(hostname):
@@ -242,6 +255,20 @@ async def _unit_add(args) -> None:
                 sys.exit(f"unit {slug!r} already exists")
             if (taken := (await s.execute(select(Organization.slug).where(Organization.hostname == hostname))).scalar_one_or_none()):
                 sys.exit(f"the host name {hostname} already belongs to unit {taken!r}")
+            others = await iter_orgs(s)
+            # With several units a request is the unit its host name names: one without a name (the first school, made by
+            # bootstrap) would answer nothing any more once this one exists.
+            if nameless := [o.slug for o in others if not o.hostname]:
+                suggest = host_name(settings.public_hostname) or "<its host name>"
+                sys.exit(f"unit {nameless[0]!r} has no host name yet, and with several units each one answers only on its own. "
+                         f"Give it one first: smp unit set-hostname --slug {nameless[0]} --hostname {suggest}")
+            # Two units in one domain would share its accounts, its DC's share and its join queue: the directory sync of one
+            # would take over the other's accounts. Each unit with the directory sync needs a domain of its own.
+            domain = ad_domain or settings.ad_domain.strip().lower().rstrip(".")
+            if domain and build_registry(settings.enabled_module_names()).get("directory") is not None:
+                if sharing := [o.slug for o in others if unit_of(o).ad_domain.strip().lower().rstrip(".") == domain]:
+                    sys.exit(f"the domain {domain} is used by unit {sharing[0]!r} already: give this unit a domain of its own "
+                             "(--ad-domain, with --netbios and --tunnel-subnet for its domain controller)")
             if tunnel_net is not None:  # one gateway serves every unit: their tunnel networks must not overlap
                 rows = (await s.execute(select(Organization.slug, ModuleSetting.data).outerjoin(
                     ModuleSetting, (ModuleSetting.org_id == Organization.id) & (ModuleSetting.module == "tunnel")))).all()
@@ -269,6 +296,49 @@ async def _unit_add(args) -> None:
         await db.dispose_engine()
     print(f"created unit {slug}: {name} on {hostname}")  # ruff: ignore[print]
     print(f"next: smp bootstrap --org-slug {slug} --org-name {name!r} ...  (its first admin)")  # ruff: ignore[print]
+
+
+async def _unit_set_hostname(args) -> None:
+    """Give a unit its host name, or a new one (--clear: none, on a server with one unit only: it then follows
+    SMP_PUBLIC_HOSTNAME, as a fresh install does). Needed before a second unit is added to an install whose first school
+    has no name of its own, and when an upgraded single-unit install changes SMP_PUBLIC_HOSTNAME (an upgrade to units
+    made by an older release stored the name of that time in the database, which is preferred over .env)."""
+    from smp.core import db  # ruff: ignore[import-outside-top-level]
+    from smp.core.models import AuditLog  # ruff: ignore[import-outside-top-level]
+    from smp.core.orgs import iter_orgs  # ruff: ignore[import-outside-top-level]
+
+    slug = args.slug.strip()
+    hostname = None if args.clear else (args.hostname or "").strip().lower().rstrip(".")
+    if hostname is not None and not _HOSTNAME_RE.fullmatch(hostname):
+        sys.exit("--hostname: a plain host name like a.smp.tools (no port, no path)")
+    several = False
+    db.init_engine()
+    try:
+        async with db.sessionmaker()() as s:
+            orgs = await iter_orgs(s)
+            org = next((o for o in orgs if o.slug == slug), None)
+            if org is None:
+                sys.exit(f"no unit {slug!r} (smp unit list shows them)")
+            if hostname is None and len(orgs) > 1:
+                sys.exit("--clear: only on a server with one unit (with several, each one answers only on its own name)")
+            if hostname is not None and (taken := next((o.slug for o in orgs if o.hostname == hostname and o is not org), None)):
+                sys.exit(f"the host name {hostname} already belongs to unit {taken!r}")
+            old = org.hostname
+            if old == hostname:
+                print(f"unit {slug}: the host name is {hostname or '-'} already; nothing changed")  # ruff: ignore[print]
+                return
+            org.hostname = hostname
+            s.add(AuditLog(org_id=org.id, actor_type="system", actor_name="cli", action="core.unit.update",
+                           target_type="organization", target_id=str(org.id),
+                           details={"slug": slug, "hostname": hostname, "old_hostname": old}))
+            await s.commit()
+            several = len(orgs) > 1
+    finally:
+        await db.dispose_engine()
+    print(f"unit {slug}: host name {old or '-'} -> {hostname or '- (SMP_PUBLIC_HOSTNAME)'}")  # ruff: ignore[print]
+    if hostname and several:
+        print("note: the name must be in SMP_SERVER_NAMES and on the certificate; PCs and links that use another name for "  # ruff: ignore[print]
+              "this school stop reaching it. Run tools/units.sh again (its domain controller is told the name).")
 
 
 def _confirm(question: str) -> bool:
@@ -299,7 +369,9 @@ async def _modules(args) -> None:
             if change:
                 if change not in features:
                     sys.exit(f"unknown feature {change!r}; known: {', '.join(features)}")
-                org = (await s.execute(select(Organization).where(Organization.slug == await _org_slug(s, args.org_slug)))).scalar_one_or_none()
+                # Locked until the commit, as the Modules page does: a switch made there meanwhile waits, or is waited for.
+                org = (await s.execute(select(Organization).where(Organization.slug == await _org_slug(s, args.org_slug))
+                                       .with_for_update())).scalar_one_or_none()
                 if org is None:
                     sys.exit("no such unit")
                 try:
@@ -353,6 +425,65 @@ async def _load_unit_facts() -> list[tuple[Organization, str | None]]:
         await db.dispose_engine()
 
 
+async def _unit_remove(args) -> None:
+    """Erase a unit (school) and everything SMP holds for it: users, devices, policies, settings, its audit log (a
+    departing school's data, which the host must erase), and its uploaded installers. Only the newest unit: the units'
+    docker networks are numbered in the order they were added (plan_units), so removing an older one would move the
+    networks of those after it. Never the install's own unit (the one .env describes, with the main file's DC), nor
+    the only one. What lives outside the database (its containers, volumes and secrets/units/<slug>/) is printed as
+    the next steps; backups made before keep its data until they expire."""
+    import shutil  # ruff: ignore[import-outside-top-level]
+
+    from sqlalchemy import text  # ruff: ignore[import-outside-top-level]
+
+    from smp.core import db  # ruff: ignore[import-outside-top-level]
+    from smp.core.config import get_settings  # ruff: ignore[import-outside-top-level]
+    from smp.core.models import Organization  # ruff: ignore[import-outside-top-level]
+    from smp.core.orgs import iter_orgs  # ruff: ignore[import-outside-top-level]
+    from smp.modules.tunnel.service import env_unit  # ruff: ignore[import-outside-top-level]
+
+    slug = args.slug.strip()
+    if args.confirm != slug:
+        sys.exit(f"this erases everything SMP holds for unit {slug!r}, its audit log included, and can't be undone: "
+                 f"repeat its slug to confirm (--confirm {slug})")
+    db.init_engine()
+    try:
+        async with db.sessionmaker()() as s:
+            orgs = await iter_orgs(s)
+            org = next((o for o in orgs if o.slug == slug), None)
+            if org is None:
+                sys.exit(f"no unit {slug!r} (smp unit list shows them)")
+            if len(orgs) < 2:
+                sys.exit("this is the only unit: remove SMP itself instead (./uninstall.sh)")
+            if env_unit(orgs) == slug:
+                sys.exit(f"unit {slug!r} is the install's own (the one .env describes, with the main domain controller): it can't be removed")
+            if org is not orgs[-1]:
+                sys.exit(f"only the newest unit ({orgs[-1].slug}) can be removed: the units' docker networks are numbered in the "
+                         "order they were added, so removing an older one would move the networks of the units after it")
+            org_id = org.id
+            # The audit log is append-only; its rows go with their unit only through this escape hatch.
+            await s.execute(text("SET LOCAL smp.audit_purge = 'on'"))
+            await s.execute(delete(Organization).where(Organization.id == org_id))
+            await s.commit()
+    finally:
+        await db.dispose_engine()
+    folder = get_settings().software_dir
+    if folder and (pathlib.Path(folder) / str(org_id)).is_dir():
+        shutil.rmtree(pathlib.Path(folder) / str(org_id), ignore_errors=True)
+    print(f"unit {slug}: removed from the database (users, devices, settings, audit log) and its installers deleted")  # ruff: ignore[print]
+    print("next, on the host, in the install folder:")  # ruff: ignore[print]
+    for step in (
+        f"docker compose rm -sf dns-sinkhole-{slug} samba-dc-{slug}   (its containers)",
+        "tools/units.sh   (docker-compose.units.yml without it; with one unit left: take docker-compose.units.yml out of "
+        "COMPOSE_FILE in .env and delete the file instead)",
+        "docker compose restart server   (the tunnel gateway's peer list without its PCs)",
+        f"docker volume ls -q | grep -E -- '_(dnsdata|sambadata|dcshare|dcjobs-tmpfs)-{slug}$'   then docker volume rm each one",
+        f"rm -r secrets/units/{slug}",
+        "its data stays in the backups made before (backups/, and the copy off the server) until they expire",
+    ):
+        print(f"  {step}")  # ruff: ignore[print]
+
+
 async def _unit_list(_args) -> None:
     """One line per unit: slug, host name, domain, DC address, tunnel subnet, name."""
     units = await _load_unit_facts()
@@ -371,7 +502,9 @@ async def _unit_list(_args) -> None:
 # `unit-<slug>` holding its DC and sinkhole; the server joins them all, `wg` those of units with a tunnel, so a DC finds
 # the gateway as `wg` (samba-dc/entrypoint.sh resolves that name through docker's DNS) and routes its tunnel subnet via it.
 
-_COMPOSE_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?$")  # 'dns-sinkhole-' + slug stays one DNS label (63)
+# What the compose file can take: 'dns-sinkhole-' + slug stays one DNS label (63). Wider than orgs.UNIT_SLUG_RE, the rule for
+# new units, so a unit made before that rule keeps working.
+_COMPOSE_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?$")
 UNIT_NETWORK_BASE = "172.30.0.0/16"  # unit i's network is the i-th /28 of it (stable: units are only ever appended)
 UNIT_NETWORK_PREFIX = 28
 _NO_NETBIOS = "no NetBIOS name"
@@ -466,6 +599,10 @@ def plan_units(units: list[UnitFacts], base: str = UNIT_NETWORK_BASE) -> tuple[l
     return plans, warnings
 
 
+# The units' services log like the main file's (its x-logging): rotated at 10 MB, five files kept.
+UNIT_LOGGING = {"driver": "json-file", "options": {"max-size": "10m", "max-file": "5"}}
+
+
 def render_units_compose(plans: list[UnitPlan]) -> dict:  # pyright: ignore[reportMissingTypeArgument, reportUnknownParameterType]
     """The compose override for `plans` (the output of plan_units)."""
     services: dict = {}  # pyright: ignore[reportMissingTypeArgument, reportUnknownVariableType]
@@ -499,6 +636,7 @@ def render_units_compose(plans: list[UnitPlan]) -> dict:  # pyright: ignore[repo
             "networks": [net],
             "secrets": [{"source": f"dns_sync_token_{slug}", "target": "dns_sync_token"}],
             "volumes": [f"dnsdata-{slug}:/app/data"],
+            "logging": UNIT_LOGGING,
             "restart": "unless-stopped",
         }
         if not p.dc_ip:
@@ -537,6 +675,7 @@ def render_units_compose(plans: list[UnitPlan]) -> dict:  # pyright: ignore[repo
             "cap_add": ["NET_ADMIN", "CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "NET_BIND_SERVICE"],
             "healthcheck": {"test": ["CMD", "/smp/healthcheck"], "interval": "30s", "timeout": "15s", "retries": 3,
                             "start_period": "180s"},
+            "logging": UNIT_LOGGING,
             "restart": "unless-stopped",
         }
     return {"services": services, "networks": networks, "volumes": volumes, "secrets": secrets}
@@ -603,7 +742,7 @@ async def _dns_sync(args) -> None:
     import httpx
 
     from smp.core import db
-    from smp.core.models import Organization
+    from smp.core.models import AuditLog, Organization
     from smp.modules.dns.api import push_to_sinkhole, sinkhole_target, sync_payload
 
     db.init_engine()
@@ -618,13 +757,22 @@ async def _dns_sync(args) -> None:
                 target = await sinkhole_target(s, org.id)  # the unit's own sinkhole, else the install's
             except httpx.HTTPError as e:
                 sys.exit(f"dns-sync: {e}")
+            org_id = org.id
+        url = target.url
+        failed = ""
+        try:
+            await push_to_sinkhole(payload, target)
+        except httpx.HTTPError as e:
+            failed = f"{type(e).__name__}: {e}"
+        # Who pushed the lists, and whether the sinkhole took them (the server's own pushes follow the edits they carry).
+        async with db.sessionmaker()() as s:
+            details: dict[str, object] = {"blocked": payload.entries, "allowed": payload.allowlist, "ok": not failed}
+            s.add(AuditLog(org_id=org_id, actor_type="system", actor_name="cli", action="dns.sync", details=details))
+            await s.commit()
     finally:
         await db.dispose_engine()
-    url = target.url
-    try:
-        await push_to_sinkhole(payload, target)
-    except httpx.HTTPError as e:
-        sys.exit(f"dns-sync: the DNS sinkhole at {url} didn't take the lists ({type(e).__name__}: {e})")  # ruff: ignore[line-too-long]
+    if failed:
+        sys.exit(f"dns-sync: the DNS sinkhole at {url} didn't take the lists ({failed})")  # ruff: ignore[line-too-long]
     print(f"dns-sync: {payload.entries} blocked and {payload.allowlist} allowed domain(s) sent to {url}")  # ruff: ignore[line-too-long, print]
 
 
@@ -839,16 +987,18 @@ async def _create_token(args) -> None:
 
 async def _reencrypt_otps(_args) -> None:
     """After rotating SMP_SECRET_KEY (old key in SMP_SECRET_KEY_PREVIOUS): re-encrypt
-    every stored one-time password and guest password with the new key."""
+    every stored one-time password and guest password, and every waiting domain-join file, with the new key."""
     from smp.core import db
     from smp.core.config import get_settings
-    from smp.core.models import User
+    from smp.core.models import AuditLog, Organization, User
     from smp.core.security import reencrypt_secret
+    from smp.modules.domainjoin.models import DomainJoin
 
     if problem := get_settings().secret_key_problem():
         sys.exit(problem)
     db.init_engine()
     done = unreadable = 0
+    per_unit: dict[str, Counter[str]] = {}  # org id -> what was re-encrypted there (for its audit entry)
     async with db.sessionmaker()() as s:
         users = (await s.execute(
             select(User).where(User.otp_secret.is_not(None) | User.guest_password.is_not(None))
@@ -858,14 +1008,37 @@ async def _reencrypt_otps(_args) -> None:
                 if (old := getattr(u, field)) is None:
                     continue
                 new = reencrypt_secret(old)
+                count = per_unit.setdefault(str(u.org_id), Counter())
                 if new is None:
                     unreadable += 1
+                    count["unreadable_passwords"] += 1
                 else:
                     setattr(u, field, new)
                     done += 1
+                    count["passwords"] += 1
+        # A join file not fetched yet: one the PC can't get any more is made again (domainjoin/api.py), so an unreadable
+        # one is only counted.
+        blobs = lost_blobs = 0
+        for row in (await s.execute(select(DomainJoin).where(DomainJoin.blob_enc.is_not(None)))).scalars():
+            if row.blob_enc is None:
+                continue
+            count = per_unit.setdefault(str(row.org_id), Counter())
+            if (new := reencrypt_secret(row.blob_enc)) is None:
+                lost_blobs += 1
+                count["unreadable_join_files"] += 1
+            else:
+                row.blob_enc = new
+                blobs += 1
+                count["join_files"] += 1
+        # Every unit is told, also one that had nothing to re-encrypt: the key is the install's.
+        for org_id in (await s.execute(select(Organization.id))).scalars():
+            s.add(AuditLog(org_id=org_id, actor_type="system", actor_name="cli", action="core.secrets.reencrypt",
+                           details=dict(per_unit.get(str(org_id), Counter()))))
         await s.commit()
     await db.dispose_engine()
     print(f"re-encrypted {done} stored password(s) with the current key")  # ruff: ignore[print]
+    if blobs or lost_blobs:
+        print(f"re-encrypted {blobs} waiting domain-join file(s); {lost_blobs} unreadable one(s) will be made again")  # ruff: ignore[line-too-long, print]
     if unreadable:
         print(f"{unreadable} could not be decrypted with any configured key: issue new one-time passwords, or set guests' passwords again")  # ruff: ignore[line-too-long, print]
     else:
@@ -901,11 +1074,27 @@ def cmd_serve(args) -> None:  # ruff: ignore[undocumented-public-function]
     )
 
 
+def _report_time(value: str | None) -> datetime | None:
+    """An ISO 8601 time of `smp backup report` (UTC when it names no zone); None for none."""
+    from datetime import UTC, datetime  # ruff: ignore[import-outside-top-level]
+
+    if not value:
+        return None
+    try:
+        t = datetime.fromisoformat(value)
+    except ValueError:
+        sys.exit(f"smp backup report: not an ISO 8601 time: {value}")
+    return t if t.tzinfo else t.replace(tzinfo=UTC)
+
+
 async def _backup_report(args) -> None:
-    """What tools/backup.sh did, for the admins' home-page card (smp/core/backup_status.py): stored for every unit."""
+    """What tools/backup.sh did, for the admins' home-page card (smp/core/backup_status.py): stored for every unit. The
+    message (why a run failed: the remote's name, the domain controllers of other units) only for the install's own
+    unit, the one .env describes (tunnel env_unit); with several schools on one stack the others get the outcome alone."""
     from smp.core import db  # ruff: ignore[import-outside-top-level]
     from smp.core.backup_status import record  # ruff: ignore[import-outside-top-level]
     from smp.core.orgs import iter_orgs  # ruff: ignore[import-outside-top-level]
+    from smp.modules.tunnel.service import env_unit  # ruff: ignore[import-outside-top-level]
 
     if not (args.interval or args.result):
         sys.exit("smp backup report: give --interval and/or --result")
@@ -915,9 +1104,16 @@ async def _backup_report(args) -> None:
             orgs = await iter_orgs(s)
             if not orgs:
                 sys.exit("smp backup report: no unit is set up yet")
-            now = db.utcnow()
+            # --at / --last-ok-at: a run told again with its own times (tools/backup.sh after a restore, whose database
+            # holds what was reported before the backup was made)
+            now = _report_time(args.at) or db.utcnow()
+            ok_at = _report_time(args.last_ok_at)
+            own = orgs[0].slug if len(orgs) == 1 else env_unit(orgs)
             for o in orgs:
-                await record(s, o.id, now, interval=args.interval, result=args.result, remote=args.remote, message=args.message)
+                await record(
+                    s, o.id, now, interval=args.interval, result=args.result, remote=args.remote,
+                    message=args.message if o.slug == own else "", ok_at=ok_at,
+                )
             await s.commit()
     finally:
         await db.dispose_engine()
@@ -947,6 +1143,21 @@ def cmd_backup(args) -> None:
         sys.stdout.flush()
     except BackupError as e:
         sys.exit(f"smp backup: {e}")
+    except BrokenPipeError:
+        # The reader stopped early (e.g. dc-restore refused the backup and said why): its message is the one that
+        # matters, not a traceback. stdout is pointed at /dev/null so the flush at exit doesn't fail again.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
+
+
+def _timezone(name: str) -> str:
+    """--timezone: an IANA name (Europe/Budapest); refused here, not stored to fail every later export."""
+    from smp.core.inputs import check_timezone  # ruff: ignore[import-outside-top-level]
+
+    try:
+        return check_timezone(name)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from e
 
 
 def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-public-function]
@@ -958,7 +1169,7 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     b = sub.add_parser("bootstrap", help="create the first organization and admin user")  # ruff: ignore[line-too-long]
     b.add_argument("--org-name", required=True)
     b.add_argument("--org-slug", default=None, help="the unit (required once the server has several)")
-    b.add_argument("--timezone", default="Europe/Budapest")
+    b.add_argument("--timezone", default="Europe/Budapest", type=_timezone)
     b.add_argument("--admin-username", default="admin")
     b.add_argument("--otp", action="store_true", help="give the admin a one-time password (changed at first login)")  # ruff: ignore[line-too-long]
     b.add_argument("--machine", action="store_true", help="print KEY=value lines instead of sentences")  # ruff: ignore[line-too-long]
@@ -969,14 +1180,25 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     ua.add_argument("--slug", required=True)
     ua.add_argument("--name", required=True)
     ua.add_argument("--hostname", required=True, help="e.g. a.smp.tools; the one name this school answers on")
-    ua.add_argument("--ad-domain", help="its own Windows domain (default: the server's SMP_AD_DOMAIN)")
+    ua.add_argument("--ad-domain", help="its own Windows domain (default: the server's SMP_AD_DOMAIN, refused while another unit "
+                                        "uses that domain)")
     ua.add_argument("--netbios", help="its domain's NetBIOS name (at most 15 characters)")
     ua.add_argument("--dc-ip", help="its domain controller's address (default: the server's SMP_DC_IP; with --tunnel-subnet: its .2)")
     ua.add_argument("--tunnel-subnet", help="its network in the device tunnel, e.g. 10.77.1.0/24 (one gateway serves every unit: "
                                             "they must not overlap; a unit without one has no tunnel)")
-    ua.add_argument("--timezone", default="Europe/Budapest")
+    ua.add_argument("--timezone", default="Europe/Budapest", type=_timezone)
     ua.set_defaults(func=lambda a: asyncio.run(_unit_add(a)))
     un.add_parser("list", help="the schools on this server").set_defaults(func=lambda a: asyncio.run(_unit_list(a)))
+    ur = un.add_parser("remove", help="erase a school and everything SMP holds for it (the newest one only)")
+    ur.add_argument("--slug", required=True)
+    ur.add_argument("--confirm", default="", help="the same slug again: nothing can be undone")
+    ur.set_defaults(func=lambda a: asyncio.run(_unit_remove(a)))
+    uh = un.add_parser("set-hostname", help="give a school its host name (needed before a second school is added), or change it")
+    uh.add_argument("--slug", required=True)
+    uhg = uh.add_mutually_exclusive_group(required=True)
+    uhg.add_argument("--hostname", help="e.g. a.smp.tools; the one name this school answers on")
+    uhg.add_argument("--clear", action="store_true", help="no name of its own: follow SMP_PUBLIC_HOSTNAME (one unit only)")
+    uh.set_defaults(func=lambda a: asyncio.run(_unit_set_hostname(a)))
     uc = un.add_parser("compose", help="print docker-compose.units.yml: each extra school's DNS sinkhole and, if it has a domain and a tunnel subnet, domain controller")
     uc.add_argument("--network-base", default=UNIT_NETWORK_BASE,
                     help=f"the docker networks of the units are /{UNIT_NETWORK_PREFIX}s of this (default %(default)s; must not clash with "
@@ -1038,6 +1260,8 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     bk.add_argument("--result", choices=["ok", "failed"], help="report: how the run went")
     bk.add_argument("--remote", choices=["ok", "failed", "off"], help="report: the copy off the server")
     bk.add_argument("--message", default="", help="report: why it failed")
+    bk.add_argument("--at", help="report: when the run was (ISO 8601; default: now)")
+    bk.add_argument("--last-ok-at", help="report: when the last successful run was (ISO 8601)")
     bk.set_defaults(func=cmd_backup)
 
     o = sub.add_parser("openapi", help="dump the OpenAPI schema as JSON")

@@ -47,10 +47,20 @@ chooses the room. Left out, `install` asks for it (Enter skips) while the PC isn
 yet. `smp-agent join` takes `--building` too, and `status` shows it.
 
 This copies the exe to `C:\Program Files\SMP`, creates the PC's key in
-`C:\ProgramData\SMP`, sends the join request, prints a fingerprint such as
-`DBF0-7132-FE3D-8381-6739`, and installs + starts the **SMP Agent** service. In SMP:
+`C:\ProgramData\SMP`, sends the join request, prints the fingerprint of its own key, such as
+`DBF0-7132-FE3D-8381-6739`, pins the server's HTTPS certificate and prints its SHA-256
+(`Server certificate (SHA-256): AB:CD:...`, as a browser or `openssl x509 -fingerprint
+-sha256` shows it, to compare), and installs + starts the **SMP Agent** service. In SMP:
 **Devices -> Waiting for approval**, compare the fingerprint, **Approve**, choose the room
-(or "by network"). Within a few seconds the PC appears as online.
+(or "by network"). Within a few seconds the PC appears as online. If SMP's answer is about
+another key than the PC's own, the PC says so, shows no fingerprint to approve and doesn't join.
+
+Only `install` and `join` (an admin at the PC) may pin a certificate nobody vouches for (SMP's
+self-signed one) on first contact. The service never does: if SMP wasn't reachable during
+`install`, it accepts only a certificate a trusted CA issued for the server's name (Windows'
+store or the Mozilla list built into the agent, so Let's Encrypt works even on a PC whose
+store lacks its root) until `install` is run again while SMP is reachable. `status` shows
+the pinned certificate.
 
 - Running `install` again with a new exe upgrades it (same identity, no new approval).
 - `smp-agent.exe uninstall` (as administrator) removes **everything**, in this order: if SMP's
@@ -79,7 +89,9 @@ This copies the exe to `C:\Program Files\SMP`, creates the PC's key in
   command, and finally deletes `C:\Program Files\SMP` once it has ended itself. A PC that SMP
   joined to its domain leaves the domain first: SMP sends `uninstall` only after the PC has
   reported `left`. The screen/lock helpers end with the service. If SMP can't be told,
-  the device stays "uninstalling" in SMP and an admin can remove it.
+  the device stays "uninstalling" in SMP and an admin can remove it. If the uninstall can't
+  be started (e.g. an earlier copy is still running), the service tries again every 10
+  minutes for as long as SMP asks.
 - Without the command line: start `smp-agent.exe` **with no arguments** (double-click it, or
   use the **SMP Agent** entry that `install` puts in the Start menu for all users). It asks
   for administrator rights (the Windows prompt; refuse it and nothing opens). Not installed:
@@ -93,12 +105,17 @@ This copies the exe to `C:\Program Files\SMP`, creates the PC's key in
   explicit "no window" (a no-op). The exe and its window carry SMP's logo as their icon (so does the
   Start-menu entry); the window has visual styles and scales with the system's display scaling
   (it sets that itself, at the start of the window only: the same exe is the session helper).
-- Logs: `C:\ProgramData\SMP\logs\agent.log` (service) and `helper.log` (screen/tray).
-- `smp-agent.exe status` (as administrator) shows the server, fingerprint and device id.
+- Logs: `C:\ProgramData\SMP\logs\agent.log` (service) and `helper.log` (screen/tray),
+  `update.log` (update watcher). Each moves to `<name>.old` whenever it reaches 5 MB, also
+  while the service runs; a config change logs which sections changed (the whole config
+  only with `RUST_LOG=debug`).
+- `smp-agent.exe status` (as administrator) shows the server, fingerprint, device id and
+  the pinned server certificate.
 - The folder is `C:\ProgramData\SMP` unless someone else had made a folder with that
   name before the install (anyone can create folders in ProgramData, and its creator
-  owns it): then `SMP-1` (or the next free name), and `agent.log` says why. The agent
-  only uses a folder owned by SYSTEM/Administrators, so it always finds its own again.
+  owns it): then `SMP-1` (or the next free name), and `agent.log` says why. At every start
+  the agent first looks for the folder of its own (owned by SYSTEM/Administrators) that
+  holds `agent.json`, so it finds it again even if the other folder is deleted later.
 - A rejected computer isn't listed again (also not after an IP change or a reinstall):
   SMP -> Devices -> Rejected computers -> Allow again.
 - A computer whose device was **retired** gets the join answer `retired` (from `join` and
@@ -117,7 +134,9 @@ taskbar instead of the hidden "^" area:
 
 - **Windows 11:** the helper marks the icon "always shown" in the user's taskbar
   settings (`IsPromoted` under `HKCU\Control Panel\NotifyIconSettings`) within a few
-  seconds of logon, and puts it back if someone hides it.
+  seconds of logon, and puts it back if someone hides it. It looks up the session's user
+  again every time, so a helper started at the login screen (boot, logoff) follows the
+  user who logs on.
 - **Windows 10:** the service sets the machine policy "Turn off notification area
   cleanup" (`NoAutoTrayNotify`), so the taskbar shows all tray icons, from the next
   logon. If the school's own policy already sets it, SMP leaves it alone; `uninstall`
@@ -182,9 +201,21 @@ visit the PCs again after the first `install`.
   moves itself to `smp-agent.old.exe`, puts the new exe in its place and starts a
   watcher (`smp-agent.old.exe update-watch`) outside the service, which restarts the
   service with the new exe (tray icon and helper included). The new version confirms
-  once it reached the server; if it doesn't within 3 minutes, the watcher puts the old
-  exe back, starts it again, and that version isn't tried for 6 hours (or until the
-  server offers another one). `C:\ProgramData\SMP\logs\update.log` has the watcher's
+  once it reached the server; if it doesn't within 3 minutes (or the service can't be
+  restarted with it), the watcher puts a copy of the old exe back, starts it again, and
+  that version isn't tried for 6 hours, then 12, 24 and at most 48 hours each time it
+  fails again (or until the server offers another version, or another build of it: the
+  pause is for that build's SHA-256, so a fixed build published under the same version
+  number is tried at once). After the **5th failure in a row** of the same build it isn't
+  tried again at all, until the server offers another build or version, or withdraws its
+  offer and makes it again (an admin's rollout change: automatic updates off and on, the
+  PC out of the pilots and back); the watcher logs it as an error. Whatever fails on the way, an
+  `smp-agent.exe` stays in place and the watcher ends by starting the service; the
+  domain's repair script reinstalls an agent whose program is missing. These pauses and
+  the boot an update belongs to don't depend on the PC's clock being right. A restart of the PC during those 3 minutes ends the
+  watcher: the new version, started by the next boot, finds its update still unconfirmed
+  from an earlier boot and starts the watcher again (one more service restart, then 3
+  more minutes). `C:\ProgramData\SMP\logs\update.log` has the watcher's
   side. Each service start also re-applies the service settings (recovery actions), so
   a newer agent brings its own service configuration along.
 - **Devices page:** shows each PC's agent version, with "-> version" while it differs
@@ -194,7 +225,9 @@ visit the PCs again after the first `install`.
 
 ## Staying connected
 
-The agent retries every failed request (after 1, 2, 4, ... up to 30 s), gives up on a
+The agent retries every failed request (after a random time up to 1, 2, 4, ... 30 s, plus up
+to 5 s after a network error, so that PCs that lost SMP together don't all return in the same
+second), gives up on a
 heartbeat that doesn't answer within 60 s instead of waiting for it, drops pooled
 connections after network errors (a restarted server leaves them dead), and looks up
 the server's name at most every 30 s while it doesn't resolve (often SMP itself is the
@@ -203,7 +236,9 @@ school's DNS), and falls back to the addresses that name had the last time it di
 DNS resolver (below) is the PC's DNS server, the name would otherwise be looked up through
 the very resolver that needs the server to answer. On top of that, a watchdog restarts the agent if nothing reached the
 server for 15 minutes (`SMP_AGENT_WATCHDOG_SECONDS` changes it, e.g. for tests); on
-Windows the service manager starts it again 5 s later.
+Windows the service manager starts it again 5 s later. Only time the PC is awake counts:
+after a sleep or hibernation (or a change of the clock) the server gets the full 15
+minutes again from the wake-up.
 
 ## Hybrid HTTPS (LAN first, public fallback)
 
@@ -216,8 +251,8 @@ is needed. Without `routes` in the config (local or online installs), or when `s
 is an IP address, nothing changes: the public route only.
 
 - **Needs an OS-trusted certificate** (Let's Encrypt, see D6 in the roadmap). On the
-  LAN route the agent accepts only a certificate the operating system trusts *for the
-  public hostname*: never the pinned (self-signed) certificate and never trust on first
+  LAN route the agent accepts only a certificate a trusted CA (Windows' store or the
+  agent's built-in Mozilla list) issued *for the public hostname*: never the pinned (self-signed) certificate and never trust on first
   use, so whatever answers at a private address has to prove it is the server. A
   server with only a self-signed certificate is simply never used over the LAN.
 - **Choosing:** a TCP connect to the LAN address (1.5 s at most) decides; the choice is
@@ -342,6 +377,13 @@ AAAA = `::1`, HTTPS/SVCB empty) while the LAN route is in use, and with `0.0.0.0
 SMP server's own name and rule zones go on as before, and with no list (an old server, or a
 teacher's unfiltered session) nothing changes.
 
+An alias of a blocked name is blocked too. The sinkhole does that for the unit's list (unless the
+asked name is on the allowlist); the extras of the PC's building, room or device it doesn't know,
+so the server also sends those on their own (`place_blocklist`) and the resolver checks every
+answer from a route: a CNAME or DNAME record that leads to one of them gets the blocked answer
+above (any other query type an empty NOERROR), never cached. The allowlist doesn't lift these
+extras, so it doesn't spare their aliases either.
+
 On Windows the agent also makes the PC use it (below); on Linux a fake backend only records what
 would be done, so no adapter is ever touched there.
 
@@ -352,17 +394,30 @@ would be done, so no adapter is ever touched there.
   not SMP's own tunnel adapter. Before the first change the agent writes `dns-restore.json` in the
   state folder (readable by SYSTEM and administrators only): per adapter GUID the static IPv4 and
   IPv6 name servers from the registry (`HKLM\SYSTEM\CurrentControlSet\Services\Tcpip{,6}\
-  Parameters\Interfaces\{GUID}\NameServer`; empty = DHCP) and the servers then in effect. An
+  Parameters\Interfaces\{GUID}\NameServer`; empty = DHCP) and the servers then in effect.
+  Loopback addresses (`127.0.0.0/8`, `::1`) are never recorded there, nor put back from an older
+  file: they can only be the resolver itself, and a PC put back on them would have no DNS. An
   entry of an adapter already changed is never overwritten, so applying again after a crash keeps
-  the originals. Then `SetInterfaceDnsSettings` (Windows 10 2004 or later; older Windows: logged,
-  the resolver just isn't used): IPv4 `127.0.0.1`, and for `fail_open` followed by the servers the
-  adapter had; IPv6 `::1` (+ the old ones for `fail_open`) when the resolver listens on `::1`, else
-  IPv6 is left alone. The resolver cache is flushed once. `adapters_ok` is true while every
-  physical adapter's first IPv4 DNS server is `127.0.0.1` (checked every 60 s; an adapter that
-  appears later, or one DHCP reset, is set again).
-- **Putting it back** uses only `dns-restore.json`: each adapter that still exists gets its
-  static strings back (empty = DHCP again), the file is deleted (entries that couldn't be restored
-  stay for the next try). It runs when the config switches DNS off, when the agent or the service
+  the originals. Like every state file of the agent (as `dns.json`) it is flushed to the disk
+  before it replaces the old one and kept twice (`.bak`); a file that can't be read at all, nor
+  its copy, is moved aside as `dns-restore.json.damaged`. Then `SetInterfaceDnsSettings` (Windows 10 2004 or later; older Windows: logged,
+  the resolver just isn't used): IPv4 `127.0.0.1` and IPv6 `::1` (when the resolver listens on
+  `::1`), nothing else, in both failure modes. The servers the adapter had are never kept behind
+  ours: Windows moves to a second server whenever the first is slow and stays there for minutes,
+  so one slow name would take the PC around the filter (an adapter an earlier agent left with them
+  behind ours is set again). On a PC without an IPv6 loopback (nobody can listen on `::1` there)
+  an adapter that has IPv6 DNS servers gets `::1` alone, where nothing answers, so Windows doesn't
+  ask the router's IPv6 servers around the resolver. The resolver cache is flushed once.
+  `adapters_ok` is true while every physical adapter's IPv4 DNS servers are `127.0.0.1` alone and
+  its IPv6 ones, if it has any, `::1` alone (Windows' `fec0:0:0:ffff::1-3` placeholders don't
+  count; checked every 60 s; an adapter that appears later, or one DHCP or a router advertisement
+  reset, is set again).
+- **Putting it back** uses only `dns-restore.json`: each adapter that exists gets its static
+  strings back (empty = DHCP again). An adapter that isn't there now (a USB or dock adapter that is
+  unplugged) but still has its settings under `Tcpip{,6}\Parameters\Interfaces\{GUID}` gets its
+  original `NameServer` values written there directly, so it has its own DNS when it is plugged in
+  again; an entry is dropped only when that key is gone (the adapter was removed). The file is
+  deleted (entries that couldn't be restored stay for the next try). It runs when the config switches DNS off, when the agent or the service
   stops (also if the agent thread is stuck: `run_service` restores from the file), at
   `smp-agent uninstall`, and at the agent's start when a `dns-restore.json` is there but there is
   no `dns.json` to start a resolver from (a crashed run's leftovers; with a `dns.json` the resolver
@@ -375,18 +430,33 @@ would be done, so no adapter is ever touched there.
   (REG_DWORD), Brave `HKLM\SOFTWARE\Policies\BraveSoftware\Brave\DnsOverHttpsMode` = `off`
   (REG_SZ) and, because Tor windows resolve names at the Tor exit and so bypass the DNS filter,
   `TorDisabled` = 1 (REG_DWORD), Vivaldi `HKLM\SOFTWARE\Policies\Vivaldi\DnsOverHttpsMode` = `off`
-  (REG_SZ). Opera reads no machine policy at all, so nothing can be written for it: the PC's
-  admins should block or not install it. What the agent wrote is recorded in `HKLM\SOFTWARE\SMP\AgentDnsPolicies`; turning
+  (REG_SZ), Chromium `HKLM\SOFTWARE\Policies\Chromium\DnsOverHttpsMode` = `off` (REG_SZ: Chromium
+  builds, portable and ungoogled ones included, read this key). A proxy set in the browser or in the
+  user's own Windows proxy settings (no administrator rights needed) resolves names at the proxy,
+  around the resolver, so the browsers are also told to connect directly: `ProxyMode` = `direct`
+  (REG_SZ) in the Chrome, Edge, Brave, Vivaldi and Chromium keys, and Firefox
+  `HKLM\SOFTWARE\Policies\Mozilla\Firefox\Proxy` `Mode` = `none` (REG_SZ) and `Locked` = 1
+  (REG_DWORD). A school whose browsers must use a proxy sets these by group policy (an existing
+  value is left alone; a proxy bypasses the DNS filter anyway, as names are resolved there). Agents
+  that upgrade write the new values at the next start of the resolver. Opera reads no machine policy
+  at all, so nothing can be written for it: the PC's admins should block or not install it (see
+  "What the filter can't catch" below). What the agent wrote is recorded in `HKLM\SOFTWARE\SMP\AgentDnsPolicies`; turning
   DNS off (or `dns-restore`, or uninstall) deletes only recorded values that still hold exactly
   what was written. Switching off always asks for this, even when the resolver never got its policies
   written (a failed or half-done write); `dns-restore` and uninstall remove the policies even when
   the adapters can't be restored (they then report the adapter error).
 - **Sockets** are bound with `SO_EXCLUSIVEADDRUSE` (no other program can bind port 53 on the same
-  address). While another program owns port 53 the state is `bind_failed`, nothing is changed
+  address). While another program owns port 53, on `127.0.0.1` or on `[::1]` (a PC without an IPv6
+  loopback only needs IPv4), the state is `bind_failed`, nothing is changed
   (except that adapters a crashed run left pointing at us are restored: with `fail_open` at the
   first failure, with `fail_closed` only when the bind failed a second time, a minute later, and
   only adapters of an earlier run, never those this run pointed itself), and the bind is retried
-  every minute.
+  every minute. The program holding the port is looked up (`GetExtended{Udp,Tcp}Table`, IPv4 and
+  IPv6): a signed-in user's program is named in the state report, and stopped when the policy's
+  `stop_port_holders` says so; a service (session 0) is left alone. The table names the process
+  that *made* the socket: when that process has exited (the socket may live on in a program it
+  handed it to), can't be opened, or started after the socket was made (its id now belongs to
+  another process), the holder is reported as unknown and nothing is stopped.
 
 ```json
 "agentdns": {"enabled": true, "failure_mode": "fail_open",
@@ -406,7 +476,7 @@ would be done, so no adapter is ever touched there.
   `0.0.0.0`, a root zone in `rules`...) is *invalid*: logged once, resolver stays off, `dns.json`
   untouched. `tunnel` is there only while the tunnel is enabled for the PC; `block_ip` may be
   `""`; `listen.port` is for tests; `rules` is optional (Phase 6 sends the AD zone);
-  `browser_blocklist` (and `browser_blocklist_truncated`) are optional too, and a bad list never
+  `browser_blocklist` (and `browser_blocklist_truncated`, `place_blocklist`) are optional too, and a bad list never
   makes the section invalid (see the end of this section). Unknown keys are ignored.
 - **`dns.json`** (state folder, same permissions as `agent.json`): the last good section. The
   resolver starts from it at boot, before the first heartbeat. Only a config the *server*
@@ -415,12 +485,17 @@ would be done, so no adapter is ever touched there.
   DNS settings back, but keeps `dns.json` (a pending device that was never approved never gets
   as far as a config, so it deletes nothing either).
 - **Routes** (`resolver.rs`): LAN, tunnel, DoH, each as the config offers them. LAN and tunnel
-  wait 1.5 s, DoH 3 s (its first connection includes a TLS handshake through the relay). The
-  route that answered last is tried first (sticky); when it fails the others are tried at once; a
-  failed route is skipped for 5 s (with all of them skipped a query fails at once). A SERVFAIL or
-  REFUSED answer isn't an answer: the next route is asked. Better routes are looked at again
-  (with a probe query for `probe.smp-agent.test`) every 5 minutes, 30 s after a failover, and
-  when the network or the route to the server changed (`Client::net_epoch`). The DoH query is
+  wait 3 s (longer than the sinkhole's own 2 s per upstream server, so a name whose servers don't
+  answer gets the sinkhole's SERVFAIL rather than a timeout), DoH 4 s (its first connection
+  includes a TLS handshake through the relay). The route that answered last is tried first
+  (sticky); when it fails the others are tried at once; a failed route is skipped for 5 s (with
+  all of them skipped a query fails at once). A timeout counts against the name, not the route,
+  while the route replied to anything in the last 5 s or replies to the probe query at once: then
+  only that name fails (SERVFAIL, kept 5 s) and every other name still goes over that route. A
+  SERVFAIL or REFUSED answer isn't an answer: the next route is asked. Better routes are looked at
+  again (with a probe query for `probe.smp-agent.test`) every 5 minutes, 30 s after a failover,
+  and when the network or the route to the server changed (`Client::net_epoch`); when the route
+  in use failed and nothing replied since, all of them, at once and then every 30 s. The DoH query is
   the DNS message with ID 0 as the body of a signed `POST` (`Client::post_bytes`, content type
   `application/dns-message`) to the fixed `doh.path`; the answer is the raw message. All routes
   failing = SERVFAIL (kept 5 s), never a hang.
@@ -443,7 +518,7 @@ would be done, so no adapter is ever touched there.
   missing = empty) and when the network changes, besides when the adapters are pointed at the
   resolver or put back. An unchanged section (the heartbeat sends it every time) flushes nothing.
 - **Rule zones** (`rules`): names at or below the zone (whole labels: `dc1.ad.x` yes, `bad.x`
-  no; the longest zone wins) go to the zone's servers instead, 1.5 s each, no TTL floor, failures
+  no; the longest zone wins) go to the zone's servers instead, 3 s each, no TTL floor, failures
   not cached, and a failed server is skipped for 2 s, so the zone fails fast until the tunnel is up.
 - **The server's own name** can't go over DoH (DoH needs it): it is tried on LAN and tunnel, and
   when nothing answers, answered from the addresses the agent last connected to (TTL 60, shown as 30, not cached).
@@ -456,14 +531,18 @@ would be done, so no adapter is ever touched there.
 - **Limits**: UDP: 16 worker threads, a queue of 128 (the rest is dropped); TCP: one thread per
   connection, at most 64, dropped after 10 s idle or 5 s for a half-sent message. Names under
   `.invalid` are answered NXDOMAIN at once (that is also the start-up self-test).
-- **Lifecycle** (`worker.rs`): bind both loopback addresses (IPv4 is required, IPv6 optional; a
-  failure is `bind_failed` and retried every 60 s with the adapters untouched) -> start, send one
+- **Lifecycle** (`worker.rs`): bind both loopback addresses (IPv4 is required, IPv6 too unless the
+  PC has no IPv6 loopback; a failure is `bind_failed` and retried every 60 s with the adapters untouched) -> start, send one
   test query through the real socket (any answer counts) -> only then `point_adapters` (retried 5 s
   ... 5 min while the resolver serves) and `browser_policies(true)` -> every 60 s (and after a
   network change) `adapters_ok()`, else point them again. Switching off, stopping the agent or
   dropping the capability puts the DNS settings back FIRST and then closes the sockets (under a
   second). If the listeners die or can't be bound again, `fail_open` restores the settings at once,
-  `fail_closed` leaves them. `fail_open` also restores settings that a crashed earlier run left
+  `fail_closed` leaves them. `fail_open` also restores them while no route to the sinkhole replies
+  to anything, not even to the probe of every route, for 45 s (`fallback_after`; state `degraded`,
+  reported as `adapter_failed` with the reason), and points the adapters at the resolver again as
+  soon as a route replies (the probe goes on every 30 s) or the network or the config changes. A
+  slow name can't bring this about: the sinkhole still replies to the probe. `fail_open` also restores settings that a crashed earlier run left
   pointing at a resolver that can't start now; `fail_closed` does too, but only after the bind
   failed twice in a row (one `bind_retry`, 60 s, apart, counted after the first 30 s of the agent's life,
   during which a failed bind is only retried every 1.5 s): right after an agent update the old
@@ -475,8 +554,8 @@ would be done, so no adapter is ever touched there.
   bind_failed`, current route, `adapters_set`, last error) is for a later step (the heartbeat).
   State changes are logged once each: lines starting with `dns:` in `agent.log`.
 - **Backend** (`capabilities/dns/backend.rs`, `DnsBackend`): `bind_udp`, `bind_tcp`,
-  `point_adapters(listen, mode)` (fail_open keeps the old servers behind ours, fail_closed doesn't;
-  snapshot first; idempotent), `adapters_ok`, `restore_adapters`, `browser_policies(on)`,
+  `point_adapters(listen)` (our addresses alone, in both failure modes; snapshot first;
+  idempotent), `adapters_ok`, `restore_adapters`, `browser_policies(on)`,
   `browser_blocklist(domains)` (the worker hands it the config's list while the listeners run,
   again after a change or a failure, and an empty one at the end; see "Known limitation" below).
   `platform::dns_backend()` makes it: the Windows stub, or on Linux `backend::fake::FakeBackend`.
@@ -492,15 +571,15 @@ and `dig @127.0.0.1 -p 15353 www.example.org`; `RUST_LOG=smp_agent=debug` shows 
 Not tried on a real Windows PC yet (compile-checked only): everything in `platform/win/dns.rs` and
 `registry.rs`. The decisions behind it (`adapters.rs`, `policies.rs`) run in the Linux tests against
 in-memory fakes. To try it: on a test PC with the server's `agentdns` section on, `ipconfig /all`
-should show `127.0.0.1` first (then the old servers with `fail_open`) on the Ethernet/Wi-Fi adapter
+should show `127.0.0.1` alone (and `::1`) on the Ethernet/Wi-Fi adapter
 and nothing changed on the "SMP" or virtual adapters; `nslookup` works and a blocked site shows the
 block page; `smp-agent dns-restore` puts everything back (`ipconfig /all` as before). Unverified
 details to look at: that an empty server string really switches an adapter back to DHCP, the
 `HardwareInterface` bit, and the policy names (Edge's are from Microsoft's page; Chrome's and
 Firefox's from memory/summaries).
 
-Tried on a Windows 10 VM in the lab (2026-11-29): the adapter shows `127.0.0.1, <previous server>`
-(`fail_open`), the "SMP" adapter has no DNS server, AD names resolve through the rule to the DC,
+Tried on a Windows 10 VM in the lab (2026-11-29, with an earlier agent, which still kept the
+previous server behind ours with `fail_open`): the adapter shows `127.0.0.1, <previous server>`, the "SMP" adapter has no DNS server, AD names resolve through the rule to the DC,
 blocked names answer the block page address on the LAN.
 
 ### Known limitation: HTTPS sites don't show the block page
@@ -513,7 +592,7 @@ of the block page. Every DNS filter has this limit. Off the LAN it shows as "can
 instead (the `0.0.0.0` rewrite above). Plain `http://` sites do get the block page.
 
 Built: the agent also writes SMP's own block list into the browsers' enterprise policies, so
-Chrome, Edge, Brave, Vivaldi and Firefox show their own "blocked by your organization" page for a blocked
+Chrome, Edge, Brave, Vivaldi, Chromium and Firefox show their own "blocked by your organization" page for a blocked
 site, HTTPS and HSTS included (the DNS block page still serves everything else). Rejected: an SMP
 root certificate on every PC so the block page can impersonate any site (whoever has the
 server's CA key could then intercept HTTPS on every school PC). How it works and where it stops:
@@ -545,6 +624,7 @@ server's CA key could then intercept HTTPS on every school PC). How it works and
   | Edge | `SOFTWARE\Policies\Microsoft\Edge\URLBlocklist` | `friv.com` | `.friv.com` |
   | Brave | `SOFTWARE\Policies\BraveSoftware\Brave\URLBlocklist` | `friv.com` | `.friv.com` |
   | Vivaldi | `SOFTWARE\Policies\Vivaldi\URLBlocklist` | `friv.com` | `.friv.com` |
+  | Chromium | `SOFTWARE\Policies\Chromium\URLBlocklist` | `friv.com` | `.friv.com` |
   | Firefox | `SOFTWARE\Policies\Mozilla\Firefox\WebsiteFilter\Block` | `*://*.friv.com/*` | `*://friv.com/*` |
 
   Check in the browser: `chrome://policy`, `edge://policy`, `brave://policy`, `vivaldi://policy`,
@@ -553,17 +633,25 @@ server's CA key could then intercept HTTPS on every school PC). How it works and
 - **Ownership**, like the secure-DNS values above: a list key that already exists and isn't ours
   (the school's group policy, a hand-made value) is never touched, only logged. What the agent
   wrote is recorded in `HKLM\SOFTWARE\SMP\AgentDnsPolicies` (`chrome_url_blocklist`,
-  `edge_url_blocklist`, `brave_url_blocklist`, `vivaldi_url_blocklist`, `firefox_website_filter`:
+  `edge_url_blocklist`, `brave_url_blocklist`, `vivaldi_url_blocklist`, `chromium_url_blocklist`, `firefox_website_filter`:
   a fingerprint of the values, or `writing` in the middle of a change). A list someone changed after the agent wrote it is theirs from then on.
+  Earlier agents took their own list of 10 or more entries for someone else's and left it
+  as it was; such a list (no record, values `1` to `n`, the same domains in the same order in
+  Firefox's list and in a Chromium browser's list, each in that browser's format) is taken back,
+  then updated or removed as usual.
   Turning DNS off, stopping the agent or service, `smp-agent uninstall` and `smp-agent
   dns-restore` delete the values and the key of the lists the agent wrote, and the agent's start
   with no resolver config does the same for leftovers of a crashed run. A school allowlist policy
   of its own (Chrome `URLAllowlist`, Firefox `Exceptions`) still wins over our entries.
-- **Config checking.** `browser_blocklist` is checked as a whole: more than 1000 entries, an
-  entry that isn't a plain lower-case domain name (at least two labels, no IP address, nothing
-  that means something in a policy pattern), or a duplicate rejects the list, and the browsers get
-  none (logged). The rest of the section still works: a bad list never switches the resolver off.
-- **Limits.** Only Chrome, Edge, Brave, Vivaldi and Firefox, and only on Windows, and only while
+- **Config checking.** `browser_blocklist` is checked entry by entry: an entry that isn't a plain
+  lower-case domain name (at least two labels, a last label that isn't all digits, nothing that
+  means something in a policy pattern) is dropped and the others are used; a name that is there
+  twice is used once (with its subdomains if either entry has them); entries beyond 1000 are
+  dropped. What was dropped is logged and sent in the state report (`browser_list_problem`,
+  left out when there is nothing to say; an older server ignores it). Only a value that isn't a
+  list leaves the browsers without one. The rest of the section still works: a bad list never
+  switches the resolver off.
+- **Limits.** Only Chrome, Edge, Brave, Vivaldi, Chromium and Firefox, and only on Windows, and only while
   the agent's DNS feature is on for the PC. Opera reads no machine policy (nothing to write: the
   PC's admins should block or not install it), other browsers and private
   or portable copies that ignore machine policy are not covered. The browsers' page is theirs
@@ -594,7 +682,7 @@ keeps its meaning, and an old server or an old agent never sees the other's part
 - **Staff.** The server never sends the key to an unfiltered staff session, and the agent ignores it
   when the section says `unfiltered` (a teacher's session is never in allow-only).
 - **Browsers.** While the mode is on the browsers' lists get block-everything plus the names as
-  exceptions, so an HTTPS site doesn't just show a certificate error: Chrome, Edge, Brave and Vivaldi
+  exceptions, so an HTTPS site doesn't just show a certificate error: Chrome, Edge, Brave, Vivaldi and Chromium
   `URLBlocklist` `*` + `URLAllowlist` (`example.com` covers the host and its subdomains); Firefox
   `WebsiteFilter\Block` `<all_urls>` + `WebsiteFilter\Exceptions` (`*://*.example.com/*`). The school's
   block list stays in the block lists (a more specific block wins in the Chromium browsers). The values
@@ -608,7 +696,7 @@ keeps its meaning, and an old server or an old agent never sees the other's part
 - **Bookmarks.** The students can't search for the allowed sites, so the key may also carry
   `"bookmarks": ["wikipedia.org", ...]` (the policy's own sites and the room's quick adds, at most 100,
   not the essentials). While there is at least one, the browsers get a managed bookmarks folder "SMP" and a
-  bookmarks bar that is always shown: Chrome, Brave and Vivaldi `ManagedBookmarks` + `BookmarkBarEnabled` 1;
+  bookmarks bar that is always shown: Chrome, Brave, Vivaldi and Chromium `ManagedBookmarks` + `BookmarkBarEnabled` 1;
   Edge `ManagedFavorites` + `FavoritesBarEnabled` 1; Firefox `ManagedBookmarks` + `DisplayBookmarksToolbar`
   `always`. The list is JSON text (`[{"toplevel_name":"SMP"},{"name":"wikipedia.org","url":"https://wikipedia.org/"}]`).
   An invalid or repeated entry is dropped, not the mode. Same ownership rules as the lists (marks
@@ -616,6 +704,32 @@ keeps its meaning, and an old server or an old agent never sees the other's part
   is the school's is left alone, a changed one is not deleted, and ours go when the mode ends, DNS goes
   off, the agent stops or uninstalls, and by `smp-agent dns-restore`. No key, an unusable `allow_only` and
   a teacher's session mean no bookmarks.
+
+### What the filter can't catch
+
+The resolver, the browser policies above and the sinkhole's built-in list of DNS-over-HTTPS
+servers close the common ways around the DNS filter, not all of them:
+
+- **DNS over HTTPS the list doesn't know, or by IP address.** The built-in list
+  (`BUILTIN_BLOCKLIST` in `server/smp/modules/dns/domains.py`, the same in the sinkhole) holds
+  the well-known public providers; a new or private one gets through until it is added to the
+  school's block list, and DoH to an address (`https://1.1.1.1/dns-query`) can't be blocked by
+  name at all. Blocking the known DoH addresses (and Tor) is a job for the school's firewall or
+  gateway; SMP doesn't do it.
+- **Browsers that ignore the machine policies**: Opera and Opera GX (with its built-in VPN),
+  Yandex, Firefox forks (LibreWolf, Waterfox...), Tor Browser, and portable copies that don't read
+  `HKLM\SOFTWARE\Policies` (Chromium builds read the Chromium key above). Their own secure DNS
+  and proxy settings stay as they are, and they get no block list. Block them with AppLocker, WDAC
+  or software restriction policies.
+- **VPN and proxy programs that need no administrator rights** (user-level VPN clients, SOCKS
+  proxies, SSH tunnels, a proxy set in any program other than the browsers above): their traffic,
+  and so their name lookups, go around the PC's DNS.
+- **A program that keeps port 53** across an agent restart is named in the state report and
+  stopped with `stop_port_holders`; one that got its socket from a process that has exited can't be
+  identified and isn't stopped: the resolver stays `bind_failed` on that PC until the program is
+  gone (sign the user out, or restart the PC).
+- **Administrators** of the PC can undo all of it; devices that aren't SMP PCs (phones, own
+  laptops) get only the sinkhole, and only when they use the school's DNS.
 
 ### DNS after an agent update
 
@@ -638,22 +752,44 @@ SMP; admins upload the installers there). Everything runs as SYSTEM, without a w
   doesn't start at once), and every 30 minutes (a program someone uninstalled comes
   back; failed ones are retried). One package at a time.
 - **How:** the package's detection rule says whether it's there (.msi: its product code;
-  else a registry key under HKLM or a file). If something needs doing, the installer is
+  else a registry key under HKLM, a value of it, its data equal to a text or at least a
+  version, compared number by number; or a file). If something needs doing, the installer is
   downloaded from SMP (signed, continues where it stopped; SMP lets a few PCs download at
   once and tells the others to wait), checked (size, SHA-256), and run:
   `msiexec /i <file> /qn /norestart /l*v <log>` plus the package's arguments, or the
-  .exe with its arguments. Exit code 0 is success, 3010/1641 success with a restart
+  .exe with its arguments, with a temporary folder of its own (`TEMP`, `TMP` and the
+  working folder: `software\tmp\run-...`, SYSTEM and administrators only, deleted by a later
+  run after 6 hours). An .exe's uninstall command must quote a program path that may
+  contain spaces (`"C:\Program Files\X\uninst.exe" /S`); unquoted, only a bare name or a
+  path ending in `.exe` is accepted, else the removal fails with that reason. Exit code 0 is success, 3010/1641 success with a restart
   needed, 1618 "another installation is running" (tried again in 5 minutes). Then the
-  rule is checked again and SMP gets the result.
+  rule is checked again and SMP gets the result. An .msi's product code is read from each
+  new file (an upgrade usually changes it), unless SMP sent it with the package
+  (*file_product_code*, read when it was uploaded): then a PC that is to remove the package,
+  or that has it already, needn't download the installer for it. A removal looks for the
+  current file's code and an older file's. A program the rule doesn't find after a "restart needed" exit code isn't
+  installed again before the restart; still missing after it, it is a failure.
 - **Restart:** only if the package says so (*always*, or *if required* and the installer
   asked): Windows shows its own countdown with a message (*reboot_warning_s*, 30 s when
   nobody is logged on). With *never*, SMP shows "restart pending" until the PC restarts.
+  The restart is asked for at the end of the round; a round cut short by a new list or an
+  agent restart leaves it in `software.json`, and the next round in the same boot asks for it.
 - **Failures** wait 1, 2, 4, ... up to 24 hours before the next try, unless an admin
-  changes the package.
+  changes the package. Also failures: a download that doesn't match the announced size and
+  SHA-256, an installer file missing on the server ("upload the package's file again"), and
+  too little disk space (the download must leave 1 GB free; checked before it starts, and a
+  download that fills the disk deletes its partial file). A package this agent refuses to
+  touch (e.g. arguments with control characters) is reported as failed with the reason.
+- **Boots** are told apart by the boot time Windows had when first asked in that boot
+  (kept in the volatile key `HKLM\SOFTWARE\SMP\Boot`): a correction of the clock is no
+  restart.
 - **Removing:** only when SMP says *remove* (a deleted assignment leaves the program).
 - Files: `C:\ProgramData\SMP\software\` (downloads, deleted after a successful
   installation; `logs\<package id>.log` is the Windows Installer log) and
-  `software.json` (what SMP installed, product codes, failures, pending restarts).
+  `software.json` (what SMP installed, product codes, failures, pending restarts). Like
+  every state file of the agent it is flushed to the disk before it replaces the old one,
+  and kept twice (`.bak`): a copy a power cut damaged is replaced by the other when read
+  (and kept as `.damaged`).
 
 ## Domain join
 
@@ -683,7 +819,10 @@ Every change of state is reported (`POST /api/v1/domainjoin/agent/report`): `uns
 (Windows Home can't join), `invalid_name` (the name isn't a NetBIOS name of at most 15
 letters, digits and `-`, not starting or ending with `-`: **never renamed**, rename the PC), `joined_other_domain` (left
 alone), `joined_pending_reboot`, `joined`, `trust_broken` (see below), `failed` (one English
-line; the fetch is retried after 1, 2, 4, ... 30 minutes).
+line; the fetch is retried after 1, 2, 4, ... 30 minutes). A PC in a workgroup that the server
+has as joined (reinstalled from an image and approved as the same device, or taken out of
+the domain by hand) reports `failed` too, without waiting for join data: the server then
+makes new join data for it, reusing its account.
 A failed **leave** is retried the same way, but an admin's "Retry leaving" in SMP skips the
 pause: the agent treats the server's state moving from `leave_failed` back to `leaving` as news, drops
 its back-off and tries the unjoin at once. (Its other changes of that state follow its own
@@ -728,7 +867,10 @@ recorded that way are ever deleted, and never one who is logged on. A guest sess
 group not known yet) is caught by the optional `"guest_sids"` of the same section (the SIDs of all guest users of the
 school, at most 10000): in every pass a profile on the PC (`ProfileList`) with one of these SIDs is deleted too, unless
 that user is logged on. The list is kept in `guest-profiles.json` like the group, so a boot without the server still
-wipes; an answer without it clears it, and invalid entries are ignored. Log: `guest profile ... wiped` in agent.log.
+wipes; an answer without it clears it, and invalid entries are ignored. A SID that leaves the list (the guest was
+deleted on the server) is recorded like a seen guest first, so a profile of it still on the PC is deleted once. The
+server sends these keys whether or not Monitoring is on for the unit (then in a `classroom` section with
+`"active": false`; an older server sent them only while it was on). Log: `guest profile ... wiped` in agent.log.
 
 ## How it works
 
@@ -790,9 +932,23 @@ wipes; an answer without it clears it, and invalid entries are ignored. Log: `gu
   within a second, so each carries a request number in its signed URL (`?n=`): identical
   requests would otherwise have identical signatures, which the server refuses as replays.
   Blocking the student's input reuses the lock's keyboard/mouse hooks, which then let
-  through only injected events carrying the helper's secret random stamp (put on every
-  event it injects for the teacher); the helper alone decides what is blocked
-  (`platform/win/helper.rs`, `Blocking`; `input_block.rs`).
+  through only injected events that Windows doesn't mark as injected by a lower-integrity
+  process and that carry the helper's random stamp (put on every event it injects for the
+  teacher, drawn again for every block; readable by the window that gets the input, so it
+  is only the second check); the helper alone decides what is blocked
+  (`platform/win/helper.rs`, `Blocking`; `input_block.rs`). While input is blocked (also
+  during a lock) the helper switches the screen back to the user's own desktop whenever
+  it is on another one (one a program made), every 250 ms.
+- **What the screen really shows:** while a lock is wanted or the room is watched, the
+  lock capability asks the helper every 2 s (`STATUS` on the pipe: the lock window and the
+  input block are up; the screen is on a desktop a program made) and reports it to SMP
+  (`POST /api/v1/classroom/agent/screen-state`) when it changes and every minute while it
+  says something. SMP marks a locked PC whose lock didn't come up, and a PC on another
+  desktop (where the pictures and the lock don't reach). A server without the endpoint
+  answers 404 and nothing else happens. The service starts the helper from its own program
+  file (`platform::own_program`): during an update's hand-over the file at its path is
+  already the new version, which may not speak the same pipe protocol, so then it starts
+  the renamed old one, or none until the update's restart.
   Traffic: only the one controlled PC, about 2-6 Mbit/s at 5 pictures a second while the
   screen changes, almost nothing while it doesn't.
 
@@ -812,7 +968,7 @@ agent/
       core/                     platform-independent, unit-tested on Linux
         identity.rs             the device's P-256 key, fingerprint, request signing
         state.rs                agent.json: server, wrapped key, certificate pin, device id
-        tls.rs                  which server certificates are accepted (pinning; strict on the LAN)
+        tls.rs                  which server certificates are accepted (CAs, pinning; strict on the LAN)
         route.rs                hybrid HTTPS: LAN address, probing, the resolver (LAN first),
                                 the server name's last good addresses
         api.rs                  signed requests to the server: JSON, screen frames,
@@ -853,6 +1009,7 @@ agent/
       platform/                 OS-specific bits behind one interface
         generic.rs              Linux (development, tests, demo PCs with a fake screen)
         helper_protocol.rs      service <-> helper messages (tested on Linux)
+        log_file.rs             the service's log files, moved to .old at 5 MB (tested on Linux)
         state_dir.rs            which folder holds the identity and logs (C:\ProgramData\SMP,
                                 or SMP-1, ... when someone else made that one; tested on Linux)
         win/                    Windows: service, session helper, capture, tray, lock window,

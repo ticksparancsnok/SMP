@@ -10,6 +10,8 @@ remember. Each problem has a stable code; the web UI shows it in the user's
 language, other clients get the English message.
 """
 
+import unicodedata
+
 from smp.core.errors import Problem
 
 MIN_LENGTH = 8
@@ -41,6 +43,9 @@ def password_problem(password: str, username: str = "") -> Problem | None:
         # Not stripped silently (that would change someone's secret behind their
         # back); usually a copy-paste accident, so say so.
         return Problem("password.surrounding_space", "The password must not start or end with a space.")
+    if any(unicodedata.category(c) == "Cc" for c in password):
+        # Can't be typed at a Windows logon, and the domain refuses them: refused for local-only users too.
+        return Problem("password.control_character", "The password must not contain control characters (such as a tab).")
     if len(password) < MIN_LENGTH:
         return Problem(
             "password.too_short", f"The password must be at least {MIN_LENGTH} characters long.", {"min": MIN_LENGTH}

@@ -17,6 +17,13 @@
 # wildcard to this client and an exact name another school registered still wins over it.
 # Empty (the default): just SMP_PUBLIC_HOSTNAME, as before. The UDP proxy stays one.
 #
+# The token: the file SMP_FRP_TOKEN_FILE names (the compose secret frp_token, written from .env by install.sh), or
+# SMP_FRP_TOKEN itself (an older compose file).
+#
+# `entrypoint.sh --health` is the container's healthcheck: frpc runs and holds a TCP connection to frps's port, which it
+# only keeps while it is logged in (it has no admin API here to ask). It says nothing about whether frps accepted the
+# route (install.sh reads that from the log).
+#
 # By default frpc encrypts the link to frps (TLS) but does not check frps's certificate.
 # SMP_FRP_TLS_VERIFY=true makes it check it: against the CA in SMP_FRP_CA_B64 (a private CA),
 # or against the system's CA list when no CA is given (frps has a publicly trusted
@@ -27,13 +34,22 @@ set -f  # domain names may hold `*`: never let the shell expand it as a file pat
 
 conf=${SMP_FRPC_CONF:-/run/frpc/frpc.toml}
 
+if [ "${1:-}" = --health ]; then
+    pidof frpc >/dev/null || exit 1
+    # an ESTABLISHED (state 01) connection whose remote port is frps's (hex in /proc/net/tcp*)
+    hex=$(printf ':%04X' "${SMP_FRP_SERVER_PORT:-7000}" 2>/dev/null) || exit 1
+    proc=${SMP_FRPC_PROC_NET:-/proc/net}
+    cat "$proc/tcp" "$proc/tcp6" 2>/dev/null | awk -v p="$hex" 'substr($3, length($3) - 4) == p && $4 == "01" { f = 1 } END { exit !f }'
+    exit
+fi
+
 # A configuration error is not a crash: say what is wrong, then wait (restarting would
 # only repeat the message). `docker compose ps` shows the container unhealthy meanwhile.
-# Fix .env, then `docker compose --profile frp up -d` recreates it.
+# Fix .env, then `./install.sh --local` writes the token's file again and restarts it.
 misconfigured() {
     while :; do
         echo "smp-frpc: NOT STARTED: $*" >&2
-        echo "smp-frpc: fix .env, then run: docker compose --profile frp up -d" >&2
+        echo "smp-frpc: fix .env, then run: ./install.sh --local" >&2
         [ "${SMP_FRPC_DRY_RUN:-0}" = 1 ] && exit 1
         sleep 3600
     done
@@ -42,6 +58,9 @@ misconfigured() {
 addr=${SMP_FRP_SERVER_ADDR:-}
 port=${SMP_FRP_SERVER_PORT:-7000}
 token=${SMP_FRP_TOKEN:-}
+if [ -z "$token" ] && [ -n "${SMP_FRP_TOKEN_FILE:-}" ] && [ -f "$SMP_FRP_TOKEN_FILE" ]; then
+    token=$(cat "$SMP_FRP_TOKEN_FILE") || misconfigured "SMP_FRP_TOKEN_FILE ($SMP_FRP_TOKEN_FILE) can't be read"
+fi
 tls=${SMP_FRP_TLS:-true}
 host=${SMP_PUBLIC_HOSTNAME:-}
 domains=$(printf '%s' "${SMP_FRP_DOMAINS:-}" | tr ',' ' ' | tr -s ' \t' ' ' | sed 's/^ //; s/ $//')

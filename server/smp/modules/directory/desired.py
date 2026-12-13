@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from smp.core.roles import GUEST, ROLE_DEFS, SCOPE_BUILDING, SCOPE_ROOM
 from smp.core.usernames import BUILTIN_ACCOUNTS
 from smp.modules.directory import naming
+from smp.modules.directory.models import KIND_GROUP, KIND_OU, KIND_ROLEGROUP, KIND_USER
 from smp.modules.directory.snapshot import Snapshot, SUser
 
 # Keys of the fixed OUs
@@ -70,6 +71,7 @@ class DComputer:
     sam: str  # "<NAME>$" (to adopt an account that is not mapped yet), "" when the name is unknown
     ou: str  # key of the OU the account belongs in: r:<room id> | unassigned
     building_ids: tuple[uuid.UUID, ...] = ()
+    disabled: bool = False  # retired in SMP while its PC still holds the account: disabled (SComputer.disable)
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,8 @@ class Desired:
     computers: list[DComputer] = field(default_factory=list)
     # Every device key that has a computer account and still exists in SMP: a mapped computer not in this set is deleted in SMP.
     present_computers: set[str] = field(default_factory=set)
+    # objectSid (upper case) -> the device key whose domain join holds that computer account (snapshot.computer_sids)
+    computer_sids: dict[str, str] = field(default_factory=dict)
     # Every user key SMP has and the directory should have (including those that could not be given a
     # name this time): a mapped user that is not in this set is deleted in SMP.
     present_users: set[str] = field(default_factory=set)
@@ -106,6 +110,9 @@ class BuildContext:
     taken_sam: set[str] = field(default_factory=set)  # lower-case names used outside OU=SMP (and by unmanaged objects)
     taken_upn: set[str] = field(default_factory=set)
     mapped_sam: dict[str, str] = field(default_factory=dict)  # user key -> the name the account has now
+    # (kind, key) -> (key of the OU it is in, None: not an OU of ours; its CN or OU name) of each mapped object now
+    # (sync.current_names): an object keeps a name it has already when a newcomer's name is the same to Samba
+    current: dict[tuple[str, str], tuple[str | None, str]] = field(default_factory=dict)
 
 
 def computer_ou_key(room_id: uuid.UUID | None, room_keys: set[uuid.UUID] | frozenset[uuid.UUID]) -> str:
@@ -146,15 +153,27 @@ def build(snap: Snapshot, ctx: BuildContext) -> Desired:  # noqa: PLR0915
         DOu(OU_COMPUTERS, None, "Computers"), DOu(OU_NO_BUILDING, OU_COMPUTERS, NO_BUILDING_NAME),
         DOu(OU_UNASSIGNED, OU_COMPUTERS, UNASSIGNED_NAME),
     ]
+    def keep(alloc: naming.NameAllocator, kind: str, key: str, alloc_key: str, parent: str | None, name: str) -> None:
+        """The object has this name (as Samba compares names) where it belongs already: it keeps it (NameAllocator.claim)."""
+        cur = ctx.current.get((kind, key))
+        if cur is not None and cur[0] == parent and naming.rdn_key(cur[1]) == naming.rdn_key(name):
+            alloc.claim(name, alloc_key)
+
     building_alloc = naming.NameAllocator((NO_BUILDING_NAME, UNASSIGNED_NAME))
     buildings = sorted(snap.buildings, key=lambda b: (b.created_at, b.id))
+    for b in buildings:
+        keep(building_alloc, KIND_OU, f"b:{b.id}", str(b.id), OU_COMPUTERS, naming.clean_rdn(b.name))
     for b in buildings:
         out.ous.append(DOu(f"b:{b.id}", OU_COMPUTERS, building_alloc.take(naming.clean_rdn(b.name), str(b.id))))
     room_alloc: dict[str, naming.NameAllocator] = defaultdict(naming.NameAllocator)
     known_buildings = {b.id for b in buildings}
     room_building: dict[uuid.UUID, uuid.UUID] = {}
-    for r in sorted(snap.rooms, key=lambda r: (r.created_at, r.id)):
-        parent = f"b:{r.building_id}" if r.building_id in known_buildings else OU_NO_BUILDING
+    rooms = sorted(snap.rooms, key=lambda r: (r.created_at, r.id))
+    room_parent = {r.id: f"b:{r.building_id}" if r.building_id in known_buildings else OU_NO_BUILDING for r in rooms}
+    for r in rooms:
+        keep(room_alloc[room_parent[r.id]], KIND_OU, f"r:{r.id}", str(r.id), room_parent[r.id], naming.clean_rdn(r.name))
+    for r in rooms:
+        parent = room_parent[r.id]
         if r.building_id in known_buildings:
             assert r.building_id is not None
             room_building[r.id] = r.building_id
@@ -181,6 +200,15 @@ def build(snap: Snapshot, ctx: BuildContext) -> Desired:  # noqa: PLR0915
 
     roles_alloc = naming.NameAllocator()
     for role in _role_order():
+        keep(roles_alloc, KIND_ROLEGROUP, f"role:{role}", f"role:{role}", OU_ROLES, naming.role_group_sam(role))
+    keep(roles_alloc, KIND_ROLEGROUP, STAFF_GROUP_KEY, STAFF_GROUP_KEY, OU_ROLES, "SMP-Staff")
+    building_roles = [r for r in _role_order() if ROLE_DEFS[r].scopes & {SCOPE_BUILDING, SCOPE_ROOM}]
+    for b in buildings:
+        for role in building_roles:
+            suffix = f" - {naming.role_plural(role)}"
+            keep(roles_alloc, KIND_ROLEGROUP, f"b:{b.id}:{role}", f"b:{b.id}:{role}", OU_ROLES,
+                 naming.clean_rdn(b.name, naming.RDN_MAX - len(suffix)) + suffix)
+    for role in _role_order():
         if (sam := group_sam(naming.role_group_sam(role), f"role {role}", f"role:{role}")) is not None:
             cn = roles_alloc.take(sam, f"role:{role}")
             out.groups.append(DGroup(f"role:{role}", "rolegroup", OU_ROLES, cn, sam,
@@ -190,7 +218,6 @@ def build(snap: Snapshot, ctx: BuildContext) -> Desired:  # noqa: PLR0915
         out.groups.append(DGroup(STAFF_GROUP_KEY, "rolegroup", OU_ROLES, roles_alloc.take(sam, STAFF_GROUP_KEY), sam,
                                  "Staff: everyone in OU=Staff (users with the directory.staff_session permission)",
                                  frozenset(user_keys[u.id] for u in users if place[u.id] == OU_STAFF)))
-    building_roles = [r for r in _role_order() if ROLE_DEFS[r].scopes & {SCOPE_BUILDING, SCOPE_ROOM}]
     for b in buildings:
         for role in building_roles:
             if (sam := group_sam(naming.building_group_sam(b.id, role), f"building {b.name!r}, {role}", f"b:{b.id}:{role}")) is None:
@@ -198,30 +225,36 @@ def build(snap: Snapshot, ctx: BuildContext) -> Desired:  # noqa: PLR0915
             suffix = f" - {naming.role_plural(role)}"
             cn = roles_alloc.take(naming.clean_rdn(b.name, naming.RDN_MAX - len(suffix)) + suffix, f"b:{b.id}:{role}")
             out.groups.append(DGroup(f"b:{b.id}:{role}", "rolegroup", OU_ROLES, cn, sam,
-                                     f"{naming.role_plural(role)} of the building {b.name}"[:1000],
+                                     naming.cut_utf16(f"{naming.role_plural(role)} of the building {b.name}", 1000),
                                      frozenset(by_building_role.get((b.id, role), ()))))
 
     class_alloc = naming.NameAllocator()
+    for g in snap.groups:
+        keep(class_alloc, KIND_GROUP, f"g:{g.id}", str(g.id), OU_GROUPS, naming.clean_rdn(g.name))
     for g in sorted(snap.groups, key=lambda g: (g.created_at, g.id)):
         if (sam := group_sam(naming.class_group_sam(g.id), f"group {g.name!r}", f"g:{g.id}")) is None:
             continue
         description = g.name + (f": {g.description}" if g.description else "")
         out.groups.append(DGroup(f"g:{g.id}", "group", OU_GROUPS, class_alloc.take(naming.clean_rdn(g.name), str(g.id)),
-                                 sam, description[:1000],
+                                 sam, naming.cut_utf16(description, 1000),
                                  frozenset(user_keys[m] for m in g.member_ids if m in user_keys)))
 
     # ---- computers: where the account of each device belongs; the OU of its room (under its building) or Unassigned
     room_keys = {r.id for r in snap.rooms}
+    out.computer_sids = {sid: str(dev) for sid, dev in snap.computer_sids.items()}
     for c in snap.computers:
         out.present_computers.add(str(c.device_id))
         out.computers.append(DComputer(
             key=str(c.device_id), name=c.name, sam=f"{c.name.upper()}$" if c.name else "",
             ou=computer_ou_key(c.room_id, room_keys),
-            building_ids=(room_building[c.room_id],) if c.room_id in room_building else (),
+            building_ids=(room_building[c.room_id],) if c.room_id in room_building else (), disabled=c.disable,
         ))
 
     # ---- users
     cn_alloc: dict[str, naming.NameAllocator] = defaultdict(naming.NameAllocator)
+    for u in users:
+        keep(cn_alloc[place[u.id]], KIND_USER, user_keys[u.id], user_keys[u.id], place[u.id],
+             naming.clean_rdn(naming.cut_utf16(u.display_name.strip() or u.username, 256)))
     for u in users:
         key = user_keys[u.id]
         if u.username.lower() in BUILTIN_ACCOUNTS:  # made before the name was refused: the domain has that account already
@@ -246,10 +279,10 @@ def build(snap: Snapshot, ctx: BuildContext) -> Desired:  # noqa: PLR0915
             out.warnings.append(f"user {u.username!r}: the Windows logon name is {sam} (the user name is too long or has "
                                 "characters Windows does not allow); the user logs on as " + upn)
         ou = place[u.id]
-        display = (u.display_name.strip() or u.username)[:256]
+        display = naming.cut_utf16(u.display_name.strip() or u.username, 256)
         out.users.append(DUser(
             key=key, username=u.username, ou=ou, name=cn_alloc[ou].take(naming.clean_rdn(display), key), sam=sam, upn=upn,
-            display_name=display, mail=(u.email or None), description=u.username[:1000],
+            display_name=display, mail=(u.email or None), description=naming.cut_utf16(u.username, 1000),
             disabled=u.disabled or ou == OU_DISABLED, building_ids=_user_buildings(u, room_building),
             guest=ou == OU_GUESTS, guest_password=u.guest_password if ou == OU_GUESTS else None,
         ))

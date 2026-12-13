@@ -44,7 +44,7 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/api': { target: API },
+      '/api': { target: API, ws: true }, // ws: classroom remote control is a WebSocket
       '^/s/': { target: API }, // short-link redirects
       '/healthz': { target: API },
     },

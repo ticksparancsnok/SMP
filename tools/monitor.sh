@@ -22,10 +22,13 @@
 #   udp     NAME HOST PORT            nothing answers "port unreachable" (UDP gives no reply: this is only a hint; needs nc)
 #   process NAME PROCESS              a process with exactly this name runs (e.g. frps)
 #   service NAME UNIT                 the systemd unit is active (e.g. frps)
-#   stack   NAME FOLDER               every container of the SMP stack in FOLDER runs and is healthy (docker compose ps)
+#   stack   NAME FOLDER               every service of the SMP stack in FOLDER (docker compose config --services: the
+#                                     profiles and COMPOSE_FILE of its .env) has a container that runs and is healthy
 #   disk    NAME PATH MIN_FREE_PCT    at least MIN_FREE_PCT % of the file system of PATH is free
 #   backup  NAME FOLDER MAX_HOURS     the newest complete scheduled backup (FOLDER/backups/scheduled, tools/backup.sh) is
-#                                     at most MAX_HOURS old
+#                                     at most MAX_HOURS old and not dated in the future (a clock that was wrong), and
+#                                     the last run (its .last-run file) neither failed, nor failed to copy it off the
+#                                     server, nor left out a domain controller that wasn't running
 #   cert    NAME HOST PORT MIN_DAYS   the TLS certificate HOST:PORT serves has at least MIN_DAYS days left
 # Settings: host, state_dir, interval, confirm, webhook_url, webhook_field, webhook_header, email_to, email_from.
 #
@@ -128,13 +131,23 @@ check_service() {
     if [ "$st" = active ]; then MSG="service $1 is active"; else MSG="service $1 is ${st:-unknown}"; return 1; fi
 }
 check_stack() {
-    local out bad="" n=0 svc state health
+    local out services bad="" n=0 svc state health
     command -v docker >/dev/null 2>&1 || { MSG="docker is not installed"; return 1; }
     [ -f "$1/docker-compose.yml" ] || { MSG="$1 has no docker-compose.yml"; return 1; }
     if ! out=$(cd "$1" && timeout 60 docker compose ps -a --format '{{.Service}} {{.State}} {{.Health}}' </dev/null 2>"$TMPF"); then
         MSG="docker compose ps in $1 failed: $(tr '\n' ' ' <"$TMPF" | cut -c1-200)"
         return 1
     fi
+    # Every service the stack is configured with: one whose container is gone entirely (removed, never created) is
+    # not in `ps` at all.
+    if ! services=$(cd "$1" && timeout 60 docker compose config --services </dev/null 2>"$TMPF"); then
+        MSG="docker compose config in $1 failed: $(tr '\n' ' ' <"$TMPF" | cut -c1-200)"
+        return 1
+    fi
+    while read -r svc; do
+        [ -n "$svc" ] || continue
+        grep -q "^$svc " <<<"$out" || bad="$bad $svc(missing)"
+    done <<<"$services"
     while read -r svc state health; do
         [ -n "$svc" ] || continue
         n=$((n + 1))
@@ -161,9 +174,29 @@ check_backup() {
     done
     [ -n "$newest" ] || { MSG="no complete scheduled backup in $1/backups/scheduled"; return 1; }
     ts=$(date -d "${newest:0:4}-${newest:4:2}-${newest:6:2} ${newest:9:2}:${newest:11:2}:${newest:13:2}" +%s 2>/dev/null) || { MSG="can't read the date of backup $newest"; return 1; }
-    age=$((($(date +%s) - ts) / 3600))
+    age=$(($(date +%s) - ts))
+    # (an hour of slack: names are local time, and the clock goes back an hour in autumn)
+    if [ "$age" -lt -3600 ]; then
+        MSG="newest backup of $1 ($newest) is dated $(((-age) / 3600)) h in the future: the clock was or is wrong; newer backups sort before it, so this check can't see them (move it aside once the clock is right)"
+        return 1
+    fi
+    age=$((age / 3600))
+    [ "$age" -ge 0 ] || age=0
     if [ "$age" -gt "$2" ]; then MSG="newest backup of $1 is $age h old ($newest; maximum $2 h)"; return 1; fi
-    MSG="newest backup of $1: $age h old"
+    # The last run's outcome (tools/backup.sh writes it): a failed copy off the server, or a domain controller left out,
+    # still leaves a fresh backup here.
+    local last=$1/backups/scheduled/.last-run at result remote skipped message
+    if [ -f "$last" ]; then
+        at=$(sed -n 's/^at=//p' "$last" | tail -n 1)
+        result=$(sed -n 's/^result=//p' "$last" | tail -n 1)
+        remote=$(sed -n 's/^remote=//p' "$last" | tail -n 1)
+        skipped=$(sed -n 's/^skipped=//p' "$last" | tail -n 1)
+        message=$(sed -n 's/^message=//p' "$last" | tail -n 1 | cut -c1-200)
+        if [ -n "$skipped" ]; then MSG="the last backup of $1 ($at) left out what wasn't running: $skipped"; return 1; fi
+        if [ "$remote" = failed ]; then MSG="the last backup of $1 ($at) was NOT copied off the server: ${message:-see journalctl -u 'smp-backup-*'}"; return 1; fi
+        if [ "$result" = failed ]; then MSG="the last backup run of $1 ($at) failed: ${message:-see journalctl -u 'smp-backup-*'}"; return 1; fi
+    fi
+    MSG="newest backup of $1: $age h old${remote:+, copy off the server: $remote}"
 }
 check_cert() {
     local end ts left

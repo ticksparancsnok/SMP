@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import Any
 
@@ -13,6 +14,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from smp.core import housekeeping
 from smp.core.api import (
     auth,
     buildings,
@@ -122,6 +124,17 @@ class CoreModule(Module):  # ruff: ignore[undocumented-public-class]
     )
 
     settings_model = CoreSettings
+    _housekeeper: asyncio.Task[None] | None = None
+
+    async def startup(self) -> None:  # ruff: ignore[undocumented-public-method]
+        # Expired sessions and audit entries past the unit's retention (smp/core/housekeeping.py).
+        self._housekeeper = asyncio.create_task(housekeeping.loop(), name="core-housekeeping")
+
+    async def shutdown(self) -> None:  # ruff: ignore[undocumented-public-method]
+        task, self._housekeeper = self._housekeeper, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def validate_settings(self, db: AsyncSession, org_id: uuid.UUID, body: dict[str, Any]) -> None:  # ruff: ignore[no-self-use, undocumented-public-method]
         if "school_name" not in body:  # left out: the unit keeps its name

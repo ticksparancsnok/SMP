@@ -6,19 +6,24 @@
 //!
 //!   detection   .msi: Windows Installer's own record of the product code
 //!               (MsiQueryProductStateW); registry: HKLM, 64-bit view first, then the
-//!               32-bit one (32-bit installers write to WOW6432Node); file: exists.
+//!               32-bit one (32-bit installers write to WOW6432Node), the value's data
+//!               equal to a text or at least a version; file: exists.
 //!   running     CreateProcess (Rust's Command) without a window, as SYSTEM in session
 //!               0, never through cmd.exe: the admin's arguments reach the installer
 //!               as typed (`raw_arg`) and can't chain other commands. An installer that
 //!               shows a dialog anyway would wait for a click nobody can give: the
-//!               package's timeout stops it.
+//!               package's timeout stops it. Each run gets a temporary folder of its own
+//!               (TEMP, TMP and the working folder) that only SYSTEM and administrators can
+//!               write to: setup programs unpack there and load DLLs from there, and in
+//!               SYSTEM's usual C:\Windows\Temp users can create files. Later runs
+//!               delete such folders once they are 6 hours old.
 //!   restarting  shutdown.exe /r /t <seconds> /c <message>: Windows itself warns the
 //!               logged-on user with a countdown and the message.
 
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -32,10 +37,10 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
     REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_ANY,
 };
-use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
 use crate::capabilities::software::config::{Detection, Package};
-use crate::capabilities::software::plan::Invocation;
+use crate::capabilities::software::plan::{version_at_least, Invocation};
 use crate::capabilities::software::Installer;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -51,7 +56,9 @@ impl Installer for WindowsInstaller {
                 let state = unsafe { MsiQueryProductStateW(&HSTRING::from(code)) };
                 Ok(state == INSTALLSTATE_DEFAULT)
             }
-            Detection::Registry { key, value, equals } => registry_matches(key, value.as_deref(), equals.as_deref()),
+            Detection::Registry { key, value, equals, at_least } => {
+                registry_matches(key, value.as_deref(), equals.as_deref(), at_least.as_deref())
+            }
             Detection::File { path } => Ok(Path::new(&expand(path)).exists()),
         }
     }
@@ -68,6 +75,8 @@ impl Installer for WindowsInstaller {
             command.raw_arg(&invocation.raw); // exactly as the admin typed it (see the top)
         }
         command.creation_flags(CREATE_NO_WINDOW);
+        let temp = RunTemp::create()?;
+        command.env("TEMP", &temp.0).env("TMP", &temp.0).current_dir(&temp.0);
         let mut child = command.spawn().with_context(|| format!("starting {program}"))?;
         let deadline = Instant::now() + timeout;
         loop {
@@ -85,10 +94,14 @@ impl Installer for WindowsInstaller {
     }
 
     fn boot_time(&self) -> Option<u64> {
-        // SAFETY: plain query (milliseconds since Windows started).
-        let uptime_s = unsafe { GetTickCount64() } / 1000;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-        Some(now.saturating_sub(uptime_s))
+        super::boot_time()
+    }
+
+    fn free_space(&self, dir: &Path) -> Option<u64> {
+        let mut free = 0u64;
+        // SAFETY: a NUL-terminated path we own and a valid out pointer.
+        unsafe { GetDiskFreeSpaceExW(&HSTRING::from(dir.as_os_str()), Some(&raw mut free), None, None) }.ok()?;
+        Some(free)
     }
 
     fn schedule_restart(&self, after: Duration, programs: &[String]) -> Result<()> {
@@ -118,6 +131,34 @@ impl Installer for WindowsInstaller {
     }
 }
 
+/// A run's own temporary folder, state folder\software\tmp\run-<random>: made for it with
+/// SYSTEM and administrators only. Not deleted when the run ends: some uninstallers copy
+/// themselves there and carry on after the program we started has ended. Later runs delete
+/// the folders older than the longest a run may take.
+struct RunTemp(PathBuf);
+
+/// The longest a run may take (config.rs clamps the packages' timeouts to it).
+const RUN_TEMP_KEPT: Duration = Duration::from_secs(6 * 3600);
+
+impl RunTemp {
+    fn create() -> Result<Self> {
+        use rand_core::{OsRng, RngCore};
+        let parent = super::state_dir().join("software").join("tmp");
+        std::fs::create_dir_all(&parent).with_context(|| format!("creating {}", parent.display()))?;
+        if let Ok(entries) = std::fs::read_dir(&parent) {
+            for entry in entries.flatten() {
+                let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+                if old.is_some_and(|age| age > RUN_TEMP_KEPT) {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        let dir = parent.join(format!("run-{:016x}", OsRng.next_u64()));
+        super::security::create_private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        Ok(Self(dir))
+    }
+}
+
 /// `%ProgramFiles%\X` -> `C:\Program Files\X` (the service's, i.e. SYSTEM's, variables).
 fn expand(text: &str) -> String {
     let source = HSTRING::from(text);
@@ -143,7 +184,7 @@ fn hklm_subkey(key: &str) -> Option<&str> {
 }
 
 /// The rule matches in the 64-bit or the 32-bit registry view.
-fn registry_matches(key: &str, value: Option<&str>, equals: Option<&str>) -> Result<bool> {
+fn registry_matches(key: &str, value: Option<&str>, equals: Option<&str>, at_least: Option<&str>) -> Result<bool> {
     let subkey = hklm_subkey(key).context("only keys under HKLM\\ can be checked")?;
     for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
         let mut hkey = HKEY::default();
@@ -157,7 +198,10 @@ fn registry_matches(key: &str, value: Option<&str>, equals: Option<&str>) -> Res
         }
         let found = match value {
             None => Some(true),
-            Some(name) => read_value(hkey, name).map(|data| equals.is_none_or(|want| data.trim() == want.trim())),
+            Some(name) => read_value(hkey, name).map(|data| {
+                equals.is_none_or(|want| data.trim() == want.trim())
+                    && at_least.is_none_or(|want| version_at_least(data.trim(), want.trim()))
+            }),
         };
         // SAFETY: hkey was opened above.
         unsafe {

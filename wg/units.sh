@@ -285,7 +285,11 @@ apply_units_inner() {
     rm -rf "$run/un.old"
     if [ "$mode" = v1 ]; then
         # from the single-unit setting to units: its DC route and DNS rules are history
-        [ -z "$dc_route" ] || { ip route del "$dc_ip/32" 2> /dev/null; say "DC: route to $dc_ip removed (units take over)"; }
+        # (also a blackhole: poll_dc blocks a LAN-mode DC address while its container is away)
+        if [ -n "$dc_ip" ] && [ -n "$(ip -4 route show exact "$dc_ip/32" 2> /dev/null)" ]; then
+            ip route del "$dc_ip/32" 2> /dev/null
+            say "DC: route to $dc_ip removed (units take over)"
+        fi
         dc_route=''
         dc_seen='-'
         dc_failed='-'

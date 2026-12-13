@@ -19,6 +19,7 @@ Set `SMP_API=http://host:port` to proxy to another server. Because of the proxy 
 (cd ../server && smp openapi -o ../WEBUI/openapi.json)
 npm run gen:api      # regenerates src/api/schema.d.ts
 npm run typecheck    # shows every place that no longer matches the API
+npm test             # component tests (vitest, jsdom): src/**/*.test.ts
 ```
 
 ## Layout
@@ -44,8 +45,10 @@ tooltip.
 ## Languages (HU / EN)
 
 The UI is Hungarian or English, switched with the HU | EN toggle on the login page,
-the password-change page and in the sidebar. The choice is remembered per browser
-(`localStorage`), and Hungarian is the default. The API itself is English-only.
+the password-change page and in the sidebar. Once signed in, the language is saved on the
+account (`PATCH /auth/preferences`, `src/session.ts`) and follows the user to any browser;
+the browser also remembers the last one (`localStorage`) for the login page. Hungarian is
+the default. The API itself is English-only.
 
 - `src/i18n/index.ts`: `t(key, params)`, `tOr(key, fallback, params)`, the reactive `locale`
 - `src/i18n/en.ts`: the reference dictionary; `hu.ts` must have exactly the same keys

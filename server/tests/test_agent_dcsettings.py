@@ -2,12 +2,16 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""The "Repair the agent at boot" setting reaches the DC as <jobs>/settings/gpo.json (smp/modules/agent/dcsettings.py)."""
+"""The "Repair the agent at boot" setting reaches the DC as <jobs>/settings/gpo.json, and the SIDs of the users purged
+lately as <jobs>/settings/purged-sids.json (smp/modules/agent/dcsettings.py)."""
 
 import json
+from datetime import timedelta
 
 import pytest
 
+from smp.core import db
+from smp.core.models import AuditLog, Organization
 from smp.modules.agent import dcsettings
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -26,6 +30,60 @@ def read(jobs):
 async def test_a_unit_without_a_dc_folder_is_skipped(org, jobs):
     await dcsettings.sync_all()
     assert not (jobs / "settings").exists()  # the DC makes the folder; the server never does
+
+
+def purged(jobs):
+    return json.loads((jobs / "settings" / "purged-sids.json").read_text())
+
+
+async def test_the_sids_of_users_purged_lately_reach_the_dc(org, jobs):
+    (jobs / "settings").mkdir()
+    await dcsettings.sync_all()
+    assert purged(jobs) == {"sids": []}
+
+    now = db.utcnow()
+    sid = "S-1-5-21-1-2-3-{}".format
+
+    def purge(org_id, details, days=1, action="directory.user.purge"):
+        return AuditLog(org_id=org_id, actor_type="system", actor_name="directory", action=action,
+                        target_type="user", target_id="u", details=details, at=now - timedelta(days=days))
+
+    async with db.sessionmaker()() as s:
+        other = Organization(slug="other", name="Other School")
+        s.add(other)
+        await s.flush()
+        s.add_all([
+            purge(org.id, {"sid": sid(1105)}),
+            purge(org.id, {"sid": sid(1105)}, days=3),                          # the same SID twice: once
+            purge(org.id, {"sid": sid(1001)}, days=dcsettings.PURGED_DAYS - 1),
+            purge(org.id, {"sid": sid(1002)}, days=dcsettings.PURGED_DAYS + 1),  # too old
+            purge(org.id, {"reason": "an entry from before the SID was kept"}),
+            purge(org.id, {"sid": "S-1-5-21-1-2-3-1003\" -x"}),                 # not a SID: left out
+            purge(org.id, {"sid": sid(1004)}, action="directory.computer.purge"),  # a PC, not a user
+            purge(org.id, {"sid": sid(1005)}, action="directory.user.disable"),
+            purge(other.id, {"sid": sid(1006)}),                               # another unit's
+        ])
+        await s.commit()
+    await dcsettings.sync_org(org)
+    assert purged(jobs) == {"sids": [sid(1001), sid(1105)]}
+    assert read(jobs) == {"repair_agent": True}  # gpo.json stays as it was: an older DC reads at most 4 KiB of it
+    assert not list((jobs / "settings").glob(".*"))
+
+
+async def test_the_purged_list_is_bounded(org, jobs, monkeypatch):
+    (jobs / "settings").mkdir()
+    monkeypatch.setattr(dcsettings, "PURGED_MAX", 2)
+    now = db.utcnow()
+    async with db.sessionmaker()() as s:
+        s.add_all([
+            AuditLog(org_id=org.id, actor_type="system", actor_name="directory", action="directory.user.purge",
+                     target_type="user", target_id=str(rid), details={"sid": f"S-1-5-21-1-2-3-{rid}"},
+                     at=now - timedelta(days=rid - 1000))
+            for rid in (1001, 1002, 1003)
+        ])
+        await s.commit()
+    await dcsettings.sync_org(org)
+    assert purged(jobs) == {"sids": ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"]}  # the newest
 
 
 async def test_the_default_is_on_and_a_change_is_written_at_once(org, admin, app, jobs):

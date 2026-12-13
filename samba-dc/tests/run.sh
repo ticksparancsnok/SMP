@@ -143,6 +143,17 @@ refused_full "missing" "password file /run/secrets/ad_admin_password is missing"
 refused_full "too weak" "does not meet the AD password rules" weakpw "$work/weak-password"
 expect_eq "...and the volume stays empty, so the next start provisions" \
     "$(docker run --rm --label "$label" -v "$run-weakpw-samba:/v" --entrypoint sh "$image" -c 'ls /v/private 2>/dev/null | wc -l')" 0
+# A provisioning that was stopped in the middle leaves a database behind, and its marker file: the next
+# start removes what it left and provisions again (here it then stops at the weak password, before anything).
+docker run --rm --label "$label" -v "$(volume halfway-samba):/v" --entrypoint sh "$image" \
+    -c 'mkdir -p /v/private /v/etc && echo half > /v/private/sam.ldb && : > /v/.smp-setup-incomplete'
+dc_args halfway "$work/weak-password"
+envs SMP_DC_DRY_RUN=1
+half_out=$(timeout 120 docker run --rm "${dc_opts[@]}" "${env_opts[@]}" "$image" 2>&1 || true)
+expect_contains "an unfinished provisioning is removed and started again" "$half_out" \
+    "provisioning of the domain that did not finish" "does not meet the AD password rules"
+expect_eq "...and what it left is gone" \
+    "$(docker run --rm --label "$label" -v "$run-halfway-samba:/v" --entrypoint sh "$image" -c 'ls -A /v/private /v/.smp-setup-incomplete 2>/dev/null | wc -l')" 0
 
 # ------------------------------------------------------------------ a provisioned domain
 
@@ -225,6 +236,29 @@ fw=$(dc_exec nft list table inet smp_dc 2>&1)
 expect_contains "firewall: default drop, the docker network and the tunnel to SMP_DC_IP only" "$fw" \
     "policy drop" "ip saddr $subnet accept" "ip saddr 10.77.0.0/16 ip daddr $dc_ip accept"
 expect_lacks "firewall: nothing from the LAN (SMP_DC_LAN_ACCESS=off)" "$fw" "lan_allow"
+gw=$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$run")
+expect_contains "firewall: the Docker host (the network's gateway, $gw) is not the docker network" "$fw" \
+    "ip saddr != $gw ip saddr $subnet accept"
+for zone in "DC=$domain,CN=MicrosoftDNS,DC=DomainDnsZones" "DC=_msdcs.$domain,CN=MicrosoftDNS,DC=ForestDnsZones"; do
+    acl=$(dc_exec samba-tool dsacl get --objectdn="$zone,$base_dn" 2>&1)
+    expect_contains "DNS: the permissions of ${zone%%,*} can be read" "$acl" "descriptor for"
+    expect_lacks "DNS: signed-in users can't add names to ${zone%%,*}" "$acl" "(A;;CC;;;AU)"
+done
+expect_contains "...said in the log" "$(docker logs "$dc" 2>&1)" "only administrators may add names to the zone $domain"
+expect_eq "computers: ms-DS-MachineAccountQuota is 0" \
+    "$(dc_exec ldbsearch -H /var/lib/samba/private/sam.ldb -s base -b "$base_dn" ms-DS-MachineAccountQuota 2>/dev/null \
+        | awk -F': ' 'tolower($1) == "ms-ds-machineaccountquota" { print $2 }')" 0
+dc_exec samba-tool user create plain.user 'Plain-User-123' >/dev/null
+expect_fails "computers: a signed-in user can't add one" "Insufficient access" \
+    docker exec -i -e LDAPTLS_CACERT=/dc-share/ca.pem -e LDAPTLS_REQCERT=demand "$client" \
+    ldapadd -x -H "ldaps://dc.$domain" -D "plain.user@$domain" -w 'Plain-User-123' <<EOF
+dn: CN=ROGUEPC,CN=Computers,$base_dn
+objectClass: computer
+sAMAccountName: ROGUEPC\$
+userAccountControl: 4096
+EOF
+expect_fails "SMB: a null session gets nothing (restrict anonymous = 2)" "NT_STATUS" \
+    dc_exec rpcclient -U% -N 127.0.0.1 -c lsaquery
 
 # ------------------------------------------------------------------ what the SMP server's directory sync makes
 
@@ -379,6 +413,11 @@ expect_eq "...and changes nothing in SYSVOL" \
 # (not `ntacl sysvolcheck`: it reads security.NTACL, this DC keeps them in user.NTACL; see the docs.
 # aclcheck fails with "Invalid GPO ACL" when a GPO folder's permissions are wrong.)
 expect_ok "SYSVOL's permissions match the GPOs (samba-tool gpo aclcheck)" dc_exec samba-tool gpo aclcheck -A /tmp/auth
+# The SMP server's settings file is read as root from a folder the server owns: a FIFO there is not waited for.
+dc_exec sh -c 'rm -f /dc-jobs/settings/gpo.json && mkfifo /dc-jobs/settings/gpo.json'
+expect_eq "a FIFO as the server's settings file is not read" "$(timeout 20 docker exec "$dc" python3 -I /smp/gpo.py sig 2>&1)" none
+expect_ok "...and settle does not wait for it" timeout 120 docker exec "$dc" python3 -I /smp/gpo.py settle "$domain"
+dc_exec rm -f /dc-jobs/settings/gpo.json
 
 # ------------------------------------------------------------------ backup and restore
 
@@ -390,13 +429,20 @@ private_modes() {  # COMMAND...: private/'s mode, then the directories below it 
 p=/var/lib/samba/private
 # (Samba keeps some directories below it open, e.g. tls 755: closed off by private/ itself)
 expect_eq "private/ is closed on the running DC" "$(private_modes dc_exec | head -n 1)" "private 700"
+dc_exec mkdir -m 700 /tmp/dc-backup.999999.left  # as a killed backup leaves it (no such process)
 if dc_exec /smp/dc-backup >"$work/dc.tar.bz2" 2>"$work/backup.log"; then
     ok "dc-backup of the running DC"
 else
     bad "dc-backup of the running DC" "$(cat "$work/backup.log")"
 fi
+expect_eq "...removes what a killed backup left in /tmp, and its own copy" "$(dc_exec sh -c 'ls -d /tmp/dc-backup.* 2>/dev/null | wc -l')" 0
 expect_contains "...stdout is the archive alone" "$(tar -tf "$work/dc.tar.bz2" 2>&1)" "backup.txt" "private/sam.ldb"
 dc_exec samba-tool user create after-backup 'After-Backup-1' >/dev/null
+expect_fails "dc-restore refuses while the DC runs (in its container)" "is running on this volume" \
+    dc_exec /smp/dc-restore <"$work/dc.tar.bz2"
+dc_args main ""
+expect_fails "dc-restore refuses while the DC runs (in a container of its own)" "is running on this volume" \
+    docker run --rm -i "${dc_opts[@]}" --entrypoint /smp/dc-restore "$image" <"$work/dc.tar.bz2"
 stop_dc
 
 refused_full "the volume's domain can't be renamed" "A domain cannot be renamed" main "" SMP_AD_DOMAIN=other.example.test
@@ -408,6 +454,13 @@ restore() {  # restore [ARGS]: dc-restore into the main volume, the backup on st
 expect_fails "dc-restore refuses what is not a backup" "not a valid domain backup" restore <<<"not a backup"
 expect_fails "dc-restore --rebuild refuses a volume that holds a domain" "needs a volume without a domain" \
     restore --rebuild <"$work/dc.tar.bz2"
+if out=$(restore --check <"$work/dc.tar.bz2" 2>&1); then
+    expect_contains "dc-restore --check accepts the backup" "$out" "nothing was changed"
+    expect_eq "...and leaves no staging directory behind" \
+        "$(docker run --rm --label "$label" -v "$run-main-samba:/v" --entrypoint "" "$image" sh -c 'ls -A /v | grep -c "^\.restore-" || true')" "0"
+else
+    bad "dc-restore --check accepts the backup" "$out"
+fi
 if out=$(restore <"$work/dc.tar.bz2" 2>&1); then
     expect_contains "dc-restore puts the backup back" "$out" "restored domain $realm"
 else

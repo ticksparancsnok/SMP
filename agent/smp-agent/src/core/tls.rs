@@ -6,9 +6,18 @@
 //!
 //! SMP's nginx starts with a self-signed certificate, so the usual "is it signed by
 //! a trusted CA" check can't be the only rule. The agent accepts a certificate if:
-//!   1. the operating system trusts it for this name (a real certificate), or
+//!   1. a trusted CA vouches for it for this name (a real certificate), or
 //!   2. it is exactly the certificate pinned earlier (SHA-256 of its DER bytes), or
-//!   3. nothing is pinned yet and this is the first contact (trust on first use).
+//!   3. nothing is pinned yet, this is the first contact, and the command that made it
+//!      may trust on first use (`smp-agent install` or `join`, run by an admin at the
+//!      PC: core/runner.rs). The service never does: an agent that was installed while
+//!      SMP was unreachable accepts only rule 1 until the installer is run again.
+//!
+//! Trusted CAs: the ones in the operating system's store, and the Mozilla list built
+//! into the agent (webpki-roots). Windows ships only part of its roots in the store and
+//! fetches the rest when a browser asks for them; reading the store never does that, so
+//! on a lab PC whose browsers bring their own roots, Let's Encrypt's root can be missing
+//! for good. With the built-in list a renewed Let's Encrypt certificate is still rule 1.
 //!
 //! The certificate accepted on each connection is reported back (`last_seen`) so the
 //! caller can pin it once the server answered, and update the pin when the school
@@ -19,8 +28,8 @@
 //!
 //! Hybrid routing (route.rs): a connection to the server's LAN address uses the
 //! *strict* verifier (`PinningVerifier::strict_view`), which accepts only rule 1: a
-//! certificate the OS trusts for the public hostname. No pin match and no first-use
-//! trust: whatever answers at a LAN address (a rogue device, another school's
+//! certificate a trusted CA vouches for for the public hostname. No pin match and no
+//! first-use trust: whatever answers at a LAN address (a rogue device, another school's
 //! server behind the same private address) must prove it is the real server.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,16 +56,40 @@ pub enum Pin {
 }
 
 /// The decision of the rules above, apart from the TLS machinery so it can be tested:
-/// is a certificate accepted, given whether the OS trusts it for the name (`os_trusted`)
-/// and what the pin says? `strict` (the LAN route): only the OS decides.
-pub fn accepts(strict: bool, os_trusted: bool, pin: Pin) -> bool {
+/// is a certificate accepted, given whether a trusted CA vouches for it for the name
+/// (`os_trusted`), what the pin says, and whether trust on first use is allowed
+/// (`first_use`)? `strict` (the LAN route): only the trusted CAs decide.
+pub fn accepts(strict: bool, first_use: bool, os_trusted: bool, pin: Pin) -> bool {
     if os_trusted {
         return true; // rule 1
     }
     if strict {
         return false;
     }
-    pin != Pin::Mismatch // rule 2 (match) or rule 3 (no pin yet)
+    match pin {
+        Pin::Match => true,        // rule 2
+        Pin::None => first_use,    // rule 3
+        Pin::Mismatch => false,
+    }
+}
+
+/// A pinned fingerprint as browsers and `openssl x509 -fingerprint -sha256` show it
+/// ("AB:CD:..."), so an admin can compare the two.
+pub fn display_fingerprint(sha256_hex: &str) -> String {
+    let upper = sha256_hex.to_ascii_uppercase();
+    let pairs: Vec<&str> = upper.as_bytes().chunks(2).filter_map(|pair| std::str::from_utf8(pair).ok()).collect();
+    pairs.join(":")
+}
+
+/// The trusted CAs (rule 1): `native` (the operating system's store) and the Mozilla
+/// list built into the agent (see the module comment).
+pub(crate) fn trusted_roots(native: impl IntoIterator<Item = CertificateDer<'static>>) -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    for cert in native {
+        let _ = roots.add(cert); // skip certificates rustls can't parse
+    }
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots
 }
 
 #[derive(Debug)]
@@ -68,17 +101,15 @@ pub struct PinningVerifier {
     provider: Arc<CryptoProvider>,
     /// Only rule 1 (see the module comment).
     strict: bool,
+    /// Rule 3 allowed: nothing pinned yet may be trusted on first use (`set_first_use`).
+    first_use: AtomicBool,
     /// Strict mode: a certificate was refused since `take_rejection` last asked.
     rejected: AtomicBool,
 }
 
 impl PinningVerifier {
     pub fn new(pinned: Option<String>) -> Arc<Self> {
-        let mut roots = RootCertStore::empty();
-        for cert in rustls_native_certs::load_native_certs().certs {
-            let _ = roots.add(cert); // skip certificates rustls can't parse
-        }
-        Self::with_roots(pinned, roots)
+        Self::with_roots(pinned, trusted_roots(rustls_native_certs::load_native_certs().certs))
     }
 
     /// Like `new`, with the trusted CAs given (tests use their own CA).
@@ -95,6 +126,7 @@ impl PinningVerifier {
             system,
             provider,
             strict: false,
+            first_use: AtomicBool::new(true),
             rejected: AtomicBool::new(false),
         })
     }
@@ -111,6 +143,7 @@ impl PinningVerifier {
             system: self.system.clone(),
             provider: self.provider.clone(),
             strict: true,
+            first_use: AtomicBool::new(false),
             rejected: AtomicBool::new(false),
         })
     }
@@ -134,6 +167,12 @@ impl PinningVerifier {
     pub fn pin(&self, fingerprint: Option<String>) {
         *self.pinned.lock().unwrap() = fingerprint;
     }
+
+    /// Whether a certificate may be trusted on first use while nothing is pinned (rule 3).
+    /// On by default; `Agent::open` (core/runner.rs) keeps it only for `install` and `join`.
+    pub fn set_first_use(&self, allowed: bool) {
+        self.first_use.store(allowed, Ordering::Relaxed);
+    }
 }
 
 impl ServerCertVerifier for PinningVerifier {
@@ -149,7 +188,7 @@ impl ServerCertVerifier for PinningVerifier {
             system.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now).is_ok()
         });
         if self.strict {
-            if accepts(true, os_trusted, Pin::None) {
+            if accepts(true, false, os_trusted, Pin::None) {
                 *self.last_seen.lock().unwrap() = None;
                 return Ok(ServerCertVerified::assertion());
             }
@@ -165,12 +204,18 @@ impl ServerCertVerifier for PinningVerifier {
             Some(_) => Pin::Mismatch,
             None => Pin::None,
         };
-        if accepts(false, os_trusted, pin) {
+        if accepts(false, self.first_use.load(Ordering::Relaxed), os_trusted, pin) {
             // Only an accepted certificate is recorded. A refused one must never reach
             // `last_seen`: the next successful request may run on an older, pooled
             // connection to the real server, and the caller would then pin the refused one.
             *self.last_seen.lock().unwrap() = Some(seen);
             Ok(ServerCertVerified::assertion())
+        } else if pin == Pin::None {
+            Err(TlsError::General(
+                "the server's certificate isn't trusted by this computer and none was pinned at install \
+                 (run `smp-agent install` again while SMP is reachable)"
+                    .into(),
+            ))
         } else {
             Err(TlsError::General(
                 "the server's certificate changed and isn't trusted by this computer (possible impostor server)".into(),
@@ -309,15 +354,34 @@ pub(crate) mod testpki {
                             Ok(n) => request.extend_from_slice(&buf[..n]),
                         }
                     }
-                    let head = String::from_utf8_lossy(&request);
+                    let end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    let head = String::from_utf8_lossy(&request[..end]).into_owned();
+                    // Read the whole request body before answering: closing with unread
+                    // data makes the kernel reset the connection, and the client then sees
+                    // an error instead of the answer.
+                    let length = head
+                        .lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let mut have = request.len() - end;
+                    while have < length {
+                        match tls.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => have += n,
+                        }
+                    }
                     paths.lock().unwrap().push(head.split_whitespace().nth(1).unwrap_or("").to_string());
                     let body = body.lock().unwrap().clone();
                     let answer = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    if tls.write_all(answer.as_bytes()).is_ok() && tls.flush().is_ok() {
-                        count.fetch_add(1, Ordering::Relaxed);
+                    // counted before the answer leaves: a client that has its answer may check at once
+                    count.fetch_add(1, Ordering::Relaxed);
+                    if tls.write_all(answer.as_bytes()).is_err() || tls.flush().is_err() {
+                        count.fetch_sub(1, Ordering::Relaxed);
                     }
                     tls.conn.send_close_notify();
                     let _ = tls.flush();
@@ -336,19 +400,59 @@ mod tests {
     fn the_decision_table() {
         use Pin::*;
         // normal mode: rule 1, or the pin, or first contact; a different pin is refused
-        assert!(accepts(false, true, Mismatch), "OS-trusted beats a stale pin (rule 1)");
-        assert!(accepts(false, true, Match));
-        assert!(accepts(false, true, Pin::None));
-        assert!(accepts(false, false, Match), "rule 2");
-        assert!(accepts(false, false, Pin::None), "rule 3: first contact");
-        assert!(!accepts(false, false, Mismatch));
-        // strict mode (the LAN route): the OS alone decides; the pin and first contact never count
-        assert!(accepts(true, true, Mismatch));
-        assert!(accepts(true, true, Match));
-        assert!(accepts(true, true, Pin::None));
-        assert!(!accepts(true, false, Match), "no pin match on the LAN");
-        assert!(!accepts(true, false, Pin::None), "no trust on first use on the LAN");
-        assert!(!accepts(true, false, Mismatch));
+        assert!(accepts(false, true, true, Mismatch), "a trusted CA beats a stale pin (rule 1)");
+        assert!(accepts(false, true, true, Match));
+        assert!(accepts(false, true, true, Pin::None));
+        assert!(accepts(false, true, false, Match), "rule 2");
+        assert!(accepts(false, true, false, Pin::None), "rule 3: first contact");
+        assert!(!accepts(false, true, false, Mismatch));
+        // without trust on first use (the service): rules 1 and 2 only
+        assert!(accepts(false, false, true, Pin::None), "rule 1 needs no pin");
+        assert!(accepts(false, false, false, Match), "rule 2 still holds");
+        assert!(!accepts(false, false, false, Pin::None), "no first-use trust");
+        assert!(!accepts(false, false, false, Mismatch));
+        // strict mode (the LAN route): the CAs alone decide; the pin and first contact never count
+        for first_use in [true, false] {
+            assert!(accepts(true, first_use, true, Mismatch));
+            assert!(accepts(true, first_use, true, Match));
+            assert!(accepts(true, first_use, true, Pin::None));
+            assert!(!accepts(true, first_use, false, Match), "no pin match on the LAN");
+            assert!(!accepts(true, first_use, false, Pin::None), "no trust on first use on the LAN");
+            assert!(!accepts(true, first_use, false, Mismatch));
+        }
+    }
+
+    #[test]
+    fn fingerprints_are_shown_like_browsers_show_them() {
+        assert_eq!(display_fingerprint("ab01ff"), "AB:01:FF");
+        assert_eq!(display_fingerprint(""), "");
+    }
+
+    /// The Mozilla list is trusted even when the OS store holds nothing (a lab PC whose
+    /// Windows never fetched Let's Encrypt's root): a renewed Let's Encrypt certificate
+    /// is still trusted, so the pin follows it instead of refusing the server.
+    #[test]
+    fn the_built_in_roots_are_trusted_without_the_os_store() {
+        let roots = trusted_roots(Vec::new());
+        let has = |name: &[u8]| roots.roots.iter().any(|anchor| anchor.subject.as_ref().windows(name.len()).any(|w| w == name));
+        assert!(has(b"ISRG Root X1"), "Let's Encrypt's RSA root");
+        assert!(has(b"ISRG Root X2"), "Let's Encrypt's ECDSA root");
+        // the OS store's CAs are kept as well (e.g. a school's own CA)
+        let with_school_ca = trusted_roots(vec![CertificateDer::from(testpki::der(testpki::CA_CERT))]);
+        assert_eq!(with_school_ca.len(), roots.len() + 1);
+    }
+
+    #[test]
+    fn without_first_use_trust_only_a_trusted_or_pinned_certificate_is_accepted() {
+        use testpki::*;
+        let verifier = PinningVerifier::with_roots(None, roots());
+        verifier.set_first_use(false);
+        assert!(!handshake(verifier.clone(), SELF_CERT, SELF_KEY, "localhost"), "self-signed, nothing pinned: refused");
+        assert_eq!(verifier.last_seen(), None, "and not offered for pinning");
+        assert!(handshake(verifier.clone(), GOOD_CERT, GOOD_KEY, "localhost"), "a trusted CA's: accepted");
+        // pinned by the installer earlier: accepted
+        verifier.pin(Some(hex(&Sha256::digest(der(SELF_CERT)))));
+        assert!(handshake(verifier, SELF_CERT, SELF_KEY, "localhost"));
     }
 
     /// A real handshake against a loopback server. `name`: what the client believes it

@@ -25,6 +25,8 @@ from smp.modules.software.desired import PENDING, Target, effective_state, pick
 from smp.modules.software.models import SoftwareDeviceState, SoftwareUpload
 from tests.conftest import login_as
 from tests.test_agent import FakeAgent, approve, b64url
+from tests.test_software_msi import CODE as MSI_CODE
+from tests.test_software_msi import msi_file
 
 MSI = storage.MSI_MAGIC + os.urandom(4000)
 EXE = b"MZ" + os.urandom(3000)
@@ -97,6 +99,31 @@ async def report(agent: FakeAgent, *reports: dict) -> httpx.Response:
 # --------------------------------------------------------------------------- uploads and packages
 
 
+async def test_an_msis_product_code_is_read_at_upload_and_sent_with_the_package(app, admin, software_dir):
+    content = msi_file()
+    r = await upload(admin, content, "7z2408-x64.msi")
+    assert r.status_code == 201, r.text
+    assert r.json()["product_code"] == MSI_CODE
+    async with db.sessionmaker()() as s:
+        row = await s.get(SoftwareUpload, uuid.UUID(r.json()["id"]))
+        assert row is not None and row.product_code == MSI_CODE
+    p = (await admin.post("/api/v1/software/packages", json={"upload_id": r.json()["id"], "name": "7-Zip"})).json()
+    # Not made the rule's code: with one of its own the agent would stop looking for an older file's code too.
+    assert p["detection"] == {"type": "msi", "product_code": None}
+    a1, _ = await pc(app, admin, "PC01", None, 1)
+    assert (await assign(admin, p, action="remove")).status_code == 201
+    (entry,) = (await software_section(a1))["packages"]
+    assert entry["file_product_code"] == MSI_CODE and entry["action"] == "remove"
+    assert entry["detection"] == {"type": "msi", "product_code": None}
+    # an upload from before the code was read (or one it couldn't be read from): none sent
+    async with db.sessionmaker()() as s:
+        await s.execute(update(SoftwareUpload).values(product_code=None))
+        await s.commit()
+    (entry,) = (await software_section(a1))["packages"]
+    assert entry["file_product_code"] is None
+    assert (await upload(admin, b"MZ" + content[2:], "setup.exe")).json()["product_code"] is None
+
+
 async def test_upload_and_describe_a_package(app, admin, org, software_dir):
     r = await upload(admin)
     assert r.status_code == 201, r.text
@@ -146,6 +173,9 @@ async def test_exe_packages_need_detection_and_an_uninstall_command_to_be_remove
     for bad in [
         {"type": "registry", "key": r"HKCU\Software\VLC"},  # the agent runs as SYSTEM
         {"type": "registry", "key": r"HKLM\SOFTWARE\VLC", "equals": "3.0"},  # equals without value
+        {"type": "registry", "key": r"HKLM\SOFTWARE\VLC", "at_least": "3.0"},  # at_least without value
+        {"type": "registry", "key": r"HKLM\SOFTWARE\VLC", "value": "DisplayVersion", "equals": "3.0", "at_least": "3.0"},
+        {"type": "registry", "key": r"HKLM\SOFTWARE\VLC", "value": "DisplayVersion", "at_least": "latest"},  # no version
         {"type": "file", "path": r"vlc\vlc.exe"},  # not absolute
         {"type": "file", "path": "C:\\VLC\\vlc.exe\n"},
     ]:
@@ -156,7 +186,7 @@ async def test_exe_packages_need_detection_and_an_uninstall_command_to_be_remove
     det = {"type": "registry", "key": r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\VLC media player",
            "value": "DisplayVersion", "equals": "3.0.21"}
     p = (await admin.post("/api/v1/software/packages", json={**base, "detection": det})).json()
-    assert p["removable"] is False and p["detection"] == {"type": "registry", **{k: v for k, v in det.items() if k != "type"}}
+    assert p["removable"] is False and p["detection"] == {**det, "at_least": None}
     r = await assign(admin, p, action="remove")
     assert r.status_code == 409 and r.json()["code"] == "software.not_removable"
 
@@ -168,6 +198,11 @@ async def test_exe_packages_need_detection_and_an_uninstall_command_to_be_remove
     assert r.status_code == 409 and r.json()["code"] == "software.not_removable"
     r = await admin.patch(f"/api/v1/software/packages/{p['id']}", json={"name": None})
     assert r.status_code == 422
+
+    # "at least this version": a program that updated itself to a newer version still counts as installed
+    newer = {**det, "equals": None, "at_least": "3.0.21"}
+    r = await admin.patch(f"/api/v1/software/packages/{p['id']}", json={"detection": newer})
+    assert r.status_code == 200 and r.json()["detection"] == newer
 
 
 # --------------------------------------------------------------------------- what computers get
@@ -225,6 +260,8 @@ async def test_agents_get_their_packages(app, admin, software_dir):
     entry = cfg["packages"][0]
     assert entry["url"] == f"/api/v1/software/agent/packages/{zip7['id']}" and entry["sha256"] == zip7["sha256"]
     assert entry["reboot"] == "always" and entry["kind"] == "msi" and entry["detection"]["type"] == "msi"
+    assert entry["file_product_code"] is None  # not an installer database: the computer reads the file itself
+    assert cfg["packages"][1]["file_product_code"] is None  # an .exe
     assert cfg["status_path"] == "/api/v1/software/agent/status" and cfg["spread_s"] == 120
     assert [(p["name"], p["action"]) for p in (await software_section(a2))["packages"]] == \
         [("7-Zip", "install"), ("VLC", "remove")]
@@ -284,14 +321,19 @@ async def test_only_assigned_computers_download_the_file(app, admin, software_di
     assert (await admin.get(path)).status_code == 401  # nor for a browser session
 
 
-async def test_downloads_wait_their_turn(app, admin, software_dir):
+async def test_downloads_wait_their_turn(app, admin, org, software_dir):
     r = await admin.put("/api/v1/modules/software/settings", json={"max_parallel_downloads": 1})
     assert r.status_code == 200, r.text
     agent, _ = await pc(app, admin, "LAB1-PC01", None, 1)
     package = await make_package(admin)
     await assign(admin, package)
     slots = app.state.registry.get("software").slots
-    busy = slots.try_acquire(1)  # another computer is downloading
+    elsewhere = slots.try_acquire(1, uuid.uuid4())  # another school's download takes none of this school's slots
+    r = await signed(agent, "GET", f"/api/v1/software/agent/packages/{package['id']}")
+    assert r.status_code == 200, r.text
+    assert elsewhere is not None
+    elsewhere.release()
+    busy = slots.try_acquire(1, org.id)  # another computer of this school is downloading
     try:
         r = await signed(agent, "GET", f"/api/v1/software/agent/packages/{package['id']}")
         assert r.status_code == 503 and r.json()["code"] == "software.busy"
@@ -520,3 +562,119 @@ async def test_a_missing_school_folder_is_not_a_crash(app, admin, org, software_
     assert (await signed(a1, "GET", f"/api/v1/software/agent/packages/{package['id']}")).json()["code"] == "software.file_missing"
     async with db.sessionmaker()() as s:
         assert await storage.collect_garbage(s) == 0
+
+
+# --------------------------------------------------------------------------- package fields, status, storage
+
+
+async def test_c1_control_characters_and_unquoted_uninstall_paths_are_refused(admin, software_dir):
+    up = (await upload(admin, EXE, "tool.exe")).json()
+    base = {"upload_id": up["id"], "name": "Tool", "detection": {"type": "file", "path": "C:\\Tools\\tool.exe"}}
+    r = await admin.post("/api/v1/software/packages", json={**base, "install_args": "/S\u0085/D=C:\\x"})
+    assert r.status_code == 422  # NEL (U+0085): the agent would skip the package
+    for command in ("D:\\Apps\\My Tool\\uninst.exe /S", "%ProgramFiles%\\My App\\un.exe /S", "C:\\Program Files\\X\\un.exe"):
+        r = await admin.post("/api/v1/software/packages", json={**base, "uninstall_command": command})
+        assert r.status_code == 422 and r.json()["code"] == "software.uninstall_needs_quotes", command
+    for command in ('"D:\\Apps\\My Tool\\uninst.exe" /S', "C:\\Tools\\un.exe /S", "msiexec /x {11111111-2222-3333-4444-555555555555} /qn"):
+        r = await admin.post("/api/v1/software/packages", json={**base, "uninstall_command": command})
+        assert r.status_code == 201, (command, r.text)
+    p = r.json()
+    r = await admin.patch(f"/api/v1/software/packages/{p['id']}", json={"uninstall_command": "C:\\My Apps\\un.exe"})
+    assert r.status_code == 422
+
+
+async def test_teachers_dont_see_command_lines_and_a_missing_file_is_marked(app, admin, org, software_dir):
+    room = (await admin.post("/api/v1/rooms", json={"name": "Lab S"})).json()
+    package = await make_package(admin, install_args="PIDKEY=ABCDE-12345", notes="key from the office")
+    assert package["install_args"] == "PIDKEY=ABCDE-12345" and package["file_missing"] is False
+    async with login_as(app, admin, "teacher.sw", [{"role": "teacher", "room_id": room["id"]}]) as t:
+        (seen,) = (await t.get("/api/v1/software/packages")).json()
+        assert seen["install_args"] is None and seen["uninstall_command"] is None and seen["notes"] is None
+        assert (await t.get(f"/api/v1/software/packages/{package['id']}")).json()["install_args"] is None
+    (software_dir / str(org.id) / "files" / package["sha256"]).unlink()  # e.g. restored onto a new server
+    (listed,) = (await admin.get("/api/v1/software/packages")).json()
+    assert listed["file_missing"] is True and listed["install_args"] == "PIDKEY=ABCDE-12345"
+
+
+async def test_the_dashboard_counts_only_what_still_counts(app, admin, software_dir):
+    agent, _ = await pc(app, admin, "LAB1-PC09", None, 9)
+    await agent.heartbeat()
+    package = await make_package(admin)
+    a = (await assign(admin, package)).json()
+    assert (await report(agent, {"package_id": package["id"], "state": "failed", "sha256": package["sha256"],
+                                 "message": "1603"})).status_code == 204
+
+    async def card() -> dict:
+        widgets = (await admin.get("/api/v1/dashboard")).json()
+        return next(w for w in widgets if w["id"] == "software.installations")
+
+    assert (await card())["value"] == 1
+    # a new file for the package: the old failure is history
+    new = (await upload(admin, storage.MSI_MAGIC + os.urandom(100), "8z.msi")).json()
+    assert (await admin.patch(f"/api/v1/software/packages/{package['id']}", json={"upload_id": new["id"]})).status_code == 200
+    assert (await card())["value"] == 0
+    # back to the failed file, then unassigned: history too
+    assert (await admin.patch(f"/api/v1/software/packages/{package['id']}", json={"upload_id": package["upload_id"]})).status_code == 200
+    assert (await card())["value"] == 1
+    assert (await admin.delete(f"/api/v1/software/assignments/{a['id']}")).status_code == 204
+    assert (await card())["value"] == 0
+
+
+class _Chunked:
+    """A body without a declared length, in pieces."""
+
+    headers: dict[str, str] = {}
+
+    def __init__(self, pieces: int, size: int) -> None:
+        self.pieces, self.size = pieces, size
+
+    async def stream(self):
+        yield storage.MSI_MAGIC + b"\0" * (self.size - len(storage.MSI_MAGIC))
+        for _ in range(self.pieces - 1):
+            yield b"\0" * self.size
+
+
+async def test_free_space_is_checked_while_an_upload_arrives(org, software_dir, monkeypatch):
+    import shutil
+    from collections import namedtuple
+
+    usage = namedtuple("usage", "total used free")
+    free = [storage.FREE_MARGIN + 3 * storage.WRITE_CHUNK]
+
+    def disk_usage(_path):
+        return usage(0, 0, free[0])
+
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    # no Content-Length: the first check passes; the disk fills while it arrives
+    got = await storage.receive(_Chunked(2, storage.WRITE_CHUNK), "a.msi", org.id)
+    assert got.size == 2 * storage.WRITE_CHUNK
+    free[0] = storage.FREE_MARGIN + storage.WRITE_CHUNK // 2
+    with pytest.raises(storage.AppError) as e:
+        await storage.receive(_Chunked(8, storage.WRITE_CHUNK), "b.msi", org.id)
+    assert e.value.code == "software.disk_full"
+    assert list((software_dir / str(org.id) / "incoming").iterdir()) == []  # nothing left behind
+
+
+async def test_a_school_quota_counts_what_it_stored(org, software_dir, monkeypatch):
+    monkeypatch.setattr(get_settings(), "software_unit_quota_bytes", 3 * storage.WRITE_CHUNK)
+    with pytest.raises(storage.AppError) as e:
+        await storage.receive(_Body(storage.MSI_MAGIC + b"\0" * storage.WRITE_CHUNK), "a.msi", org.id,
+                              stored=2 * storage.WRITE_CHUNK + 1)
+    assert e.value.code == "software.quota_exceeded"
+    with pytest.raises(storage.AppError):  # a body without a length is stopped once it is over
+        await storage.receive(_Chunked(4, storage.WRITE_CHUNK), "b.msi", org.id)
+    assert (await storage.receive(_Chunked(2, storage.WRITE_CHUNK), "c.msi", org.id)).size == 2 * storage.WRITE_CHUNK
+
+
+async def test_deleting_a_package_and_assigning_it_dont_both_succeed(app, admin, software_dir):
+    import asyncio
+
+    package = await make_package(admin)
+    deleted, assigned = await asyncio.gather(admin.delete(f"/api/v1/software/packages/{package['id']}"),
+                                             assign(admin, package))
+    if deleted.status_code == 204:
+        assert assigned.status_code == 404
+    else:
+        assert deleted.status_code == 409 and assigned.status_code == 201
+    left = (await admin.get(f"/api/v1/software/packages/{package['id']}")).json()
+    assert deleted.status_code == 204 or left["assignments"] == 1

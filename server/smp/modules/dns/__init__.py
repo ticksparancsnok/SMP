@@ -154,6 +154,35 @@ class DnsModule(Module):
 
         bus.subscribe("core.modules.changed", modules_changed)
 
+        async def user_deleted(event) -> None:
+            payload = event.payload or {}
+            if event.org_id is not None and payload.get("id") and payload.get("username"):
+                await self.forget_user_name(event.org_id, payload["username"], payload["id"])
+
+        bus.subscribe("core.user.deleted", user_deleted)
+
+    @staticmethod
+    async def forget_user_name(org_id, username: str, user_id: str) -> None:
+        """A deleted user's name in "added by" (also "imported by: <name>") becomes a pseudonym (deleted_user_name):
+        the entries stay, an import stays one batch, and the person is no longer named."""
+        from sqlalchemy import func, update
+
+        from smp.core import db as database
+        from smp.core.usernames import deleted_user_name
+        from smp.modules.dns.imports import IMPORTED_BY
+        from smp.modules.dns.models import DnsAllowlistEntry, DnsBlocklistEntry
+
+        label, name = deleted_user_name(user_id), username.lower()
+        try:
+            async with database.sessionmaker()() as s:
+                for model in (DnsBlocklistEntry, DnsAllowlistEntry):
+                    for old, new in ((name, label), (IMPORTED_BY + name, IMPORTED_BY + label)):
+                        await s.execute(update(model).where(model.org_id == org_id, func.lower(model.added_by) == old)
+                                        .values(added_by=new).execution_options(synchronize_session=False))
+                await s.commit()
+        except Exception:  # noqa: BLE001 - a handler never raises; the names stay until the next deletion of that name
+            log.exception("dns: could not replace a deleted user's name in the lists")
+
     # A sinkhole that started with a blocklist.json it couldn't load filters nothing until it gets a sync.
     HEAL_INTERVAL = 60.0
 

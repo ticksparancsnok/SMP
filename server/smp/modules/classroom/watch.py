@@ -110,6 +110,14 @@ class WatchRegistry:
     def watched_rooms(self) -> set[uuid.UUID]:
         return {r for r in self._rooms if self.is_watched(r)}
 
+    def watching(self, room_id: uuid.UUID | None, user_id: uuid.UUID) -> set[uuid.UUID | None] | None:
+        """What this user has open of the room: the PCs their live sessions show enlarged (None in the set: a session
+        without one). None: they don't watch the room (a picture is for those whose watching is audited)."""
+        now = self._clock()
+        found = [v.detail_device for v in self._rooms.get(room_id, {}).values() if v.user_id == user_id and v.expires > now] \
+            if room_id is not None else []
+        return set(found) if found else None
+
 
 class FrameStore:
     """The latest thumbnail and the latest full-size frame of each PC."""
@@ -141,6 +149,46 @@ class FrameStore:
         for key in [k for k, f in self._frames.items() if f.room_id not in watched]:
             del self._frames[key]
 
+    def drop_room(self, room_id: uuid.UUID) -> None:
+        """Forget every frame taken in this room (monitoring isn't allowed there right now)."""
+        for key in [k for k, f in self._frames.items() if f.room_id == room_id]:
+            del self._frames[key]
+
     def drop_device(self, device_id: uuid.UUID) -> None:
         for key in [k for k in self._frames if k[0] == device_id]:
             del self._frames[key]
+
+
+SCREEN_STATE_TTL_S = 180.0  # the agent renews a report that says something every minute
+MAX_SCREEN_STATES = 50_000  # one per PC; more only from a flood of PCs, the oldest go first
+
+
+@dataclass
+class ScreenState:
+    lock: str | None  # "applied", "not_applied", "held", "unknown"; None: no lock wanted
+    foreign_desktop: bool  # the screen is on a desktop of a program's own (the lock and pictures don't reach it)
+    at: float
+
+
+class ScreenStates:
+    """What each PC's agent last said its screen really shows (agent: capabilities/lock/mod.rs, ScreenReport). Memory
+    only; a report counts for SCREEN_STATE_TTL_S, so a PC that went away doesn't keep its flags."""
+
+    def __init__(self, clock=time.monotonic) -> None:
+        self._clock = clock
+        self._states: dict[uuid.UUID, ScreenState] = {}
+
+    def put(self, device_id: uuid.UUID, lock: str | None, foreign_desktop: bool) -> None:
+        self._states.pop(device_id, None)  # re-inserted last: the oldest go first when full
+        if lock is None and not foreign_desktop:
+            return  # nothing to say
+        self._states[device_id] = ScreenState(lock=lock, foreign_desktop=foreign_desktop, at=self._clock())
+        while len(self._states) > MAX_SCREEN_STATES:
+            del self._states[next(iter(self._states))]
+
+    def get(self, device_id: uuid.UUID) -> ScreenState | None:
+        state = self._states.get(device_id)
+        if state is not None and self._clock() - state.at > SCREEN_STATE_TTL_S:
+            del self._states[device_id]
+            return None
+        return state

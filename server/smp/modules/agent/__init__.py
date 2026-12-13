@@ -96,7 +96,9 @@ class AgentModule(Module):
         EventSubject("agent.config.changed", "Something agents' configs depend on changed (wakes heartbeats)"),
     )
 
-    # Subjects after which agents should fetch their config again.
+    # Subjects after which agents should fetch their config again. Only the event's unit's agents wake (an event
+    # without a unit wakes all); an agent.config.changed whose payload has "only_device_id" wakes that one computer
+    # (a change only its own config carries, e.g. a remote control session).
     WAKE_ON = ("core.policy.changed", "core.settings.changed", "core.device.*", "core.room.*",
                "core.building.*", "agent.config.changed", "core.modules.changed")
 
@@ -117,8 +119,13 @@ class AgentModule(Module):
         return public  # /downloads/smp-agent.exe (download.py)
 
     def subscribe(self, bus) -> None:
-        async def wake(_event) -> None:
-            self.hub.notify()
+        async def wake(event) -> None:
+            only = (event.payload or {}).get("only_device_id") if event.subject == "agent.config.changed" else None
+            try:
+                device_id = uuid.UUID(str(only)) if only else None
+            except ValueError:
+                device_id = None
+            self.hub.notify(event.org_id, device_id)
 
         for subject in self.WAKE_ON:
             bus.subscribe(subject, wake)

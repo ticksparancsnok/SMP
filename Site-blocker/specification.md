@@ -57,8 +57,9 @@ Blocklist files in `hosts` format reach the backend **from the frontend through 
    * The `domain` value is lowercased and its trailing dot (if any) is removed.
 
 3. **Filtering and deduplication:**
-   * System/loopback/multicast/broadcast entries that should not be blocked are filtered out (e.g. `::1`, `fe80::...`, `ff00::...`, `ff02::...`, `255.255.255.255`, `localhost`, `broadcasthost`), as are standalone `0.0.0.0` / `127.0.0.1` system entries.
-   * Real domains listed after `0.0.0.0` or `127.0.0.1` are treated as domains to block.
+   * System/multicast/broadcast entries that should not be blocked are filtered out (e.g. `fe80::...`, `ff00::...`, `ff02::...`, `255.255.255.255`), as are names of the machine itself (one label: `localhost`, `ip6-localhost`, `broadcasthost`) and address tokens.
+   * Real domains listed after a block address are treated as domains to block: `0.0.0.0`, `::`, or a loopback address (`127.0.0.0/8`, `::1`).
+   * A name the lists would refuse (an empty label such as `..` or `.example`) is skipped.
    * Identical `domain` values are deduplicated so the target JSON contains no repeated items.
 
 ## LLM-based conversion prompt (for testing / as a supplementary step)
@@ -89,7 +90,7 @@ Convert the provided hosts blocklist content into the target JSON format.
 1. Ignore blank lines and lines starting with `#`. Strip inline `# ...` comments before parsing.
 2. Split remaining tokens by whitespace: skip the IP token and extract the domain token(s). If multiple domains appear on one line, create an entry for each.
 3. Normalize each `"domain"` to lowercase and remove any trailing dot.
-4. Exclude non-blocking system/loopback/multicast/broadcast entries (`::1`, `fe80::...`, `ff00::...`, `ff02::...`, `255.255.255.255`, `localhost`, `broadcasthost`) and non-domain IP tokens.
+4. Exclude non-blocking system/multicast/broadcast entries (`fe80::...`, `ff00::...`, `ff02::...`, `255.255.255.255`), single-label names (`localhost`, `ip6-localhost`, `broadcasthost`) and non-domain IP tokens. `0.0.0.0`, `::`, `127.x.y.z` and `::1` are block addresses.
 5. Deduplicate entries by `"domain"` (keep first occurrence).
 6. For each valid unique domain, set `"includeSubdomains": true`, `"reason": "imported"`, `"addedBy": "imported by: [username]"`, and `"addedAt": "<ISO-8601 UTC timestamp>"`.
 

@@ -51,7 +51,7 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
 
 use super::wts;
-use crate::capabilities::lock::{LockScreen, LockTarget};
+use crate::capabilities::lock::{LockScreen, LockTarget, ScreenStatus};
 use crate::capabilities::remote::input::InputEvent;
 use crate::capabilities::remote::{InputSink, RemoteScreen};
 use crate::capabilities::screen::encode::Picture;
@@ -94,6 +94,11 @@ impl Connection {
         };
         protocol::write_request(&mut self.writer, &request)?;
         protocol::read_ok(&mut self.reader)
+    }
+
+    fn status(&mut self) -> std::io::Result<ScreenStatus> {
+        protocol::write_request(&mut self.writer, &Request::Status)?;
+        protocol::read_status(&mut self.reader)
     }
 
     /// Bring a new helper up to date. `user` is who is logged in to its session: the
@@ -256,6 +261,19 @@ impl LockTarget for HelperLink {
         inner.session_user = user.map(str::to_string);
         inner.staff_group_sid = staff_group_sid.map(str::to_string);
     }
+
+    fn status(&mut self) -> Option<ScreenStatus> {
+        let mut inner = self.shared.inner();
+        let link = inner.connection.as_mut()?; // no helper (login screen): nobody to ask
+        match link.status() {
+            Ok(status) => Some(status),
+            Err(e) => {
+                log::warn!("couldn't ask the session helper what the screen shows: {e}");
+                inner.connection = None; // the manager starts a new helper
+                None
+            }
+        }
+    }
 }
 
 /// A helper process we started.
@@ -327,7 +345,9 @@ fn launch(session: u32) -> Result<(Helper, Connection, File)> {
     let input_name = format!("{name}-input");
     let pipe = create_pipe(&name)?;
     let input_pipe = create_pipe(&input_name)?;
-    let exe = std::env::current_exe().context("finding our own exe")?;
+    // our own file, not whatever is at our path now: during an update that is the new
+    // version, which may not speak this pipe protocol (the update restarts us shortly)
+    let exe = crate::platform::own_program().context("this program's file was replaced by an update; waiting for its restart")?;
     let pid_text = std::process::id().to_string();
     let args = ["session-helper", "--pipe", &name, "--input-pipe", &input_name, "--server-pid", &pid_text];
 

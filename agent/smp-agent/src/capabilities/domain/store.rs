@@ -56,22 +56,22 @@ impl Store {
         Self { path: state_dir.join("domainjoin.json") }
     }
 
-    /// A missing or unreadable file is an empty one.
+    /// A missing file is an empty one; a damaged one is its backup (core/state.rs, read_file),
+    /// or empty without a usable one.
     pub fn load(&self) -> Saved {
-        match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                log::warn!("domain: {} is unreadable ({e}); starting without it", self.path.display());
+        match crate::core::state::read_file(&self.path, |bytes| Ok(serde_json::from_slice(bytes)?)) {
+            Ok(saved) => saved.unwrap_or_default(),
+            Err(e) => {
+                log::warn!("domain: {e:#}; starting without it");
                 Saved::default()
-            }),
-            Err(_) => Saved::default(),
+            }
         }
     }
 
-    /// Written next to the file and renamed over it, so a crash never leaves half a file.
-    pub fn save(&self, saved: &Saved) -> std::io::Result<()> {
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(saved).map_err(std::io::Error::other)?)?;
-        std::fs::rename(&tmp, &self.path)
+    /// Flushed to the disk before it replaces the old file, with a backup (core/state.rs,
+    /// write_file), so a crash or a power cut never leaves half a file.
+    pub fn save(&self, saved: &Saved) -> anyhow::Result<()> {
+        crate::core::state::write_file(&self.path, &serde_json::to_vec_pretty(saved)?)
     }
 }
 
@@ -94,6 +94,9 @@ mod tests {
         store.save(&saved).unwrap();
         assert_eq!(store.load(), saved);
         std::fs::write(dir.path().join("domainjoin.json"), b"{ not json").unwrap();
+        assert_eq!(store.load(), saved, "damaged: its backup");
+        std::fs::write(dir.path().join("domainjoin.json"), b"{ not json").unwrap();
+        std::fs::remove_file(dir.path().join("domainjoin.json.bak")).unwrap();
         assert_eq!(store.load(), Saved::default());
     }
 

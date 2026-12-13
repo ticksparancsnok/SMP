@@ -17,7 +17,7 @@
 //
 // Remote control (🖱): one PC's screen live, with mouse and keyboard, in its own view
 // (components/RemoteControl.vue); it ends when that view closes.
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ApiError, api, errorText } from '../api/client'
 import type {
   ClassroomLayout,
@@ -33,8 +33,10 @@ import Modal from '../components/Modal.vue'
 import RemoteControl from '../components/RemoteControl.vue'
 import RoomAllowedSites from '../components/RoomAllowedSites.vue'
 import { fmtRelative } from '../format'
+import { createFrameLoader } from '../frameLoader'
 import { t } from '../i18n'
 import { can, hasModule } from '../session'
+import { serverNow } from '../serverClock'
 
 const rooms = ref<ClassroomRoom[]>([])
 const roomId = ref<string>(localStorageGet('smp.classroom.room') ?? '')
@@ -49,6 +51,9 @@ let timer: number | undefined
 let watching = '' // room id we told the server we watch
 let wanted = '' // room the current keep-alive loop is for ('' once stopped)
 let generation = 0 // bumped by every tick/stop: only the newest keep-alive loop continues
+// Set when the page is left. Loading the room is awaited before the first keep-alive,
+// so a tick can still be started after that: it must not watch the room again.
+let unmounted = false
 
 function localStorageGet(key: string): string | null {
   try {
@@ -71,6 +76,7 @@ async function loadRooms() {
 async function loadRoom() {
   view.value = null
   live.value = {}
+  clearThumbs()
   status.value = null
   if (!roomId.value) return
   try {
@@ -86,7 +92,7 @@ async function tick() {
   window.clearTimeout(timer)
   const mine = ++generation
   const room = roomId.value
-  if (document.hidden || !room) return
+  if (unmounted || document.hidden || !room) return
   wanted = room
   try {
     const out = await api.post<WatchOut>(`/classroom/rooms/${room}/watch`, {
@@ -105,6 +111,7 @@ async function tick() {
     watching = room
     status.value = out
     live.value = Object.fromEntries(out.devices.map((d) => [d.id, d]))
+    queueThumbs(out.devices)
     error.value = ''
   } catch (e) {
     if (mine !== generation) return
@@ -117,6 +124,7 @@ async function tick() {
     if (e instanceof ApiError && e.code === 'module.disabled') {
       live.value = {} // Monitoring was switched off: no stale thumbnails, no "Live"
       status.value = null
+      clearThumbs()
       return
     }
   }
@@ -178,10 +186,12 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
+  unmounted = true
   window.removeEventListener('keydown', onEscape)
   document.removeEventListener('visibilitychange', onVisibility)
   window.removeEventListener('pagehide', onPageHide)
   stopWatching()
+  clearThumbs()
 })
 
 // ---------------------------------------------------------------- screens
@@ -217,6 +227,47 @@ function frameUrl(id: string, kind: 'thumb' | 'detail', f: FrameInfo): string {
   return `/api/v1/classroom/devices/${id}/frame?kind=${kind}&t=${f.at}`
 }
 
+// Thumbnails are fetched by frameLoader.ts (a few at a time, retried when refused) and
+// shown from memory: thumbs has each PC's last picture that arrived.
+const thumbs = reactive<Record<string, string>>({}) // device id -> object URL
+const requested = new Map<string, string>() // device id -> the frame URL last asked for
+const loader = createFrameLoader((id, blob) => {
+  if (thumbs[id]) URL.revokeObjectURL(thumbs[id])
+  thumbs[id] = URL.createObjectURL(blob)
+})
+
+function queueThumbs(list: WatchDevice[]) {
+  const here = new Set<string>()
+  for (const d of list) {
+    if (!d.thumb) continue
+    here.add(d.id)
+    const url = frameUrl(d.id, 'thumb', d.thumb)
+    if (requested.get(d.id) === url) continue
+    requested.set(d.id, url)
+    loader.want(d.id, url)
+  }
+  for (const id of Object.keys(thumbs)) {
+    if (here.has(id)) continue
+    URL.revokeObjectURL(thumbs[id]!) // the PC sends no pictures any more
+    delete thumbs[id]
+    requested.delete(id)
+  }
+}
+
+function clearThumbs() {
+  loader.clear()
+  requested.clear()
+  for (const id of Object.keys(thumbs)) {
+    URL.revokeObjectURL(thumbs[id]!)
+    delete thumbs[id]
+  }
+}
+
+/** The thumbnail to show: the PC still sends pictures, and one has arrived. */
+function thumbOf(d: ScreenDevice): string | undefined {
+  return live.value[d.id]?.thumb ? thumbs[d.id] : undefined
+}
+
 function aspect(f: FrameInfo | null | undefined): string {
   return f && f.screen_width && f.screen_height ? `${f.screen_width} / ${f.screen_height}` : '16 / 9'
 }
@@ -239,14 +290,23 @@ function isStale(f: FrameInfo): boolean {
   return f.age_s > Math.max(3 * (status.value?.interval_s ?? 5), 15)
 }
 
+// The viewer also works from the keyboard: Enter on a screen opens it with the focus on its ✕,
+// Escape closes it and the focus goes back to that screen.
+const viewerClose = ref<HTMLButtonElement | null>(null)
+let viewerOpener: HTMLElement | null = null
+
 function enlarge(d: ScreenDevice) {
   if (editing.value) return
+  viewerOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null
   enlarged.value = d
+  void nextTick(() => viewerClose.value?.focus())
   tick() // ask for the full-size screen right away
 }
 
 function closeEnlarged() {
   enlarged.value = null
+  if (viewerOpener?.isConnected) viewerOpener.focus()
+  viewerOpener = null
   tick()
 }
 
@@ -259,13 +319,26 @@ const lockBusy = ref(false)
 function isLocked(d: ScreenDevice): boolean {
   return (live.value[d.id] ?? d).locked
 }
+
+/** What the PC's agent says its screen really shows (agents that report it; fields of newer servers). */
+type Shown = ScreenDevice & { lock_not_applied?: boolean; foreign_desktop?: boolean }
+/** Locked in SMP, but the PC's lock screen isn't up (its agent says so). */
+function lockNotApplied(d: ScreenDevice): boolean {
+  return isLocked(d) && !!((live.value[d.id] ?? d) as Shown).lock_not_applied
+}
+/** The PC's screen is on a desktop of a program's own: the lock and the pictures don't reach it. */
+function onForeignDesktop(d: ScreenDevice): boolean {
+  return isOnline(d) && !!((live.value[d.id] ?? d) as Shown).foreign_desktop
+}
+const notAppliedCount = computed(() => devices.value.filter((d) => lockNotApplied(d) && !isStaff(d)).length)
 // A stored lock on a staff PC has no effect while the staff member is there: not counted.
 const lockedCount = computed(() => devices.value.filter((d) => isLocked(d) && !isStaff(d)).length)
 const anyLocked = computed(() => devices.value.some(isLocked)) // for "Unlock all", staff PCs included
 const skipped = ref(0) // PCs the last lock left alone because staff is logged in there
+const unsupported = ref(0) // ...and because their agent can't lock the screen
 
 function openLock(device: ScreenDevice | null) {
-  skipped.value = 0
+  skipped.value = unsupported.value = 0
   lockMessage.value = view.value?.lock_message ?? '' // the school's suggestion (settings)
   lockError.value = ''
   lockTarget.value = { device }
@@ -288,6 +361,7 @@ async function lock() {
     })
     showLocked(out)
     skipped.value = out.skipped
+    unsupported.value = (out as LockOut & { unsupported?: number }).unsupported ?? 0
     lockTarget.value = null
   } catch (e) {
     lockError.value = errorText(e)
@@ -297,7 +371,7 @@ async function lock() {
 }
 
 async function unlock(device: ScreenDevice | null) {
-  skipped.value = 0
+  skipped.value = unsupported.value = 0
   try {
     showLocked(await api.post<LockOut>(`/classroom/rooms/${roomId.value}/unlock`, {
       device_ids: device ? [device.id] : null,
@@ -428,6 +502,9 @@ async function setMode(mode: 'auto' | 'grid') {
         ● {{ t('classroom.live', { seconds: status.interval_s }) }}
       </span>
       <span v-if="lockedCount" class="badge warning">{{ t('classroom.locked_count', { count: lockedCount }) }}</span>
+      <span v-if="notAppliedCount" class="badge danger" :title="t('classroom.lock_not_applied')">
+        {{ t('classroom.lock_not_applied_count', { count: notAppliedCount }) }}
+      </span>
       <span class="grow"></span>
       <template v-if="!editing && view.can_lock && devices.length">
         <button class="ghost small" @click="openLock(null)">{{ t('classroom.lock_all') }}</button>
@@ -469,6 +546,10 @@ async function setMode(mode: 'auto' | 'grid') {
       <span>{{ t('classroom.lock_skipped', { count: skipped }) }}</span>
       <button class="ghost small" :aria-label="t('common.close')" @click="skipped = 0">✕</button>
     </div>
+    <div v-if="unsupported" class="alert warn spread" role="status">
+      <span>{{ t('classroom.lock_unsupported', { count: unsupported }) }}</span>
+      <button class="ghost small" :aria-label="t('common.close')" @click="unsupported = 0">✕</button>
+    </div>
     <p v-if="editing" class="muted small">{{ t('classroom.edit_hint') }}</p>
     <p v-if="!devices.length" class="empty">{{ t('classroom.no_devices') }}</p>
 
@@ -482,18 +563,23 @@ async function setMode(mode: 'auto' | 'grid') {
           <template v-if="cellDevice(r - 1, c - 1)">
             <figure class="screen" :class="{ offline: !isOnline(cellDevice(r - 1, c - 1)!) }"
                     :draggable="editing" @dragstart="dragging = cellDevice(r - 1, c - 1)!.id"
-                    @click="enlarge(cellDevice(r - 1, c - 1)!)">
+                    :tabindex="editing ? undefined : 0" :role="editing ? undefined : 'button'"
+                    @click="enlarge(cellDevice(r - 1, c - 1)!)"
+                    @keydown.enter.self.prevent="enlarge(cellDevice(r - 1, c - 1)!)" @keydown.space.self.prevent="enlarge(cellDevice(r - 1, c - 1)!)">
               <div class="shot" :style="{ aspectRatio: aspect(live[cellDevice(r - 1, c - 1)!.id]?.thumb) }">
                 <span v-if="isStaff(cellDevice(r - 1, c - 1)!)" class="placeholder staff"
                       :title="t('classroom.staff_session_hint')">🧑‍🏫 {{ t('classroom.staff_session') }}</span>
-                <img v-else-if="live[cellDevice(r - 1, c - 1)!.id]?.thumb" draggable="false"
-                     :src="frameUrl(cellDevice(r - 1, c - 1)!.id, 'thumb', live[cellDevice(r - 1, c - 1)!.id]!.thumb!)"
+                <img v-else-if="thumbOf(cellDevice(r - 1, c - 1)!)" draggable="false"
+                     :src="thumbOf(cellDevice(r - 1, c - 1)!)"
                      :class="{ stale: isStale(live[cellDevice(r - 1, c - 1)!.id]!.thumb!) }" alt="" />
                 <span v-else class="placeholder">{{ isOnline(cellDevice(r - 1, c - 1)!) ? '…' : t('classroom.offline') }}</span>
                 <template v-if="!isStaff(cellDevice(r - 1, c - 1)!)">
-                <span v-if="isLocked(cellDevice(r - 1, c - 1)!)" class="lock-badge" :title="t('classroom.locked')">🔒</span>
+                <span v-if="isLocked(cellDevice(r - 1, c - 1)!)" class="lock-badge"
+                      :title="lockNotApplied(cellDevice(r - 1, c - 1)!) ? t('classroom.lock_not_applied') : t('classroom.locked')">{{ lockNotApplied(cellDevice(r - 1, c - 1)!) ? '⚠️🔒' : '🔒' }}</span>
                 <span v-else-if="controlledBy(cellDevice(r - 1, c - 1)!)" class="lock-badge"
                       :title="t('classroom.controlled_by', { name: controlledBy(cellDevice(r - 1, c - 1)!)! })">🖱</span>
+                <span v-if="onForeignDesktop(cellDevice(r - 1, c - 1)!)" class="desktop-badge"
+                      :title="t('classroom.foreign_desktop_hint')">⚠️ {{ t('classroom.foreign_desktop') }}</span>
                 </template>
               </div>
               <figcaption>
@@ -529,15 +615,19 @@ async function setMode(mode: 'auto' | 'grid') {
       <h3 v-if="layout.mode === 'grid'" class="muted small">{{ t('classroom.unplaced') }}</h3>
       <div class="screen-grid" @dragover.prevent @drop="onDrop(null, null)">
         <figure v-for="d in visible(layout.mode === 'auto' ? devices : unplaced)" :key="d.id" class="screen"
-                :class="{ offline: !isOnline(d) }" :draggable="editing" @dragstart="dragging = d.id" @click="enlarge(d)">
+                :class="{ offline: !isOnline(d) }" :draggable="editing" @dragstart="dragging = d.id"
+                :tabindex="editing ? undefined : 0" :role="editing ? undefined : 'button'" @click="enlarge(d)"
+                @keydown.enter.self.prevent="enlarge(d)" @keydown.space.self.prevent="enlarge(d)">
           <div class="shot" :style="{ aspectRatio: aspect(live[d.id]?.thumb) }">
             <span v-if="isStaff(d)" class="placeholder staff" :title="t('classroom.staff_session_hint')">🧑‍🏫 {{ t('classroom.staff_session') }}</span>
-            <img v-else-if="live[d.id]?.thumb" draggable="false" :src="frameUrl(d.id, 'thumb', live[d.id]!.thumb!)"
+            <img v-else-if="thumbOf(d)" draggable="false" :src="thumbOf(d)"
                  :class="{ stale: isStale(live[d.id]!.thumb!) }" alt="" />
             <span v-else class="placeholder">{{ isOnline(d) ? '…' : t('classroom.offline') }}</span>
             <template v-if="!isStaff(d)">
-              <span v-if="isLocked(d)" class="lock-badge" :title="t('classroom.locked')">🔒</span>
+              <span v-if="isLocked(d)" class="lock-badge"
+                    :title="lockNotApplied(d) ? t('classroom.lock_not_applied') : t('classroom.locked')">{{ lockNotApplied(d) ? '⚠️🔒' : '🔒' }}</span>
               <span v-else-if="controlledBy(d)" class="lock-badge" :title="t('classroom.controlled_by', { name: controlledBy(d)! })">🖱</span>
+              <span v-if="onForeignDesktop(d)" class="desktop-badge" :title="t('classroom.foreign_desktop_hint')">⚠️ {{ t('classroom.foreign_desktop') }}</span>
             </template>
           </div>
           <figcaption>
@@ -564,21 +654,23 @@ async function setMode(mode: 'auto' | 'grid') {
         <div class="spread viewer-head">
           <h2>{{ enlarged.hostname }}</h2>
           <div class="actions">
-            <button class="ghost small" :aria-label="t('common.close')" @click="closeEnlarged">✕</button>
+            <button ref="viewerClose" class="ghost small" :aria-label="t('common.close')" @click="closeEnlarged">✕</button>
           </div>
         </div>
         <div class="viewer-body">
           <span v-if="isStaff(enlarged)" class="placeholder staff">🧑‍🏫 {{ t('classroom.staff_session') }}</span>
           <img v-else-if="live[enlarged.id]?.detail" :src="frameUrl(enlarged.id, 'detail', live[enlarged.id]!.detail!)" alt="" />
-          <img v-else-if="live[enlarged.id]?.thumb" :src="frameUrl(enlarged.id, 'thumb', live[enlarged.id]!.thumb!)" alt="" />
+          <img v-else-if="thumbOf(enlarged)" :src="thumbOf(enlarged)" alt="" />
           <span v-else class="placeholder">…</span>
         </div>
         <div class="spread" style="margin: 8px 0 0">
           <p class="muted small" style="margin: 0">
             👤 {{ userOf(enlarged) ?? t('classroom.nobody') }}
-            <template v-if="live[enlarged.id]?.detail"> · {{ fmtRelative(new Date(Date.now() - live[enlarged.id]!.detail!.age_s * 1000).toISOString()) }}</template>
+            <template v-if="live[enlarged.id]?.detail"> · {{ fmtRelative(new Date(serverNow() - live[enlarged.id]!.detail!.age_s * 1000).toISOString()) }}</template>
             <template v-if="isStaff(enlarged)"> · 🧑‍🏫 {{ t('classroom.staff_session') }}</template>
+            <template v-else-if="lockNotApplied(enlarged)"> · ⚠️🔒 {{ t('classroom.lock_not_applied') }}</template>
             <template v-else-if="isLocked(enlarged)"> · 🔒 {{ t('classroom.locked') }}</template>
+            <template v-if="!isStaff(enlarged) && onForeignDesktop(enlarged)"> · ⚠️ {{ t('classroom.foreign_desktop_hint') }}</template>
           </p>
           <div class="actions">
             <button v-if="canControl(enlarged)" class="ghost small" @click="startControl(enlarged)">
@@ -668,6 +760,10 @@ async function setMode(mode: 'auto' | 'grid') {
   border-color: var(--accent);
   transform: translateY(-1px);
 }
+.screen:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+}
 .screen.offline {
   opacity: 0.5;
 }
@@ -678,6 +774,17 @@ async function setMode(mode: 'auto' | 'grid') {
   place-items: center;
   width: 100%;
   overflow: hidden;
+}
+.desktop-badge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  padding: 2px 6px;
+  border-radius: var(--radius);
+  background: rgba(0, 0, 0, 0.65);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1.3;
 }
 .lock-badge {
   position: absolute;

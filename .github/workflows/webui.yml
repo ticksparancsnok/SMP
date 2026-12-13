@@ -4,6 +4,7 @@ name: Web UI checks
 # - vue-tsc type check;
 # - knip: unused (or unlisted) packages in package.json;
 # - vite build, which compiles in [WEBUI] of Version.toml as the server image's build does;
+# - component tests: vitest with @vue/test-utils in jsdom, the src/**/*.test.ts files;
 # - API types: src/api/schema.d.ts must be what `npm run gen:api` makes of openapi.json (both are
 #   committed; openapi.json itself comes from `smp openapi`, see WEBUI/readme.md).
 on:
@@ -36,10 +37,10 @@ jobs:
       run:
         working-directory: WEBUI
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
-          node-version: "24"  # the same Node as server/Dockerfile (node:24-alpine)
+          node-version: "24.24.0"  # the same Node as server/Dockerfile (its pinned node:24-alpine)
           cache: npm
           cache-dependency-path: WEBUI/package-lock.json
       - id: ci
@@ -48,6 +49,10 @@ jobs:
         run: npm run typecheck
       - name: vite build
         run: npx --no-install vite build  # `npm run build` would run the type check again
+      # also after a failed typecheck or build: the tests do not depend on either
+      - name: component tests
+        if: ${{ !cancelled() && steps.ci.outcome == 'success' }}
+        run: npm test
       # package.json lists only packages the code, its configs or its scripts use
       - name: unused dependencies (knip)
         if: ${{ !cancelled() && steps.ci.outcome == 'success' }}

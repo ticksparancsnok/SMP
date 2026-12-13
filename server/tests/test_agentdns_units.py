@@ -103,3 +103,40 @@ async def test_a_unit_with_its_own_sinkhole_blocks_to_the_documented_address(app
     assert (await section_of(app, agent))["block_ip"] == "10.1.2.99"
     # the settings API shows what the admin set, not the unit's default
     assert (await admin.get("/api/v1/modules/agentdns/settings")).json()["upstream"] == ""
+
+
+async def test_with_several_units_the_dns_settings_cannot_point_at_another_units_services(app, units_dir):
+    """A unit's DoH upstream can only be its own sinkhole, and its unfiltered server an outside address: not a name,
+    not SMP's docker networks, not another unit's DC. Values saved before that are not used for the upstream."""
+    from smp.core.errors import AppError
+    from smp.core.models import ModuleSetting
+
+    module = app.state.registry.get("agentdns")
+    async with db.sessionmaker()() as s:
+        org_id = (await s.execute(select(Organization.id))).scalar_one()
+        await module.validate_settings(s, org_id, {"upstream": "10.9.9.9:5353", "unfiltered_upstream": "samba-dc"})  # one unit
+        s.add(Organization(slug="b", name="B", dc_ip="10.77.2.2"))
+        await s.commit()
+        for body, code in (({"upstream": "dns-sinkhole-b:1053"}, "agentdns.upstream_not_own"),
+                           ({"upstream": "samba-dc-b:53"}, "agentdns.upstream_not_own"),
+                           ({"upstream": "10.9.9.9:5353"}, "agentdns.upstream_not_own"),
+                           ({"unfiltered_upstream": "samba-dc-b"}, "agentdns.unfiltered_upstream_internal"),
+                           ({"unfiltered_upstream": "172.31.255.5"}, "agentdns.unfiltered_upstream_internal"),
+                           ({"unfiltered_upstream": "172.30.0.18:53"}, "agentdns.unfiltered_upstream_internal"),
+                           ({"unfiltered_upstream": "[::1]:53"}, "agentdns.unfiltered_upstream_internal"),
+                           ({"unfiltered_upstream": "10.77.2.2"}, "agentdns.unfiltered_upstream_internal")):
+            with pytest.raises(AppError) as e:
+                await module.validate_settings(s, org_id, body)
+            assert (e.value.status_code, e.value.code) == (422, code), body
+        await module.validate_settings(s, org_id, {"upstream": "dns-sinkhole-default:1053", "unfiltered_upstream": "1.1.1.1",
+                                                   "dns_primary": "192.168.1.2"})
+        await module.validate_settings(s, org_id, {"upstream": "not a host:port", "unfiltered_upstream": "a b"})  # the model's
+
+        give_sinkhole(units_dir, "default")  # saved before the check: ignored, the unit's own sinkhole is used
+        row = await s.get(ModuleSetting, (org_id, "agentdns"))
+        if row is None:
+            s.add(ModuleSetting(org_id=org_id, module="agentdns", data={"upstream": "samba-dc-b:53"}))
+        else:
+            row.data = {**row.data, "upstream": "samba-dc-b:53"}
+        await s.commit()
+        assert upstream_of(await load_settings(s, org_id)) == ("dns-sinkhole-default", 1053)

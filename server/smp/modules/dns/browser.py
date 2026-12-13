@@ -24,17 +24,22 @@ middle of an alphabet. `truncated` says so.
 
 Format of an entry: the domain with its subdomains ("example.com"), or ".example.com" for that
 exact name only (an entry added without "include subdomains"), as Chrome writes them.
+
+The agent refuses the whole list (and so the PC loses every browser block list) when one entry is
+not a name it accepts or two entries name the same host ("x" and ".x"), so the server sends only
+names that pass the agent's rules (browser_host_ok) and one entry per host (merge_extra).
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from smp.modules.dns.domains import by_domain, is_public_suffix, match
+from smp.modules.dns.domains import by_domain, is_public_suffix, match, normalize_domain
 from smp.modules.dns.imports import IMPORTED_BY
 from smp.modules.dns.models import DnsAllowlistEntry, DnsBlocklistEntry
 
@@ -51,6 +56,25 @@ def _render(domain: str, include_subdomains: bool) -> str:
     return domain if include_subdomains else "." + domain
 
 
+def browser_host_ok(domain: str) -> bool:
+    """Does the agent take this name into the browsers' list (agent/.../dns/config.rs `browser_block`)? Its rules
+    are normalize_domain's; a row saved before that refused a name (an all-digit last label) is left out here."""
+    return normalize_domain(domain) == domain
+
+
+def merge_extra(extra: Iterable[str], entries: Iterable[str], limit: int = BROWSER_LIST_MAX) -> tuple[list[str], bool]:
+    """A place's own blocked domains (each with its subdomains) first, then the school's entries, one entry per host:
+    a school entry for a host the place already blocks is left out (the place's covers it, subdomains included).
+    At most `limit` entries; the second value says whether some were cut off."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for item in [*sorted(d for d in set(extra) if browser_host_ok(d)), *entries]:
+        if (host := item.removeprefix(".")) not in seen:
+            seen.add(host)
+            merged.append(item)
+    return merged[:limit], len(merged) > limit
+
+
 async def browser_blocklist(s: AsyncSession, org_id: uuid.UUID, limit: int = BROWSER_LIST_MAX) -> BrowserList:
     """The school's effective blocked domains for the browsers (sorted, at most `limit`)."""
     allow_rows = (await s.execute(select(DnsAllowlistEntry).where(DnsAllowlistEntry.org_id == org_id))).scalars()
@@ -62,7 +86,7 @@ async def browser_blocklist(s: AsyncSession, org_id: uuid.UUID, limit: int = BRO
         carved.update(".".join(labels[i:]) for i in range(1, len(labels)))
 
     def effective(domain: str, include_subdomains: bool) -> bool:
-        if is_public_suffix(domain) or match(domain, allow) is not None:
+        if not browser_host_ok(domain) or is_public_suffix(domain) or match(domain, allow) is not None:
             return False
         return not (include_subdomains and domain in carved)
 

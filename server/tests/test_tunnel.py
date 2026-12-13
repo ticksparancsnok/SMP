@@ -673,6 +673,37 @@ async def test_status_list_follows_the_devices_list(app, admin, gateway_dir):
         assert (await anon.get("/api/v1/tunnel/status")).status_code == 401
 
 
+async def test_status_list_for_the_computers_asked_for(app, admin, gateway_dir):
+    """The Devices page asks for the rows it shows: only those come back (and never one the caller can't read);
+    a retired computer is not looked up."""
+    b1, (r1,) = await make_building("Main", ["A1"])
+    b2, (r2,) = await make_building("Annex", ["B1"])
+    await configure(admin)
+    await switch(admin, "org")
+    gateway_status(gateway_dir)
+    _, d1 = await pc(app, admin, r1)
+    _, d2 = await pc(app, admin, r2)
+    _, d3 = await pc(app, admin, r1)
+
+    async def asked(client, *ids):
+        r = await client.get("/api/v1/tunnel/status", params={"device_id": list(ids)})
+        assert r.status_code == 200, r.text
+        return {e["device_id"]: e for e in r.json()}
+
+    assert set(await asked(admin, d1, d2)) == {d1, d2}
+    assert set(await asked(admin)) == {d1, d2, d3}  # none named: every one, as before
+    async with login_scoped(app, "mgr.asked", [{"role": "manager", "building_id": b1}]) as manager:
+        assert set(await asked(manager, d1, d2)) == {d1}
+    r = await admin.get("/api/v1/tunnel/status", params={"device_id": [str(uuid.uuid4()) for _ in range(201)]})
+    assert r.status_code == 422
+    assert (await asked(admin, d3))[d3]["enabled"] is True
+    assert (await admin.post(f"/api/v1/devices/{d3}/retire", params={"force": "true"})).status_code == 200
+    assert (await asked(admin, d3))[d3] | {"route": None} == {
+        "device_id": d3, "enabled": False, "registered": False, "address": None, "last_handshake_at": None,
+        "route": None, "state": "off",
+    }
+
+
 async def test_peers_go_with_their_device(app, admin, gateway_dir):
     (agent,), (device_id,) = await ready(app, admin, gateway_dir)
     await register(agent)

@@ -89,28 +89,33 @@ func isBadfilter(rule string) bool {
 	return false
 }
 
+// shouldSkipHostsAddress: is this hosts line a real mapping rather than a block? Block lists point the
+// names at an address nobody serves: 0.0.0.0 or ::, or a loopback address (127.0.0.0/8, ::1). Multicast,
+// broadcast and link-local addresses are skipped; any other address counts as a block, as before.
 func shouldSkipHostsAddress(address string) bool {
-	if address == "0.0.0.0" || address == "127.0.0.1" {
-		return false
-	}
 	ip := net.ParseIP(address)
 	if ip == nil {
 		return true
 	}
-	if ip.IsLoopback() || ip.IsMulticast() || ip.IsUnspecified() {
+	if ip.IsLoopback() || ip.IsUnspecified() {
+		return false
+	}
+	if ip.IsMulticast() {
 		return true
 	}
 	ip = ip.To4()
 	if ip != nil {
 		return ip[0] == 224 || ip[0] == 255
 	}
-	ip16 := ip.To16()
+	ip16 := net.ParseIP(address).To16()
 	if ip16 == nil {
 		return true
 	}
 	return ip16[0] == 0xfe || ip16[0] == 0xff
 }
 
+// normalizeImportedDomain: the rule as a domain name the lists accept (normalizeDomain), or false. Names
+// of the machine itself (localhost, ip6-localhost, ...: one label) and addresses are not sites and are skipped.
 func normalizeImportedDomain(domain string) (string, bool) {
 	domain = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(domain, ".")))
 	domain = strings.TrimPrefix(domain, "||")
@@ -126,10 +131,14 @@ func normalizeImportedDomain(domain string) (string, bool) {
 		return "", false
 	}
 	switch domain {
-	case "localhost", "localhost.localdomain", "broadcasthost":
+	case "localhost.localdomain", "localhost6.localdomain6", "ip6-localhost.localdomain":
 		return "", false
 	}
-	if strings.ContainsAny(domain, " /\\#") {
+	if strings.ContainsAny(domain, " /\\#") || !strings.Contains(domain, ".") || net.ParseIP(domain) != nil {
+		return "", false
+	}
+	normalized, err := normalizeDomain(domain)
+	if err != nil || normalized != domain || strings.HasPrefix(domain, ".") || strings.Contains(domain, "..") {
 		return "", false
 	}
 	return domain, true

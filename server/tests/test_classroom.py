@@ -61,7 +61,7 @@ async def setup_room(app, admin, name="Lab A", n=2):
         a = FakeAgent(app, hostname=f"{name.replace(' ', '')}-PC{i + 1}", mac=f"aa:bb:cc:{len(name):02x}:00:{i:02x}")
         await a.join()
         await approve(admin, a, room_mode="fixed", room_id=room["id"])
-        await a.heartbeat(user=f"diak{i + 1}")
+        await a.heartbeat(user=f"diak{i + 1}", capabilities=["classroom", "lock"])  # a current agent: it can lock
         agents.append(a)
     return room, agents
 
@@ -97,9 +97,8 @@ async def test_frames_flow_only_while_watched(app, admin):
         assert thumb["width"] == 480 and thumb["screen_width"] == 1920 and 0 <= thumb["age_s"] < 5
         r = await t.get(f"/api/v1/classroom/devices/{view['devices'][0]['id']}/frame")
         assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg" and r.content == JPEG
-        again = await t.get(f"/api/v1/classroom/devices/{view['devices'][0]['id']}/frame",
-                            headers={"if-none-match": r.headers["etag"]})
-        assert again.status_code == 304 and again.content == b""  # unchanged: nothing re-sent
+        # never kept by the browser (not even in its disk cache): memory only, on both sides
+        assert r.headers["cache-control"] == "no-store" and "etag" not in r.headers
 
         # enlarge PC2: only it gets the full-size request
         await t.post(f"/api/v1/classroom/rooms/{room['id']}/watch", json={"session": sid, "detail_device_id": view["devices"][1]["id"]})
@@ -469,3 +468,116 @@ async def test_lock_text_follows_the_block_page_language(app, admin):
     # a teacher's own text wins
     await admin.post(f"/api/v1/classroom/rooms/{room['id']}/lock", json={"message": "Szünet!"})
     assert (await lock_section(pc1))["message"] == "Szünet!"
+
+
+# --------------------------------------------------------------------------- who reads pictures, and when
+
+
+async def test_a_picture_is_for_those_watching_the_pcs_room_now(app, admin):
+    room, (pc1, pc2) = await setup_room(app, admin)
+    other = (await admin.post("/api/v1/rooms", json={"name": "Lab Z"})).json()
+    ids = [d["id"] for d in (await admin.get(f"/api/v1/classroom/rooms/{room['id']}")).json()["devices"]]
+    frame = f"/api/v1/classroom/devices/{ids[0]}/frame"
+    async with login_as(app, admin, "teacher.w1", [{"role": "teacher", "room_id": room["id"]}]) as t1, \
+            login_as(app, admin, "teacher.w2", [{"role": "teacher", "room_id": room["id"]},
+                                                {"role": "teacher", "room_id": other["id"]}]) as t2:
+        sid = session()
+        await t1.post(f"/api/v1/classroom/rooms/{room['id']}/watch", json={"session": sid, "detail_device_id": ids[0]})
+        assert (await put_frame(pc1)).status_code == 204
+        assert (await put_frame(pc1, kind="detail")).status_code == 204
+        assert (await t1.get(frame)).status_code == 200 and (await t1.get(frame, params={"kind": "detail"})).status_code == 200
+        # a colleague who may view the room but isn't watching it (nothing audited) gets nothing
+        assert (await t2.get(frame)).status_code == 404
+        # watching, but without that PC enlarged: thumbnails only
+        await t2.post(f"/api/v1/classroom/rooms/{room['id']}/watch", json={"session": session()})
+        assert (await t2.get(frame)).status_code == 200
+        assert (await t2.get(frame, params={"kind": "detail"})).status_code == 404
+
+        # the PC moves to the other room: what it showed in the first one isn't for that room's viewers
+        await admin.patch(f"/api/v1/devices/{ids[0]}", json={"room_id": other["id"]})
+        await t2.post(f"/api/v1/classroom/rooms/{other['id']}/watch", json={"session": session()})
+        assert (await t2.get(frame)).status_code == 404
+
+
+async def test_no_pictures_while_a_policy_has_monitoring_off(app, admin):
+    room, (pc1,) = await setup_room(app, admin, n=1)
+    await admin.post(f"/api/v1/classroom/rooms/{room['id']}/watch", json={"session": session()})
+    assert (await put_frame(pc1)).status_code == 204
+    off = (await admin.post("/api/v1/policies", json={"kind": "classroom", "name": "Off", "data": {"enabled": False}})).json()
+    await admin.post("/api/v1/policy-assignments", json={"policy_id": off["id"], "target_type": "room", "target_id": room["id"]})
+    # the PC hasn't got its new config yet: its upload is refused all the same
+    r = await put_frame(pc1)
+    assert r.status_code == 409 and r.json()["code"] == "classroom.monitoring_off"
+    w = (await admin.post(f"/api/v1/classroom/rooms/{room['id']}/watch", json={"session": session()})).json()
+    assert w["enabled"] is False and all(d["thumb"] is None for d in w["devices"])  # the old picture is gone too
+
+
+async def test_pcs_whose_agent_cant_lock_are_skipped_not_shown_locked(app, admin):
+    room, (pc1, pc2) = await setup_room(app, admin)
+    await pc2.heartbeat(capabilities=["classroom"])  # an agent too old to lock
+    view = (await admin.get(f"/api/v1/classroom/rooms/{room['id']}")).json()
+    by_name = {d["hostname"]: d for d in view["devices"]}
+    assert by_name["LabA-PC1"]["can_lock"] is True and by_name["LabA-PC2"]["can_lock"] is False
+
+    r = await admin.post(f"/api/v1/classroom/rooms/{room['id']}/lock", json={"message": "Quiet"})
+    assert r.json() == {"locked": [by_name["LabA-PC1"]["id"]], "skipped": 0, "unsupported": 1}
+    view = (await admin.get(f"/api/v1/classroom/rooms/{room['id']}")).json()
+    assert [d["locked"] for d in view["devices"]] == [True, False]
+    entry = next(e for e in (await admin.get("/api/v1/audit", params={"action": "classroom.lock"})).json()
+                 if e["action"] == "classroom.lock")
+    assert entry["details"]["unsupported"] == 1 and entry["details"]["count"] == 1
+
+
+async def test_pcs_where_the_lock_isnt_up_or_the_screen_is_elsewhere_are_shown(app, admin):
+    """The agent reports what its screen really shows; the teacher sees a lock that didn't take and a PC whose screen is
+    on another desktop. Agents that don't report (older ones) show nothing of it."""
+    room, (pc1, pc2) = await setup_room(app, admin)
+    url = f"/api/v1/classroom/rooms/{room['id']}"
+    assert (await admin.post(f"{url}/lock", json={"message": "Quiet"})).status_code == 200
+
+    async def by_name() -> dict:
+        return {d["hostname"]: d for d in (await admin.get(url)).json()["devices"]}
+
+    assert not any(d["lock_not_applied"] or d["foreign_desktop"] for d in (await by_name()).values())
+    r = await pc1.post("/api/v1/classroom/agent/screen-state", {"lock": "not_applied", "foreign_desktop": True})
+    assert r.status_code == 204, r.text
+    devices = await by_name()
+    assert devices["LabA-PC1"]["locked"] and devices["LabA-PC1"]["lock_not_applied"] and devices["LabA-PC1"]["foreign_desktop"]
+    assert not devices["LabA-PC2"]["lock_not_applied"], "never reported: nothing shown"
+    w = (await admin.post(f"{url}/watch", json={"session": session()})).json()
+    assert [d["lock_not_applied"] for d in w["devices"]] == [True, False]
+
+    # the lock came up, and the screen is back on the user's desktop
+    await pc1.post("/api/v1/classroom/agent/screen-state", {"lock": "applied", "foreign_desktop": False})
+    assert not any(d["lock_not_applied"] or d["foreign_desktop"] for d in (await by_name()).values())
+    # an unlocked PC is never "not applied", whatever its agent said last
+    await pc1.post("/api/v1/classroom/agent/screen-state", {"lock": "not_applied", "foreign_desktop": False})
+    await admin.post(f"{url}/unlock", json={})
+    assert not (await by_name())["LabA-PC1"]["lock_not_applied"]
+    # only signed requests of the room's agents
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+        assert (await c.post("/api/v1/classroom/agent/screen-state", json={"foreign_desktop": True})).status_code == 401
+
+
+def test_screen_states_expire_and_say_nothing_when_all_is_well():
+    from smp.modules.classroom.watch import SCREEN_STATE_TTL_S, ScreenStates
+
+    now = [1000.0]
+    states = ScreenStates(clock=lambda: now[0])
+    pc = uuid.uuid4()
+    states.put(pc, "applied", True)
+    assert states.get(pc) is not None
+    now[0] += SCREEN_STATE_TTL_S + 1  # the agent stopped renewing it (switched off)
+    assert states.get(pc) is None
+    states.put(pc, "not_applied", False)
+    states.put(pc, None, False)  # unlocked, own desktop: forgotten
+    assert states.get(pc) is None and states._states == {}
+
+
+def test_wheel_numbers_must_be_finite():
+    import json
+
+    from smp.modules.classroom.remote import clean_events
+
+    raw = json.loads('{"events": [{"t": "wheel", "dy": Infinity}, {"t": "wheel", "dx": -Infinity}, {"t": "wheel", "dy": 120}]}')
+    assert clean_events(raw) == [{"t": "wheel", "dy": 120, "dx": 0}]

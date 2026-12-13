@@ -416,9 +416,11 @@ class LdapDir:
             raise DirectoryError("directory.unavailable", f"moving {dn} failed: {e}") from e
         return f"{new_rdn},{new_superior if new_superior is not None else parent_dn(dn)}"
 
-    def delete(self, dn: str) -> None:
+    def delete(self, dn: str, *, tree: bool = False) -> None:
+        """`tree`: the object with everything below it (a computer account holds BitLocker recovery keys or published
+        printers, which a plain delete refuses to leave behind)."""
         self._guard(dn)
         try:
-            self._do("delete", dn, self.conn.delete(dn))
+            self._do("delete", dn, self.conn.delete(dn, tree=tree) if tree else self.conn.delete(dn))
         except LdapError as e:
             raise DirectoryError("directory.unavailable", f"deleting {dn} failed: {e}") from e

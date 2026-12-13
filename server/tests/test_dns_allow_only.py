@@ -241,7 +241,9 @@ def test_blocked_answer_in_allow_only_mode():
         assert blocked_answer(q, allowed, allow_only=True) == expected_block(q, "0.0.0.0"), name
     for name in ("example.com", "www.Example.com"):
         assert blocked_answer(wire(name), allowed, allow_only=True) is None
-    assert blocked_answer(wire("example.org", "MX"), allowed, allow_only=True) is None  # other types go on, as with the block list
+    mx = blocked_answer(wire("example.org", "MX"), allowed, allow_only=True)  # other types: an empty NOERROR, as with the block list
+    assert mx is not None and mx[3] & 0x0F == 0 and mx[6:8] == b"\x00\x00"
+    assert blocked_answer(wire("example.com", "MX"), allowed, allow_only=True) is None
     assert blocked_answer(wire("example.org", "AAAA"), allowed, allow_only=True) == expected_block(wire("example.org", "AAAA"), "::")
 
 

@@ -22,7 +22,8 @@ async function submit() {
   busy.value = true
   error.value = ''
   try {
-    await api.post('/auth/login', form)
+    // A phone's keyboard may add a space after the name: the server ignores case and surrounding spaces too
+    await api.post('/auth/login', { ...form, username: form.username.trim() })
     await loadSession()
     const next = typeof route.query.next === 'string' && route.query.next.startsWith('/') ? route.query.next : '/'
     router.replace(next)
@@ -46,7 +47,16 @@ async function submit() {
       <div v-if="error" class="alert err">{{ error }}</div>
       <div class="field">
         <label for="u">{{ t('common.username') }}</label>
-        <input id="u" v-model="form.username" autocomplete="username" required autofocus />
+        <input
+          id="u"
+          v-model="form.username"
+          autocomplete="username"
+          autocapitalize="none"
+          autocorrect="off"
+          spellcheck="false"
+          required
+          autofocus
+        />
       </div>
       <div class="field">
         <label for="p">{{ t('common.password') }}</label>

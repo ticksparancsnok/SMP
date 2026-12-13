@@ -7,7 +7,7 @@
 // The legal notice the license asks for, shown on the sign-in page and in the side bar.
 //
 //   ORIGINAL  the attribution every modified version must keep (NOTICE, AGPL 7(b)).
-//             A fork shows it as "Based on SMP – School Management Portal".
+//             A fork shows it as "Based on SMP – School Management Project".
 //   SOURCE    where users get the source code of *this* version (AGPL section 13).
 //             A fork that changes the code points this at its own repository.
 import { t } from '../i18n'
@@ -19,7 +19,7 @@ const LICENSE = 'https://www.gnu.org/licenses/agpl-3.0.html'
 
 <template>
   <p class="legal">
-    <a :href="ORIGINAL" target="_blank" rel="noopener">SMP – School Management Portal</a>
+    <a :href="ORIGINAL" target="_blank" rel="noopener">SMP – School Management Project</a>
     · <a :href="LICENSE" target="_blank" rel="noopener" :title="t('legal.license_title')">AGPL-3.0</a>
     · <a :href="SOURCE" target="_blank" rel="noopener">{{ t('legal.source') }}</a>
   </p>

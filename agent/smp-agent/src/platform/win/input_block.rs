@@ -16,6 +16,16 @@
 //! screen everywhere (no Task Manager, lock, sign-out, user switching). See
 //! lock_window.rs for the whole picture.
 //!
+//! Another desktop: Windows lets any user make a desktop of their own and switch the
+//! screen to it (Sysinternals Desktops does, without admin rights). The hooks and the
+//! lock window are on the user's "Default" desktop, so input on another one would not be
+//! blocked. While an `InputBlock` exists a thread looks at the desktop that has the
+//! screen and keyboard (the "input desktop") every 250 ms, and switches back to "Default"
+//! when it is any but Windows' own ("Winlogon": Ctrl+Alt+Del and UAC prompts;
+//! "Screen-saver"). Without a block it is only told (`foreign_input_desktop`): the helper
+//! answers the service's STATUS with it, and the lock capability reports it to SMP while
+//! the room is watched or a lock is wanted, so the teacher sees why the pictures stopped.
+//!
 //! Two details that matter:
 //!   * The hook procedure must answer fast: Windows skips a hook that takes too long
 //!     and, since Windows 7, silently removes it. So the hooks get a thread of their
@@ -27,11 +37,20 @@
 //!
 //! Letting the teacher through (Mode::OnlyTeacher, remote control): Windows marks
 //! input that a program made up (SendInput) as "injected", but any program can do
-//! that, also a student's. So the helper picks a random number when it starts
-//! (`teacher_stamp`) and puts it on every event it injects for the teacher (the
-//! events' dwExtraInfo, input_inject.rs); the hooks let through injected events that
-//! carry exactly that number. A student can't read the number: it exists only in the
-//! memory of this SYSTEM process.
+//! that, also a student's. Two checks, both needed:
+//!   * Windows also marks input injected by a process of a lower integrity level
+//!     ("lower IL injected"). The helper runs as SYSTEM, the highest level, so its own
+//!     input never carries that mark; input that does never passes.
+//!   * The helper puts a random number (`teacher_stamp`) on every event it injects for
+//!     the teacher (the events' dwExtraInfo, input_inject.rs); the hooks let through
+//!     injected events that carry exactly that number. The number is not a secret that
+//!     holds by itself: a window the teacher types into can read it back
+//!     (GetMessageExtraInfo), and so can a student's own low-level hook. It only tells
+//!     the teacher's events from other input that a higher-integrity process (an
+//!     administrator's tool, say) injects, and it is drawn again for every remote
+//!     control block (`set_mode`), so a number read during one is no use in the next.
+//!
+//! The lock's own Esc (lock_window.rs) carries `lock_stamp`, drawn again for every block.
 //!
 //! Mouse events carry the stamp too, but the mouse hook only compares its low 32 bits
 //! (found live, GitHub #26: with the full 64-bit stamp the teacher's keys passed and the
@@ -40,21 +59,32 @@
 //! dwExtraInfo arrives cut. Keys keep the full comparison.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::core::w;
+use windows::Win32::Foundation::{HANDLE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, GetUserObjectInformationW, OpenDesktopW, OpenInputDesktop, SwitchDesktop, DESKTOP_CONTROL_FLAGS,
+    DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, UOI_NAME,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW, SetTimer,
-    SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
-    MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_QUIT, WM_TIMER, WM_USER,
+    SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
+    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_QUIT, WM_TIMER, WM_USER,
 };
 
 /// How often the hooks are installed again (milliseconds).
 const REINSTALL_EVERY_MS: u32 = 5000;
+/// How often the input desktop is looked at while input is blocked.
+const DESKTOP_CHECK: Duration = Duration::from_millis(250);
+/// Windows' own desktops, which the screen may be on: the user's, the secure one
+/// (Ctrl+Alt+Del, UAC prompts) and the screen saver's.
+const WINDOWS_DESKTOPS: [&str; 3] = ["Default", "Winlogon", "Screen-saver"];
 
 /// What gets through while an `InputBlock` exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +98,9 @@ pub enum Mode {
 /// The stamp injected events must carry to pass in Mode::OnlyTeacher; 0 = none passes.
 /// A static because the hook procedures are plain functions without any context.
 static LET_THROUGH: AtomicUsize = AtomicUsize::new(0);
+/// The current stamps (0 = none drawn yet): see `teacher_stamp`, `lock_stamp`.
+static TEACHER: AtomicUsize = AtomicUsize::new(0);
+static LOCK: AtomicUsize = AtomicUsize::new(0);
 
 /// Never 0, and its low 32 bits never 0 either (the mouse hook compares only those).
 fn random_stamp() -> usize {
@@ -80,25 +113,45 @@ fn random_stamp() -> usize {
     }
 }
 
-/// This process's random stamp for the teacher's input (never 0), made once.
+/// The stamp in `cell`, drawn now if there is none yet (never 0).
+fn stamp_in(cell: &AtomicUsize) -> usize {
+    match cell.load(Ordering::SeqCst) {
+        0 => {
+            let fresh = random_stamp();
+            match cell.compare_exchange(0, fresh, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => fresh,
+                Err(other) => other,
+            }
+        }
+        stamp => stamp,
+    }
+}
+
+/// The random stamp on the teacher's input now (never 0); drawn again for every remote
+/// control block (`set_mode`).
 pub fn teacher_stamp() -> usize {
-    static STAMP: OnceLock<usize> = OnceLock::new();
-    *STAMP.get_or_init(random_stamp)
+    stamp_in(&TEACHER)
 }
 
 /// The stamp of the lock's own keys (lock_window.rs closes a Start menu with Esc):
 /// they pass in every mode, the teacher's stamp only in `Mode::OnlyTeacher`. Another
-/// number than the teacher's, so a locked PC still takes no remote input.
+/// number than the teacher's, so a locked PC still takes no remote input. Drawn again
+/// whenever the hooks start.
 pub fn lock_stamp() -> usize {
-    static STAMP: OnceLock<usize> = OnceLock::new();
-    *STAMP.get_or_init(random_stamp)
+    stamp_in(&LOCK)
 }
 
-/// Switch what gets through (takes effect with the next key or mouse event).
+/// Switch what gets through (takes effect with the next key or mouse event). Coming to
+/// `OnlyTeacher` from anything else draws a new teacher stamp.
 pub fn set_mode(mode: Mode) {
     let stamp = match mode {
         Mode::All => 0,
-        Mode::OnlyTeacher => teacher_stamp(),
+        Mode::OnlyTeacher if LET_THROUGH.load(Ordering::SeqCst) != 0 => teacher_stamp(),
+        Mode::OnlyTeacher => {
+            let fresh = random_stamp();
+            TEACHER.store(fresh, Ordering::SeqCst);
+            fresh
+        }
     };
     LET_THROUGH.store(stamp, Ordering::SeqCst);
 }
@@ -107,11 +160,12 @@ pub fn set_mode(mode: Mode) {
 pub struct InputBlock {
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
+    desktop_guard: Option<DesktopGuard>,
 }
 
 impl InputBlock {
     pub fn start() -> Result<Self> {
-        lock_stamp(); // made now, not inside a hook procedure (which must answer fast)
+        LOCK.store(random_stamp(), Ordering::SeqCst); // made now, not inside a hook procedure (which must answer fast)
         let (started, result) = mpsc::channel();
         let thread = std::thread::Builder::new().name("input-block".into()).spawn(move || {
             let mut hooks = match Hooks::install() {
@@ -133,18 +187,104 @@ impl InputBlock {
         })?;
         let thread_id = result.recv().map_err(|_| anyhow!("the input-block thread ended"))??;
         log::info!("keyboard and mouse blocked");
-        Ok(Self { thread_id, thread: Some(thread) })
+        let desktop_guard = DesktopGuard::start().map_err(|e| log::warn!("not watching for other desktops: {e}")).ok();
+        Ok(Self { thread_id, thread: Some(thread), desktop_guard })
     }
 }
 
 impl Drop for InputBlock {
     fn drop(&mut self) {
+        self.desktop_guard = None; // stops its thread
         // SAFETY: posting to the thread we started; WM_QUIT ends its message loop.
         let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        // the next remote control block draws a new teacher stamp (`set_mode`)
+        LET_THROUGH.store(0, Ordering::SeqCst);
         log::info!("keyboard and mouse work again");
+    }
+}
+
+/// The thread that keeps the screen on the user's own desktop (see the top of this file).
+/// Dropping it ends the thread.
+struct DesktopGuard {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DesktopGuard {
+    fn start() -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::Builder::new().name("desktop-guard".into()).spawn(move || {
+            let mut said: Option<String> = None;
+            while !flag.load(Ordering::SeqCst) {
+                if let Some(name) = foreign_input_desktop() {
+                    let result = switch_to_default();
+                    if said.as_deref() != Some(name.as_str()) {
+                        match result {
+                            Ok(()) => log::warn!("the screen was switched to another desktop ({name:?}) while keyboard and mouse are blocked; switched back"),
+                            Err(e) => log::warn!("the screen is on another desktop ({name:?}) and can't be switched back: {e}"),
+                        }
+                        said = Some(name);
+                    }
+                }
+                std::thread::park_timeout(DESKTOP_CHECK);
+            }
+        })?;
+        Ok(Self { stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for DesktopGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The desktop that has the screen and keyboard now, when it is none of Windows' own (a
+/// program made it and switched to it): its name. None: one of Windows' own, or it can't be
+/// told (the secure desktop can't be opened).
+pub fn foreign_input_desktop() -> Option<String> {
+    input_desktop_name().filter(|n| !WINDOWS_DESKTOPS.iter().any(|d| d.eq_ignore_ascii_case(n)))
+}
+
+/// The name of the desktop that has the screen and keyboard now. None: it can't be opened
+/// (also while the secure desktop is up), which is left alone.
+fn input_desktop_name() -> Option<String> {
+    // SAFETY: the desktop handle is closed right after; the buffer outlives the call and its
+    // size in bytes is what is passed.
+    unsafe {
+        let desktop = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS).ok()?;
+        let mut name = [0u16; 256];
+        let mut needed = 0u32;
+        let read = GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            std::mem::size_of_val(&name) as u32,
+            Some(&mut needed),
+        );
+        let _ = CloseDesktop(desktop);
+        read.ok()?;
+        let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+        Some(String::from_utf16_lossy(&name[..len]))
+    }
+}
+
+/// Show the user's own desktop ("Default" of this process's window station, WinSta0).
+fn switch_to_default() -> windows::core::Result<()> {
+    // SAFETY: the handle is closed right after use.
+    unsafe {
+        let desktop = OpenDesktopW(w!("Default"), DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_SWITCHDESKTOP.0)?;
+        let switched = SwitchDesktop(desktop);
+        let _ = CloseDesktop(desktop);
+        switched
     }
 }
 
@@ -222,13 +362,14 @@ fn install(id: WINDOWS_HOOK_ID) -> Result<HHOOK> {
     }
 }
 
-/// Does an event with these properties get through? Only the teacher's: injected, and
-/// carrying this process's stamp, while that is allowed (LET_THROUGH not 0), or (keys
+/// Does an event with these properties get through? Only the teacher's: injected, not by a
+/// process of a lower integrity level than ours (a student's program), and carrying the
+/// current stamp, while that is allowed (LET_THROUGH not 0), or (keys
 /// only) the lock's own. Mouse events are compared on the low 32 bits of the stamp: on
 /// the mouse path Windows probably hands the hook just 32 bits of dwExtraInfo (see the top
 /// of this file), so a mouse event stamped in full never matched in full.
-fn lets_through(injected: bool, extra_info: usize, mouse: bool) -> bool {
-    passes(injected, extra_info, LET_THROUGH.load(Ordering::Relaxed), lock_stamp(), mouse)
+fn lets_through(injected: bool, lower_il: bool, extra_info: usize, mouse: bool) -> bool {
+    !lower_il && passes(injected, extra_info, LET_THROUGH.load(Ordering::Relaxed), lock_stamp(), mouse)
 }
 
 /// `lets_through` with the stamps given (0 = the teacher's isn't allowed now).
@@ -248,7 +389,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     if code >= 0 {
         // SAFETY: for WH_KEYBOARD_LL, lparam points to a KBDLLHOOKSTRUCT during the call.
         let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if !lets_through(event.flags.contains(LLKHF_INJECTED), event.dwExtraInfo, false) {
+        if !lets_through(event.flags.contains(LLKHF_INJECTED), event.flags.contains(LLKHF_LOWER_IL_INJECTED), event.dwExtraInfo, false) {
             return LRESULT(1);
         }
     }
@@ -275,7 +416,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
         // SAFETY: for WH_MOUSE_LL, lparam points to an MSLLHOOKSTRUCT during the call.
         let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         let injected = event.flags & LLMHF_INJECTED != 0;
-        if !lets_through(injected, event.dwExtraInfo, true) {
+        if !lets_through(injected, event.flags & LLMHF_LOWER_IL_INJECTED != 0, event.dwExtraInfo, true) {
             note_blocked_injected_mouse(injected, event.dwExtraInfo);
             return LRESULT(1);
         }

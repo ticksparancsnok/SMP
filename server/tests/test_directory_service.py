@@ -28,7 +28,18 @@ from smp.core import db
 from smp.core.config import get_settings
 from smp.core.db import Base, utcnow
 from smp.core.events import Event
-from smp.core.models import AuditLog, Building, Device, Group, GroupMember, ModuleSetting, RoleAssignment, Room, User
+from smp.core.models import (
+    AuditLog,
+    Building,
+    Device,
+    DeviceStatus,
+    Group,
+    GroupMember,
+    ModuleSetting,
+    RoleAssignment,
+    Room,
+    User,
+)
 from smp.modules.directory import lookup, naming, snapshot
 from smp.modules.directory import service as service_mod
 from smp.modules.directory.ldapconn import DirectoryError
@@ -259,9 +270,11 @@ async def test_errors_are_per_object_audited_once_with_buildings(app, org, dc): 
     assert len(errs) == 1  # the same trouble on the next run is not logged again
     assert errs[0].actor_type == "system" and errs[0].target_id == str(bad.id) and errs[0].building_ids == [uuid.UUID(bid)]
     assert "bad" in errs[0].details["message"]
-    # a failed run is retried soon, not after the full interval
+    # a run with failed objects is retried sooner than the full interval, but later each time the error stays (the second
+    # run in a row: after twice RETRY_S): a lasting error of one object must not re-read the directory every minute
     due = service.state(org.id).next_due_at
-    assert due is not None and due < utcnow() + timedelta(seconds=service_mod.RETRY_S + 5)
+    assert due is not None and utcnow() + timedelta(seconds=service_mod.RETRY_S + 5) < due
+    assert due < utcnow() + timedelta(seconds=2 * service_mod.RETRY_S + 5)
     # fixed: a clean run clears what was reported, so a later failure is reported again
     ldapconn.set_connection_factory(dc.factory)
     assert (await service.run(org.id)).ok
@@ -269,6 +282,15 @@ async def test_errors_are_per_object_audited_once_with_buildings(app, org, dc): 
     await service.run(org.id)  # nothing changed: nothing to refuse
     assert len(await audit(org, "directory.user.error")) == 1
     assert service.state(org.id).reported == set()
+
+
+def test_next_delay_backs_off_only_for_errors_of_single_objects():
+    interval = 15
+    assert service_mod.next_delay(True, False, 0, interval) == timedelta(minutes=interval)
+    assert service_mod.next_delay(False, True, 5, interval) == timedelta(seconds=service_mod.RETRY_S)  # could not run: soon
+    delays = [service_mod.next_delay(False, False, n, interval) for n in range(1, 8)]
+    assert delays[:3] == [timedelta(seconds=service_mod.RETRY_S * f) for f in (1, 2, 4)]
+    assert delays[-1] == timedelta(minutes=interval) and delays == sorted(delays)  # at most the interval
 
 
 async def test_a_dc_that_cannot_be_reached_is_one_audit_row_not_one_per_retry(app, org, dc):  # noqa: F811
@@ -1024,6 +1046,69 @@ async def test_joined_devices_reads_the_domainjoin_table(app, org, monkeypatch):
     monkeypatch.setattr(snapshot, "Base", type("B", (), {"metadata": type("M", (), {"tables": {}})}))
     async with db.sessionmaker()() as s:
         assert await snapshot.joined_devices(s, org.id) == {}
+
+
+async def test_a_retired_device_whose_pc_did_not_leave_the_domain_has_its_account_disabled(app, org):
+    """A forced retire (the PC never reported that it left) disables the account; a retire that waited for the leave does
+    not (that PC has no password for it any more), and an active device never."""
+    try:
+        from smp.modules.domainjoin.models import DomainJoin
+    except ImportError:
+        pytest.skip("the domainjoin module is not installed")
+    forced, left, active = [await mk_device(org, f"PC-{i}") for i in range(3)]
+    async with db.sessionmaker()() as s:
+        for d, state in ((forced, "joined"), (left, "left"), (active, "joined")):
+            s.add(DomainJoin(org_id=org.id, device_id=d.id, state=state, computer_dn=f"CN={d.hostname},OU=X", machine_name=d.hostname))
+            if d is not active and (row := await s.get(Device, d.id)) is not None:
+                row.status = DeviceStatus.RETIRED
+        await s.commit()
+    async with db.sessionmaker()() as s:
+        snap = await snapshot.load_snapshot(s, org.id, computers=True)
+    assert {c.device_id: c.disable for c in snap.computers} == {forced.id: True, left.id: False, active.id: False}
+
+
+async def test_computer_sids_reads_the_domainjoin_table(app, org):
+    """Which device's join holds which computer account (domain_joins.computer_sid): the account of a PC that took over a
+    retired PC's is that PC's, whatever the names say."""
+    try:
+        from smp.modules.domainjoin.models import DomainJoin
+    except ImportError:
+        pytest.skip("the domainjoin module is not installed")
+    old, new, none = [await mk_device(org, f"PC-{i}") for i in range(3)]
+    async with db.sessionmaker()() as s:
+        s.add_all([DomainJoin(org_id=org.id, device_id=old.id, state="joined", computer_sid=None),
+                   DomainJoin(org_id=org.id, device_id=new.id, state="requested", computer_sid=" s-1-5-21-1-2-3-1105 "),
+                   DomainJoin(org_id=org.id, device_id=none.id, state="joined")])
+        await s.commit()
+    async with db.sessionmaker()() as s:
+        assert await snapshot.computer_sids(s, org.id) == {"S-1-5-21-1-2-3-1105": new.id}
+        assert await snapshot.computer_sids(s, uuid.uuid4()) == {}
+        snap = await snapshot.load_snapshot(s, org.id, computers=True)
+        assert snap.computer_sids == {"S-1-5-21-1-2-3-1105": new.id}
+        assert (await snapshot.load_snapshot(s, org.id, computers=True, joins=False)).computer_sids == {}
+
+
+async def test_a_unit_sharing_the_domain_never_takes_over_the_other_units_accounts(app, org, dc):  # noqa: F811
+    """Two units made before `smp unit add` refused it share the install's domain: the second one's sync leaves the first
+    one's accounts alone (an error for its own user of that name), and nothing that is mapped already changes."""
+    from smp.core.models import Organization
+
+    anna = await mk_user(org, "kiss.anna", "teacher", display="Kiss Anna")
+    await service.run(org.id)
+    dn, before = dc.find("kiss.anna")
+    async with db.sessionmaker()() as s:
+        b = Organization(slug="b", name="B", hostname="b.smp.tools")  # no domain of its own: the install's, like unit A
+        s.add(b)
+        await s.commit()
+    b_anna = await mk_user(b, "kiss.anna", "admin", display="Kiss Anna (B)")
+    info = await service.run(b.id)
+    assert not info.ok and any("kiss.anna" in e and "unit 'default'" in e for e in info.errors)
+    assert dc.find("kiss.anna") == (dn, before)
+    assert f"user:{b_anna.id}" not in await rows(b) and (await rows(org))[f"user:{anna.id}"].dn == dn
+    errors = await audit(b, "directory.user.error")
+    assert len(errors) == 1 and "not taken over" in errors[0].details["message"]
+    assert any("SMP-Teachers is a group of unit 'default'" in e for e in info.errors)  # its role groups neither
+    assert (await service.run(org.id)).ok  # unit A is unaffected
 
 
 async def test_device_events_matter_only_with_the_domainjoin_module(app, org, dc, monkeypatch):  # noqa: F811

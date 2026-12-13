@@ -22,14 +22,10 @@ _hasher = PasswordHasher()  # argon2id, 64 MiB, for passwords people choose
 # human-chosen passwords to keep bulk imports fast (~7 ms each, ~7 s per 1000
 # students). argon2 hashes carry their parameters, so verify_password() handles both.
 _otp_hasher = PasswordHasher(time_cost=1, memory_cost=16 * 1024, parallelism=1)
-# TODO(evaluate, issue #4): timing side channel. A failed login against an account that still
-# has its one-time password takes ~16 ms (this cheap hash), against an unknown
-# username ~47 ms (_DUMMY_HASH), so response times tell "exists and not activated
-# yet" apart from "doesn't exist". Not exploitable for guessing (OTPs are ~59 bits)
-# and SMP normally runs on the school's own network; if it's ever exposed publicly,
-# make every failed login cost the same, e.g. also verify _DUMMY_HASH when the
-# stored hash is an OTP hash (see login() in core/api/auth.py).
-# Used to spend the same time on unknown usernames as on wrong passwords.
+# Verified for an unknown or disabled username and an account without a password, through the
+# same hash slots as a real one (login() in core/api/auth.py), so neither the hashing nor the wait
+# for a slot when many logins run at once tells them apart from a wrong password. Every failed
+# login is answered after the same fixed time anyway (LOGIN_PENALTY_SECONDS there).
 _DUMMY_HASH = _hasher.hash("smp-dummy-password")
 
 log = logging.getLogger(__name__)
@@ -52,8 +48,13 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password_hash: str | None, password: str) -> bool:
+    """Does `password` match the hash? No hash (None or empty: no password) matches nothing, after the
+    same work as a real check."""
     try:
-        return _hasher.verify(password_hash or _DUMMY_HASH, password) and password_hash is not None
+        if not password_hash:
+            _hasher.verify(_DUMMY_HASH, password)
+            return False
+        return _hasher.verify(password_hash, password)
     except (VerificationError, InvalidHashError):
         return False
 

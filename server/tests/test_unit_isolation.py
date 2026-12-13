@@ -156,6 +156,7 @@ SKIPPED: dict[tuple[str, str], str] = {
     ("POST", "/api/v1/auth/login"): LOGIN,
     ("POST", "/api/v1/auth/logout"): "only drops the session of the cookie it carries (a token hash, no ids), and that cookie is the caller's own",
     ("GET", "/healthz"): "public, answers {status, version}; no school data",
+    ("GET", "/readyz"): "public, answers {status, version} after a SELECT 1; no school data",
     ("GET", "/downloads/{file_name}"): "public: the agent installer builds, the same file for every school",
     ("GET", "/s/{code}"): "public: tested in test_short_links_are_per_unit",
 }
@@ -166,6 +167,7 @@ AGENT_ROUTES = {
     ("POST", "/api/v1/agent/uninstalled"),
     ("PUT", "/api/v1/classroom/frames"), ("GET", "/api/v1/classroom/agent/lock-logo"),
     ("PUT", "/api/v1/classroom/agent/remote/frame"), ("GET", "/api/v1/classroom/agent/remote/input"),
+    ("POST", "/api/v1/classroom/agent/screen-state"),
     ("GET", "/api/v1/software/agent/packages/{package_id}"), ("POST", "/api/v1/software/agent/status"),
     ("POST", "/api/v1/tunnel/agent/register"), ("POST", "/api/v1/agentdns/agent/query"),
     ("POST", "/api/v1/agentdns/agent/state"),
@@ -188,7 +190,8 @@ FIELD_KIND = {
     "detail_device_id": "device", "device_ids": "device", "policy_id": "policy", "schedule_id": "schedule",
     "package_id": "package", "upload_id": "upload", "target_id": "room",
 }
-REQUIRED_QUERY = {"domain": "evil.example", "session": "session-1", "filename": "setup.exe"}
+REQUIRED_QUERY = {"domain": "evil.example", "session": "session-1", "filename": "setup.exe",
+                  "added_by": "imported by: admin", "added_at": "2026-01-01T00:00:00+00:00"}
 RAW_BODIES: dict[tuple[str, str], tuple[bytes, str]] = {
     ("POST", "/api/v1/dns/blocklist/imports"): (b"0.0.0.0 imported-by-a.example\n", "text/plain"),
     ("POST", "/api/v1/software/uploads"): (b"MZ" + bytes(200), "application/octet-stream"),
@@ -360,7 +363,7 @@ async def seed_unit(app, org_id: uuid.UUID, note: str, *, admin_pw: str | None, 
         link = ShortLink(org_id=org_id, code="go", target_url=f"https://{'a' if note == NOTE_A else 'b'}.example/go",
                          title=note, owner_id=teacher.id)
         own_link = ShortLink(org_id=org_id, code="only-" + ("a" if note == NOTE_A else "b"), target_url="https://x.example/",
-                             title=note)
+                             title=note, owner_id=teacher.id)
         s.add_all([pkg, link, own_link])
         await s.flush()
         sw_assign = SoftwareAssignment(org_id=org_id, package_id=pkg.id, target_type="org", action="install")

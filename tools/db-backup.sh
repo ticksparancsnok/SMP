@@ -15,6 +15,9 @@
 #                         next restore) in case the restore itself was the mistake.
 #   smp_db_revision       the database's migration revision (Alembic), e.g. to tell whether
 #                         a failed upgrade had already changed the database's layout
+#   smp_db_cluster        the database server's identity (PostgreSQL's system identifier, made
+#                         when its data directory was created): the same for every backup of
+#                         this install, another one on a rebuilt server (a restore into it too)
 #
 #   smp_dc_enabled        is the samba-dc service part of the configured stack? (0 yes, 1 no,
 #                         2 the compose configuration can't be read)
@@ -29,26 +32,51 @@
 #                         container (/smp/dc-restore). The DC must be stopped. The replaced state
 #                         is kept inside the volume (.before-restore.sock, see docs/domain-controller.md).
 #                         /smp/dc-restore refuses a database with a second domain controller.
+#   smp_dc_check FILE [SERVICE]
+#                         would smp_dc_restore take FILE? /smp/dc-restore --check in a one-off
+#                         container: the same checks (a second domain controller included), nothing
+#                         is changed, and the DC may be running. Run it before stopping anything.
+#
+#   smp_certs_backup FILE nginx/certs/ (the HTTPS certificate and its key, the hidden .self-signed-names, the
+#                         ACME state): a tar of it, read in a one-off nginx container (the key may belong to root),
+#                         encrypted -> FILE (chmod 600), then checked by smp_certs_verify. The PC agents trust
+#                         exactly this certificate: a rebuilt server needs it back
+#   smp_certs_verify FILE decrypts FILE completely and checks that it is a readable tar of certs/
+#   smp_certs_restore FILE
+#                         puts FILE's certs/ in place of nginx/certs/'s files (a one-off nginx container); nothing
+#                         is changed when FILE holds no certificate or the same one. Restart nginx afterwards
 #
 #   Units' domain controllers (services samba-dc-<slug>, only when docker-compose.units.yml is in
 #   COMPOSE_FILE). Each one's file is DIR/domain-<slug>.smpbackup, next to the main DC's domain.smpbackup:
 #   smp_dc_units                 their service names, one per line (return 2: compose can't be read)
+#   smp_dc_units_missing DIR     the services of DIR's domain-<slug>.smpbackup files that this stack has no
+#                                domain controller for, one per line (return 2: compose can't be read)
 #   smp_dc_units_backup DIR      every RUNNING one -> DIR/domain-<slug>.smpbackup; one that is not running
-#                                is warned about and left out; returns 1 when a running one fails
+#                                is warned about and left out (its service is added to SMP_DC_SKIPPED, space
+#                                separated); returns 1 when a running one fails
 #   smp_dc_units_verify DIR      smp_dc_verify of every DIR/domain-<slug>.smpbackup
-#   smp_dc_units_restore DIR     each DIR/domain-<slug>.smpbackup goes into ITS OWN service samba-dc-<slug>
+#   smp_dc_units_restore DIR [SERVICE...]
+#                                each DIR/domain-<slug>.smpbackup goes into ITS OWN service samba-dc-<slug>
 #                                only (the service is made from the file name; a file whose service isn't in
-#                                this stack is skipped). Stops that service, restores, leaves it stopped for
-#                                the caller's `up`. A refusal (a second DC, see above) or any other failure
-#                                is reported and the others still go on; returns 1 if any failed.
+#                                this stack is not restored, and counts as failed). Stops that service,
+#                                restores, leaves it stopped for the caller's `up`. A refusal (a second DC, see
+#                                above) or any other failure is reported and the others still go on; returns 1
+#                                if any failed. The SERVICEs named after DIR are left as they are (their files
+#                                are skipped).
 #
 # Encryption is `smp backup` (server/smp/core/backup.py: streamed AES-256-GCM) with
 # SMP_BACKUP_KEY from .env, in a one-off server container: the key reaches only that
 # container (not the running server, not a command line), and the host needs nothing
 # but docker. The dump itself never touches the disk unencrypted.
 #
+#   smp_software_hold [DAYS]     after a database restore: SMP keeps uploaded installers that the restored database
+#                                doesn't know for DAYS days (default 30) instead of deleting them at its next start
+#                                (they belong to packages made after the backup; going back to smp_before_restore,
+#                                or another restore, needs them). A file in the software volume, read by
+#                                server/smp/modules/software/storage.py. Run with the server stopped or running.
+#
 # Used by upgrade.sh (a backup before every upgrade) and by tools/backup.sh (scheduled backups,
-# with their own retention, restore and off-server copy).
+# with their own retention, restore, and a copy off the server: SMP_BACKUP_REMOTE).
 
 # The server image's `smp backup`; works whether or not the server is running. Compose's
 # own progress lines are shown only when it fails (they'd bury the messages that matter).
@@ -82,6 +110,11 @@ smp_db_revision() {
     _smp_db_up || return 1
     docker compose exec -T db psql -U smp -d smp -tAq -c \
         "SELECT coalesce(string_agg(version_num, ',' ORDER BY version_num), '') FROM alembic_version" </dev/null
+}
+
+smp_db_cluster() {
+    _smp_db_up || return 1
+    docker compose exec -T db psql -U smp -d smp -tAq -c "SELECT system_identifier FROM pg_control_system()" </dev/null
 }
 
 smp_db_verify() {
@@ -159,6 +192,92 @@ smp_dc_restore() {
     ) || { echo "restoring the domain controller failed (see above)" >&2; return 1; }
 }
 
+smp_dc_check() {
+    local file=$1 svc=${2:-samba-dc} err status=0
+    err=$(mktemp)
+    (
+        set -o pipefail
+        _smp_backup_cmd decrypt <"$file" | docker compose run --rm --no-deps -T --entrypoint /smp/dc-restore "$svc" --check
+    ) >/dev/null 2>"$err" || status=$?
+    # An image from before --check (it answers with its usage): the restore itself still checks.
+    if [ $status = 2 ] && grep -q '^usage: dc-restore' "$err"; then status=0; fi
+    [ $status = 0 ] || { grep -v -E '^ *Container .* (Creating|Created)' "$err" >&2; echo "the domain controller $svc can't be restored from $file (see above)" >&2; }
+    rm -f "$err"
+    return $status
+}
+
+# ---- uploaded installers (the software volume): not in the backups
+
+smp_software_hold() {
+    local days=${1:-30} err status=0
+    err=$(mktemp)
+    # shellcheck disable=SC2016  # (expanded by the container's sh)
+    docker compose run --rm --no-deps -T --entrypoint sh server -c \
+        'd=${SMP_SOFTWARE_DIR:?}; [ -d "$d" ] || exit 0; echo $(( $(date +%s) + $0 * 86400 )) > "$d/.keep-unused-until.part" && mv -f "$d/.keep-unused-until.part" "$d/.keep-unused-until"' \
+        "$days" </dev/null 2>"$err" || status=$?
+    [ $status = 0 ] || grep -v -E '^ *Container .* (Creating|Created)' "$err" >&2
+    rm -f "$err"
+    return $status
+}
+
+# ---- the HTTPS certificate (nginx/certs/)
+
+# A one-off nginx container with nginx/certs/ at /etc/nginx/certs, as root (the key may belong to root, and the
+# host needs nothing but docker); its arguments are the command. Compose's own progress lines are shown only
+# when it fails.
+_smp_nginx_run() {
+    local err status=0
+    err=$(mktemp)
+    docker compose run --rm --no-deps -T --entrypoint "$1" nginx "${@:2}" 2>"$err" || status=$?
+    [ $status = 0 ] || grep -v -E '^ *Container .* (Creating|Created)' "$err" >&2
+    rm -f "$err"
+    return $status
+}
+
+smp_certs_backup() {
+    local out=$1
+    (
+        set -o pipefail
+        umask 077
+        _smp_nginx_run tar -c -f - -C /etc/nginx certs </dev/null | _smp_backup_cmd encrypt >"$out.part"
+    ) || { rm -f "$out.part"; echo "the certificate backup (nginx/certs) failed" >&2; return 1; }
+    smp_certs_verify "$out.part" >/dev/null || { rm -f "$out.part"; echo "the new certificate backup doesn't read back; not kept" >&2; return 1; }
+    chmod 600 "$out.part"
+    mv -f "$out.part" "$out"
+}
+
+smp_certs_verify() {
+    local file=$1 members
+    [ -s "$file" ] || { echo "no backup at $file" >&2; return 1; }
+    (
+        set -o pipefail
+        _smp_backup_cmd decrypt <"$file" | { members=$(tar -t -f -) && grep -q '^certs/' <<<"$members" && cat >/dev/null; }
+    ) || { echo "the backup $file can't be read (wrong SMP_BACKUP_KEY in .env, or a damaged file)" >&2; return 1; }
+}
+
+smp_certs_restore() {
+    local file=$1
+    smp_certs_verify "$file" || return 1  # never touch nginx/certs for a backup that doesn't open
+    # Unpacked in the container first: nginx/certs is changed only once the whole backup has been read.
+    # shellcheck disable=SC2016  # (expanded by the container's sh)
+    (
+        set -o pipefail
+        _smp_backup_cmd decrypt <"$file" | _smp_nginx_run sh -c '
+            set -eu
+            c=/etc/nginx/certs t=$(mktemp -d)
+            tar -x -f - -C "$t" && cat >/dev/null
+            if [ ! -s "$t/certs/fullchain.pem" ] || [ ! -s "$t/certs/privkey.pem" ]; then
+                echo "the backup holds no certificate: nginx/certs is left as it is"
+            elif cmp -s "$t/certs/fullchain.pem" "$c/fullchain.pem" && cmp -s "$t/certs/privkey.pem" "$c/privkey.pem"; then
+                echo "nginx/certs already holds this certificate"
+            else
+                find "$c" -mindepth 1 -delete
+                cp -a "$t/certs/." "$c/"
+                echo "nginx/certs is back"
+            fi'
+    ) || { echo "restoring nginx/certs failed (see above)" >&2; return 1; }
+}
+
 # ---- the units' domain controllers (several schools on one stack)
 
 smp_dc_units() {
@@ -173,6 +292,7 @@ smp_dc_units_backup() {
     for svc in $svcs; do
         if [ -z "$(docker compose ps -q --status running "$svc" </dev/null 2>/dev/null)" ]; then
             echo "warning: the domain controller $svc isn't running: its domain is NOT in this backup (docker compose logs $svc)" >&2
+            SMP_DC_SKIPPED="${SMP_DC_SKIPPED:+$SMP_DC_SKIPPED }$svc"
             continue
         fi
         smp_dc_backup "$dir/domain-${svc#samba-dc-}.smpbackup" "$svc" || { echo "the backup of $svc failed" >&2; return 1; }
@@ -187,16 +307,30 @@ smp_dc_units_verify() {
     done
 }
 
-smp_dc_units_restore() {
-    local f slug svc svcs failed=0
-    svcs=$(smp_dc_units) || return 1
+smp_dc_units_missing() {
+    local f slug svcs
+    svcs=$(smp_dc_units) || return 2
     for f in "$1"/domain-*.smpbackup; do
         [ -e "$f" ] || continue
         slug=${f##*/domain-}
         slug=${slug%.smpbackup}
+        if ! [[ $slug =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || ! grep -qx "samba-dc-$slug" <<<"$svcs"; then printf 'samba-dc-%s\n' "$slug"; fi
+    done
+}
+
+smp_dc_units_restore() {
+    local f slug svc svcs failed=0 dir=$1
+    shift
+    svcs=$(smp_dc_units) || return 1
+    for f in "$dir"/domain-*.smpbackup; do
+        [ -e "$f" ] || continue
+        slug=${f##*/domain-}
+        slug=${slug%.smpbackup}
         svc=samba-dc-$slug
+        if [ $# -gt 0 ] && grep -qx -- "$svc" < <(printf '%s\n' "$@"); then continue; fi  # left as it is (the caller's choice)
         if ! [[ $slug =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || ! grep -qx "$svc" <<<"$svcs"; then
-            echo "warning: ${f##*/} is skipped: this stack has no domain controller $svc" >&2
+            echo "${f##*/} was NOT restored: this stack has no domain controller $svc (docker-compose.units.yml in COMPOSE_FILE, .env)" >&2
+            failed=$((failed + 1))
             continue
         fi
         echo "restoring $svc from ${f##*/}"

@@ -13,10 +13,17 @@
 //!   LOCK <text_len> <png_len>\n<text bytes (UTF-8)><png bytes>
 //!                                OK
 //!   UNLOCK                       OK
+//!   STATUS                       STATUS <locked 0|1> <foreign desktop 0|1>
 //!
 //! CAPTURE's <p>: 1 = draw the mouse pointer in (remote control). LOCK with png_len 0:
 //! the SMP logo built into the agent. CONTROL: a teacher controls the computer (tray),
 //! and whether they blocked the student's own keyboard and mouse.
+//!
+//! STATUS: what the screen really shows: the lock (its window and the keyboard and mouse
+//! block) is up, and whether the screen is on a desktop other than Windows' own (a program's
+//! own desktop, which the lock, the block and the pictures don't reach). Only a service of
+//! the same exe asks it (session.rs starts the helper from its own file), so a helper never
+//! gets a request it doesn't know; the answers to the other requests are as they always were.
 //!
 //! One request, one answer, in order. Kept free of Windows APIs so it's tested here.
 //!
@@ -30,6 +37,7 @@
 
 use std::io::{self, BufRead, Read, Write};
 
+use crate::capabilities::lock::ScreenStatus;
 use crate::capabilities::remote::input::{InputEvent, MouseButton};
 use crate::capabilities::screen::encode::Picture;
 
@@ -48,6 +56,8 @@ pub enum Request {
     /// Show the lock screen (or change what it shows). `png` empty: SMP's logo.
     Lock { text: String, png: Vec<u8> },
     Unlock,
+    /// What the screen shows now (answered with a STATUS line).
+    Status,
 }
 
 pub fn write_request(w: &mut impl Write, request: &Request) -> io::Result<()> {
@@ -63,6 +73,7 @@ pub fn write_request(w: &mut impl Write, request: &Request) -> io::Result<()> {
             w.write_all(png)?;
         }
         Request::Unlock => writeln!(w, "UNLOCK")?,
+        Request::Status => writeln!(w, "STATUS")?,
     }
     w.flush()
 }
@@ -91,6 +102,7 @@ pub fn read_request(r: &mut impl BufRead) -> io::Result<Option<Request>> {
             Ok(Some(Request::Lock { text, png }))
         }
         (Some("UNLOCK"), _, _) => Ok(Some(Request::Unlock)),
+        (Some("STATUS"), _, _) => Ok(Some(Request::Status)),
         _ => Err(bad(&format!("unknown request {line:?}"))),
     }
 }
@@ -137,6 +149,19 @@ pub fn read_ok(r: &mut impl BufRead) -> io::Result<()> {
     match read_line(r)?.as_deref() {
         Some("OK") => Ok(()),
         other => Err(bad(&format!("expected OK, got {other:?}"))),
+    }
+}
+
+pub fn write_status(w: &mut impl Write, status: ScreenStatus) -> io::Result<()> {
+    writeln!(w, "STATUS {} {}", u8::from(status.locked), u8::from(status.foreign_desktop))?;
+    w.flush()
+}
+
+pub fn read_status(r: &mut impl BufRead) -> io::Result<ScreenStatus> {
+    let line = read_line(r)?.ok_or_else(|| bad("the helper closed the pipe"))?;
+    match line.split_whitespace().collect::<Vec<_>>()[..] {
+        ["STATUS", locked @ ("0" | "1"), foreign @ ("0" | "1")] => Ok(ScreenStatus { locked: locked == "1", foreign_desktop: foreign == "1" }),
+        _ => Err(bad(&format!("unexpected answer {line:?}"))),
     }
 }
 
@@ -224,6 +249,21 @@ mod tests {
         assert_eq!(read_request(&mut r).unwrap(), Some(Request::Control { controlled: true, block_local: true }));
         assert_eq!(read_request(&mut r).unwrap(), None); // service gone
         assert!(read_request(&mut Cursor::new(b"FORMAT C:\n".to_vec())).is_err());
+    }
+
+    #[test]
+    fn status_round_trips() {
+        let mut buf = vec![];
+        write_request(&mut buf, &Request::Status).unwrap();
+        assert_eq!(read_request(&mut Cursor::new(buf)).unwrap(), Some(Request::Status));
+        for status in [ScreenStatus { locked: true, foreign_desktop: false }, ScreenStatus { locked: false, foreign_desktop: true }] {
+            let mut buf = vec![];
+            write_status(&mut buf, status).unwrap();
+            assert_eq!(read_status(&mut Cursor::new(buf)).unwrap(), status);
+        }
+        for bad in ["OK\n", "STATUS 1\n", "STATUS 2 0\n", ""] {
+            assert!(read_status(&mut Cursor::new(bad.as_bytes().to_vec())).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

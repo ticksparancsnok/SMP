@@ -12,7 +12,17 @@
 # a password database (upgrade.sh encrypts it). Restore: dc-restore.
 set -eu
 
-tmp=$(mktemp -d /tmp/dc-backup.XXXXXX)
+# The copy holds the password hashes: a backup that was killed (its EXIT trap never ran) must not leave
+# one behind until the container is recreated. Each run's folder carries its process ID; a folder whose
+# process is gone is removed here.
+for _d in /tmp/dc-backup.*; do
+    [ -d "$_d" ] || continue
+    _pid=${_d#/tmp/dc-backup.}
+    _pid=${_pid%%.*}
+    case $_pid in '' | *[!0-9]*) ;; *) [ ! -d "/proc/$_pid" ] || continue ;; esac
+    rm -rf "$_d"
+done
+tmp=$(mktemp -d "/tmp/dc-backup.$$.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
 echo "smp-dc: backing up the domain ..." >&2

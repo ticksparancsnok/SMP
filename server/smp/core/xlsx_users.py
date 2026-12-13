@@ -27,10 +27,11 @@ from typing import Any, Literal
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font
+from openpyxl.worksheet._read_only import ReadOnlyWorksheet
 from openpyxl.worksheet.worksheet import Worksheet
 
 from smp.core.errors import Problem
-from smp.core.usernames import check_username
+from smp.core.usernames import check_username, username_key
 
 Lang = Literal["en", "hu"]
 
@@ -148,6 +149,10 @@ def read_users(data: bytes) -> ParseResult:
         return result
     try:
         ws = wb.worksheets[0]
+        if isinstance(ws, ReadOnlyWorksheet):
+            # The size the file states (<dimension>) is wrong in files of some programs (A1:C3 on ten rows): read
+            # every row there is, not only those it names.
+            ws.reset_dimensions()
         rows = ws.iter_rows(values_only=True)
         header = next(rows, None)
         got = tuple(_text(v).casefold() for v in (header or ())[:3])
@@ -189,14 +194,14 @@ def read_users(data: bytes) -> ParseResult:
                     {"username": username},
                 )))
                 continue
-            if username in seen:
+            if (key := username_key(username)) in seen:  # whatever the case: one account in the domain
                 result.errors.append((idx, Problem(
                     "import.duplicate_username",
-                    f"the username {username!r} already appears in row {seen[username]}",
-                    {"username": username, "row": seen[username]},
+                    f"the username {username!r} already appears in row {seen[key]}",
+                    {"username": username, "row": seen[key]},
                 )))
                 continue
-            seen[username] = idx
+            seen[key] = idx
             if len(name) > MAX_TEXT:
                 result.errors.append(
                     (idx, Problem("import.name_too_long", f"the name can be at most {MAX_TEXT} characters", {"max": MAX_TEXT}))
@@ -211,4 +216,6 @@ def read_users(data: bytes) -> ParseResult:
             result.rows.append(ParsedRow(row=idx, name=name or username, username=username, classes=classes))
     finally:
         wb.close()
+    if not result.rows and not result.errors:
+        result.errors.append((0, Problem("import.no_rows", "the file has no users below the header row")))
     return result

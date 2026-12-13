@@ -22,6 +22,7 @@ use super::input_block::{self, InputBlock, Mode};
 use super::lock_window::LockWindow;
 use super::{cad_lock, capture, input_inject, tray, tray_visibility};
 use crate::capabilities::lock::picture::SMP_LOGO;
+use crate::capabilities::lock::ScreenStatus;
 use crate::capabilities::screen::encode::encode;
 use crate::platform::helper_protocol::{self as protocol, Request};
 
@@ -50,7 +51,11 @@ pub fn run(pipe_name: &str, input_pipe_name: &str, server_pid: u32) -> Result<()
             Request::Capture { max_width, quality, pointer } => {
                 let picture = capture::primary_screen(pointer)
                     .and_then(|screen| encode(&screen.bgra, screen.width, screen.height, max_width, quality))
-                    .map_err(|e| format!("{e:#}"));
+                    .map_err(|e| match input_block::foreign_input_desktop() {
+                        // what the teacher would otherwise see as an old picture without a reason
+                        Some(name) => format!("the screen is on another desktop ({name:?}), not the user's own"),
+                        None => format!("{e:#}"),
+                    });
                 protocol::write_picture(&mut writer, picture.as_ref().map_err(Clone::clone))?;
             }
             Request::Indicator { monitoring } => {
@@ -81,6 +86,13 @@ pub fn run(pipe_name: &str, input_pipe_name: &str, server_pid: u32) -> Result<()
                 blocking.locked = false;
                 blocking.update();
                 protocol::write_ok(&mut writer)?;
+            }
+            Request::Status => {
+                let status = ScreenStatus {
+                    locked: lock.is_some() && blocking.block.is_some(),
+                    foreign_desktop: input_block::foreign_input_desktop().is_some(),
+                };
+                protocol::write_status(&mut writer, status)?;
             }
         }
     }

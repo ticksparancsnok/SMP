@@ -318,6 +318,43 @@ async def test_new_local_users_are_not_pushed_and_domain_users_are_not_reset(app
         assert (r.status_code, r.json()["code"]) == (400, "auth.external_password")
 
 
+async def test_a_synced_user_logs_in_as_the_account_found_by_its_guid(app, org, ext, monkeypatch):
+    """Not by a logon name built from the SMP username: an account renamed in the domain, or a new one given the old
+    name, must not decide who logs in."""
+    guid = str(uuid.uuid4())
+    async with db.sessionmaker()() as s:
+        org_id = (await s.execute(select(Organization.id))).scalar_one()
+        s.add(User(org_id=org_id, username="ad.tanar", auth_source=AuthSource.LDAP, external_id=guid,
+                   roles=[RoleAssignment(org_id=org_id, role="teacher")]))
+        await s.commit()
+    dn = "CN=Tanar Tamas,OU=Staff,DC=school,DC=lan"
+    found: dict[str, object] = {guid: dn}
+    binds: list[str] = []
+
+    def account_dn(g, unit=None):
+        value = found[g]
+        if isinstance(value, DirectoryError):
+            raise value
+        return value
+
+    def user_bind(principal, password, unit=None):
+        binds.append(principal)
+        return ldapconn.BIND_OK
+
+    monkeypatch.setattr(ldapconn, "account_dn", account_dn)
+    monkeypatch.setattr(ldapconn, "user_bind", user_bind)
+
+    async def login() -> int:
+        async with make_client(app) as c:
+            return (await c.post("/api/v1/auth/login", json={"username": "ad.tanar", "password": "whatever"})).status_code
+
+    assert await login() == 200 and binds == [dn]
+    found[guid] = None  # the account is gone from the domain
+    assert await login() == 401 and binds == [dn]
+    found[guid] = DirectoryError("directory.unavailable", "down")
+    assert await login() == 503 and binds == [dn]
+
+
 async def test_domain_join_provisions_nothing(app, org, ext, monkeypatch):
     service = DomainJoinService()
     planned = []

@@ -47,6 +47,10 @@ pub const RESTART_GRACE: Duration = Duration::from_secs(30);
 pub const RESTART_MESSAGE: &str = "SMP: this computer restarts now to finish joining the school domain.";
 pub const LEAVE_RESTART_MESSAGE: &str = "SMP: this computer restarts now to finish leaving the school domain.";
 
+/// The server's states for a PC in our domain: a PC that is in a workgroup reports itself
+/// failed, without them it would wait for join data that never comes.
+const SERVER_HAS_IT_JOINED: [&str; 3] = ["joined", "joined_pending_reboot", "trust_broken"];
+
 /// The note of the waiting join, or (`leave`) of the waiting leave.
 fn waiting_slot(saved: &mut Saved, leave: bool) -> &mut Option<Pending> {
     if leave {
@@ -228,7 +232,7 @@ impl Engine {
     fn finish_pending(&mut self, mut saved: Saved) {
         saved.pending = None;
         if let Err(e) = self.store.save(&saved) {
-            log::warn!("domain: can't update domainjoin.json: {e}");
+            log::warn!("domain: can't update domainjoin.json: {e:#}");
         }
     }
 
@@ -270,6 +274,14 @@ impl Engine {
             return SLOW;
         }
         if !config.blob {
+            if config.server_state.as_deref().is_some_and(|s| SERVER_HAS_IT_JOINED.contains(&s)) {
+                // Not in the domain, but the server has it there (the PC was reinstalled from an
+                // image and approved as the same device, or someone took it out by hand): say so.
+                // The server then makes new join data for it, with its account.
+                self.set(State::Failed, None, Some(
+                    "this computer is not in the domain, although SMP has it there (reinstalled, or taken out of the domain by hand?)".into()));
+                return SLOW;
+            }
             if self.status.as_ref().is_none_or(|s| s.state != State::Failed) {
                 self.status = None; // waiting for the server; nothing to report
             }
@@ -324,7 +336,7 @@ impl Engine {
         if let Err(e) = self.store.save(&saved) {
             // Without the note an agent restart before the PC restarts would not know it
             // still has to restart; Windows' own state (NetGetJoinInformation) mostly shows it.
-            log::warn!("domain: can't write domainjoin.json: {e}");
+            log::warn!("domain: can't write domainjoin.json: {e:#}");
         }
         if let Err(e) = self.backend.wait_for_network_at_logon() {
             log::warn!("domain: can't set 'always wait for the network at logon': {e:#}");
@@ -415,7 +427,7 @@ impl Engine {
 
     fn save_saved(&self, saved: &Saved) {
         if let Err(e) = self.store.save(saved) {
-            log::warn!("domain: can't update domainjoin.json: {e}");
+            log::warn!("domain: can't update domainjoin.json: {e:#}");
         }
     }
 
@@ -460,7 +472,7 @@ impl Engine {
             p.restart_requested = true;
         }
         if let Err(e) = self.store.save(&with_flag) {
-            log::warn!("domain: can't write domainjoin.json: {e}");
+            log::warn!("domain: can't write domainjoin.json: {e:#}");
         }
         let message = if leave { LEAVE_RESTART_MESSAGE } else { RESTART_MESSAGE };
         match self.backend.restart(RESTART_GRACE, message) {

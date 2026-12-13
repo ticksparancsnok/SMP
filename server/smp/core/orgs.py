@@ -49,6 +49,13 @@ if TYPE_CHECKING:
 SHARE_DIR_ENV, DEFAULT_SHARE_DIR = "SMP_AD_SHARE_DIR", "/dc-share"
 JOBS_DIR_ENV, DEFAULT_JOBS_DIR = "SMP_AD_JOBS_DIR", "/dc-jobs"
 
+# A new unit's slug (smp unit add, smp bootstrap): it becomes the tunnel gateway's unit id (wg/units.sh checks the same
+# pattern), part of docker service, volume and network names (cli.py render_units_compose, tools/units.sh) and a folder
+# name (secrets/units/<slug>/, the DC's share). A unit made before this rule keeps its slug; the places that use one
+# still check what they can take (cli.py _COMPOSE_SLUG_RE, dns/api.py UNIT_SLUG_RE).
+UNIT_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
+UNIT_SLUG_RULE = "1 to 32 lower-case letters, digits and '-' (not at the start or the end)"
+
 _PATH_UNSAFE = re.compile(r"[^a-z0-9._-]+")
 
 

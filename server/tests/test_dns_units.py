@@ -174,3 +174,25 @@ async def test_the_sinkhole_check_survives_an_unreachable_sinkhole(app, org, sin
         AsyncClient=lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(handler), **kw),
         Timeout=httpx.Timeout, HTTPError=httpx.HTTPError))
     assert await api.heal_sinkholes(app.state.registry) == []
+
+
+async def test_a_unit_without_a_sinkhole_does_not_stop_the_check_of_the_others(app, org, sinkholes, monkeypatch):
+    """A unit with no sinkhole of its own (no token file) is skipped; the others are still checked and repaired."""
+    registry = app.state.registry
+    await add_org("school-b")  # no token: no sinkhole of its own
+    c = await add_org("school-c")
+    for slug in ("default", "school-c"):
+        give_token(sinkholes.units, slug, f"token-of-{slug}")
+    broken = {"dns-sinkhole-school-c"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            broken.discard(request.url.host)
+            return httpx.Response(200, json={})
+        body = {"loadError": "damaged"} if request.url.host in broken else {"entries": 0}
+        return httpx.Response(200, json=body)
+
+    monkeypatch.setattr(api, "httpx", SimpleNamespace(
+        AsyncClient=lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(handler), **kw),
+        Timeout=httpx.Timeout, HTTPError=httpx.HTTPError))
+    assert await api.heal_sinkholes(registry) == [c.id]
