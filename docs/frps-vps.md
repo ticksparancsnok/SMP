@@ -137,6 +137,8 @@ A certificate that does not verify **stops the connection**: `frpc` never falls 
 - `failed to parse CA certificate from file ...: no valid PEM certificates found`: `SMP_FRP_CA_B64` holds something that is not a certificate.
 - `smp-frpc: NOT STARTED: ...`: a setting is invalid (not base64, not a PEM certificate, `SMP_FRP_TLS_VERIFY=true` with `SMP_FRP_TLS=false`, a bad name); the message says which. `frpc` is not running then, and `docker compose ps` shows it unhealthy.
 
+`docker compose ps` shows `frpc` unhealthy too while it isn't logged in to `frps` (its health check looks for a connection to `frps`'s port: a refused token, a failed certificate check, an unreachable VPS); whether `frps` accepted the route is only in the log (`start proxy success`).
+
 If it is the school's side that is wrong, you can always set `SMP_FRP_TLS_VERIFY=false` to get the route back (encrypted, token-authenticated, certificate unchecked) while you fix it.
 
 
@@ -298,7 +300,7 @@ Only after these pass, point the public hostname's DNS record (DNS only) at the 
 
 ## Operating it
 
-- **Rotating the token:** write a new value into `/etc/frp/token`, `systemctl restart frps`, then update `SMP_FRP_TOKEN` in the school's `.env` and restart `frpc` (`docker compose --profile frp up -d frpc`). The route is down between the two steps; do it outside lessons.
+- **Rotating the token:** write a new value into `/etc/frp/token`, `systemctl restart frps`, then update `SMP_FRP_TOKEN` in the school's `.env` and run `./install.sh --local` there (it writes the token's file, `secrets/frp_token`, again and restarts `frpc`; a plain `docker compose up -d frpc` would keep the old token). The route is down between the two steps; do it outside lessons.
 - **Updating `frps`:** read the release notes, repeat section 1 with the new version, `systemctl restart frps`. A restart drops the tunnels for a few seconds; `frpc` reconnects by itself (`loginFailExit` concerns only the first login).
 - **Logs:** `journalctl -u frps`. They contain client addresses; keep them as long as you need for incidents and no longer.
 - **Backups:** `/etc/frp` (token, certificates) is all the state there is. If the VPS is lost, rebuild it from this page, point DNS at the new address and restore the token.

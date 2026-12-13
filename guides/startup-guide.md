@@ -147,8 +147,8 @@ Setting up the VPS, in short (full instructions in
    it to **"DNS only"** (grey cloud), never "Proxied". A proxy would decrypt the
    traffic at Cloudflare, and SMP is built so that only the school's server can.
 7. **For Let's Encrypt:** create a Cloudflare API token (My Profile → API Tokens) with
-   one permission, **Zone → DNS → Edit**, limited to that one zone. The installer
-   asks for it.
+   two permissions, **Zone → Zone → Read** and **Zone → DNS → Edit**, limited to that
+   one zone. The installer asks for it.
 
 > [!NOTE]
 > The VPS never sees your data. HTTPS is decrypted only on the school's SMP server.
@@ -253,11 +253,25 @@ Later runs keep what is in `.env`. Answers marked **must answer** have no defaul
 
 | Question | What to answer |
 |---|---|
-| Set up the Windows domain controller? | `y` if you want domain logons and PCs that join the domain by themselves. Default `n`. |
-| AD domain name | **must answer** in local mode: a name under a domain the school owns, like `ad.iskola.hu`. Never `.local`, and not the name people use to open SMP. It **can't be renamed** later. |
+| Windows domain controller (1, 2 or 3) | `1`: SMP runs its own domain controller (Samba AD), for domain logons and PCs that join the domain by themselves. `2`: SMP connects to a domain controller the school already has (Windows Server AD or compatible; local and hybrid only, not online or several schools), questions below. `3` (default): no domain controller. |
+| AD domain name | with `1`, **must answer** in local mode: a name under a domain the school owns, like `ad.iskola.hu`. Never `.local`, and not the name people use to open SMP. It **can't be renamed** later. |
 | NetBIOS name | The short domain name, up to 15 characters. The suggestion is usually fine. |
 | LAN access to the DC | `on`: everything on the school network may reach it (default in local mode; the LAN must be trusted). `allowlist`: only addresses you list. `off`: only through the device tunnel (default in hybrid and online). |
 | The domain controller's own LAN address | with `on` or `allowlist`, **must answer**: the second free address from section 2.2, e.g. `192.168.1.11`. If it isn't on the server's network card yet, the installer warns you; add it as described in section 4.5. |
+
+With `2` (an external domain controller) the installer asks instead:
+
+| Question | What to answer |
+|---|---|
+| AD domain name of that domain | The existing domain's name, e.g. `school.lan` (`.local` is accepted, with a warning). |
+| The external domain controller's IPv4 address | Its LAN address; not this server's own. The PCs use it as the DNS server of the domain. |
+| Encryption of the LDAP connection | `ldaps` (port 636, default) or `starttls` (port 389). |
+| The DC's DNS host name | The name in the DC's certificate, e.g. `dc1.school.lan` (not an IP address). |
+| CA certificate file | The PEM file of the CA that signed the DC's certificate, or Enter for the system's trusted CAs. |
+| Read-only bind account, its password | An account that may only read the directory, e.g. `smp-read@school.lan`. The password is kept in `secrets/ext_dc/bind_password`. |
+
+SMP never changes that domain: its users come from the AD groups you choose in
+**Settings → Directory**. Domain join and group policies are not available with it.
 
 > [!IMPORTANT]
 > Decide about the domain now. The installer asks these questions only once, and
@@ -330,7 +344,9 @@ The summary lists everything you need next. Copy it somewhere safe:
 > Copy **`.env`** and the **`secrets/`** folder somewhere away from this server, for
 > example an encrypted USB stick or a password manager. Without `.env` the database
 > and every backup are unreadable. `secrets/` holds the domain Administrator's
-> password.
+> password. The PCs trust exactly the HTTPS certificate in **`nginx/certs/`** (the
+> folder is created when SMP first starts): keep a copy of it with them. The scheduled
+> backups hold it too, encrypted, and a restore puts it back.
 
 ### 3.6 Check that it works
 
@@ -494,7 +510,7 @@ under **Settings → Device agents** if you want to control it.
 
 ### 4.5 The Windows domain
 
-Skip this section if you answered `n` to the domain controller.
+Skip this section unless you answered `1` (SMP's own domain controller).
 
 #### Give the domain controller its own IP address
 
@@ -636,7 +652,10 @@ To set it up:
    the base of several schools?". Give the base domain, e.g. `smp.tools`.
 2. At your DNS provider, add `*.smp.tools  A  <VPS IP>` (DNS only), plus `smp.tools`
    itself if you use it.
-3. For each extra school, in the install folder:
+3. Once, before the first extra school, give the first school its own host name (with
+   several schools each one answers only on its own name; `smp unit list` shows its slug):
+   `docker compose exec server smp unit set-hostname --slug <first> --hostname a.smp.tools`.
+   Then for each extra school, in the install folder (every school needs a domain of its own):
    ```sh
    # the school: its name, host name, domain and tunnel network (one /24 each, never overlapping)
    docker compose exec server smp unit add --slug b --name "School B" --hostname b.smp.tools \

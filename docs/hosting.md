@@ -102,10 +102,10 @@ tools/monitor.sh --status                             # the state as of the last
 
 Run it in two places, so each can see the other fail:
 
-- **On the VPS**: `service frps`, the `tcp` check of its control port, `disk`, and for each school `url https://<host>/healthz` (through frp, from outside the school's host) and `cert <host> 443 14` (certificate days left).
-- **On the hosting host**: for each school `stack <folder>` (every container running and healthy), `backup <folder> 36` (the newest scheduled backup is at most 36 hours old for daily backups), `disk /` and `disk /var/lib/docker`.
+- **On the VPS**: `service frps`, the `tcp` check of its control port, `disk`, and for each school `url https://<host>/readyz` (through frp, from outside the school's host; `/readyz` also fails while the school's database is down, `/healthz` only checks that the server runs) and `cert <host> 443 14` (certificate days left).
+- **On the hosting host**: for each school `stack <folder>` (every container running and healthy), `backup <folder> 36` (the newest scheduled backup is at most 36 hours old for daily backups, not dated in the future, and the last run neither failed, nor failed to copy it off the server, nor left out a domain controller), `disk /` and `disk /var/lib/docker`.
 
-The monitor can't tell you when the machine it runs on is dead: use a third, independent watcher for that (any external uptime service that hits `https://<host>/healthz`). The `udp` check only notices an ICMP "port unreachable"; it is a hint, not proof that WireGuard works.
+The monitor can't tell you when the machine it runs on is dead: use a third, independent watcher for that (any external uptime service that hits `https://<host>/readyz`). The `udp` check only notices an ICMP "port unreachable"; it is a hint, not proof that WireGuard works.
 
 ## 5. Upgrades of many stacks
 
@@ -124,8 +124,9 @@ Upgrade one school first, check it (`tools/monitor.sh -v`, sign in), then the re
 
 Every stack schedules its own encrypted backups (`tools/backup.sh`, `SMP_BACKUP_INTERVAL`, into `<folder>/backups/scheduled/`; its systemd timer is named after the folder, so stacks don't clash). Restore: `tools/backup.sh --restore backups/scheduled/<time>` in that folder.
 
-- The backups are **on the same host**: copy them off it (rsync/restic of `/opt/smp-*/backups/` to another machine), together with each stack's **`.env` and `secrets/`**: a backup only opens with its `SMP_BACKUP_KEY`, and the domain's Administrator password is in `secrets/ad_admin_password`. Keep those copies away from the host.
-- Uploaded software installers (volume `softwaredata`) are not in the backups.
+- The backups are **on the same host**: copy them off it (rsync/restic of `/opt/smp-*/backups/` to another machine), together with each stack's **`.env` and `secrets/`** (with `secrets/units/`): a backup only opens with its `SMP_BACKUP_KEY`, and the domain's Administrator password is in `secrets/ad_admin_password`. Keep those copies away from the host.
+- Each backup holds the stack's `nginx/certs/` (encrypted: the certificate its PCs trust) and, with several schools, `docker-compose.units.yml`; a restore puts both back, so a stack rebuilt from them keeps its PCs and its schools' domains (`docs/operations.md`, "Backups").
+- Uploaded software installers (volume `softwaredata`) are not in the backups. After a restore onto a new machine, packages whose file is gone are marked "file missing" in Software (their computers report the install as failed): upload the installers again. With several schools on one volume, `SMP_SOFTWARE_UNIT_QUOTA_BYTES` (default 0: no limit) caps what each school's installers may take.
 - The VPS has no state but `/etc/frp`.
 
 ## 7. Removing a school
@@ -143,6 +144,8 @@ The default is one stack per school (above). Several schools ("units") can also 
 
 ```sh
 cd /opt/smp-multi
+# 0. once, before the second school: the first school's own host name (`smp unit list` shows its slug)
+docker compose exec server smp unit set-hostname --slug <first> --hostname a.smp.tools
 # 1. the school: its own host name, domain, NetBIOS name and tunnel network (one /24 per school, none overlapping)
 docker compose exec server smp unit add --slug b --name "School B" --hostname b.smp.tools \
     --ad-domain ad.b.smp.tools --netbios BSCHOOL --tunnel-subnet 10.77.1.0/24     # the DC gets .2
@@ -152,6 +155,8 @@ tools/units.sh                                                                  
 docker compose exec server smp unit list                                          # slug, host, domain, DC, tunnel subnet, name
 ```
 
+With several schools each one answers **only on its own host name** (any other name gets 404), so `smp unit add` refuses while a unit has none yet; `smp unit set-hostname` gives it one (or changes it; `--clear` only while there is one unit, which then answers on any name again). `smp unit add` also refuses a domain (`--ad-domain`, else `SMP_AD_DOMAIN`) that another unit has already: every school needs a domain of its own. A new unit's slug (`smp unit add --slug`, and `smp bootstrap --org-slug` when it makes the school) is 1 to 32 lower-case letters, digits and `-`, not at the start or the end: the one rule the server, the generated compose file, `tools/units.sh` and the tunnel gateway all take. (A unit made before with a longer slug keeps it: its compose services still work up to 50 characters, but the gateway leaves a unit over 32 out of the tunnel.)
+
 What `tools/units.sh` does: creates `secrets/units/<slug>/ad_admin_password` and `dns-sync-token` (random, mode 600, never overwritten), has the server print `docker-compose.units.yml` (`smp unit compose`), checks it with `docker compose config -q`, adds it to `COMPOSE_FILE` in `.env`, and runs `docker compose up -d`. Per school it makes a DNS sinkhole `dns-sinkhole-<slug>` and, when the school has a domain, a NetBIOS name and a tunnel subnet, a domain controller `samba-dc-<slug>`, each on its own docker network `unit-<slug>` (volumes `sambadata-`, `dcshare-`, `dnsdata-<slug>`, and `dcjobs-tmpfs-<slug>` in memory). The unit the install's own settings describe (the oldest one with no `--ad-domain`: the first school, before it became several) keeps the main file's `samba-dc`. Back up the new volumes and `secrets/units/` like the main ones.
 
 ### Backups and upgrades with several schools
@@ -160,6 +165,7 @@ What `tools/units.sh` does: creates `secrets/units/<slug>/ad_admin_password` and
 - **Restore** (`tools/backup.sh --restore`, `./upgrade.sh --rollback`): every `domain-<slug>.smpbackup` goes back into its own `samba-dc-<slug>` only (that service is stopped meanwhile). A unit whose domain has a second domain controller (replica) is **refused** by the restore, as for the main one: it is reported, left running as it was, and the other units go on. Re-join a lost replica instead ([domain-controller.md](domain-controller.md), "Second domain controller").
 - **Upgrades**: `docker-compose.units.yml` is made by the server, not shipped in the release, so `./upgrade.sh` runs `tools/units.sh` once more after the new version is up (a failure there is only a warning: run it by hand). A rollback does not regenerate it.
 - **Removing** the stack (`./uninstall.sh`) removes every unit's containers, volumes and networks with the rest; `secrets/units/` and `docker-compose.units.yml` stay in the folder (it says so).
+- **Removing one school** (the one added last): `smp unit remove --slug <slug> --confirm <slug>` erases it from the database (users, devices, policies, settings, its audit log) and its uploaded installers, then prints the rest (its containers, `tools/units.sh`, a server restart, its volumes and `secrets/units/<slug>/`). An older school can't be removed this way yet: the schools' networks are numbered in the order they were added, and removing one would move the networks of the ones after it. Backups made before keep its data until they are pruned.
 
 Before the first run:
 
@@ -181,7 +187,7 @@ Before the first run:
 
 *Mitigations, not built:* (a) **one `frps` per school** on the VPS: its own token, `bindPort`, `vhostHTTPSPort` on a private port and `allowPorts = [ { single = <its port> } ]`, with the public 443 handled by nginx `stream` + `ssl_preread` that picks the `frps` by server name (TLS still passes through). This needs no change in SMP, only generated VPS config; (b) an frps **server plugin** (`httpPlugins`, the `Login` and `NewProxy` operations) that checks a per-school secret (frpc's `user` and `metadatas`; SMP's `frpc/entrypoint.sh` sets neither yet) and allows each school only its own hostname and port: more moving parts on the VPS; (c) wide `allowPorts` stays as the minimum either way. The plugin protocol was not tested here.
 
-**The Let's Encrypt Cloudflare token.** With `--cloudflare-token-file`, every stack's `.env` holds the same Cloudflare API token (the `acme` container receives it as `CF_DNS_API_TOKEN`). Cloudflare scopes tokens per **zone**, not per record name, as far as the dashboard shows (not tested here): with all schools in one zone (`smp.tools`), each stack holds a token that can edit **every other school's DNS records**. That is more than certificates: whoever has the token can repoint any school's record, and can answer DNS-01 challenges for any school's name, i.e. get a trusted certificate for it. The token sits in the stack's `.env` (mode 600) and in the `acme` container's environment (`docker inspect`), not in the `server` container, so it is exposed to the host's root and to a breakout of the `acme` container, not to a school's users. On a host that holds all stacks, one host compromise exposes the token anyway; the extra exposure is a stack's `.env` leaking (backups, a copy "for the colleague") and, later, schools hosted on different machines.
+**The Let's Encrypt Cloudflare token.** With `--cloudflare-token-file`, every stack's `.env` holds the same Cloudflare API token (the `acme` container receives it as the file `secrets/cloudflare_api_token`, a Compose secret). Cloudflare scopes tokens per **zone**, not per record name, as far as the dashboard shows (not tested here): with all schools in one zone (`smp.tools`), each stack holds a token that can edit **every other school's DNS records**. That is more than certificates: whoever has the token can repoint any school's record, and can answer DNS-01 challenges for any school's name, i.e. get a trusted certificate for it. The token sits in the stack's `.env` (mode 600), in `secrets/cloudflare_api_token` next to it and in the `acme` container, not in the `server` container, so it is exposed to the host's root and to a breakout of the `acme` container, not to a school's users. On a host that holds all stacks, one host compromise exposes the token anyway; the extra exposure is a stack's `.env` leaking (backups, a copy "for the colleague") and, later, schools hosted on different machines.
 
 *Mitigations, not built:* (a) **delegate `_acme-challenge`**: in the main zone, `_acme-challenge.<host>  CNAME  <host>.<challenge-zone>`, with the token limited to a separate challenge zone that holds nothing else (lego follows the CNAME by default). One challenge zone per school gives full isolation; one shared challenge zone only protects the main records. (b) **CAA** records on each hostname with `accounturi=` of that school's ACME account (and `validationmethods=dns-01`): a certificate request from another school's account is then refused by the CA, even if it can answer the challenge; the CAA lives in the main zone, which the challenge token can't edit. (c) a small **acme-dns** (self-hosted) so that each school's credential can write one TXT name only. (d) one central issuer that holds all the keys: simple, but then the private keys are no longer only on the school's server, which is the point of the design (decision D6), so not recommended. Until one of these is done, keep the hosted schools' tokens as narrow as the zone allows (`Zone:Read` + `DNS:Edit`, one zone) and the `.env` files out of any copy that leaves the host.
 

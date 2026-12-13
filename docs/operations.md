@@ -31,7 +31,13 @@ If the new version doesn't build or start, it goes back to the previous one by i
 it; after a failed build it keeps running as it was, with nothing lost);
 `./upgrade.sh --rollback` goes back later, files and database. Only the newest backup is
 kept. Only one `./upgrade.sh` runs at a time: a second one started meanwhile stops at once
-(one waits for a scheduled backup that is running, up to 30 minutes). It compares `[release]`; a newer build of the same release (e.g. its components
+(one waits for a scheduled backup that is running, up to 30 minutes). Once its backup is made,
+Ctrl-C, a `kill` or a dropped SSH connection no longer stop it half way: the step that is running
+fails and the upgrade goes back by itself (after a dropped connection the rest of its output is in
+`backups/<time>-from-<version>/upgrade.log`). If it is cut off anyway (a power cut), the file
+`backups/.upgrade-in-progress` stays behind: `./upgrade.sh`, `./install.sh` and
+`tools/backup.sh --restore` then refuse to run, and `./upgrade.sh --rollback` goes back to before
+that upgrade (then upgrade again). It compares `[release]`; a newer build of the same release (e.g. its components
 went from `1.0.3 B` to `1.0.3 C`) is installed with `./upgrade.sh --force-components`,
 which upgrades when any component's version differs (`./upgrade.sh` alone points this
 out). `--force` reinstalls or downgrades whatever the versions say. Before changing
@@ -49,6 +55,66 @@ The containers that read a script from a bind mount only at start (the tunnel ga
 the public route are down for a few seconds. With the domain controller in LAN mode
 (`SMP_DC_LAN_ACCESS=on` or `allowlist`) it also checks that `SMP_DC_IP` is an address of this host and
 warns loudly when it isn't ([domain-controller.md](domain-controller.md), "LAN mode"); the upgrade still goes on.
+If only the domain controller doesn't become healthy within 10 minutes (Samba may still be converting its
+database), the upgrade does **not** go back (that would import the database backup and lose what people did
+since): it ends with a warning and exit status 1. Follow it with `docker compose logs -f samba-dc`; if it
+doesn't recover, `./upgrade.sh --rollback` goes back. An upgrade cut off while it was still backing up the
+files had changed nothing: `./upgrade.sh --rollback` then only removes that incomplete backup folder (and the
+`backups/.upgrade-in-progress` file), and a rollback without a folder never picks such an incomplete one.
+
+**What runs before the question.** Nothing of the download: `./upgrade.sh` compares it and lists what changes
+with the installed `tools/version.sh` and `tools/release.sh`, which only read the downloaded files. After a yes
+(or with `--yes`) the downloaded version's own `tools/release.sh` works out the changes again (if it counts them
+differently, it shows its list and asks once more) and its `tools/preflight.sh` checks the network, still before
+anything is changed; its `install.sh` then rebuilds. The question is a chance to review what changes, not the new
+code: to read the code first, download the release archive yourself, review it, and run
+`./upgrade.sh --download-url <its URL> --sha256 <its SHA-256>` (any other download is then refused).
+
+**Pinned images and actions.** The images SMP runs or builds on are pinned by tag *and* digest
+(`postgres:17-alpine@sha256:...` in `docker-compose.yml`, the `FROM` lines of `server/Dockerfile`,
+`nginx/Dockerfile`, `wg/Dockerfile`, `samba-dc/Dockerfile`, `Site-blocker/school-dns-demo/Dockerfile`,
+`agent/Dockerfile.build`, `RCLONE_IMAGE` in `tools/backup.sh`, `SMP_CHECK_IMAGE` in `tools/preflight.sh`), the
+web UI's CI Node by its exact version (`node-version` in `.github/workflows/webui.yml`, the one in
+`server/Dockerfile`'s `node:24-alpine`), and the GitHub Actions by commit SHA, so a tag moved on
+Docker Hub or GitHub can't change what is built. Dependabot (`.github/dependabot.yml`) proposes the
+updates for the compose file, the Dockerfiles and the workflows. To move one by hand: pick the new tag,
+get its digest (`docker buildx imagetools inspect <image>:<tag>`, the `Digest:` line, the multi-platform
+one), and write `<image>:<tag>@sha256:<digest>` everywhere the old one appears (`grep -rn '<image>:'`;
+the two `python:3.15-slim` places, `server/Dockerfile` and `tools/preflight.sh`, must stay the same, and
+so must `postgres` in `docker-compose.yml` and `.github/workflows/server.yml`, and `rust` in `server/Dockerfile` and
+`agent/Dockerfile.build`). For an action:
+`git ls-remote --tags https://github.com/<owner>/<action>` gives the commit of the new tag; keep the tag
+as a comment after the SHA. An install picks the new images up at its next upgrade.
+
+**Upgrading to 1.1.2: sign-ins and usernames.** Nobody is signed out by the upgrade: the session cookie got a new
+name (`__Host-smp_session`), and the sessions open at the upgrade keep working with the old one until they end (at
+most `SMP_SESSION_TTL_HOURS`, 12 hours). Usernames no longer differ by case (as in the domain); if a school already
+has two that differ only in case (`Kiss.Peter` and `kiss.peter`), the upgrade keeps both and prints them in the
+server's log (`docker compose logs server`, "usernames that differ only in case"), and logging in with either name
+in another case than its own finds neither. Delete one of each pair (Users page; usernames can't be renamed there),
+then make the names unique in the database: `docker compose exec db psql -U smp smp -c "CREATE UNIQUE INDEX uq_users_org_username_ci ON users (org_id, lower(username))"`.
+Until then SMP still refuses any new such name.
+
+**Upgrading to 1.1.2: old audit entries, input checks.** The audit log is now trimmed: entries older than the unit's
+"Audit log retention" setting (365 days unless set) are deleted soon after the server starts, and then every 6 hours, together
+with expired sign-in sessions. Export the log first if older entries must be kept. Requests that used to fail with a server
+error on odd input (a NUL character, a value too long for its field, a page or date out of range) now get a 422 with
+`input.invalid`; a PATCH that sends `null` for a field that can't be empty is refused instead of failing. A schedule made
+without a time zone gets the unit's own (it used to be a fixed one). An install that was upgraded from a release before
+buildings or units existed keeps what those upgrades did; a new upgrade from such a release now names one building for
+room texts that differ only in case, leaves a unit's public host name empty (set it with `smp unit set-hostname`),
+keeps a site-blocking policy of the old `dns` kind as a disabled DNS policy with its domains (shown in the audit log as
+an "upgrade" entry), and leaves staff unfiltered DNS off unless every agent-DNS policy in use had it on for the whole school
+(an "upgrade" audit entry says why).
+
+**Upgrading to 1.1.2: secrets as files.** The database password, `SMP_DNS_SYNC_TOKEN`, `SMP_FRP_TOKEN` and
+`CLOUDFLARE_API_TOKEN` no longer reach the containers as environment variables (`docker inspect` showed them), but as
+Compose secrets (docs/security.md, item 8). Nothing changes in `.env`: the upgrade's `install.sh --local` writes
+`secrets/dns_sync_token`, `secrets/frp_token` and `secrets/cloudflare_api_token` from it. From now on, after changing
+one of those in `.env`, run `./install.sh --local` rather than `docker compose up -d`; started by hand
+(`docker compose up` without `install.sh`), the stack needs those three files first. A rollback to an older version
+uses `.env` as before and leaves the files alone. The `frpc` container's health check now also checks that `frpc` is
+logged in to `frps` (a connection to its port), not only that it runs.
 
 On the host of a **second domain controller** (a folder made by `./install.sh --replica-dc`,
 `SMP_DC_ROLE=replica` in `.env`) `./upgrade.sh` does a shorter job: the same download,
@@ -67,7 +133,9 @@ and checked by reading them back, into `backups/scheduled/<date-time>/` in the i
 `./install.sh` asks how often on a new install; `SMP_BACKUP_INTERVAL` in `.env` is `off`,
 `hourly`, `daily` (the default, also for an `.env` without the line) or `weekly`, and
 `SMP_BACKUP_KEEP_DAYS` how many days they are kept (default 14; the newest one is always kept,
-and upgrade backups are never removed). Backups of another database server are never removed
+and upgrade backups are never removed). However old they look, the newest backups the interval makes
+in that time are never removed (14 with daily, 336 with hourly, 2 with weekly; at least 2): a server
+clock that jumps ahead would otherwise make every backup look old at once. The same holds on the remote. Backups of another database server are never removed
 either: after a rebuild, the backups you copy back into `backups/scheduled/` (or fetch from the
 remote) keep their old dates, and the new install's first scheduled run would otherwise remove
 them before you restored one. Delete those by hand once you no longer need them (the run says
@@ -75,20 +143,37 @@ how many it kept). After editing them run `./install.sh` again (or, as root,
 `tools/backup.sh --install-timer`). The schedule is a systemd timer (a cron file where there is no
 systemd) installed by `./install.sh` and removed by `./uninstall.sh`; a run that failed shows in
 `journalctl -u smp-backup-*` and `systemctl status`. A backup is skipped while an upgrade runs.
+When a domain controller isn't running, the database's backup is still made and kept, but the run
+fails and names the domain controllers left out (the home page card, `tools/monitor.sh` and the
+journal show it). The outcome of the last run is also in `backups/scheduled/.last-run`.
 `tools/backup.sh --list` shows them; `tools/backup.sh --restore backups/scheduled/<date-time>`
 puts one back (the database, and the domain controller when the backup has it, each extra school's in its own `domain-<slug>.smpbackup`; everything done
 since is lost, the replaced database is kept as `smp_before_restore`). If the domain controller
 can't go back to the backup (with a second domain controller it never does), this is found before
 anything is stopped, and it asks whether to restore only the database (with `--yes` it stops,
-nothing changed). It only restores a backup
-made by the version that is installed now: for an older version use `./upgrade.sh --rollback`.
+nothing changed). The same for an extra school's domain this stack has no domain controller for:
+a backup of several schools also keeps `docker-compose.units.yml`, and a restore puts it back when
+`.env` names it in `COMPOSE_FILE` but it is missing (a rebuilt server). Each backup also holds
+`nginx/certs/` (`certificate.smpbackup`, encrypted like the rest): the HTTPS certificate the PC
+agents trust, its key and the hidden `.self-signed-names`. A restore puts it back (the one it
+replaces is kept as `backups/certificate-before-restore.smpbackup`), so the PCs accept a rebuilt
+server; nginx keeps a self-signed certificate as long as the names in it are `SMP_SERVER_NAMES`.
+A restore takes a backup of the installed version or of an older one (SMP brings the database up
+to the installed version when it starts, as after an upgrade). A newer version's backup, or one
+whose database has migrations the installed version doesn't have (a development build), is
+refused before anything changes: upgrade to that version first (`./upgrade.sh`, or
+`./upgrade.sh --ref <branch or tag> --force`). After a restore (and after an upgrade goes back),
+software installers uploaded since the backup are kept for 30 days instead of being removed as
+unused at the next start, and the home page's backup card shows the last run again (not what the
+restored database remembered).
 A backup only opens with the `SMP_BACKUP_KEY` in `.env`: keep `.env` and `secrets/` (the domain
 Administrator's password) safe **away from this server**, or the backups are no use after a disk
-failure. The backups also stay on this server; to keep a copy off it too, set up a remote (below).
+failure; a copy of `nginx/certs/` there too saves the PCs if the backups are lost as well. The
+backups also stay on this server; to keep a copy off it too, set up a remote (below).
 
 **Backup status on the home page.** After every scheduled run, and when `./install.sh` (or
 `tools/backup.sh --install-timer`) sets the schedule, `tools/backup.sh` tells the server how it went (`smp backup report`, a
-one-off server container); administrators see a **Backups** card on the home page: when the last good backup was made, whether
+one-off server container, audited in every unit as `core.backup.report` with the interval and outcome, not the message); administrators see a **Backups** card on the home page: when the last good backup was made, whether
 the last run failed (with the reason), whether the copy off the server worked, and a warning when the last good backup is older
 than twice the interval (the timer stopped or runs keep failing) or none was ever recorded. With `SMP_BACKUP_INTERVAL=off` the
 card only says the schedule is off (and when the last backup was). Reporting is best effort: if the database is down the run still keeps its exit code, and
@@ -97,7 +182,13 @@ the warning once the interval has passed twice.
 
 **Copy to another place (rclone).** After each scheduled backup SMP can copy it to any storage rclone
 supports (Backblaze B2, S3, SFTP, Google Drive, ...) and delete the copies there once they are older than
-`SMP_BACKUP_REMOTE_KEEP_DAYS` (default: the same as `SMP_BACKUP_KEEP_DAYS`). rclone runs from its Docker
+`SMP_BACKUP_REMOTE_KEEP_DAYS` (default: the same as `SMP_BACKUP_KEEP_DAYS`). The newest 3 there are
+never deleted, nor those of another database server (`db-cluster`: a rebuilt server's, the old
+server's backups stay until you delete them there by hand), and an install's first backup (or one
+without `db-cluster`) deletes nothing there. For a remote that must not be deleted from (an
+append-only key, S3 object lock, a bucket with its own lifecycle rules) set
+`SMP_BACKUP_REMOTE_PRUNE=no`: the copies are only added there, old ones go by the remote's own
+rules, and `--remote-test` leaves its small test file. rclone runs from its Docker
 image (`rclone/rclone`, pinned in `tools/backup.sh`); nothing is installed on the host.
 
 1. `tools/backup.sh --remote-config` runs rclone's own questions (`n` for a new remote, a name, the type, the
@@ -115,14 +206,19 @@ browser. On a computer that has one, with the same rclone version as in `tools/b
 remote folder (`rclone rmdirs`), not only its own: use a folder that holds nothing else.
 
 Only the encrypted `*.smpbackup` files go out, plus `installed-version`, `db-revision` and `db-cluster` (the SMP
-version, the database revision and the database server's identity, one line each, no secrets); only those are ever deleted on the remote. The copy comes after the local
+version, the database revision and the database server's identity, one line each, no secrets) and
+`docker-compose.units.yml` (several schools: their containers, no secrets); only those are ever deleted on the remote. The copy comes after the local
 backup is finished. If it fails (no network, a full or wrong remote) the local backup is untouched, the run
 exits with an error (so `systemctl status` / the journal show it: `copy to ... failed`), and the next run copies
 what is missing. The backup is useless without `SMP_BACKUP_KEY`: that key must **not** only live on this server.
 
 To restore from the remote (e.g. on a new server with your `.env` and `secrets/rclone/` back in place):
 `tools/backup.sh --remote-list` shows what is there, `tools/backup.sh --remote-fetch <date-time>` downloads one
-into `backups/scheduled/`, then `tools/backup.sh --restore backups/scheduled/<date-time>` as above.
+into `backups/scheduled/` (it holds the backup lock meanwhile, so a scheduled run doesn't start), then
+`tools/backup.sh --restore backups/scheduled/<date-time>` as above. On a rebuilt server keep
+`SMP_BACKUP_REMOTE` empty in `.env` until the restore is done, except while you fetch (set it, fetch, empty
+it again): the new, still empty install's scheduled backups then stay on the server instead of going next
+to the ones you need.
 
 ## When the server doesn't start
 
@@ -133,6 +229,16 @@ If after a reboot `docker compose ps` shows `dns-sinkhole` as `Exited (128)` wit
 assign requested address" in its log, Docker started before the host had its LAN address and
 never retries a failed port bind. Start it with `docker compose up -d dns-sinkhole` and set
 `net.ipv4.ip_nonlocal_bind = 1` (see "DNS filtering") so it doesn't happen again.
+
+While the database is down or restarting, the server answers `503` (`db.unavailable`, "try again
+in a minute") instead of an error page, and logs one line per minute (`database unavailable`,
+with how many more requests failed since) instead of a traceback per request. Once the database
+is back nothing needs restarting.
+
+Each container's log is kept by Docker in at most 5 files of 10 MB (`json-file`, set in
+`docker-compose.yml`), so the logs cannot fill the disk. nginx leaves the agents' successful
+frequent polls out of its access log. Containers made before an upgrade keep their old setting
+until they are recreated, which `upgrade.sh` does.
 
 API docs: https://localhost/api/docs (administrators only).
 
@@ -147,6 +253,18 @@ All web traffic goes through **nginx** (ports 80 and 443; change them with
 HTTPS starts with a self-signed certificate (browsers warn once). For a real one, put
 `fullchain.pem` and `privkey.pem` into `nginx/certs/` and run
 `docker compose restart nginx`; SMP never overwrites a certificate you provide.
+
+The self-signed certificate is made once, for `SMP_SERVER_NAMES`, and then kept: the PC agents
+trust exactly that certificate. When `SMP_SERVER_NAMES` changes later, nginx keeps the old one and
+`docker compose logs nginx` shows a warning with the names it is for. To get one for the new
+names, delete `nginx/certs/fullchain.pem` and `nginx/certs/privkey.pem`, run
+`docker compose restart nginx`, and then run `smp-agent.exe install` again on every PC (they
+refuse the new certificate until then). A name of only digits and dots that is not a valid IPv4
+address (`192.168.1.300`) is left out of the certificate with a warning.
+
+**Health checks.** `https://<host>/healthz` answers as long as the server process runs;
+`https://<host>/readyz` also checks the database and answers `503` while it can't reach it. Point
+monitors and uptime services at `/readyz`.
 
 ## Access modes
 
@@ -169,6 +287,13 @@ The public name needs a certificate that browsers and the PCs already trust (a s
 
 **Several units on one stack** (hosted setups, e.g. `a.smp.tools` and `b.smp.tools` on one server): the server picks the unit from the host name of the request, and nginx, `frpc` and the certificate only have to accept every unit's name. Give the names with one wildcard: `SMP_SERVER_NAMES` includes `*.smp.tools,smp.tools` (the wildcard does not cover the bare name); `SMP_FRP_DOMAINS=*.smp.tools,smp.tools` (the names `frpc` registers at the VPS; empty = `SMP_PUBLIC_HOSTNAME` only); `SMP_CERT_NAMES=*.smp.tools,smp.tools` (the names on the Let's Encrypt certificate; a wildcard needs `letsencrypt-cloudflare`, DNS validation, or your own wildcard certificate; empty = `SMP_PUBLIC_HOSTNAME` only). `SMP_PUBLIC_HOSTNAME` stays one unit's name, DNS needs a `*.smp.tools` record at the VPS (`docs/frps-vps.md`), and there is still one WireGuard UDP port for all units. Such a stack serves its PCs through the tunnel and DNS over HTTPS only: blocked names answer `0.0.0.0` off the LAN, so the block page works on the LAN only. Single-name installs are unchanged. `./install.sh` sets the names up when you answer that the install is the base of several schools (online mode). Add a school with `docker compose exec server smp unit add ...`, then run `tools/units.sh`: it gives each extra school its own DNS sinkhole and, when it has a domain, its own domain controller (`docker-compose.units.yml`). See [docs/hosting.md](hosting.md), "Several schools on one stack".
 
+**Removing a school** (one that leaves the stack): `docker compose exec server smp unit remove --slug <slug>
+--confirm <slug>` erases it from the database (its users, devices, policies, settings and its audit log) and its
+uploaded installers, and prints what is left to do outside the database: stop and remove its containers, run
+`tools/units.sh`, restart the server, remove its volumes and `secrets/units/<slug>/`. Only the school added last
+can be removed (the schools' docker networks are numbered in the order they were added), never the install's own
+one or the only one. Backups made before keep its data until they are pruned.
+
 ## Second domain controller
 
 **Second domain controller.** A replica of the school's domain controller on another host of the school network keeps LAN PCs logging on when the first one's host fails: `./install.sh --replica-dc` in a fresh SMP folder on that host. PCs over the tunnel keep using the first one. See [docs/domain-controller.md](domain-controller.md), "Second domain controller".
@@ -185,10 +310,18 @@ any other port; on a test machine whose port 53 is taken, `SMP_DNS_PORT=1053` in
 Blocked names resolve to the same address, where nginx shows the block page. Blocklist
 changes made in the web UI or API are stored in PostgreSQL and synchronized to the
 sinkhole, which keeps the last synced lists on a volume and keeps filtering while the
-server is down; `./install.sh` re-syncs on every run (`smp dns-sync`). The server also checks
+server is down; `./install.sh` re-syncs on every run (`smp dns-sync`, audited as `dns.sync` with the counts and whether the sinkhole took them). The server also checks
 the sinkhole every minute and pushes the lists again if an earlier push failed, after its own
 restart (once), or when the sinkhole lost its lists, so a sinkhole that was down during an edit
 catches up by itself. Only nginx and the DNS port are published.
+
+**Agent DNS failure mode:** on the PCs with an Agent DNS policy, the agent's own resolver is the
+adapters' only DNS server in both modes (an earlier agent kept the PC's previous servers behind it
+with `fail_open`; Windows would go there whenever one name was slow, and the new agent takes them
+away at its first start). `fail_open` gives the PC its own DNS servers back only while no route to
+the sinkhole has replied for about 45 s, and takes them back when one replies; `fail_closed` never
+does. Prefer `fail_closed` wherever an unfiltered fallback isn't acceptable (exams, younger
+students); `fail_open` suits laptops that leave the school.
 
 **Extra blocked sites per building, room or computer:** on Policies, create a policy of type
 `dns` with the extra domains and assign it to a building, room or computer. Each domain blocks its

@@ -86,7 +86,7 @@ from smp.modules.dns import models  # noqa: E402,F401  (so Alembic sees the tabl
 |---|---|---|---|
 | room-scoped | `room_scoped=True`: things that live in a room (screens, devices, room policies) | in that room | in every room of the building |
 | org-wide | `org_wide=True`: inherently school-wide data (blocklists, own short links) | everywhere | everywhere |
-| building-level | neither flag: administrating people, rooms, policies | everywhere (legacy teacher behaviour) | **only in that building** |
+| building-level | neither flag: administrating people, rooms, policies | in the room's building (everywhere for a room in no building) | **only in that building** |
 
 Building-level is the safe default: a manager of one building must not get a school-wide power because a permission was left unclassified. The price is that `require("perm")` (org-wide) denies them, so a handler for a building-level permission uses `any_room=True` and scopes its data (section 4). Flag `org_wide` only when the data really is the whole school's.
 
