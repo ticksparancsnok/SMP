@@ -287,6 +287,8 @@ expect_eq "...and the next at once (the dead one is asked last for a while)" "$(
 # shellcheck disable=SC2015  # ok always returns 0
 [ $(($(date +%s) - start)) -le 8 ] && ok "...both within 8 s" || bad "...both within 8 s" "$(($(date +%s) - start)) s"
 r=$(sync "$lists")
+expect_lacks "lookups are not logged (no per-PC browsing history in the container's log)" "$(docker logs "$sink" 2>&1)" \
+    "example-blocked.test" "elsewhere.test" "$client_ip"
 
 # ------------------------------------------------------------------ block page
 

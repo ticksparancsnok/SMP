@@ -12,6 +12,12 @@
 # name and removes the old one. An offline backup is a copy of the files, so putting the
 # files back is the whole restore.)
 #
+# dc-restore --check: every check of the restore, on the same input, and then stops: nothing in
+# the volume is changed (the staging directory it unpacks into is removed again), and the domain
+# controller may be running. Exit 0: the restore would go ahead; 1: it would refuse (the reason on
+# stderr), e.g. with a second domain controller. tools/db-backup.sh (smp_dc_check) runs it before
+# a restore stops anything, so a refusal leaves SMP and the controller running as they were.
+#
 # dc-restore --rebuild: the TOTAL loss of a domain with more than one controller (every
 # controller, every volume gone; only a backup is left):
 #   docker compose --profile domain down
@@ -59,11 +65,12 @@ keep=$data/.before-restore.sock
 say() { echo "smp-dc: $*" >&2; }
 die() { echo "smp-dc: restore failed: $*" >&2; exit 1; }
 
-rebuild=0
+rebuild=0 check=0
 case ${1:-} in
     '') ;;
     --rebuild) rebuild=1 ;;
-    *) echo "usage: dc-restore [--rebuild] < dc.tar.bz2 (--rebuild: total loss of a domain with several controllers, see the top of this script)" >&2; exit 2 ;;
+    --check) check=1 ;;
+    *) echo "usage: dc-restore [--rebuild | --check] < dc.tar.bz2 (--rebuild: total loss of a domain with several controllers; --check: only check, change nothing; see the top of this script)" >&2; exit 2 ;;
 esac
 
 [ -d "$data" ] && [ -w "$data" ] || die "$data is not the mounted sambadata volume"
@@ -164,6 +171,10 @@ testparm -s "$stage/etc/smb.conf" > /dev/null 2>&1 || die "the backup's smb.conf
 realm=$(testparm -s --parameter-name=realm "$stage/etc/smb.conf" 2> /dev/null || true)
 [ -n "$realm" ] || die "the backup's smb.conf names no realm; the volume was not changed"
 say "backup of domain $realm verified"
+if [ "$check" = 1 ]; then
+    say "check only: this backup can be restored into this volume; nothing was changed"
+    exit 0
+fi
 
 # swap
 mkdir "$old"

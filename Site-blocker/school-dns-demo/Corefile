@@ -9,8 +9,11 @@
 #         allow net 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
 #         block
 #     }
+# No `log`: it would write every lookup of every school PC (its address, the name, the time) to
+# the container's log. `errors` logs only failures. For a short debugging session add `log` here
+# (it is compiled in), rebuild, and remove it again.
 .:1053 {
     schoolfilter ./blocklist.json 127.0.0.1 :8080
-    log
+    errors
     forward . 1.1.1.1
 }

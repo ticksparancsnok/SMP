@@ -753,3 +753,17 @@ def test_dc_ip_must_be_a_host_address_in_lan_mode(tmp_path: Path, access: str, d
     assert ("is not an address of this server" in r.stdout) is warned
     if warned:
         assert dc_ip in r.stdout and "logon fails" in r.stdout and "docker compose up -d samba-dc" in r.stdout
+
+
+@pytest.mark.parametrize(("names", "lan", "expected"), [
+    # install.sh's own order: the host's short name first, then its full name and the LAN address
+    ("localhost,127.0.0.1,srv,srv.school.lan,192.168.1.10", "192.168.1.10", "192.168.1.10"),
+    ("localhost,127.0.0.1,10.0.0.7,srv,192.168.1.10", "192.168.1.10", "192.168.1.10"),  # the LAN address first
+    ("localhost,127.0.0.1,srv,10.0.0.7", "192.168.1.10", "10.0.0.7"),
+    ("localhost,127.0.0.1,srv,srv.local,srv.school.lan", "", "srv.school.lan"),  # no address: a name with a dot
+    ("localhost,127.0.0.1,srv,*.units.test", "192.168.1.10", ""),  # never a one-word host name
+])
+def test_the_agent_command_never_names_a_one_word_host(tmp_path: Path, names: str, lan: str, expected: str) -> None:
+    r = run(tmp_path, f'lan_agent_name "{names}" "{lan}" || echo "(none)"', None)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == (expected or "(none)")

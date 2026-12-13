@@ -235,6 +235,9 @@ r=$(get 'https://blocked.test/')
 expect_lacks "the block page gets none of the portal's headers" "$r" "content-security-policy" "strict-transport-security"
 expect_lacks "nginx doesn't tell its version" "$r" "server: nginx/"
 expect_contains "a wildcard name reaches the portal" "$(get 'https://a.units.test/')" "server host=a.units.test"
+log=$(docker logs "$nginx" 2>&1)
+expect_lacks "requests for blocked sites are not in the access log" "$log" "GET /page HTTP" "GET /api/blocklist/sync HTTP"
+expect_contains "...requests to SMP are" "$log" "GET /api/v1/devices?x=1 HTTP"
 
 r=$(get 'https://smp.test/api/v1/classroom/devices/0f8e12ab-cd34/remote' --http1.1 \
     -H 'Upgrade: websocket' -H 'Connection: Upgrade')

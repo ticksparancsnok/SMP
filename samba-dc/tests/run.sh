@@ -408,6 +408,13 @@ restore() {  # restore [ARGS]: dc-restore into the main volume, the backup on st
 expect_fails "dc-restore refuses what is not a backup" "not a valid domain backup" restore <<<"not a backup"
 expect_fails "dc-restore --rebuild refuses a volume that holds a domain" "needs a volume without a domain" \
     restore --rebuild <"$work/dc.tar.bz2"
+if out=$(restore --check <"$work/dc.tar.bz2" 2>&1); then
+    expect_contains "dc-restore --check accepts the backup" "$out" "nothing was changed"
+    expect_eq "...and leaves no staging directory behind" \
+        "$(docker run --rm --label "$label" -v "$run-main-samba:/v" --entrypoint "" "$image" sh -c 'ls -A /v | grep -c "^\.restore-" || true')" "0"
+else
+    bad "dc-restore --check accepts the backup" "$out"
+fi
 if out=$(restore <"$work/dc.tar.bz2" 2>&1); then
     expect_contains "dc-restore puts the backup back" "$out" "restored domain $realm"
 else

@@ -299,16 +299,23 @@ classification".
 ```text
 .:1053 {
     schoolfilter ./blocklist.json 127.0.0.1 :8080
-    log
+    errors
     forward . 1.1.1.1
 }
 ```
 
-The `schoolfilter` plugin runs before `log` and `forward`. It answers blocked
-queries itself; all other queries are passed on.
+The `schoolfilter` plugin runs before `forward`. It answers blocked queries itself;
+all other queries are passed on.
 
-Only the CoreDNS plugins imported in `main.go` (`log`, `forward`, and `acl` for the
-open-resolver note in the Corefile) are compiled in, not all of CoreDNS's: a build of
+Lookups are **not logged**: CoreDNS's `log` plugin would write every query of every
+school PC (its address, the name, the time) to the container's log, which nobody
+needs and which would grow into a browsing history of each PC. `errors` logs only
+failed queries (the name and the error, not who asked). For a short debugging session
+add `log` to the Corefile (it is compiled in), rebuild, and remove it again. The block
+page (nginx in front of it, `nginx/snippets/blockpage.conf`) keeps no access log either.
+
+Only the CoreDNS plugins imported in `main.go` (`errors`, `forward`, `log` for
+debugging, and `acl` for the open-resolver note in the Corefile) are compiled in, not all of CoreDNS's: a build of
 all of them takes about 4x the time and memory. Any other directive added here needs its
 import there too (`_ "github.com/coredns/coredns/plugin/<name>"`), or the server stops at
 startup with `no action found for directive '<name>' with server type 'dns' (missing a plugin?)`.

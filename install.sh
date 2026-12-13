@@ -882,6 +882,23 @@ pc_server() {
     local mode host; mode=$(env_get SMP_ACCESS_MODE); host=$(env_get SMP_PUBLIC_HOSTNAME)
     if { [ "$mode" = hybrid ] || [ "$mode" = online ]; } && [ -n "$host" ]; then printf '%s%s' "$host" "$(public_port_suffix)"; else printf '%s' "$1"; fi
 }
+# lan_agent_name NAMES LAN_IP: which of SMP's names (comma separated, SMP_SERVER_NAMES) the PCs on the LAN should give
+# the agent: an IPv4 address (LAN_IP if it is one of them), else a name with a dot (not .local); status 1 if there is
+# none. Never a one-word host name: the school's DNS (the sinkhole) can't answer it, so Windows asks the LAN instead
+# (LLMNR, NetBIOS), where any machine can answer for it. Loopback and wildcards are no address for a PC.
+lan_agent_name() {
+    local n ip="" fqdn=""
+    for n in ${1//,/ }; do
+        case $n in localhost | 127.* | *'*'* | *.local) continue ;; esac
+        if [[ $n =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+            if [ -z "$ip" ] || [ "$n" = "$2" ]; then ip=$n; fi
+        elif [ -z "$fqdn" ] && [[ $n == *.* ]]; then
+            fqdn=$n
+        fi
+    done
+    n=${ip:-$fqdn}
+    [ -n "$n" ] && printf '%s' "$n"
+}
 # policies_seed JOIN: first-time setup only, after the domain controller is healthy (a re-run or an upgrade never gets here):
 # with JOIN=yes the whole-school Agent DNS and Domain join policies, and in any case a Tunnel policy when the PCs reach the
 # DC only through the tunnel (SMP_DC_LAN_ACCESS off). `smp policies-seed` makes none of a kind the school already has. The
@@ -1563,18 +1580,24 @@ step "Done"
 say "School:      $school"
 say "Version:     SMP $(sh tools/version.sh release)"
 say "Open SMP:    https://localhost$(url_port localhost)/"
-first_name=localhost first_port=$(url_port localhost)
 for n in ${names//,/ }; do
     case $n in localhost|127.0.0.1) continue ;; esac
     if p=$(url_port "$n"); then
         say "             https://$n$p/"
-        [ "$first_name" != localhost ] || first_name=$n first_port=$p
     fi
 done
 say ""
-pc_addr=$(pc_server "$first_name$first_port")  # the public name on hybrid/online, else the first LAN name
-say "PC agent:    https://$pc_addr/downloads/smp-agent.exe   (Windows 10/11; built with this server)"
-say "             on each PC, as administrator: smp-agent.exe install --server $pc_addr"
+# The public name on hybrid/online, else the LAN address (lan_agent_name: never a one-word host name).
+agent_name=$(lan_agent_name "$names" "$lan") && agent_port=$(url_port "$agent_name") || agent_name="" agent_port=""
+pc_addr=$(pc_server "${agent_name:+$agent_name$agent_port}")
+if [ -n "$pc_addr" ]; then
+    say "PC agent:    https://$pc_addr/downloads/smp-agent.exe   (Windows 10/11; built with this server)"
+    say "             on each PC, as administrator: smp-agent.exe install --server $pc_addr"
+else
+    warn "PC agent:    SMP_SERVER_NAMES has no address the PCs can use (only localhost or one-word host names):"
+    warn "             add this server's LAN IP address to SMP_SERVER_NAMES in .env, run ./install.sh again, then on"
+    warn "             each PC, as administrator: smp-agent.exe install --server <that address>"
+fi
 say "             (also in SMP: Devices -> Agent for Windows)"
 say ""
 if [ "$dns_port" = 53 ]; then

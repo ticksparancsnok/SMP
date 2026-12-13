@@ -10,10 +10,11 @@ import (
 	"github.com/coredns/coredns/core/dnsserver"
 	"github.com/coredns/coredns/coremain"
 
-	// Only the CoreDNS plugins the Corefile uses, and acl for issue #5 (see the Corefile).
+	// Only the CoreDNS plugins the Corefile uses, acl for issue #5 and log for debugging (see the Corefile).
 	// core/plugin would compile all of them (cloud DNS providers, Kubernetes, etcd, ...):
 	// 4x the build time and memory. A new directive in the Corefile needs its import here.
 	_ "github.com/coredns/coredns/plugin/acl"
+	_ "github.com/coredns/coredns/plugin/errors"
 	_ "github.com/coredns/coredns/plugin/forward"
 	_ "github.com/coredns/coredns/plugin/log"
 )

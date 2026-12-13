@@ -15,6 +15,9 @@
 #                         next restore) in case the restore itself was the mistake.
 #   smp_db_revision       the database's migration revision (Alembic), e.g. to tell whether
 #                         a failed upgrade had already changed the database's layout
+#   smp_db_cluster        the database server's identity (PostgreSQL's system identifier, made
+#                         when its data directory was created): the same for every backup of
+#                         this install, another one on a rebuilt server (a restore into it too)
 #
 #   smp_dc_enabled        is the samba-dc service part of the configured stack? (0 yes, 1 no,
 #                         2 the compose configuration can't be read)
@@ -29,6 +32,10 @@
 #                         container (/smp/dc-restore). The DC must be stopped. The replaced state
 #                         is kept inside the volume (.before-restore.sock, see docs/domain-controller.md).
 #                         /smp/dc-restore refuses a database with a second domain controller.
+#   smp_dc_check FILE [SERVICE]
+#                         would smp_dc_restore take FILE? /smp/dc-restore --check in a one-off
+#                         container: the same checks (a second domain controller included), nothing
+#                         is changed, and the DC may be running. Run it before stopping anything.
 #
 #   Units' domain controllers (services samba-dc-<slug>, only when docker-compose.units.yml is in
 #   COMPOSE_FILE). Each one's file is DIR/domain-<slug>.smpbackup, next to the main DC's domain.smpbackup:
@@ -36,11 +43,13 @@
 #   smp_dc_units_backup DIR      every RUNNING one -> DIR/domain-<slug>.smpbackup; one that is not running
 #                                is warned about and left out; returns 1 when a running one fails
 #   smp_dc_units_verify DIR      smp_dc_verify of every DIR/domain-<slug>.smpbackup
-#   smp_dc_units_restore DIR     each DIR/domain-<slug>.smpbackup goes into ITS OWN service samba-dc-<slug>
+#   smp_dc_units_restore DIR [SERVICE...]
+#                                each DIR/domain-<slug>.smpbackup goes into ITS OWN service samba-dc-<slug>
 #                                only (the service is made from the file name; a file whose service isn't in
 #                                this stack is skipped). Stops that service, restores, leaves it stopped for
 #                                the caller's `up`. A refusal (a second DC, see above) or any other failure
-#                                is reported and the others still go on; returns 1 if any failed.
+#                                is reported and the others still go on; returns 1 if any failed. The
+#                                SERVICEs named after DIR are left as they are (their files are skipped).
 #
 # Encryption is `smp backup` (server/smp/core/backup.py: streamed AES-256-GCM) with
 # SMP_BACKUP_KEY from .env, in a one-off server container: the key reaches only that
@@ -83,6 +92,11 @@ smp_db_revision() {
     _smp_db_up || return 1
     docker compose exec -T db psql -U smp -d smp -tAq -c \
         "SELECT coalesce(string_agg(version_num, ',' ORDER BY version_num), '') FROM alembic_version" </dev/null
+}
+
+smp_db_cluster() {
+    _smp_db_up || return 1
+    docker compose exec -T db psql -U smp -d smp -tAq -c "SELECT system_identifier FROM pg_control_system()" </dev/null
 }
 
 smp_db_verify() {
@@ -160,6 +174,20 @@ smp_dc_restore() {
     ) || { echo "restoring the domain controller failed (see above)" >&2; return 1; }
 }
 
+smp_dc_check() {
+    local file=$1 svc=${2:-samba-dc} err status=0
+    err=$(mktemp)
+    (
+        set -o pipefail
+        _smp_backup_cmd decrypt <"$file" | docker compose run --rm --no-deps -T --entrypoint /smp/dc-restore "$svc" --check
+    ) >/dev/null 2>"$err" || status=$?
+    # An image from before --check (it answers with its usage): the restore itself still checks.
+    if [ $status = 2 ] && grep -q '^usage: dc-restore' "$err"; then status=0; fi
+    [ $status = 0 ] || { grep -v -E '^ *Container .* (Creating|Created)' "$err" >&2; echo "the domain controller $svc can't be restored from $file (see above)" >&2; }
+    rm -f "$err"
+    return $status
+}
+
 # ---- the units' domain controllers (several schools on one stack)
 
 smp_dc_units() {
@@ -189,13 +217,15 @@ smp_dc_units_verify() {
 }
 
 smp_dc_units_restore() {
-    local f slug svc svcs failed=0
+    local f slug svc svcs failed=0 dir=$1
+    shift
     svcs=$(smp_dc_units) || return 1
-    for f in "$1"/domain-*.smpbackup; do
+    for f in "$dir"/domain-*.smpbackup; do
         [ -e "$f" ] || continue
         slug=${f##*/domain-}
         slug=${slug%.smpbackup}
         svc=samba-dc-$slug
+        if [ $# -gt 0 ] && grep -qx -- "$svc" < <(printf '%s\n' "$@"); then continue; fi  # left as it is (the caller's choice)
         if ! [[ $slug =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || ! grep -qx "$svc" <<<"$svcs"; then
             echo "warning: ${f##*/} is skipped: this stack has no domain controller $svc" >&2
             continue
