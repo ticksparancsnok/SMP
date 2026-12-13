@@ -37,8 +37,11 @@ use crate::core::sysinfo::{console_user_local_admin, SysInfo};
 use crate::core::update;
 use crate::core::watchdog::Contact;
 
-/// Retries after errors wait 1, 2, 4, ... seconds, at most this long.
+/// Retries after errors wait a random time up to 1, 2, 4, ... seconds, up to at most this
+/// long (`retry_pause`).
 const MAX_RETRY_DELAY_S: u64 = 30;
+/// After a network error, up to this much more (`retry_pause`).
+const TRANSPORT_JITTER: Duration = Duration::from_secs(5);
 /// How often a rejected computer checks whether it was allowed again (seconds).
 const REJECTED_CHECK_EVERY_S: u64 = 600;
 /// How often a retired computer asks again (seconds): a Reactivate brings it back within this.
@@ -165,11 +168,14 @@ impl Agent {
     }
 
     /// Ask to be managed and wait until an admin approves (or `stop` is set).
-    /// `on_pending` is called with the fingerprint to show while waiting.
+    /// `on_pending` is called with the fingerprint to show while waiting: this computer's own
+    /// (an answer about another key is refused by the client and retried).
     pub fn wait_until_approved(&mut self, stop: &AtomicBool, mut on_pending: impl FnMut(&str)) -> Result<bool> {
+        let mine = self.client.identity().display_fingerprint();
         let mut asked = false;
         let mut delay = 5;
         while !stop.load(Ordering::Relaxed) {
+            let mut pause = None; // after an error: a random part of `delay`
             let status = self.client.join_status();
             if let Ok(s) = &status {
                 self.contact.touch();
@@ -184,7 +190,7 @@ impl Agent {
                 Ok(s) if s.status == "pending" => {
                     self.remember_certificate();
                     if !asked {
-                        on_pending(&s.fingerprint_display);
+                        on_pending(&mine);
                         asked = true;
                     }
                     delay = 5;
@@ -225,7 +231,7 @@ impl Agent {
                         Ok(r) => {
                             self.remember_certificate();
                             self.client.set_retired(false);
-                            on_pending(&r.fingerprint_display);
+                            on_pending(&mine);
                             asked = true;
                             delay = 5;
                             if r.status == "approved" {
@@ -237,14 +243,16 @@ impl Agent {
                 }
                 Err(e) => {
                     log::warn!("{e}");
-                    if matches!(e, ApiError::Transport(_)) {
+                    let transport = matches!(e, ApiError::Transport(_));
+                    if transport {
                         self.client.transport_failed();
                     }
                     delay = (delay * 2).min(MAX_RETRY_DELAY_S);
+                    pause = Some(retry_pause(delay, transport));
                 }
             }
             self.client.route_tick(); // (the next request uses the route it finds)
-            sleep_unless(stop, delay);
+            sleep_for(stop, pause.unwrap_or(Duration::from_secs(delay)));
         }
         Ok(false)
     }
@@ -321,14 +329,16 @@ impl Agent {
                     approved = false;
                 }
                 Err(e) => {
-                    log::warn!("{e}; retrying in {delay} s");
-                    if matches!(e, ApiError::Transport(_)) {
+                    let transport = matches!(e, ApiError::Transport(_));
+                    let pause = retry_pause(delay, transport);
+                    log::warn!("{e}; retrying in {:.1} s", pause.as_secs_f64());
+                    if transport {
                         // pooled connections may be dead (server restarted, network changed);
                         // and the LAN may be worth another try (only quickly probed)
                         self.client.transport_failed();
                     }
                     // ...or as soon as the network comes back with a (new) address
-                    sleep_until_change(&self.client, stop, delay, &mut probe, &presence);
+                    sleep_until_change(&self.client, stop, pause, &mut probe, &presence);
                     delay = (delay * 2).min(MAX_RETRY_DELAY_S);
                 }
             }
@@ -382,10 +392,22 @@ fn wait_for_answer(
     }
 }
 
-/// Sleep up to `seconds`, waking early on `stop` or when the user/address changes.
-fn sleep_until_change(client: &Client, stop: &AtomicBool, seconds: u64, probe: &mut PresenceProbe, presence: &Presence) {
-    for _ in 0..seconds {
-        sleep_unless(stop, 1);
+/// How long to wait before retrying after an error, with `ceiling_s` the backoff (1, 2, 4, ...
+/// 30 s): a random time up to it, plus up to `TRANSPORT_JITTER` after a network error. An outage
+/// starts at the same moment for every PC; without the random part they would all come back in
+/// the same second, again and again, until each got through.
+fn retry_pause(ceiling_s: u64, transport: bool) -> Duration {
+    use rand_core::{OsRng, RngCore};
+    let random_up_to = |max: Duration| Duration::from_millis(OsRng.next_u64() % (max.as_millis() as u64 + 1));
+    let extra = if transport { random_up_to(TRANSPORT_JITTER) } else { Duration::ZERO };
+    random_up_to(Duration::from_secs(ceiling_s)) + extra
+}
+
+/// Sleep up to `pause`, waking early on `stop` or when the user/address changes.
+fn sleep_until_change(client: &Client, stop: &AtomicBool, pause: Duration, probe: &mut PresenceProbe, presence: &Presence) {
+    let until = Instant::now() + pause;
+    while let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+        sleep_for(stop, left.min(Duration::from_secs(1)));
         if stop.load(Ordering::Relaxed) {
             return;
         }
@@ -402,19 +424,45 @@ fn sleep_until_change(client: &Client, stop: &AtomicBool, seconds: u64, probe: &
     }
 }
 
-/// Sleep `seconds`, waking up early when `stop` is set.
-pub fn sleep_unless(stop: &AtomicBool, seconds: u64) {
-    for _ in 0..seconds * 10 {
+/// Sleep `pause`, waking up early when `stop` is set.
+fn sleep_for(stop: &AtomicBool, pause: Duration) {
+    let until = Instant::now() + pause;
+    while let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(left.min(Duration::from_millis(100)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_after_errors_wait_a_random_time_up_to_the_backoff() {
+        let pauses: Vec<Duration> = (0..200).map(|_| retry_pause(8, false)).collect();
+        assert!(pauses.iter().all(|p| *p <= Duration::from_secs(8)), "{pauses:?}");
+        let distinct: std::collections::HashSet<u128> = pauses.iter().map(Duration::as_millis).collect();
+        assert!(distinct.len() > 50, "spread out, not in lockstep: {distinct:?}");
+        assert!(pauses.iter().any(|p| *p < Duration::from_secs(4)) && pauses.iter().any(|p| *p > Duration::from_secs(4)));
+        // a network error: up to 5 s more
+        let pauses: Vec<Duration> = (0..200).map(|_| retry_pause(1, true)).collect();
+        assert!(pauses.iter().all(|p| *p <= Duration::from_secs(6)), "{pauses:?}");
+        assert!(pauses.iter().any(|p| *p > Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_pause_ends_early_when_stopping() {
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        sleep_for(&stop, Duration::from_millis(250));
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        stop.store(true, Ordering::Relaxed);
+        let started = Instant::now();
+        sleep_for(&stop, Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
     use crate::core::route::Route;
     use serde_json::json;
 

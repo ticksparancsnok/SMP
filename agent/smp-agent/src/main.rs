@@ -179,7 +179,7 @@ fn real_main(cli: Cli) -> Result<()> {
                 } else if r.status == "retired" {
                     println!("{RETIRED_NOTE}");
                 } else {
-                    show_fingerprint(&r.fingerprint_display);
+                    show_fingerprint(&agent.client.identity().display_fingerprint());
                 }
                 return Ok(());
             }

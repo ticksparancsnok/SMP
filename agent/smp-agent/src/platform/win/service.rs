@@ -33,7 +33,7 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
-use crate::core::api::JoinOut;
+use crate::core::api::{ApiError, JoinOut};
 use crate::core::runner::Agent;
 use crate::core::state;
 use crate::core::sysinfo::SysInfo;
@@ -129,9 +129,13 @@ fn send_first_join(agent: &Agent, server: &str) -> Option<JoinOut> {
                 "approved" => println!("This computer is already approved in SMP."),
                 "rejected" => println!("{}", crate::REJECTED_NOTE),
                 "retired" => println!("{}", crate::RETIRED_NOTE),
-                _ => crate::show_fingerprint(&reply.fingerprint_display),
+                _ => crate::show_fingerprint(&agent.client.identity().display_fingerprint()),
             }
             Some(reply)
+        }
+        Err(e @ ApiError::OtherKey { .. }) => {
+            println!("Not joined: {e}. The service will keep asking, and refuses such answers too.");
+            None
         }
         Err(e) => {
             println!("Couldn't reach {server} now ({e}); the service will keep trying.");

@@ -24,7 +24,9 @@
 //! A failure waits 1, 2, 4, ... up to 24 hours before the next try (or until an admin
 //! changes the package). After the round, if a package asks for it (reboot: always,
 //! or if_required and the installer said so), Windows is asked to restart, with
-//! `reboot_warning_s` of warning for whoever is logged on.
+//! `reboot_warning_s` of warning for whoever is logged on. The restart is remembered in
+//! software.json as soon as the package is done, so a round cut short (a new list, the
+//! agent stopping) doesn't lose it: the next round of the same boot asks for it.
 //!
 //! What it never does: uninstall a program only because it's no longer assigned
 //! (only a "remove" assignment does), or restart a computer for a package whose
@@ -267,6 +269,12 @@ impl Worker {
             self.reporter.flush(&self.client, &config.status_path);
             self.save();
         }
+        // and the restarts earlier rounds of this boot owed but didn't get to ask for
+        for program in self.local.restart_owed(self.boot) {
+            if !restart_for.contains(&program) {
+                restart_for.push(program);
+            }
+        }
         self.restart_if_needed(config, &restart_for);
         self.clean_up(config, &keep);
         self.save();
@@ -293,6 +301,9 @@ impl Worker {
         match result {
             Ok(done) => {
                 self.local.failures.remove(&p.id);
+                if done.restart {
+                    self.local.owe_restart(p.label(), self.boot); // until Windows is asked (restart_if_needed)
+                }
                 self.reporter.set(Report::new(&p.id, done.state, &p.sha256));
                 Handled { restart: done.restart, ..Handled::default() }
             }
@@ -487,6 +498,7 @@ impl Worker {
         }
         if let (Some(boot), Some(asked)) = (self.boot, self.local.restart_requested_boot) {
             if local::same_boot(boot, asked) {
+                self.local.restart_owed = None;
                 return; // asked already in this boot (it's coming, or someone cancelled it)
             }
         }
@@ -499,6 +511,7 @@ impl Worker {
             Ok(()) => {
                 log::info!("software: restarting in {} s for {}", after.as_secs(), programs.join(", "));
                 self.local.restart_requested_boot = self.boot;
+                self.local.restart_owed = None;
             }
             Err(e) => log::warn!("software: couldn't schedule the restart: {e:#}"),
         }
@@ -636,6 +649,36 @@ mod tests {
         w.handle(&remove, "/s");
         assert!(!w.local.failures.contains_key(&remove.id));
         assert_eq!(w.reporter.queued().last().unwrap().state, "removed");
+    }
+
+    #[test]
+    fn a_restart_a_package_needs_is_asked_for_by_a_later_round_of_the_same_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(dir.path());
+        let Some(boot) = w.installer.boot_time() else { return }; // no /proc/stat: nothing to tell boots apart by
+        w.boot = Some(boot);
+        let mut driver = registry_package("install");
+        driver.reboot = config::Reboot::Always;
+        // its installer is here already (no download)
+        std::fs::create_dir_all(dir.path().join("software")).unwrap();
+        std::fs::write(dir.path().join("software").join(format!("{}.exe", driver.sha256)), vec![0u8; driver.size as usize]).unwrap();
+        assert!(w.handle(&driver, "/s").restart);
+        assert_eq!(w.reporter.queued().last().unwrap().state, "reboot_pending");
+        // the round ends early (a new list arrives, or the agent stops) and the agent starts again
+        w.save();
+        let mut w = worker(dir.path());
+        assert_eq!(w.local.restart_requested_boot, None);
+        // the next round has another list: the driver is not on it, its restart is still owed
+        let mut other = package("Other", "install", "exe");
+        other["id"] = "11111111-2222-3333-4444-555555555555".into();
+        other["detection"] = serde_json::json!({"type": "registry", "key": "HKLM\\SOFTWARE\\Other"});
+        let config = SoftwareConfig::from_section(Some(&section(vec![other]))).unwrap();
+        FakeInstaller::new(dir.path().join("fake.json")).mark_installed(&config.packages[0].detection);
+        let (_tx, rx) = mpsc::channel();
+        assert!(matches!(w.round(&config, &rx), RoundEnd::Again(_)));
+        assert_eq!(w.local.restart_requested_boot, Some(boot), "Windows was asked to restart");
+        assert_eq!(w.local.restart_owed, None);
+        assert_eq!(Local::load(&local::path_in(dir.path())).restart_owed, None);
     }
 
     #[test]

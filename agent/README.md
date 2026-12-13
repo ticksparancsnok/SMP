@@ -42,10 +42,11 @@ chooses the room. Left out, `install` asks for it (Enter skips) while the PC isn
 yet. `smp-agent join` takes `--building` too, and `status` shows it.
 
 This copies the exe to `C:\Program Files\SMP`, creates the PC's key in
-`C:\ProgramData\SMP`, sends the join request, prints a fingerprint such as
+`C:\ProgramData\SMP`, sends the join request, prints the fingerprint of its own key, such as
 `DBF0-7132-FE3D-8381-6739`, and installs + starts the **SMP Agent** service. In SMP:
 **Devices -> Waiting for approval**, compare the fingerprint, **Approve**, choose the room
-(or "by network"). Within a few seconds the PC appears as online.
+(or "by network"). Within a few seconds the PC appears as online. If SMP's answer is about
+another key than the PC's own, the PC says so, shows no fingerprint to approve and doesn't join.
 
 - Running `install` again with a new exe upgrades it (same identity, no new approval).
 - `smp-agent.exe uninstall` removes the service, undoes the DNS settings and policies and then
@@ -147,7 +148,9 @@ visit the PCs again after the first `install`.
 
 ## Staying connected
 
-The agent retries every failed request (after 1, 2, 4, ... up to 30 s), gives up on a
+The agent retries every failed request (after a random time up to 1, 2, 4, ... 30 s, plus up
+to 5 s after a network error, so that PCs that lost SMP together don't all return in the same
+second), gives up on a
 heartbeat that doesn't answer within 60 s instead of waiting for it, drops pooled
 connections after network errors (a restarted server leaves them dead), and looks up
 the server's name at most every 30 s while it doesn't resolve (often SMP itself is the
@@ -506,6 +509,10 @@ server's CA key could then intercept HTTPS on every school PC). How it works and
   wrote is recorded in `HKLM\SOFTWARE\SMP\AgentDnsPolicies` (`chrome_url_blocklist`,
   `edge_url_blocklist`, `brave_url_blocklist`, `vivaldi_url_blocklist`, `firefox_website_filter`:
   a fingerprint of the values, or `writing` in the middle of a change). A list someone changed after the agent wrote it is theirs from then on.
+  Earlier agents took their own list of 10 or more entries for someone else's and left it
+  as it was; such a list (no record, values `1` to `n`, the same domains in the same order in
+  Firefox's list and in a Chromium browser's list, each in that browser's format) is taken back,
+  then updated or removed as usual.
   Turning DNS off, stopping the agent or service, `smp-agent uninstall` and `smp-agent
   dns-restore` delete the values and the key of the lists the agent wrote, and the agent's start
   with no resolver config does the same for leftovers of a crashed run. A school allowlist policy
@@ -552,6 +559,8 @@ SMP; admins upload the installers there). Everything runs as SYSTEM, without a w
 - **Restart:** only if the package says so (*always*, or *if required* and the installer
   asked): Windows shows its own countdown with a message (*reboot_warning_s*, 30 s when
   nobody is logged on). With *never*, SMP shows "restart pending" until the PC restarts.
+  The restart is asked for at the end of the round; a round cut short by a new list or an
+  agent restart leaves it in `software.json`, and the next round in the same boot asks for it.
 - **Failures** wait 1, 2, 4, ... up to 24 hours before the next try, unless an admin
   changes the package.
 - **Removing:** only when SMP says *remove* (a deleted assignment leaves the program).

@@ -36,8 +36,8 @@
 //! that exact host only; at most 1000 entries. Firefox: a match pattern `*.host` is the host and
 //! its subdomains; at most 1000 entries.) A list key belongs to us only while it holds exactly
 //! what we wrote: `HKLM\SOFTWARE\SMP\AgentDnsPolicies` has one value per browser, `ok:<count>:
-//! <fingerprint of the values>`, or `writing` while we are changing the list (a crash in the
-//! middle must not make the half-written list look foreign). A key that exists and isn't ours
+//! <fingerprint of the values, ordered by name>`, or `writing` while we are changing the list (a
+//! crash in the middle must not make the half-written list look foreign). A key that exists and isn't ours
 //! (the school's group policy, a value set by hand) is never touched, only reported. A change
 //! of the list rewrites the values that differ and deletes the others (the ones beyond the new
 //! count); taking it away deletes the values and the key.
@@ -259,9 +259,74 @@ fn list_state(ops: &dyn PolicyOps, l: &ListPolicy, current: &[(String, Data)]) -
         Some(mark) if mark == WRITING => ListState::Ours,
         Some(_) if current.is_empty() => ListState::Free, // deleted by someone: nothing of ours left
         Some(mark) => match strings_of(current) {
-            Some(values) if fingerprint(&values) == mark => ListState::Ours,
+            Some(values) if fingerprint(&values) == mark || fingerprint(&by_number(&values)) == mark => ListState::Ours,
             _ => ListState::Foreign, // changed since (the school's policy now owns the key)
         },
+    }
+}
+
+/// The values ordered by number (1, 2, ..., 10), the order earlier agents fingerprinted a list
+/// in: a marker written by one of them still names the list as ours.
+fn by_number<'a>(values: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut out = values.to_vec();
+    out.sort_by_key(|(name, _)| (name.len(), *name));
+    out
+}
+
+/// The values a list of `blocks` is made of in this browser: "1", "2", ... in order.
+fn wanted(l: &ListPolicy, blocks: &[BrowserBlock]) -> Vec<(String, String)> {
+    blocks.iter().enumerate().map(|(i, b)| ((i + 1).to_string(), (l.entry)(b))).collect()
+}
+
+/// The domains of a list in Firefox's format, or None if any entry isn't one we would write.
+fn firefox_blocks(values: &[(&str, &str)]) -> Option<Vec<BrowserBlock>> {
+    values
+        .iter()
+        .map(|(_, text)| {
+            let inner = text.strip_prefix("*://")?.strip_suffix("/*")?;
+            let block = match inner.strip_prefix("*.") {
+                Some(host) => BrowserBlock { host: host.to_string(), exact: false },
+                None => BrowserBlock { host: inner.to_string(), exact: true },
+            };
+            let plain = !block.host.is_empty() && !block.host.contains(['*', '/', ':']);
+            plain.then_some(block)
+        })
+        .collect()
+}
+
+/// Earlier agents took their own list of 10 or more entries for someone else's: they dropped its
+/// marker and left the list as it was, never updated again and never removed. Such a list is
+/// recognised by what it holds and recorded as ours again: no marker, values named 1 to n
+/// (n >= 10, the lists that were affected), and the same domains in the same order in Firefox's
+/// list (a format of its own) and in a Chromium browser's list, each in that browser's format.
+fn reclaim_lost_lists(ops: &dyn PolicyOps) {
+    const MIN: usize = 10;
+    let unmarked = |l: &ListPolicy| -> Option<Vec<(String, Data)>> {
+        let current = ops.list(l.key)?;
+        (current.len() >= MIN && ops.get_mark(l.mark).is_none()).then_some(current)
+    };
+    let Some(firefox) = LISTS.iter().find(|l| l.mark == "firefox_website_filter") else { return };
+    let Some(firefox_values) = unmarked(firefox) else { return };
+    let Some(firefox_view) = strings_of(&firefox_values).map(|v| by_number(&v)) else { return };
+    let Some(blocks) = firefox_blocks(&firefox_view) else { return };
+    let holds = |l: &ListPolicy, view: &[(&str, &str)]| {
+        let want = wanted(l, &blocks);
+        view.len() == want.len() && view.iter().zip(&want).all(|((n, d), (wn, wd))| n == wn && d == wd)
+    };
+    if !holds(firefox, &firefox_view) {
+        return; // not numbered 1 to n, or not exactly as we write it
+    }
+    let mut found = false;
+    for l in LISTS.iter().filter(|l| l.mark != firefox.mark) {
+        let Some(values) = unmarked(l) else { continue };
+        let Some(view) = strings_of(&values).map(|v| by_number(&v)) else { continue };
+        if holds(l, &view) && ops.set_mark(l.mark, &fingerprint(&strings_of(&values).unwrap_or_default())).is_ok() {
+            log::info!("dns: the browser block list in HKLM\\{} is one an earlier agent wrote; it is managed again", l.key);
+            found = true;
+        }
+    }
+    if found {
+        let _ = ops.set_mark(firefox.mark, &fingerprint(&strings_of(&firefox_values).unwrap_or_default()));
     }
 }
 
@@ -271,6 +336,7 @@ pub fn apply_blocklist(ops: &dyn PolicyOps, blocks: &[BrowserBlock]) -> Result<R
     if blocks.is_empty() {
         return Ok(lists_off(ops));
     }
+    reclaim_lost_lists(ops);
     let mut report = Report::default();
     for l in &LISTS {
         let current = ops.list(l.key).unwrap_or_default();
@@ -280,8 +346,9 @@ pub fn apply_blocklist(ops: &dyn PolicyOps, blocks: &[BrowserBlock]) -> Result<R
             report.left_alone.push(list_label(l));
             continue;
         }
-        let want: Vec<(String, String)> = blocks.iter().enumerate().map(|(i, b)| ((i + 1).to_string(), (l.entry)(b))).collect();
-        let want_view: Vec<(&str, &str)> = want.iter().map(|(n, d)| (n.as_str(), d.as_str())).collect();
+        let want = wanted(l, blocks);
+        let mut want_view: Vec<(&str, &str)> = want.iter().map(|(n, d)| (n.as_str(), d.as_str())).collect();
+        want_view.sort(); // in the order `strings_of` gives the key's values in (1, 10, 11, 2, ...)
         let mark = fingerprint(&want_view);
         if state == ListState::Ours && ops.get_mark(l.mark).as_deref() == Some(mark.as_str()) {
             report.ours.push(list_label(l)); // already as wanted
@@ -317,6 +384,7 @@ pub fn apply_blocklist(ops: &dyn PolicyOps, blocks: &[BrowserBlock]) -> Result<R
 
 /// Delete the lists we wrote (the values and the key); a list someone changed since is left alone.
 fn lists_off(ops: &dyn PolicyOps) -> Report {
+    reclaim_lost_lists(ops);
     let mut report = Report::default();
     for l in &LISTS {
         if ops.get_mark(l.mark).is_none() {
@@ -731,5 +799,101 @@ mod tests {
         assert_eq!(values_of(&reg, VIVALDI), vec![pair("1", "school.example")]);
         assert_eq!(reg.get(r"SOFTWARE\Policies\BraveSoftware\Brave", "DnsOverHttpsMode"), None, "ours: gone");
         assert!(reg.list(BRAVE).is_none());
+    }
+
+    fn hosts(n: usize, prefix: &str) -> Vec<String> {
+        (1..=n).map(|i| if i % 4 == 0 { format!(".{prefix}{i}.example") } else { format!("{prefix}{i}.example") }).collect()
+    }
+
+    fn as_blocks(list: &[String]) -> Vec<BrowserBlock> {
+        blocks(&list.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_list_of_ten_or_more_entries_stays_ours_is_updated_and_taken_away() {
+        let reg = FakeRegistry::default();
+        let first = as_blocks(&hosts(12, "a"));
+        apply_blocklist(&reg, &first).unwrap();
+        // the marker is the fingerprint of the key's values as they are read back
+        let values = reg.list(CHROME).unwrap();
+        assert_eq!(reg.get_mark("chrome_url_blocklist"), Some(fingerprint(&strings_of(&values).unwrap())));
+        // the same list again: ours, nothing written, the markers stay
+        *reg.fail_set.borrow_mut() = true;
+        let report = apply_blocklist(&reg, &first).unwrap();
+        *reg.fail_set.borrow_mut() = false;
+        assert_eq!((report.ours.len(), report.left_alone.len()), (5, 0), "{report:?}");
+        assert_eq!(reg.marks.borrow().len(), 5);
+        // a changed list reaches every browser
+        let second = as_blocks(&hosts(11, "b"));
+        let report = apply_blocklist(&reg, &second).unwrap();
+        assert_eq!((report.ours.len(), report.left_alone.len()), (5, 0), "{report:?}");
+        assert_eq!(values_of(&reg, CHROME).len(), 11);
+        assert!(values_of(&reg, CHROME).contains(&pair("10", "b10.example")));
+        assert!(values_of(&reg, FIREFOX).contains(&pair("8", "*://b8.example/*")));
+        // and an empty one takes them all away
+        assert_eq!(apply_blocklist(&reg, &[]).unwrap().ours.len(), 5);
+        assert!(reg.values.borrow().is_empty() && reg.marks.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_marker_in_the_old_order_still_names_a_list_of_ours() {
+        let reg = FakeRegistry::default();
+        let first = as_blocks(&hosts(10, "a"));
+        apply_blocklist(&reg, &first).unwrap();
+        // the marker an earlier agent wrote: the values fingerprinted by number (1, 2, ..., 10)
+        for l in &LISTS {
+            let want = wanted(l, &first);
+            let view: Vec<(&str, &str)> = want.iter().map(|(n, d)| (n.as_str(), d.as_str())).collect();
+            reg.set_mark(l.mark, &fingerprint(&view)).unwrap();
+        }
+        let report = apply_blocklist(&reg, &as_blocks(&hosts(10, "b"))).unwrap();
+        assert_eq!((report.ours.len(), report.left_alone.len()), (5, 0), "{report:?}");
+        assert!(values_of(&reg, EDGE).contains(&pair("10", "b10.example")));
+    }
+
+    #[test]
+    fn a_long_list_an_earlier_agent_lost_track_of_is_taken_back() {
+        for empty in [false, true] {
+            let reg = FakeRegistry::default();
+            apply_blocklist(&reg, &as_blocks(&hosts(12, "a"))).unwrap();
+            reg.marks.borrow_mut().clear(); // what earlier agents did to a list of 10 or more
+            if empty {
+                assert_eq!(apply_blocklist(&reg, &[]).unwrap().ours.len(), 5);
+                assert!(reg.values.borrow().is_empty() && reg.marks.borrow().is_empty());
+            } else {
+                let report = apply_blocklist(&reg, &as_blocks(&hosts(3, "b"))).unwrap();
+                assert_eq!((report.ours.len(), report.left_alone.len()), (5, 0), "{report:?}");
+                assert_eq!(values_of(&reg, VIVALDI), vec![pair("1", "b1.example"), pair("2", "b2.example"), pair("3", "b3.example")]);
+            }
+        }
+        // and by `off` (dns-restore, uninstall)
+        let reg = FakeRegistry::default();
+        apply_blocklist(&reg, &as_blocks(&hosts(10, "a"))).unwrap();
+        reg.marks.borrow_mut().clear();
+        assert_eq!(off(&reg).ours.len(), 5);
+        assert!(reg.values.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_long_list_without_a_marker_that_doesnt_match_firefoxs_is_left_alone() {
+        let reg = FakeRegistry::default();
+        // the school's group policy: the same 12 entries in Chrome and Edge, Firefox has none
+        for key in [CHROME, EDGE] {
+            for (i, host) in hosts(12, "s").iter().enumerate() {
+                reg.values.borrow_mut().insert((key.into(), (i + 1).to_string()), Data::Str(host.clone().into()));
+            }
+        }
+        let report = apply_blocklist(&reg, &blocks(&["a.com"])).unwrap();
+        assert_eq!(report.left_alone, vec![format!(r"HKLM\{CHROME}"), format!(r"HKLM\{EDGE}")]);
+        assert_eq!(values_of(&reg, CHROME).len(), 12);
+        // nor when Firefox's list (ours, lost track of) holds other domains: only the lists that
+        // match it are taken back
+        apply_blocklist(&reg, &as_blocks(&hosts(12, "f"))).unwrap();
+        reg.marks.borrow_mut().clear();
+        let report = apply_blocklist(&reg, &blocks(&["a.com"])).unwrap();
+        assert_eq!(report.left_alone, vec![format!(r"HKLM\{CHROME}"), format!(r"HKLM\{EDGE}")]);
+        assert_eq!(values_of(&reg, CHROME)[0], pair("1", "s1.example"));
+        assert_eq!(values_of(&reg, BRAVE), vec![pair("1", "a.com")]);
+        assert_eq!(values_of(&reg, FIREFOX), vec![pair("1", "*://*.a.com/*")]);
     }
 }

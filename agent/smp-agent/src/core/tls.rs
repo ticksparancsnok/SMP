@@ -309,15 +309,34 @@ pub(crate) mod testpki {
                             Ok(n) => request.extend_from_slice(&buf[..n]),
                         }
                     }
-                    let head = String::from_utf8_lossy(&request);
+                    let end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    let head = String::from_utf8_lossy(&request[..end]).into_owned();
+                    // Read the whole request body before answering: closing with unread
+                    // data makes the kernel reset the connection, and the client then sees
+                    // an error instead of the answer.
+                    let length = head
+                        .lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let mut have = request.len() - end;
+                    while have < length {
+                        match tls.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => have += n,
+                        }
+                    }
                     paths.lock().unwrap().push(head.split_whitespace().nth(1).unwrap_or("").to_string());
                     let body = body.lock().unwrap().clone();
                     let answer = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    if tls.write_all(answer.as_bytes()).is_ok() && tls.flush().is_ok() {
-                        count.fetch_add(1, Ordering::Relaxed);
+                    // counted before the answer leaves: a client that has its answer may check at once
+                    count.fetch_add(1, Ordering::Relaxed);
+                    if tls.write_all(answer.as_bytes()).is_err() || tls.flush().is_err() {
+                        count.fetch_sub(1, Ordering::Relaxed);
                     }
                     tls.conn.send_close_notify();
                     let _ = tls.flush();

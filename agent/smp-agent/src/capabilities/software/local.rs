@@ -7,7 +7,9 @@
 //!   - an upgrade is recognised: the file we installed differs from the offered one,
 //!   - a failing installer isn't retried every half hour (and doesn't re-download),
 //!   - .msi product codes read from a file are known later (to detect and remove),
-//!   - "restart pending" is known until the computer actually restarted.
+//!   - "restart pending" is known until the computer actually restarted,
+//!   - a restart a package needs is asked for even when the round it installed in was cut
+//!     short (a new list, the agent stopping): a later round of the same boot asks for it.
 //!
 //! Losing the file costs little: installed programs are found by their detection
 //! rules and taken over again.
@@ -29,6 +31,16 @@ pub struct Local {
     pub failures: BTreeMap<String, Failure>,
     /// Boot time (unix seconds) when we last asked Windows to restart: once per boot.
     pub restart_requested_boot: Option<u64>,
+    /// A restart packages need that Windows hasn't been asked for yet.
+    pub restart_owed: Option<RestartOwed>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestartOwed {
+    /// The boot it is owed in: after a restart it is paid.
+    pub boot: u64,
+    /// The programs it is for (shown to whoever is logged on).
+    pub programs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,6 +98,30 @@ impl Local {
         matches!((pending, boot), (Some(p), Some(now)) if same_boot(p, now))
     }
 
+    /// Remember that `program` needs a restart in this boot (unknown boot: nothing to keep it by).
+    pub fn owe_restart(&mut self, program: String, boot: Option<u64>) {
+        let Some(boot) = boot else { return };
+        let owed = self.restart_owed.get_or_insert_with(|| RestartOwed { boot, programs: Vec::new() });
+        if !same_boot(owed.boot, boot) {
+            *owed = RestartOwed { boot, programs: Vec::new() };
+        }
+        if !owed.programs.contains(&program) {
+            owed.programs.push(program);
+        }
+    }
+
+    /// The programs a restart is still owed for in this boot (one owed in an earlier boot is
+    /// forgotten: the computer has restarted since).
+    pub fn restart_owed(&mut self, boot: Option<u64>) -> Vec<String> {
+        match (&self.restart_owed, boot) {
+            (Some(owed), Some(now)) if same_boot(owed.boot, now) => owed.programs.clone(),
+            _ => {
+                self.restart_owed = None;
+                Vec::new()
+            }
+        }
+    }
+
     /// The product code of an .msi, from what we know (installed record, or the file).
     pub fn known_product_code(&self, package_id: &str, sha256: &str) -> Option<String> {
         self.product_codes
@@ -118,6 +154,15 @@ mod tests {
         assert!(!loaded.restart_pending("other", Some(1000)));
         assert_eq!(loaded.known_product_code("p", &"b".repeat(64)).as_deref(), Some("{Y}"));
         assert_eq!(loaded.known_product_code("p", &"c".repeat(64)).as_deref(), Some("{X}"));
+        let mut local = loaded;
+        local.owe_restart("A 1.0".into(), Some(1000));
+        local.owe_restart("B 2.0".into(), Some(1010));
+        local.owe_restart("A 1.0".into(), None); // boot unknown: not kept
+        local.save(&path).unwrap();
+        let mut loaded = Local::load(&path);
+        assert_eq!(loaded.restart_owed(Some(1050)), ["A 1.0", "B 2.0"], "kept across agent restarts");
+        assert!(loaded.restart_owed(Some(5000)).is_empty(), "restarted since: nothing owed");
+        assert_eq!(loaded.restart_owed, None);
         std::fs::write(&path, b"garbage").unwrap();
         assert_eq!(Local::load(&path), Local::default());
     }
