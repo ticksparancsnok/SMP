@@ -28,12 +28,16 @@
 //!                restore) and the browsers' secure-DNS policies; registry.rs: small helpers.
 //!   domain.rs    joining the domain (capabilities/domain): NetRequestOfflineDomainJoin in memory,
 //!                sessions for the restart decision, InitiateShutdownW, the secure channel's status.
+//!   gui.rs       `smp-agent.exe` without arguments: the install / logs / uninstall window;
+//!                app_entry.rs: its Start-menu shortcut.
 //!   software.rs  installing software for capabilities/software: msiexec, detection
 //!                rules (Windows Installer, registry), restarts (shutdown.exe).
 
+mod app_entry;
 mod capture;
 pub mod dns;
 mod domain;
+pub mod gui;
 pub mod helper;
 mod input_block;
 mod input_inject;

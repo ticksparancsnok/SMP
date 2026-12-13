@@ -33,8 +33,14 @@
 //! events' dwExtraInfo, input_inject.rs); the hooks let through injected events that
 //! carry exactly that number. A student can't read the number: it exists only in the
 //! memory of this SYSTEM process.
+//!
+//! Mouse events carry the stamp too, but the mouse hook only compares its low 32 bits
+//! (found live, GitHub #26: with the full 64-bit stamp the teacher's keys passed and the
+//! clicks didn't). The likely reason (not verified on Windows): its mouse path is built
+//! on the mouse driver's input record, whose `ExtraInformation` is 32 bits, so a 64-bit
+//! dwExtraInfo arrives cut. Keys keep the full comparison.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, OnceLock};
 use std::thread::JoinHandle;
 
@@ -64,9 +70,15 @@ pub enum Mode {
 /// A static because the hook procedures are plain functions without any context.
 static LET_THROUGH: AtomicUsize = AtomicUsize::new(0);
 
+/// Never 0, and its low 32 bits never 0 either (the mouse hook compares only those).
 fn random_stamp() -> usize {
     use rand_core::{OsRng, RngCore};
-    (OsRng.next_u64() as usize).max(1)
+    loop {
+        let stamp = OsRng.next_u64() as usize;
+        if stamp as u32 != 0 {
+            return stamp;
+        }
+    }
 }
 
 /// This process's random stamp for the teacher's input (never 0), made once.
@@ -212,11 +224,23 @@ fn install(id: WINDOWS_HOOK_ID) -> Result<HHOOK> {
 }
 
 /// Does an event with these properties get through? Only the teacher's: injected, and
-/// carrying this process's stamp, while that is allowed (LET_THROUGH not 0), or the
-/// lock's own.
-fn lets_through(injected: bool, extra_info: usize) -> bool {
-    let stamp = LET_THROUGH.load(Ordering::Relaxed);
-    injected && ((stamp != 0 && extra_info == stamp) || extra_info == lock_stamp())
+/// carrying this process's stamp, while that is allowed (LET_THROUGH not 0), or (keys
+/// only) the lock's own. Mouse events are compared on the low 32 bits of the stamp: on
+/// the mouse path Windows probably hands the hook just 32 bits of dwExtraInfo (see the top
+/// of this file), so a mouse event stamped in full never matched in full.
+fn lets_through(injected: bool, extra_info: usize, mouse: bool) -> bool {
+    passes(injected, extra_info, LET_THROUGH.load(Ordering::Relaxed), lock_stamp(), mouse)
+}
+
+/// `lets_through` with the stamps given (0 = the teacher's isn't allowed now).
+fn passes(injected: bool, extra_info: usize, teacher: usize, lock: usize, mouse: bool) -> bool {
+    if !injected {
+        return false;
+    }
+    if mouse {
+        return teacher as u32 != 0 && extra_info as u32 == teacher as u32;
+    }
+    (teacher != 0 && extra_info == teacher) || extra_info == lock
 }
 
 /// The keyboard hook: every key ends here. `code` < 0 means "not for you, pass it on"
@@ -225,7 +249,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     if code >= 0 {
         // SAFETY: for WH_KEYBOARD_LL, lparam points to a KBDLLHOOKSTRUCT during the call.
         let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if !lets_through(event.flags.contains(LLKHF_INJECTED), event.dwExtraInfo) {
+        if !lets_through(event.flags.contains(LLKHF_INJECTED), event.dwExtraInfo, false) {
             return LRESULT(1);
         }
     }
@@ -233,15 +257,66 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+/// Once per run: an injected mouse event was blocked while the teacher is let through.
+/// If remote clicks ever fail again, the helper log then shows what Windows passed (never
+/// the value itself: parts of the stamp are secret).
+fn note_blocked_injected_mouse(injected: bool, extra_info: usize) {
+    static NOTED: AtomicBool = AtomicBool::new(false);
+    if injected && LET_THROUGH.load(Ordering::Relaxed) != 0 && !NOTED.swap(true, Ordering::Relaxed) {
+        log::warn!(
+            "input hook: blocked an injected mouse event (extra info {}); a student's program, or the teacher's stamp got lost",
+            if extra_info == 0 { "0" } else { "not 0" }
+        );
+    }
+}
+
 /// The mouse hook, the same for every mouse event (moves, buttons, wheel).
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         // SAFETY: for WH_MOUSE_LL, lparam points to an MSLLHOOKSTRUCT during the call.
         let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        if !lets_through(event.flags & LLMHF_INJECTED != 0, event.dwExtraInfo) {
+        let injected = event.flags & LLMHF_INJECTED != 0;
+        if !lets_through(injected, event.dwExtraInfo, true) {
+            note_blocked_injected_mouse(injected, event.dwExtraInfo);
             return LRESULT(1);
         }
     }
     // SAFETY: forwarding exactly what Windows gave us.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEACHER: usize = 0x1234_5678_9ABC_DEF0;
+    const LOCK: usize = 0x0FED_CBA9_8765_4321;
+
+    #[test]
+    fn keys_need_the_full_stamp() {
+        assert!(passes(true, TEACHER, TEACHER, LOCK, false));
+        assert!(!passes(true, TEACHER as u32 as usize, TEACHER, LOCK, false), "cut stamp");
+        assert!(!passes(false, TEACHER, TEACHER, LOCK, false), "not injected");
+        assert!(!passes(true, TEACHER, 0, LOCK, false), "teacher not allowed now");
+        assert!(passes(true, LOCK, 0, LOCK, false), "the lock's own keys pass always");
+    }
+
+    #[test]
+    fn mouse_takes_the_stamp_cut_to_32_bits() {
+        assert!(passes(true, TEACHER, TEACHER, LOCK, true));
+        assert!(passes(true, TEACHER as u32 as usize, TEACHER, LOCK, true), "zero-extended");
+        assert!(passes(true, TEACHER as u32 as i32 as isize as usize, TEACHER, LOCK, true), "sign-extended");
+        assert!(!passes(true, 0, TEACHER, LOCK, true));
+        assert!(!passes(true, 0x1234, TEACHER, LOCK, true));
+        assert!(!passes(false, TEACHER, TEACHER, LOCK, true), "not injected");
+        assert!(!passes(true, TEACHER, 0, LOCK, true), "teacher not allowed now (lock mode)");
+        assert!(!passes(true, LOCK, 0, LOCK, true), "the lock never sends mouse events");
+    }
+
+    #[test]
+    fn stamps_are_usable_for_the_mouse() {
+        for _ in 0..1000 {
+            assert_ne!(random_stamp() as u32, 0);
+        }
+    }
 }

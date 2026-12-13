@@ -73,6 +73,8 @@ services:
       args:
         # compile jobs at once for the Windows agent; empty: sized to the free memory (tools/build-jobs.sh)
         SMP_BUILD_JOBS: ${SMP_BUILD_JOBS:-}
+        # the address the Windows agent is built for (./install.sh writes it; agent/smp-agent/build.rs)
+        SMP_AGENT_SERVER: ${SMP_AGENT_SERVER:-}
     environment:
       SMP_DATABASE_URL: postgresql+asyncpg://smp:${SMP_DB_PASSWORD:-smp}@db:5432/smp
       # nginx terminates TLS, so cookies are always HTTPS-only.

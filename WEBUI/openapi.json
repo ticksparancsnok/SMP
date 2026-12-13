@@ -7,7 +7,7 @@
    "name": "AGPL-3.0-or-later",
    "identifier": "AGPL-3.0-or-later"
   },
-  "version": "1.1.2 E"
+  "version": "1.1.2 H"
  },
  "paths": {
   "/api/v1/auth/login": {
@@ -1984,7 +1984,7 @@
      "devices"
     ],
     "summary": "Delete Device",
-    "description": "Delete a device (204). With `uninstall_agent=true` the PC's agent is asked to uninstall itself first (202,\nthe device): it stays, with `uninstall_requested_at` set, until the agent confirms, which deletes it. Only an\nactive device whose agent reports the \"uninstall\" capability may be asked (else 409). A plain DELETE always\ndeletes at once, also while an uninstall is pending (the way out when the PC never comes back).",
+    "description": "Delete a device. An active device whose agent reports the \"uninstall\" capability is wiped first (202, the\ndevice): the PC leaves the domain if SMP joined it, its agent uninstalls itself and removes its files, and the\nagent's confirmation deletes the device. Meanwhile it stays, with `uninstall_requested_at` set. A PC that SMP\njoined to its domain leaves it first (`retiring_at` is set meanwhile: the agent is told to uninstall once it has\nleft, see Module.uninstall_blocked). Everything else (an old agent, a retired device) is deleted at once (204),\nand so is a device whose uninstall is already pending: the way out when the PC never comes back.\n(Retire keeps the agent installed.)",
     "operationId": "delete_device_api_v1_devices__device_id__delete",
     "parameters": [
      {
@@ -1995,16 +1995,6 @@
        "type": "string",
        "format": "uuid",
        "title": "Device Id"
-      }
-     },
-     {
-      "name": "uninstall_agent",
-      "in": "query",
-      "required": false,
-      "schema": {
-       "type": "boolean",
-       "default": false,
-       "title": "Uninstall Agent"
       }
      }
     ],
@@ -4173,7 +4163,7 @@
      "agent"
     ],
     "summary": "Uninstalled",
-    "description": "The agent has uninstalled itself (body ignored). An uninstall the admin asked for deletes the device; one\nnobody asked for (the PC's owner removed the agent) retires it, keeping it and its history.",
+    "description": "The agent has uninstalled itself (body ignored): the device is deleted, whether an admin asked for it (Delete)\nor the PC's owner removed the agent by hand, so the PC and SMP end the same way (Retire is how to keep a device).\nThe directory module then deletes the PC's computer account if it left the domain.",
     "operationId": "uninstalled_api_v1_agent_uninstalled_post",
     "responses": {
      "204": {

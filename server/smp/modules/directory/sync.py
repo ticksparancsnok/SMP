@@ -579,6 +579,16 @@ class Reconciler:
             self._err(f"removed computer {m.sam}: OU=Unassigned does not exist", None, buildings)
             return
         self.owner[obj.guid] = (m.kind, m.key)
+        if m.data.get("left"):
+            # The PC left the domain cleanly before it was removed: nothing uses the account, and a reinstall of the PC
+            # would meet it ("name_taken": it belongs to another device). Deleted at once, not after the retention.
+            self.ld.delete(obj.dn)
+            self.tree.remove(obj)
+            m.drop = True
+            self.out.audits.append(AuditItem(
+                "directory.computer.purge", "device", m.key,
+                {"computer": m.sam or obj.one("sAMAccountName"), "reason": "device deleted in SMP after the PC left the domain"}, buildings))
+            return
         changes: dict[str, list[Any]] = {}
         if not (obj.one("description") or "").startswith(REMOVED_PREFIX):
             changes["description"] = [f"{REMOVED_PREFIX}{self.now.date().isoformat()}"]

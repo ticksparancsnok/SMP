@@ -8,7 +8,7 @@ For agents (signed requests, see crypto.py; no user session involved):
     POST /join            "manage me": creates/refreshes a join request
     POST /join/status     pending | approved | retired | unknown (rejected/expired: join again)
     POST /heartbeat       report state, get the config; long-polls while unchanged
-    POST /uninstalled     "I was uninstalled": deletes the device (an uninstall was requested) or retires it
+    POST /uninstalled     "I was uninstalled": deletes the device
 
 For admins and managers (core.devices.write; a manager only inside their buildings):
     GET  /join-requests                       pending machines
@@ -34,10 +34,11 @@ turned them off (agent settings). The agent installs it when the version differs
 from its own: the server is the source of truth, also after it went back to an older
 version. See agent/smp-agent/src/capabilities/update.rs.
 
-Uninstall: while an admin's "remove this device and uninstall the agent" is pending (Device.uninstall_requested_at),
-the config's "agent" section carries "uninstall": true. The agent (capability "uninstall") then removes itself and
-calls POST /uninstalled: that deletes the device if the uninstall was requested, else retires it (the PC's owner
-uninstalled the agent by hand).
+Uninstall: while an admin's Delete is pending (Device.uninstall_requested_at),
+the config's "agent" section carries "uninstall": true (once no module still needs the PC: Module.uninstall_blocked,
+e.g. a domain PC leaves the domain first). The agent (capability "uninstall") then removes itself and
+calls POST /uninstalled: that deletes the device, also when nobody asked (the PC's owner uninstalled the agent by
+hand): both ways end the same, and Retire is how to keep a device.
 """
 
 from __future__ import annotations
@@ -474,8 +475,10 @@ async def agent_config(registry, s: AsyncSession, device: Device, platform: str 
     """Every module's section of this device's config, and its version (a hash)."""
     settings = await agent_settings(s, device.org_id)
     config: dict[str, Any] = {"agent": {"heartbeat_wait_s": get_settings().agent_longpoll_seconds}}
-    if device.uninstall_requested_at is not None:  # also changes the version, which wakes the agent's long poll
-        config["agent"]["uninstall"] = True  # and no update offer: an update mid-uninstall would restart the service
+    if device.uninstall_requested_at is not None:  # no update offer: an update mid-uninstall would restart the service
+        # Not yet while a module needs the PC first (it is leaving its domain): the flag follows once it has left.
+        if not any([await m.uninstall_blocked(s, device) for m in registry]):
+            config["agent"]["uninstall"] = True  # also changes the version, which wakes the agent's long poll
     elif (offer := await update_offer(settings, platform, device, await rollout_settings(s, device.org_id))) is not None:
         config["agent"]["update"] = offer
     if settings.lan_address:  # hybrid HTTPS: the agent tries this first (Phase 3); no key = public route only
@@ -568,8 +571,9 @@ async def heartbeat(request: Request):
 
 @router.post("/uninstalled", status_code=204)
 async def uninstalled(request: Request) -> None:
-    """The agent has uninstalled itself (body ignored). An uninstall the admin asked for deletes the device; one
-    nobody asked for (the PC's owner removed the agent) retires it, keeping it and its history."""
+    """The agent has uninstalled itself (body ignored): the device is deleted, whether an admin asked for it (Delete)
+    or the PC's owner removed the agent by hand, so the PC and SMP end the same way (Retire is how to keep a device).
+    The directory module then deletes the PC's computer account if it left the domain."""
     found, _ = await authenticate_agent(request)
     async with db.sessionmaker()() as s:
         d = await s.get(Device, found.id)
@@ -577,13 +581,7 @@ async def uninstalled(request: Request) -> None:
             raise _unauthorized("unknown device")  # deleted or retired since the signature was checked
         ctx = Ctx(request, s, None, d.org_id)
         actor = ("agent", d.hostname)
-        if d.uninstall_requested_at is not None:
-            await remove_device(ctx, d, {"by": "agent_uninstall"}, actor)
-        else:
-            d.status, d.retiring_at = DeviceStatus.RETIRED, None  # the agent is gone: no module can be waited for
-            ctx.audit("core.device.retire", d, {"hostname": d.hostname, "by": "agent_uninstall"}, actor=actor)
-            ctx.emit("core.device.updated", {"id": str(d.id), "hostname": d.hostname, "room_id": str(d.room_id) if d.room_id else None})
-            await ctx.commit()
+        await remove_device(ctx, d, {"by": "agent_uninstall"}, actor)
 
 
 # --------------------------------------------------------------------------- admin: approvals

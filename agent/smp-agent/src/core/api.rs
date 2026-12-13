@@ -28,6 +28,19 @@ use crate::core::tls::{client_config, PinningVerifier};
 /// [agent] version of Version.toml in the repository root, compiled in by build.rs.
 pub const AGENT_VERSION: &str = env!("SMP_AGENT_VERSION");
 
+/// The server this agent was built for (install.sh's address for the PCs: the LAN address, or the
+/// public name on hybrid/online), compiled in by build.rs from SMP_AGENT_SERVER. None for a
+/// build that wasn't given one (a development build, or a server image built by hand).
+/// shortcut: several schools on one machine (tools/new-school.sh units) get the base
+/// install's address, as the build is shared; a unit's PCs pass `--server`.
+pub fn built_for_server() -> Option<&'static str> {
+    non_empty(env!("SMP_DEFAULT_SERVER"))
+}
+
+fn non_empty(value: &str) -> Option<&str> {
+    Some(value.trim()).filter(|v| !v.is_empty())
+}
+
 /// Only answers that came back within this tell us the server's time (see `clock_offset`).
 const CLOCK_ANSWER_WITHIN: Duration = Duration::from_secs(3);
 
@@ -960,6 +973,14 @@ mod tests {
         assert_eq!(server.answered(), 1);
         let raw: serde_json::Value = client.post_json("/x", &serde_json::json!({}), Duration::from_secs(10)).unwrap();
         assert_eq!(raw["address"], "10.77.0.20");
+    }
+
+    #[test]
+    fn an_empty_built_in_server_is_none() {
+        assert_eq!(non_empty(""), None);
+        assert_eq!(non_empty("  "), None);
+        assert_eq!(non_empty("192.168.1.10"), Some("192.168.1.10"));
+        assert_eq!(non_empty("smp.school.example:8443"), Some("smp.school.example:8443"));
     }
 
     #[test]

@@ -471,12 +471,15 @@ nothing is downloaded from outside the school.
    and the exact install command.
 2. On the PC, download `smp-agent.exe` from
    `https://<SMP address>/downloads/smp-agent.exe`.
-3. Open a command prompt **as administrator** and run:
+3. Double-click `smp-agent.exe` and accept the administrator prompt. The **Server**
+   field already holds your SMP address (the agent is built for it); pick a
+   **Building** if you want that building's manager to get the request, then click
+   **Install**. From a command prompt **as administrator** the same is:
    ```bat
-   smp-agent.exe install --server 192.168.1.10
+   smp-agent.exe install
    ```
-   Use the public hostname instead (`--server smp.iskola.hu`) in hybrid and online
-   mode. Add `--building <name>` to send the request to that building's manager.
+   Add `--server <address>` to use another address, and `--building <name>` to send
+   the request to that building's manager.
 4. The PC prints a **fingerprint**. In SMP, under **Devices → Waiting for approval**,
    find the PC and compare the fingerprint. If it matches, approve it.
 5. Choose its room: **fixed**, or **by network** for laptops that move (this uses the
@@ -487,6 +490,12 @@ screen. Open **Monitoring**, pick the room and you should see its screen.
 
 From now on the agents **update themselves** whenever you upgrade SMP. Switch that off
 under **Settings → Device agents** if you want to control it.
+
+To see the agent's state and log on a PC, open **SMP Agent** from the Start menu (as
+administrator). Its **Uninstall** button, `smp-agent.exe uninstall`, and **Delete** on
+the PC's row in **Devices** all do the same: the PC leaves SMP's domain, gets its own
+DNS back, the agent and all its files go, and SMP removes the device. Use **Retire**
+instead to keep the agent on the PC.
 
 > [!TIP]
 > To enrol many PCs, run the same install command through your usual software

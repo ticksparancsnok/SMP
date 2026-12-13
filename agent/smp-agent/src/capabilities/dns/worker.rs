@@ -19,6 +19,9 @@
 //! The school's block list for the browsers (`browser_blocklist` in the config) is handed to
 //! the backend while the listeners run, whenever it differs from what was handed over last
 //! (a failure is tried again every `adapters_check`); stopping takes it away again.
+//! Stopping also always asks the backend to take the browsers' policies and lists away, whether or
+//! not this run got to set them (it removes only what it wrote), and so does a switch to a config
+//! that isn't `On` while no resolver is running.
 //!
 //! Stopping (config off, agent stop, Drop) puts the PC's DNS back FIRST, then stops the
 //! listeners. If the listeners die later (or can't be bound again) and the mode is
@@ -215,8 +218,6 @@ struct Live {
     browser_on: bool,
     /// What the backend was last given as the browsers' block list (None: nothing yet).
     browser_list: Option<Vec<BrowserBlock>>,
-    /// The backend was asked to write a list: it must be asked to take it away at the end.
-    browser_list_touched: bool,
     /// Not before this: after a failure.
     browser_list_retry: Instant,
     backoff: Duration,
@@ -281,6 +282,10 @@ impl Worker {
             }
             let want = self.pick(&latest, &plain, &desired);
             if want != desired {
+                if live.is_none() && !matches!(want, Parsed::On(_)) {
+                    // nothing running to undo it: whatever policy values an earlier run left go now
+                    self.drop_browser_policies();
+                }
                 desired = want;
                 self.report_unsupported.store(false, Ordering::SeqCst);
             }
@@ -419,7 +424,6 @@ impl Worker {
                     adapters_set: false,
                     browser_on: false,
                     browser_list: None,
-                    browser_list_touched: false,
                     browser_list_retry: Instant::now(),
                     backoff: self.parts.timing.adapter_backoff_min,
                 });
@@ -550,7 +554,6 @@ impl Worker {
             self.warn_once("the school's block list is longer than the browsers' policies take; the server sent only part of it".into());
         }
         let list = l.cfg.browser_blocklist.clone();
-        l.browser_list_touched |= !list.is_empty();
         match self.parts.backend.browser_blocklist(&list) {
             Ok(()) => {
                 if !list.is_empty() || l.browser_list.as_ref().is_some_and(|old| !old.is_empty()) {
@@ -673,21 +676,24 @@ impl Worker {
         self.set_state(State::BindFailed, Some("the listener stopped".into()));
     }
 
+    /// Take back the browsers' policy values and block lists. Always asked, even when this run
+    /// never got to write them (a half-done `on`, adapters still failing): the backend removes
+    /// only what its own marks say it wrote, and says nothing when there is none.
+    fn drop_browser_policies(&mut self) {
+        if let Err(why) = self.parts.backend.browser_policies(false) {
+            log::warn!("dns: can't take the browsers' DNS policies away: {why}");
+        }
+        if let Err(why) = self.parts.backend.browser_blocklist(&[]) {
+            log::warn!("dns: can't take the browsers' block list away: {why}");
+        }
+    }
+
     /// Off: the PC's DNS back first, then the listeners.
     fn teardown(&mut self, mut l: Live) {
         if l.pointed_once || self.parts.backend.adapters_ok() {
             self.parts.backend.restore_adapters();
         }
-        if l.browser_on {
-            if let Err(why) = self.parts.backend.browser_policies(false) {
-                log::warn!("dns: can't take the browsers' DNS policies away: {why}");
-            }
-        }
-        if l.browser_list_touched {
-            if let Err(why) = self.parts.backend.browser_blocklist(&[]) {
-                log::warn!("dns: can't take the browsers' block list away: {why}");
-            }
-        }
+        self.drop_browser_policies();
         if let Some(mut listeners) = l.listeners.take() {
             listeners.stop();
         }

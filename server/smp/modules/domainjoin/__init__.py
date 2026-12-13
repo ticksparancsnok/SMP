@@ -211,6 +211,16 @@ class DomainJoinModule(Module):
     async def device_retiring(self, db: AsyncSession, device: Device) -> bool:
         return await start_leave(db, device)
 
+    async def uninstall_blocked(self, db: AsyncSession, device: Device) -> bool:
+        """The agent uninstalls once the PC has left the domain (and restarted: `left`), not while it is leaving."""
+        if "domain_leave" not in (device.agent_capabilities or []):
+            return False  # too old to leave: it stays joined whatever is asked, so nothing to wait for
+        row = (await db.execute(select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
+        if row is None or row.state not in m.NEEDS_LEAVE:
+            return False
+        org = await db.get(Organization, device.org_id)
+        return org is not None and leave_wanted_for(org, device, row)
+
     def router(self) -> APIRouter:
         from smp.modules.domainjoin.api import router
 

@@ -30,10 +30,15 @@ keeps the database with the PCs' approved keys and the HTTPS certificate they pi
 As administrator (right click -> Run as administrator, or an admin command prompt):
 
 ```
-smp-agent.exe install                       asks for SMP's address
-smp-agent.exe install --server 192.168.1.10  or give it (https:// is added)
+smp-agent.exe install                       uses the server this agent was built for
+smp-agent.exe install --server 192.168.1.10  or give one (https:// is added; it always wins)
 smp-agent.exe install --server 192.168.1.10 --building <id or name>
 ```
+
+The agent that SMP serves (`/downloads/smp-agent.exe`) is built for the address `./install.sh` wrote
+as `SMP_AGENT_SERVER` in `.env`: the public name (with its port) on a hybrid/online install, else the
+server's LAN address. `smp-agent.exe status` shows it ("built for server"). An agent built without one
+(a development build) asks for the address. The repair GPO's script passes `--server` itself.
 
 `--building` says which building the PC is in (the id or name SMP shows; the SMP web UI
 can generate the whole command). It is only a hint sent with the join request, so that
@@ -48,21 +53,46 @@ This copies the exe to `C:\Program Files\SMP`, creates the PC's key in
 (or "by network"). Within a few seconds the PC appears as online.
 
 - Running `install` again with a new exe upgrades it (same identity, no new approval).
-- `smp-agent.exe uninstall` removes the service, undoes the DNS settings and policies and then
-  tells SMP (a signed `POST /api/v1/agent/uninstalled`, 8 s at most, best effort: it prints
-  whether SMP was told, and an older SMP that doesn't know the call, or no connection, never
-  stops the uninstall). SMP then shows the device as retired. `--purge` also deletes the
-  identity and logs. Without `--purge` the identity stays: a reinstalled PC joins with it and
-  shows as retired until an admin reactivates it in SMP; with `--purge` it joins as a new
-  device (and the old one stays retired, remove it in SMP).
-- Remote uninstall: when an admin removes a device in SMP and chooses to uninstall the agent
-  too, SMP puts `"uninstall": true` in the heartbeat config's `agent` section (only offered
+- `smp-agent.exe uninstall` (as administrator) removes **everything**, in this order: if SMP's
+  own domain (Domain module) is the PC's domain it **leaves the domain** (it unjoins the PC
+  locally, the computer account stays, tells SMP `left_pending_reboot`, best effort, and
+  prints "This PC left the domain ...; restart it to finish."; it never restarts the PC), the
+  Start-menu entry goes, the DNS settings and policies are put back, the service is stopped and
+  removed, SMP is told (a signed `POST /api/v1/agent/uninstalled`, 8 s at most, best effort: it
+  prints whether SMP was told, and an older SMP that doesn't know the call, or no connection,
+  never stops the uninstall; SMP then removes the device and its domain account), and finally the identity
+  and logs (`C:\ProgramData\SMP`) and the program folder (`C:\Program Files\SMP`) are deleted.
+  Run from `C:\Program Files\SMP` it starts a copy of itself there
+  (`smp-agent.uninstall.exe`, deleted with the folder), waits for it and shows its output.
+  `--purge` and `--remove-files` are still accepted and change nothing (older docs and servers
+  pass them). A PC in another (external) domain stays in its domain (the output says so). SMP's
+  own domain is recognised from the server's domain settings, so a PC joined by an older agent
+  counts once the service has run with them (if it hasn't, use Devices -> Delete in SMP, or leave
+  it by hand). A join that still waits for the PC's restart is not unjoined: the output says to
+  leave the domain by hand after the restart. If leaving fails the error is printed and the
+  uninstall goes on. Reinstalling afterwards makes a new device that asks for approval again.
+- Remote uninstall: when an admin deletes a device in SMP (Retire keeps the agent), SMP puts
+  `"uninstall": true` in the heartbeat config's `agent` section (only offered
   for agents that report the `uninstall` capability). The service copies its exe to
-  `C:\Program Files\SMP\smp-agent.uninstall.exe` and starts `uninstall --purge` from it,
+  `C:\Program Files\SMP\smp-agent.uninstall.exe` and starts `uninstall` from it,
   detached (a running service can't delete its own exe); that does the same as the manual
-  command, and finally deletes `C:\Program Files\SMP` once it has ended itself. A domain-joined
-  PC stays in the domain. The screen/lock helpers end with the service. If SMP can't be told,
+  command, and finally deletes `C:\Program Files\SMP` once it has ended itself. A PC that SMP
+  joined to its domain leaves the domain first: SMP sends `uninstall` only after the PC has
+  reported `left`. The screen/lock helpers end with the service. If SMP can't be told,
   the device stays "uninstalling" in SMP and an admin can remove it.
+- Without the command line: start `smp-agent.exe` **with no arguments** (double-click it, or
+  use the **SMP Agent** entry that `install` puts in the Start menu for all users). It asks
+  for administrator rights (the Windows prompt; refuse it and nothing opens). Not installed:
+  a small form (SMP's address, already filled in with the server this agent was built for,
+  and still editable; the building if you like) and **Install**, which does what
+  `install --server` does. Installed: the service state, the server and the version, the end
+  of `agent.log` (the last 500 lines, **Refresh** reads it again) and **Uninstall**, which
+  asks first and then removes everything as above (in the background; the window closes).
+  Any argument at all keeps the command line exactly as it was: `install --server X` stays
+  silent (the repair GPO's boot script relies on it), and `install --silent` is accepted as an
+  explicit "no window" (a no-op). The exe and its window carry SMP's logo as their icon (so does the
+  Start-menu entry); the window has visual styles and scales with the system's display scaling
+  (it sets that itself, at the start of the window only: the same exe is the session helper).
 - Logs: `C:\ProgramData\SMP\logs\agent.log` (service) and `helper.log` (screen/tray).
 - `smp-agent.exe status` (as administrator) shows the server, fingerprint and device id.
 - The folder is `C:\ProgramData\SMP` unless someone else had made a folder with that
@@ -331,7 +361,9 @@ would be done, so no adapter is ever touched there.
   (REG_SZ). Opera reads no machine policy at all, so nothing can be written for it: the PC's
   admins should block or not install it. What the agent wrote is recorded in `HKLM\SOFTWARE\SMP\AgentDnsPolicies`; turning
   DNS off (or `dns-restore`, or uninstall) deletes only recorded values that still hold exactly
-  what was written.
+  what was written. Switching off always asks for this, even when the resolver never got its policies
+  written (a failed or half-done write); `dns-restore` and uninstall remove the policies even when
+  the adapters can't be restored (they then report the adapter error).
 - **Sockets** are bound with `SO_EXCLUSIVEADDRUSE` (no other program can bind port 53 on the same
   address). While another program owns port 53 the state is `bind_failed`, nothing is changed
   (except that adapters a crashed run left pointing at us are restored: with `fail_open` at the

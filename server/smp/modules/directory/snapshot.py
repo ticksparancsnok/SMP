@@ -109,6 +109,21 @@ async def joined_devices(db: AsyncSession, org_id: uuid.UUID) -> dict[uuid.UUID,
     return {dev: name or None for dev, name, dn, state in found if dn or state in JOINED_STATES}
 
 
+async def has_left(db: AsyncSession, device_id: uuid.UUID) -> bool:
+    """Did this PC leave the domain cleanly: its domainjoin row says `left`, or `left_pending_reboot` (it has unjoined; only
+    the restart is missing, and the PC may be wiped before it)? Read like joined_devices: by table name, False without
+    the module, never raises."""
+    table = Base.metadata.tables.get("domain_joins")
+    if table is None:
+        return False
+    try:
+        async with db.begin_nested():
+            return await db.scalar(select(table.c.state).where(table.c.device_id == device_id)) in ("left", "left_pending_reboot")
+    except Exception:  # noqa: BLE001
+        log.warning("directory: could not read whether a computer left the domain", exc_info=True)
+        return False
+
+
 async def _load_computers(db: AsyncSession, org_id: uuid.UUID, joins: bool) -> list[SComputer]:
     """Devices with a computer account: those the domainjoin module says have one (`joins`), and those already mapped
     (they stay managed even when the module is switched off or its row is gone: only deleting the device ends it)."""

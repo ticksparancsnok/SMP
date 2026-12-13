@@ -48,8 +48,7 @@
 # but docker. The dump itself never touches the disk unencrypted.
 #
 # Used by upgrade.sh (a backup before every upgrade) and by tools/backup.sh (scheduled backups,
-# with their own retention and restore).
-# TODO(issue #13): a copy of the backups off the server is not automated yet.
+# with their own retention, restore and off-server copy).
 
 # The server image's `smp backup`; works whether or not the server is running. Compose's
 # own progress lines are shown only when it fails (they'd bury the messages that matter).

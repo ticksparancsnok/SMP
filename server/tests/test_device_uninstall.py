@@ -2,9 +2,9 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Uninstalling the agent (issue #27): DELETE /devices/{id}?uninstall_agent=true asks the PC's agent to uninstall
+"""Uninstalling the agent (issue #27): DELETE /devices/{id} asks the PC's agent to uninstall
 itself (config agent.uninstall), POST /agent/uninstalled then deletes the device; an agent uninstalled by hand
-(nobody asked) retires it."""
+(nobody asked) deletes it too: both ways end the same (Retire is how to keep a device)."""
 
 import asyncio
 import itertools
@@ -55,13 +55,12 @@ async def test_an_uninstall_request_wakes_the_agent_and_its_confirmation_deletes
     await asyncio.sleep(0.2)
     assert not waiting.done()
 
-    r = await admin.delete(f"{DEVICES}/{device_id}", params={"uninstall_agent": "true"})
+    r = await admin.delete(f"{DEVICES}/{device_id}")
     assert r.status_code == 202, r.text
     assert r.json()["uninstall_requested_at"] and r.json()["status"] == "active"
     woken = (await asyncio.wait_for(waiting, 5)).json()  # not served only after its long poll ran out
     assert woken["config"]["agent"]["uninstall"] is True and woken["config_version"] != first["config_version"]
     assert len(await audits("core.device.uninstall_request")) == 1
-    assert (await admin.delete(f"{DEVICES}/{device_id}", params={"uninstall_agent": "true"})).status_code == 202  # asking again is fine
     assert len(await audits("core.device.uninstall_request")) == 1
 
     assert (await agent.post(UNINSTALLED, {"version": "9", "extra": 1})).status_code == 204
@@ -72,16 +71,22 @@ async def test_an_uninstall_request_wakes_the_agent_and_its_confirmation_deletes
     assert (await agent.post(UNINSTALLED, {})).status_code == 401  # unknown now
 
 
-async def test_an_agent_uninstalled_by_hand_retires_its_device(app, admin):
+async def test_an_agent_uninstalled_by_hand_deletes_its_device_too(app, admin):
     agent, device_id = await pc(app, admin)
-    assert (await agent.post(UNINSTALLED, {})).status_code == 204
-    d = await stored(device_id)
-    assert d is not None and d.status == DeviceStatus.RETIRED and d.retiring_at is None
-    [entry] = await audits("core.device.retire")
-    assert entry.details == {"hostname": agent.hostname, "by": "agent_uninstall"} and entry.actor_type == "agent"
-    assert (await admin.get(f"{DEVICES}/{device_id}")).json()["status"] == "retired"  # kept, history and all
+    assert (await agent.post(UNINSTALLED, {})).status_code == 204  # old agents send the same body and are handled the same
+    assert await stored(device_id) is None
+    [entry] = await audits("core.device.delete")
+    assert entry.details["by"] == "agent_uninstall" and entry.details["hostname"] == agent.hostname and entry.actor_type == "agent"
+    assert await audits("core.device.retire") == []
     assert (await agent.heartbeat()).status_code == 401
-    assert (await agent.post(UNINSTALLED, {})).status_code == 401  # a retired device is not heard
+    assert (await agent.post(UNINSTALLED, {})).status_code == 401  # unknown now
+
+
+async def test_a_retired_device_is_not_heard_and_stays(app, admin):
+    agent, device_id = await pc(app, admin)
+    assert (await admin.post(f"{DEVICES}/{device_id}/retire")).status_code == 200
+    assert (await agent.post(UNINSTALLED, {})).status_code == 401  # a retired device's agent is not served
+    assert (await stored(device_id)).status == DeviceStatus.RETIRED  # type: ignore[union-attr]
 
 
 async def test_uninstalled_needs_a_known_signed_agent(app, admin):
@@ -93,26 +98,25 @@ async def test_uninstalled_needs_a_known_signed_agent(app, admin):
     assert (await stored(device_id)).status == DeviceStatus.ACTIVE  # type: ignore[union-attr]
 
 
-async def test_an_old_agent_cannot_be_asked_and_a_plain_delete_still_deletes(app, admin):
-    _, old_id = await pc(app, admin, capable=False)
-    r = await admin.delete(f"{DEVICES}/{old_id}", params={"uninstall_agent": "true"})
-    assert r.status_code == 409 and r.json()["code"] == "core.device.uninstall_unsupported"
-    assert (await stored(old_id)).uninstall_requested_at is None  # type: ignore[union-attr]
+async def test_an_old_agent_a_retired_device_and_a_second_delete_delete_at_once(app, admin):
+    _, old_id = await pc(app, admin, capable=False)  # no "uninstall" capability: nobody to hear it
     assert (await admin.delete(f"{DEVICES}/{old_id}")).status_code == 204
     assert await stored(old_id) is None
 
-    # a pending request is no obstacle to a plain delete (the PC never came back)
+    _, retired_id = await pc(app, admin)
+    assert (await admin.post(f"{DEVICES}/{retired_id}/retire")).status_code == 200
+    assert (await admin.delete(f"{DEVICES}/{retired_id}")).status_code == 204  # a retired agent is not served
+    assert await stored(retired_id) is None
+
+    # a pending request: the next Delete removes the device (the PC never came back)
     _, pending_id = await pc(app, admin)
-    assert (await admin.delete(f"{DEVICES}/{pending_id}", params={"uninstall_agent": "true"})).status_code == 202
+    assert (await admin.delete(f"{DEVICES}/{pending_id}")).status_code == 202
     assert (await admin.delete(f"{DEVICES}/{pending_id}")).status_code == 204
     assert await stored(pending_id) is None
 
-
-async def test_only_an_active_device_can_be_asked(app, admin):
-    agent, device_id = await pc(app, admin)
-    assert (await admin.post(f"{DEVICES}/{device_id}/retire")).status_code == 200
-    r = await admin.delete(f"{DEVICES}/{device_id}", params={"uninstall_agent": "true"})
-    assert r.status_code == 409 and r.json()["code"] == "core.device.not_active"
+    # an unknown query parameter of old callers is ignored
+    _, legacy_id = await pc(app, admin)
+    assert (await admin.delete(f"{DEVICES}/{legacy_id}", params={"uninstall_agent": "false"})).status_code == 202
 
 
 async def test_a_manager_asks_only_for_their_buildings_pcs(app, admin):
@@ -121,8 +125,8 @@ async def test_a_manager_asks_only_for_their_buildings_pcs(app, admin):
     mine_agent, mine = await pc(app, admin, room_id=r1)
     _, other = await pc(app, admin, room_id=r2)
     async with login_scoped(app, "manager.uni", [{"role": "manager", "building_id": b1}]) as manager:
-        r = await manager.delete(f"{DEVICES}/{other}", params={"uninstall_agent": "true"})
+        r = await manager.delete(f"{DEVICES}/{other}")
         assert r.status_code in (403, 404)
         assert (await stored(other)).uninstall_requested_at is None  # type: ignore[union-attr]
-        assert (await manager.delete(f"{DEVICES}/{mine}", params={"uninstall_agent": "true"})).status_code == 202
+        assert (await manager.delete(f"{DEVICES}/{mine}")).status_code == 202
         assert (await mine_agent.heartbeat()).json()["config"]["agent"]["uninstall"] is True

@@ -24,6 +24,10 @@ pub mod helper_protocol;
 #[cfg(any(windows, test))]
 pub mod state_dir;
 
+/// The plain-Rust parts of the Windows window (which mode to start in, the log tail).
+#[cfg(any(windows, test))]
+pub mod gui_core;
+
 /// This program's path as it was started. main() asks first thing: an update renames
 /// the running file later, and the path the OS reports may then change with it.
 pub fn exe_path() -> std::path::PathBuf {

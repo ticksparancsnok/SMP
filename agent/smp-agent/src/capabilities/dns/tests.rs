@@ -1915,6 +1915,33 @@ fn with_a_saved_config_the_resolver_starts_instead_and_nothing_is_restored_first
     rig.dns.stop();
 }
 
+#[test]
+fn switching_off_takes_the_browser_policies_away_although_this_run_never_set_them() {
+    let mut rig = Rig::new();
+    // `on` fails partway (some values may be written): the worker never counts the policies as set
+    rig.fake.with(|s| s.fail_browser = Some("access denied".into()));
+    rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
+    rig.wait_state(State::Active);
+    rig.dns.apply_config(None);
+    rig.wait_state(State::Off);
+    let calls = rig.fake.calls();
+    assert!(calls.contains(&Call::Browser(false)), "{calls:?}");
+    assert!(calls.contains(&Call::BrowserBlocklist(vec![])), "{calls:?}");
+}
+
+#[test]
+fn a_config_that_isnt_on_cleans_up_once_when_no_resolver_runs() {
+    let mut rig = Rig::new();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(rig.fake.calls().is_empty());
+    // enabled, but unusable: Off -> Invalid is a change, and nothing runs to take policies away
+    rig.dns.apply_config(Some(&json!({"enabled": true})));
+    let browser_off = |rig: &Rig| rig.fake.calls().iter().filter(|c| **c == Call::Browser(false)).count();
+    eventually("cleaned up", Duration::from_secs(5), || (browser_off(&rig) == 1).then_some(()));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(browser_off(&rig), 1, "once, not on every step: {:?}", rig.fake.calls());
+}
+
 // ---- the school's block list for the browsers ----------------------------------------------
 
 fn block_calls(rig: &Rig) -> Vec<Vec<String>> {
@@ -1967,13 +1994,13 @@ fn the_browsers_block_list_follows_the_config_and_goes_when_the_resolver_stops()
 }
 
 #[test]
-fn a_resolver_that_never_had_a_list_does_not_ask_for_one_to_be_taken_away_at_the_end() {
+fn a_resolver_that_never_had_a_list_asks_for_the_lists_to_be_taken_away_only_as_a_clean_up_at_the_end() {
     let mut rig = Rig::new();
     rig.dns.apply_config(Some(&section(rig.port, "fail_open")));
     rig.wait_state(State::Active);
     rig.dns.stop();
     assert!(block_calls(&rig).iter().all(|l| l.is_empty()), "{:?}", block_calls(&rig));
-    assert!(block_calls(&rig).len() <= 1, "at most the start-up's clean-up call: {:?}", block_calls(&rig));
+    assert_eq!(block_calls(&rig).len(), 2, "the start-up's clean-up call and the stop's, no list ever set: {:?}", block_calls(&rig));
 }
 
 #[test]

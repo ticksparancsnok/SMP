@@ -10,3 +10,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && rustup target add x86_64-pc-windows-gnu \
  && rustup component add clippy
+# The server address a build of the agent is made for (build.rs, empty = none). The server image takes it from
+# install.sh's .env (SMP_AGENT_SERVER); here it is only a default for `docker run`: -e SMP_AGENT_SERVER=... also works.
+ARG SMP_AGENT_SERVER=
+ENV SMP_AGENT_SERVER=$SMP_AGENT_SERVER

@@ -61,7 +61,8 @@ if [ -t 1 ]; then B=$'\e[1m' R=$'\e[31m' Y=$'\e[33m' N=$'\e[0m'; else B="" R="" 
 say()  { printf '%s\n' "$*"; }
 step() { printf '\n%s==> %s%s\n' "$B" "$*" "$N"; }
 warn() { printf '%s%s%s\n' "$Y" "$*" "$N"; }
-die()  { LAST_ERROR=$*; printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+# A die inside $(...) runs in a subshell: its LAST_ERROR is lost, so a run also leaves the reason in ERR_FILE for the EXIT trap.
+die()  { LAST_ERROR=$*; [ -z "${ERR_FILE:-}" ] || printf '%s' "$*" >"$ERR_FILE"; printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
 yesno() {  # yesno "question" y|n   -> exit status 0 for yes
     local reply="" hint="y/N"
     [ "$2" = y ] && hint="Y/n"
@@ -86,6 +87,11 @@ report_interval() {  # the configured interval only (--install-timer): "off" is 
 }
 report_outcome() {  # the EXIT trap of a run: report_outcome EXIT_STATUS
     local rc=$1 interval args
+    if [ -n "${ERR_FILE:-}" ]; then  # read before backup_interval, whose own die would overwrite it
+        [ -n "$LAST_ERROR" ] || LAST_ERROR=$(cat -- "$ERR_FILE" 2>/dev/null) || true
+        rm -f -- "$ERR_FILE"
+        ERR_FILE=""
+    fi
     interval=$(backup_interval 2>/dev/null) || interval=""
     args=()
     [ -z "$interval" ] || args=(--interval="$interval")
@@ -383,6 +389,7 @@ prune() {  # prune KEEP_DAYS: old scheduled backups, the newest finished one alw
 
 run_backup() {
     local keep ts dir installed dc_state=0 db_size dc_size="" unit_n="" start=$SECONDS  # (part is global: the EXIT trap reads it)
+    ERR_FILE=$(mktemp)
     trap 'rc=$?; [ -z "${part:-}" ] || rm -rf -- "$part"; report_outcome "$rc"' EXIT  # (a run that finds the lock taken exits 0 and reports nothing)
     [ -f .env ] || die "no .env in $here"
     keep=$(backup_keep_days)

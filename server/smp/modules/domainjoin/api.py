@@ -159,7 +159,9 @@ async def report(request: Request) -> ReportOut:
             row.attempts, row.next_attempt_at = 0, None
         if wanted and body.state in m.JOINED_TO_OURS:
             await start_leave(s, device)  # a stale report must not undo the order to leave
-        retired = wanted and body.state == m.LEFT and device.retiring_at is not None
+        # An uninstall that waited for the leave keeps the device active: the agent still has to hear "uninstall"
+        # (retired, it would get 401); /uninstalled deletes the device, and the directory module its account.
+        retired = wanted and body.state == m.LEFT and device.retiring_at is not None and device.uninstall_requested_at is None
         if retired:  # the retire waited for this (D4): the PC is out of the domain, the account stays (D11)
             device.status, device.retiring_at = DeviceStatus.RETIRED, None
             _audit(s, found.org_id, "core.device.retire", request, device,

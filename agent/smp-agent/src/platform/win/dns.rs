@@ -144,8 +144,10 @@ pub fn restore_adapters_from_file(state_dir: &Path) {
 /// policy values removed. Says what it did.
 pub fn restore_all(state_dir: &Path) -> Result<String, String> {
     let had_snapshot = adapters::Snapshot::exists(state_dir);
-    let restored = adapters::restore(&WinOps, state_dir)?;
+    let restored = adapters::restore(&WinOps, state_dir);
+    // the browser policies go even when the adapters can't be restored
     let policies = policies::off(&WinRegistry);
+    let restored = restored.map_err(|e| format!("{e} ({} browser policy value(s) removed anyway)", policies.ours.len()))?;
     Ok(format!(
         "DNS settings of {restored} adapter(s) restored{}; {} browser policy value(s) removed{}",
         if had_snapshot { "" } else { " (no dns-restore.json: nothing to restore)" },

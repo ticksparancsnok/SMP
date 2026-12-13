@@ -174,6 +174,16 @@ class Module:
         Default: nothing to wait for."""
         return False
 
+    async def device_removing(self, db: AsyncSession, device: Device) -> None:  # noqa: B027
+        """The device is about to be deleted (every module is asked, on or off, before its rows go). Pick up what
+        you will need once it is gone. May change the session; the caller commits. Must not raise. Default: nothing."""
+
+    async def uninstall_blocked(self, db: AsyncSession, device: Device) -> bool:
+        """The admin asked this device's agent to uninstall (`uninstall_requested_at`). Return True while the module
+        needs the PC first (e.g. it still has to leave the domain): the agent is not told to uninstall yet.
+        Asked of every module, on or off. Default: no."""
+        return False
+
     async def feature_available(self, db: AsyncSession, org: Organization) -> str | None:  # noqa: B027
         """Why the feature can't be switched on for this unit (a short English reason), or None."""
         return None

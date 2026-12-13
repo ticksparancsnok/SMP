@@ -59,6 +59,10 @@ RUN sh /fetch-wintun.sh /agent/smp-agent/vendor/wintun \
 # 2) The agent itself. Its version is [agent] of Version.toml: build.rs reads
 #    ../../Version.toml (here: /Version.toml, only the [agent] section), and the Devices
 #    page shows the same value from smp-agent.version.
+# The server's address the agent is built for (install.sh's SMP_AGENT_SERVER: build.rs reads it from the
+# environment, where a build argument is visible to RUN); empty: an agent that asks. Declared here, after the
+# dependency layer, so changing it rebuilds only the agent's own code.
+ARG SMP_AGENT_SERVER=
 COPY agent/smp-agent ./smp-agent
 COPY --from=versions /v/agent.toml /Version.toml
 COPY tools/version.sh /
