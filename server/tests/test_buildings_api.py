@@ -250,6 +250,51 @@ async def test_a_room_with_roles_or_software_is_not_deleted(app, admin):
     assert r.status_code == 409 and (r.json()["params"]["roles"], r.json()["params"]["software"]) == (0, 1)
 
 
+async def test_building_delete_refused_while_roles_groups_or_software_use_it(app, admin):
+    """A building's roles, group links and software would go with it without a trace (its staff left without a
+    role, its classes school-wide): the delete is refused until they are removed, and then audited as before."""
+    from smp.core.models import Organization
+    from smp.modules.software.models import SoftwareAssignment, SoftwarePackage, SoftwareUpload
+
+    bid, _ = await make_building("Del B")
+    r = await admin.post("/api/v1/users", json={"username": "mgr.del.b", "roles": [{"role": "manager", "building_id": bid}]})
+    assert r.status_code == 201, r.text
+    user_id = r.json()["id"]
+    group = (await admin.post("/api/v1/groups", json={"name": "Del B class", "building_ids": [bid]})).json()
+
+    async def refused() -> tuple[int, int, int]:
+        r = await admin.delete(f"{B}/{bid}")
+        assert r.status_code == 409 and r.json()["code"] == "buildings.in_use", r.text
+        return r.json()["params"]["roles"], r.json()["params"]["groups"], r.json()["params"]["software"]
+
+    assert await refused() == (1, 1, 0)
+    assert (await admin.get(f"/api/v1/users/{user_id}")).json()["roles"]  # nothing was dropped
+    assert (await admin.put(f"/api/v1/users/{user_id}/roles", json=[{"role": "teacher"}])).status_code == 200
+    assert await refused() == (0, 1, 0)
+    assert (await admin.get(f"/api/v1/groups/{group['id']}")).json()["building_ids"] == [bid]
+    assert (await admin.patch(f"/api/v1/groups/{group['id']}", json={"building_ids": []})).status_code == 200
+
+    async with db.sessionmaker()() as s:
+        org = (await s.execute(select(Organization))).scalar_one()
+        up = SoftwareUpload(org_id=org.id, sha256="1" * 64, size=1, kind="msi", file_name="app.msi")
+        s.add(up)
+        await s.flush()
+        pkg = SoftwarePackage(org_id=org.id, name="Del B app", upload_id=up.id)
+        s.add(pkg)
+        await s.flush()
+        s.add(SoftwareAssignment(org_id=org.id, package_id=pkg.id, target_type="building", building_id=uuid.UUID(bid),
+                                 action="install"))
+        await s.commit()
+        pkg_id = pkg.id
+    assert await refused() == (0, 0, 1)
+    async with db.sessionmaker()() as s:
+        for a in (await s.execute(select(SoftwareAssignment).where(SoftwareAssignment.package_id == pkg_id))).scalars():
+            await s.delete(a)
+        await s.commit()
+    assert (await admin.delete(f"{B}/{bid}")).status_code == 204
+    assert (await audit_buildings("core.building.delete", bid)) == [[bid]]
+
+
 async def test_manager_of_two_buildings_moves_between_them(app, admin):
     a, (a1,) = await make_building("Two A", ["Two A1"])
     b, _ = await make_building("Two B")
@@ -369,3 +414,23 @@ async def test_only_unit_level_sets_room_subnets(app, admin):
     async with login_scoped(app, "subnet_um", [{"role": "unit_manager"}]) as um:
         r = await um.patch(f"/api/v1/rooms/{rid}", json={"subnets": ["10.9.0.0/24"]})
         assert r.status_code == 200, r.text
+
+
+async def test_a_join_hint_finds_its_building_whichever_way_its_accents_are_typed(app, org):
+    """A PC's building hint (the installer's --building) matches the name whether an accent is one character (NFC) or
+    a letter and a combining mark (NFD), on either side; case is ignored as before."""
+    import unicodedata
+
+    from smp.core.models import Building
+    from smp.modules.agent.api import resolve_building
+
+    async with db.sessionmaker()() as s:
+        fo = Building(org_id=org.id, name="Főépület")  # as typed in the portal: NFC
+        nfd = Building(org_id=org.id, name=unicodedata.normalize("NFD", "Tornaterem É"))  # stored decomposed
+        s.add_all([fo, nfd])
+        await s.commit()
+        assert await resolve_building(s, org.id, "Főépület") == fo.id
+        assert await resolve_building(s, org.id, unicodedata.normalize("NFD", "FŐÉPÜLET")) == fo.id
+        assert await resolve_building(s, org.id, "tornaterem é") == nfd.id
+        assert await resolve_building(s, org.id, "Foepulet") is None
+        assert await resolve_building(s, org.id, str(fo.id)) == fo.id

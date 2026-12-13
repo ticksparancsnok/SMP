@@ -19,6 +19,7 @@ dependencies = [
     "cryptography>=43",  # encrypts one-time passwords at rest (Fernet)
     "httpx>=0.27",  # dns module: pushes the blocklist to the Go sinkhole
     "tldextract>=5.1",  # dns module: Public Suffix List (bundled snapshot, used offline)
+    "idna>=3.7",  # dns module: internationalised domain names as browsers query them (UTS 46)
     "python-ldap>=3.4.8",  # directory module: SMP -> the domain controller over LDAPS / StartTLS (OpenLDAP libldap)
 ]
 

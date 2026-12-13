@@ -6,14 +6,15 @@
 
 The server can't see backups/ (not mounted), so tools/backup.sh tells it: `smp backup report` runs in a
 one-off server container at the end of every run and stores the outcome here, in the ModuleSetting row
-BACKUP_KEY of every unit (the backups are the install's, so each unit's admins see the same facts)."""
+BACKUP_KEY of every unit (the backups are the install's, so each unit's admins see the same outcome; why a run failed
+only the install's own unit's, see cli.py _backup_report)."""
 
 from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from smp.core.models import ModuleSetting
+from smp.core.models import AuditLog, ModuleSetting
 from smp.core.module import Widget
 
 BACKUP_KEY = "backup_status"  # ModuleSetting key (not a module: no generic settings endpoint)
@@ -25,9 +26,10 @@ MESSAGE_MAX = 300
 
 async def record(
     db: AsyncSession, org_id, now: datetime, *, interval: str | None, result: str | None = None,
-    remote: str | None = None, message: str = "",
+    remote: str | None = None, message: str = "", ok_at: datetime | None = None,
 ) -> None:
-    """Store one report. `result` None: only the configured interval (install / --install-timer)."""
+    """Store one report. `result` None: only the configured interval (install / --install-timer). `ok_at`: the
+    last successful run, when it isn't this one (a run told again after a restore)."""
     row = await db.get(ModuleSetting, (org_id, BACKUP_KEY))
     if row is None:
         row = ModuleSetting(org_id=org_id, module=BACKUP_KEY)
@@ -39,9 +41,14 @@ async def record(
         d["last_run"] = {"at": now.isoformat(), "result": result, "message": message[:MESSAGE_MAX]}
         if result == "ok":
             d["last_ok_at"] = now.isoformat()
+        elif ok_at is not None:
+            d["last_ok_at"] = ok_at.isoformat()
         if remote:
             d["remote"] = remote
     row.data = d  # (a new dict: the JSON column notices it)
+    # The report in the unit's audit log (not the message: it can name the remote and other units' controllers)
+    details = {k: v for k, v in (("interval", interval), ("result", result), ("remote", remote)) if v}
+    db.add(AuditLog(org_id=org_id, actor_type="system", actor_name="cli", action="core.backup.report", details=details))
 
 
 def _ago(delta: timedelta) -> tuple[int, int, str]:

@@ -138,6 +138,12 @@ async def test_dns_sync_pushes_the_database_lists(admin):
 
     r = smp("dns-sync", SMP_DNS_SINKHOLE_URL="http://127.0.0.1:9")  # nothing listens there
     assert r.returncode == 1 and "didn't take the lists" in r.stderr
+    from smp.core.models import AuditLog
+
+    async with db.sessionmaker()() as s:  # both pushes are in the audit log, with whether the sinkhole took them
+        rows = (await s.execute(select(AuditLog).where(AuditLog.action == "dns.sync").order_by(AuditLog.id))).scalars().all()
+    assert [(a.actor_name, a.details) for a in rows] == [("cli", {"blocked": 1, "allowed": 1, "ok": True}),
+                                                         ("cli", {"blocked": 1, "allowed": 1, "ok": False})]
 
 
 async def test_tunnel_seed_is_kept_for_old_scripts_but_writes_nothing(org):
@@ -222,8 +228,34 @@ async def test_reencrypt_otps_moves_stored_passwords_to_the_new_key(org):
     assert new_only.decrypt(otp.encode()) == b"Otp-1234" and new_only.decrypt(guest.encode()) == b"Guest-5678"
     assert users["lost-user"].otp_secret == lost  # left alone
 
+    # a domain-join file that waits for its PC is encrypted with the key too
+    from smp.core.models import Device
+    from smp.modules.domainjoin.models import DomainJoin
+
+    async with db.sessionmaker()() as s:
+        device = Device(org_id=org.id, hostname="PC-ROT", status="approved")
+        s.add(device)
+        await s.flush()
+        s.add(DomainJoin(org_id=org.id, device_id=device.id, state="provisioning", blob_enc=_derive(new_key).encrypt(b"blob").decode()))
+        await s.commit()
+    newer_key = "rotated-again-key-0123456789-abcdefghijklmn"
+    r = smp("reencrypt-otps", SMP_SECRET_KEY=newer_key, SMP_SECRET_KEY_PREVIOUS=new_key)
+    assert r.returncode == 0, r.stderr
+    assert "re-encrypted 1 waiting domain-join file(s); 0 unreadable" in r.stdout
+    async with db.sessionmaker()() as s:
+        blob = (await s.execute(select(DomainJoin.blob_enc))).scalar_one()
+    assert blob is not None and _derive(newer_key).decrypt(blob.encode()) == b"blob"
+
     r = smp("reencrypt-otps", SMP_SECRET_KEY="", SMP_SECRET_KEY_FILE="")
     assert r.returncode != 0 and "SMP_SECRET_KEY" in r.stderr
+
+    from smp.core.models import AuditLog
+
+    async with db.sessionmaker()() as s:  # every run is in the audit log, with what it did (never a secret)
+        runs = (await s.execute(select(AuditLog).where(AuditLog.action == "core.secrets.reencrypt").order_by(AuditLog.id))).scalars().all()
+    assert [a.details for a in runs] == [{"unreadable_passwords": 3}, {"passwords": 2, "unreadable_passwords": 1},
+                                         {"passwords": 2, "unreadable_passwords": 1, "join_files": 1}]
+    assert {a.actor_name for a in runs} == {"cli"} and {a.org_id for a in runs} == {org.id}
 
 
 async def test_modules_runs_the_toggle_checks(org):

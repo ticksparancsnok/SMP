@@ -67,8 +67,8 @@ class Permission:
     # - neither ("building-level", the admin-type powers: users, groups, devices...):
     #   from a building-scoped role it applies only inside that building and the
     #   handler must check it per building/room; requiring it org-wide
-    #   (`require(perm)`) denies such holders (fail-closed). A room-scoped role keeps
-    #   granting it org-wide (the legacy teacher behaviour).
+    #   (`require(perm)`) denies such holders (fail-closed). A room-scoped role gives
+    #   it inside the room's building (org-wide only for a room in no building).
     room_scoped: bool = False
     org_wide: bool = False
 
@@ -154,6 +154,12 @@ class Module:
         """Checks on a raw settings body that need the database (e.g. other units), before the model
         fills in defaults. `body` is what was sent over the stored settings (a field left out keeps
         its stored value). Raise AppError(422, ...) to refuse. Default: nothing to check."""
+
+    async def check_assignment(  # noqa: B027 - optional hook
+        self, db: AsyncSession, org_id: uuid.UUID, kind: str, *, schedule_id: uuid.UUID | None, ends_at: datetime | None
+    ) -> None:
+        """Called on every module before a policy of `kind` is assigned (with this schedule / end), so a module can
+        refuse an assignment that would break another feature: raise AppError(422, ...). Default: nothing."""
 
     async def agent_config(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:
         """This module's section of a device agent's config (see modules/agent). Return

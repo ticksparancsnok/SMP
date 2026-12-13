@@ -4,7 +4,11 @@
 
 """Fixes from the third security review (attack run, 2026-11)."""
 
+import asyncio
+import uuid
+
 import httpx
+import pytest
 
 from tests.conftest import login_as, make_client
 
@@ -178,6 +182,60 @@ async def test_disabling_a_user_or_resetting_their_password_revokes_their_tokens
         (entry,) = (await admin.get("/api/v1/audit", params={"action": action})).json()
         assert entry["target_id"] == uid and entry["details"]["count"] == 2
         assert tokens[f"{entry['details']['username']}"]["token"] not in str(entry)
+
+
+async def _user_id(admin, name: str) -> str:
+    return (await admin.get("/api/v1/users", params={"q": name})).json()["items"][0]["id"]
+
+
+@pytest.mark.parametrize("change", ["demote", "reset"])
+async def test_a_token_created_while_its_creator_is_demoted_or_reset_is_refused(app, admin, change):
+    """The change comes first (it holds the user's row): the token waits for it, then is checked against it."""
+    from sqlalchemy import delete, select
+
+    from smp.core import db
+    from smp.core.models import ApiToken, AuthSession, RoleAssignment, User
+
+    async with login_as(app, admin, f"{change}.um", [{"role": "unit_manager"}]) as um:
+        uid = uuid.UUID(await _user_id(admin, f"{change}.um"))
+        async with db.sessionmaker()() as s:
+            user = (await s.execute(select(User).where(User.id == uid).with_for_update())).scalar_one()
+            late = asyncio.create_task(um.post("/api/v1/tokens", json={"name": f"{change}.late", "permissions": ["core.users.write"]}))
+            await asyncio.sleep(0.5)
+            assert not late.done()  # waits for the change
+            if change == "demote":
+                await s.execute(delete(RoleAssignment).where(RoleAssignment.user_id == uid))
+                s.add(RoleAssignment(org_id=user.org_id, user_id=uid, role="teacher"))
+            else:
+                await s.execute(delete(AuthSession).where(AuthSession.user_id == uid))
+            await s.commit()
+        r = await late
+        assert r.status_code == (403 if change == "demote" else 401), r.text
+    async with db.sessionmaker()() as s:
+        assert (await s.execute(select(ApiToken).where(ApiToken.created_by == uid))).scalars().all() == []
+
+
+async def test_a_token_created_just_before_a_demotion_goes_with_it(app, admin):
+    """The token comes first (its creation holds the user's row): the demotion waits for it, then removes it too."""
+    from sqlalchemy import select
+
+    from smp.core import db
+    from smp.core.models import ApiToken, User
+
+    async with login_as(app, admin, "racing.um", [{"role": "unit_manager"}]):
+        uid = uuid.UUID(await _user_id(admin, "racing.um"))
+    async with db.sessionmaker()() as s:  # a token being created: the row share-locked, the token not committed yet
+        user = (await s.execute(select(User).where(User.id == uid).with_for_update(read=True))).scalar_one()
+        s.add(ApiToken(org_id=user.org_id, name="racing", prefix="smpt_racing", token_hash="0" * 64,
+                       permissions=["core.users.write"], created_by=uid))
+        await s.flush()
+        demote = asyncio.create_task(admin.put(f"/api/v1/users/{uid}/roles", json=[{"role": "teacher"}]))
+        await asyncio.sleep(0.5)
+        assert not demote.done()  # waits for the token
+        await s.commit()
+    r = await demote
+    assert r.status_code == 200, r.text
+    assert "racing" not in {t["name"] for t in (await admin.get("/api/v1/tokens")).json()}
 
 
 # --------------------------------------------------------------------------- 4/5: DNS allowlist, public suffixes, strict parsing

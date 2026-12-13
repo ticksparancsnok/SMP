@@ -11,6 +11,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import select
 
 from smp.core.api import ORMModel
 from smp.core.backup_status import widget as backup_widget
@@ -19,11 +20,12 @@ from smp.core.dashboard import audit_in_scope
 from smp.core.db import utcnow
 from smp.core.errors import AppError
 from smp.core.features import check_toggle, note_switch
-from smp.core.models import ApiToken, AuditLog, ModuleSetting
+from smp.core.inputs import Name, UtcDatetime
+from smp.core.models import ApiToken, AuditLog, ModuleSetting, Organization
 from smp.core.module import Widget
 from smp.core.orgs import feature_enabled, missing_requirements, module_on, required_by, set_feature
 from smp.core.security import new_token
-from smp.core.tokens import revoke_children
+from smp.core.tokens import check_creator, revoke_children
 
 router = APIRouter(tags=["platform"])
 log = logging.getLogger(__name__)
@@ -119,7 +121,11 @@ async def toggle_feature(name: str, body: FeatureToggleIn, ctx: Ctx = Depends(re
     """Switch a feature on or off for the caller's own unit. Off: its modules look absent (routes 404
     `module.disabled`, no permissions, nav, policies or agent config); the data stays."""
     feature = name
-    org = await ctx.get_org()
+    # The unit's row is locked until the commit and read again: switches running in parallel are made one after the
+    # other, each checked (needs, needed by) against the other's result, instead of one undoing the other.
+    org = (await ctx.db.execute(
+        select(Organization).where(Organization.id == ctx.org_id).with_for_update().execution_options(populate_existing=True)
+    )).scalar_one()
     details = await check_toggle(ctx.registry, ctx.db, org, feature, body.enabled)
     if not body.dry_run:
         set_feature(ctx.registry, org, feature, body.enabled)
@@ -207,9 +213,9 @@ async def put_module_settings(
 
 
 class TokenIn(BaseModel):
-    name: str = Field(min_length=1, max_length=200)
-    permissions: list[str]
-    expires_at: datetime | None = None
+    name: Name
+    permissions: list[str] = Field(max_length=1000)
+    expires_at: UtcDatetime | None = None
 
 
 class TokenOut(ORMModel):
@@ -241,6 +247,10 @@ async def create_token(body: TokenIn, ctx: Ctx = Depends(require("core.tokens.ma
     # A token can never hold more than its creator.
     for p in body.permissions:
         ctx.check(p)
+    if ctx.principal.kind == "user":
+        # ... nor than the creator has when it is stored: a demotion or reset may have come in meanwhile. (A token
+        # made by a token needs no such check: it stops working with the token that made it.)
+        await check_creator(ctx, body.permissions)
     plain, digest = new_token("smpt")
     t = ApiToken(
         org_id=ctx.org_id,
@@ -305,10 +315,10 @@ async def list_audit(
     target_type: str | None = None,
     target_id: str | None = None,
     building_id: uuid.UUID | None = Query(None, description="only entries about this building"),
-    since: datetime | None = None,
-    until: datetime | None = None,
-    before_id: int | None = Query(None, description="keyset pagination: pass the last id you received"),
-    limit: int = Query(100, le=1000),
+    since: UtcDatetime | None = None,
+    until: UtcDatetime | None = None,
+    before_id: int | None = Query(None, ge=1, le=2**63 - 1, description="keyset pagination: pass the last id you received"),
+    limit: int = Query(100, ge=1, le=1000),
 ):
     stmt = ctx.select(AuditLog)
     assert ctx.principal is not None
@@ -317,7 +327,7 @@ async def list_audit(
     if building_id:  # on top of the scope above, so it can only narrow
         stmt = stmt.where(AuditLog.building_ids.contains([building_id]))
     if action:
-        stmt = stmt.where(AuditLog.action.startswith(action) if action.endswith(".") else AuditLog.action == action)
+        stmt = stmt.where(AuditLog.action.startswith(action, autoescape=True) if action.endswith(".") else AuditLog.action == action)
     if actor_id:
         stmt = stmt.where(AuditLog.actor_id == actor_id)
     if target_type:

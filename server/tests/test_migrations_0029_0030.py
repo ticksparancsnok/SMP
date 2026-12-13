@@ -28,7 +28,7 @@ def test_0029_and_0030_on_old_data():
     _alembic("upgrade", "0028_dns_staff_switch")
 
     org, other_org = uuid.uuid4(), uuid.uuid4()
-    bld, bld2, room, loose_room, dev, loose_dev, pol, pol_school, gone = (uuid.uuid4() for _ in range(9))
+    bld, bld2, room, loose_room, dev, loose_dev, pol, pol_school, gone, dns_pol = (uuid.uuid4() for _ in range(10))
     old = datetime(2026, 1, 1, tzinfo=UTC)
     new = old + timedelta(days=100)
 
@@ -41,8 +41,15 @@ def test_0029_and_0030_on_old_data():
             await c.execute("INSERT INTO rooms (id, org_id, name, description, subnets, building_id) VALUES ($1, $2, $4, '', '[]', $3)", r, org, rb, str(r))
         for d, r in ((dev, room), (loose_dev, loose_room)):
             await c.execute("INSERT INTO devices (id, org_id, hostname, display_name, status, notes, room_id) VALUES ($1, $2, $4, '', 'active', '', $3)", d, org, r, str(d))
-        for p, kind, pb in ((pol, "agentdns", bld), (pol_school, "agentdns", None), (uuid.uuid4(), "dns", bld)):
+        for p, kind, pb in ((pol, "agentdns", bld), (pol_school, "agentdns", None)):
             await c.execute("INSERT INTO policies (id, org_id, kind, name, description, data, building_id) VALUES ($1, $2, $3, $5, '', '{}', $4)", p, org, kind, pb, str(p))
+        # an old-shape dns policy, assigned to a room: kept, converted, its assignment switched off
+        await c.execute("INSERT INTO policies (id, org_id, kind, name, description, data, building_id) "
+                        "VALUES ($1, $2, 'dns', 'Block games', '', $3, $4)",
+                        dns_pol, org, json.dumps({"blocked_domains": ["Games.example.com", "not a domain", "com"]}), bld)
+        await c.execute("INSERT INTO policy_assignments (id, org_id, policy_id, target_type, target_id, priority, enabled, label, "
+                        "created_at, updated_at) VALUES ($1, $2, $3, 'room', $4, 0, true, '', now(), now())",
+                        uuid.uuid4(), org, dns_pol, room)
         await c.execute("INSERT INTO api_tokens (id, org_id, name, prefix, token_hash, permissions, created_at) VALUES ($1, $2, 't', 'p', $4, $3, now())",
                         uuid.uuid4(), org, json.dumps(["dns.review.manage", "dns.blocklist.read"]), "h")
 
@@ -73,14 +80,18 @@ def test_0029_and_0030_on_old_data():
     _alembic("upgrade", "head")
 
     async def check(c):
-        got = {r["action"]: r["building_ids"] for r in await c.fetch("SELECT action, building_ids FROM audit_log")}
+        got = {r["action"]: r["building_ids"] for r in await c.fetch("SELECT action, building_ids FROM audit_log WHERE actor_name <> 'upgrade'")}
         assert got == {
             "old.building": [bld], "old.deleted_building": [gone], "old.room": [bld], "old.device": [bld], "old.policy": [bld],
             "old.loose_room": None, "old.loose_device": None, "old.school_policy": None, "old.gone_room": None,
             "old.other_org": None, "old.not_a_uuid": None, "old.no_target": None, "old.module": None,
             "first.explicit": [bld2], "new.null_device": None,
         }
-        assert await c.fetchval("SELECT count(*) FROM policies WHERE kind = 'dns'") == 0
+        assert json.loads(await c.fetchval("SELECT data FROM policies WHERE kind = 'dns'")) == {"blocked": ["games.example.com"]}
+        assert await c.fetchval("SELECT enabled FROM policy_assignments WHERE policy_id = $1", dns_pol) is False
+        note = await c.fetchrow("SELECT action, target_id, building_ids, details FROM audit_log WHERE actor_name = 'upgrade'")
+        assert (note["action"], note["target_id"], note["building_ids"]) == ("core.policy.update", str(dns_pol), [bld])
+        assert json.loads(note["details"])["dropped"] == ["not a domain", "com"]
         assert await c.fetchval("SELECT count(*) FROM policies WHERE kind = 'agentdns'") == 2
         assert await c.fetchval("SELECT permissions FROM api_tokens") == '["dns.blocklist.read"]'
         # the trigger is back on

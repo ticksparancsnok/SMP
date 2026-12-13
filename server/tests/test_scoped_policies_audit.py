@@ -321,9 +321,9 @@ async def test_assignment_listing_is_scoped(app, admin):
         assert rows == []
     async with login_scoped(app, "teach_a", [{"role": "teacher", "building_id": a}]) as t:
         assert set(await labels(t)) == {"org", "bA", "rA", "dA", "gA", "uA"}
-    # A room teacher keeps the legacy org-wide read.
+    # A room teacher reads as a teacher of the room's building.
     async with login_scoped(app, "teach_r", [{"role": "teacher", "room_id": ra}]) as t:
-        assert set(await labels(t)) == everything
+        assert set(await labels(t)) == {"org", "bA", "rA", "dA", "gA", "uA"}
     # A student has no access at all.
     async with login_scoped(app, "stud", [{"role": "student", "building_id": a}]) as s:
         assert (await s.get(f"{API}/policy-assignments")).status_code == 403
@@ -513,3 +513,24 @@ async def test_dashboard_has_no_other_building_data(app, admin, anon):
         assert w["core.users"]["data"]["unit_manager"] == 1
         assert w["core.temporary_policies"]["value"] == 4
         assert "core.failed_logins" in w
+
+
+async def test_computer_policies_cannot_be_assigned_to_groups_or_users(app, admin):
+    """The modules apply their policies per computer (room, building), never per logged-in user: an assignment to a
+    group or a user would look effective and do nothing, so it is refused. Other kinds stay free."""
+    g = await make_group("5.A")
+    u = await make_user("diak", [{"role": "student"}])
+    from smp.core.api.policies import COMPUTER_KINDS
+
+    assert {m.name for m in app.state.registry if m.policy_model is not None} - {"testpol"} <= COMPUTER_KINDS
+    for kind, data in (("dns", {"blocked": ["games.example"]}), ("agentdns", {}), ("classroom", {})):
+        r = await admin.post(f"{API}/policies", json={"kind": kind, "name": f"{kind}-5a", "data": data})
+        assert r.status_code == 201, r.text
+        for target_type, target_id in (("group", g), ("user", u)):
+            body = {"policy_id": r.json()["id"], "target_type": target_type, "target_id": target_id}
+            res = await admin.post(f"{API}/policy-assignments", json=body)
+            assert (res.status_code, res.json()["code"]) == (422, "core.policy.target_not_applied"), (kind, res.text)
+        await assign(admin, r.json(), "org")
+    free = await new_policy(admin, "free")
+    await assign(admin, free, "group", g)
+    await assign(admin, free, "user", u)

@@ -89,6 +89,10 @@ class User(UUIDPk, Timestamps, OrgScoped, Base):
     __tablename__ = "users"
     __table_args__ = (
         UniqueConstraint("org_id", "username"),
+        # One account per username within a school whatever the case, as in the domain (Kiss.Peter is
+        # kiss.peter there). Migration 0042 leaves it out of a database that already had two such names
+        # (it says which); the API refuses a new one either way (smp/core/usernames.py).
+        Index("uq_users_org_username_ci", "org_id", func.lower(text("username")), unique=True),
         # One account per e-mail address within a school (case-insensitive); e-mail is
         # optional. Directory sync will match accounts by it.
         Index(
@@ -98,6 +102,8 @@ class User(UUIDPk, Timestamps, OrgScoped, Base):
             unique=True,
             postgresql_where=text("email IS NOT NULL"),
         ),
+        # No password is NULL; an empty hash would be taken for one.
+        CheckConstraint("password_hash <> ''", name="password_hash_not_empty"),
     )
 
     username: Mapped[str] = mapped_column(String(128))
@@ -424,6 +430,9 @@ class AuthSession(UUIDPk, OrgScoped, Base):
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     ip: Mapped[str | None] = mapped_column(String(45))
     user_agent: Mapped[str | None] = mapped_column(String(400))
+    # Started before the cookie got its __Host- prefix: its old unprefixed cookie is still taken (until it
+    # expires). Every newer session is only found by the prefixed one (smp/core/context.py session_token).
+    unprefixed_cookie: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
 
 
 class ApiToken(UUIDPk, OrgScoped, Base):

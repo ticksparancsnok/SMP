@@ -26,14 +26,14 @@ async def test_buildings_and_modules_cards(app, admin):
     assert w["core.modules"]["value"] == on
     assert w["core.modules"]["data"] == {"on": on, "total": len(features)}
 
-    # A teacher sees no Modules card. Buildings are a school-wide read for org and room teachers (as GET /buildings),
-    # while a building-scoped teacher counts only their building.
+    # A teacher sees no Modules card. Buildings are a school-wide read for org teachers (as GET /buildings), while
+    # a building-scoped teacher, and a teacher of a room in a building, count only that building.
     async with login_scoped(app, "teach_org", [{"role": "teacher"}]) as t:
         tw = await widgets(t)
         assert "core.modules" not in tw and tw["core.buildings"]["value"] == 2
     async with login_scoped(app, "teach_room", [{"role": "teacher", "room_id": ra}]) as t:
         tw = await widgets(t)
-        assert tw["core.buildings"]["value"] == 2 and "core.modules" not in tw
+        assert tw["core.buildings"]["value"] == 1 and "core.modules" not in tw
     async with login_scoped(app, "teach_b", [{"role": "teacher", "building_id": a}]) as t:
         assert (await widgets(t))["core.buildings"]["value"] == 1
 

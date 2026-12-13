@@ -5,7 +5,8 @@
 """buildings: a real Building entity and scoped roles (manager, unit_manager)
 
 rooms.building (free text) becomes buildings + rooms.building_id: one building per
-distinct trimmed, non-empty text per organization. Roles can be assigned for a building,
+distinct trimmed, non-empty text per organization, whatever its case ("Main" and "main"
+are one building, named as most of its rooms spell it). Roles can be assigned for a building,
 groups can belong to buildings, policies / schedules can be owned by one, audit entries
 and software assignments can point at one, and agent join requests carry the building the
 installer typed.
@@ -84,10 +85,10 @@ def upgrade() -> None:
     op.execute(
         f"""
         INSERT INTO buildings (id, org_id, name, description, created_at, updated_at)
-        SELECT gen_random_uuid(), org_id, {_trim("building")}, '', now(), now()
+        SELECT gen_random_uuid(), org_id, mode() WITHIN GROUP (ORDER BY {_trim("building")}), '', now(), now()
         FROM rooms
         WHERE {_trim("building")} <> ''
-        GROUP BY org_id, {_trim("building")}
+        GROUP BY org_id, lower({_trim("building")})
         """
     )
     _add_building_fk("rooms", "SET NULL", index=True)
@@ -95,7 +96,7 @@ def upgrade() -> None:
         f"""
         UPDATE rooms SET building_id = b.id
         FROM buildings b
-        WHERE b.org_id = rooms.org_id AND b.name = {_trim("rooms.building")}
+        WHERE b.org_id = rooms.org_id AND lower(b.name) = lower({_trim("rooms.building")})
         """
     )
     op.drop_column("rooms", "building")

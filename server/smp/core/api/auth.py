@@ -18,7 +18,7 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import (
     AsyncSession,  # FastAPI resolves endpoint parameter types at runtime
 )
@@ -31,11 +31,14 @@ from smp.core.context import (
     check_origin,
     client_ip,
     get_ctx,
+    legacy_session_cookie_name,
     principal_for_user,
+    session_cookie_name,
+    session_token,
 )
 from smp.core.db import get_session, utcnow
 from smp.core.errors import AppError
-from smp.core.identity import LDAP_SOURCE, password_directory
+from smp.core.identity import LDAP_SOURCE, DirectoryPasswords, password_directory
 from smp.core.models import (
     AuditLog,
     AuthSession,
@@ -55,7 +58,8 @@ from smp.core.security import (
     password_needs_rehash,
     verify_password_async,
 )
-from smp.core.throttle import LoginThrottle
+from smp.core.throttle import LoginThrottle, name_digest
+from smp.core.usernames import username_key
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 log = logging.getLogger(__name__)
@@ -120,8 +124,9 @@ class MeOut(BaseModel):  # ruff: ignore[undocumented-public-class]
     roles: list[dict[str, str | None]]
     permissions: list[str]
     room_permissions: dict[str, list[str]]
-    # Building-level permissions per building (building-scoped roles only), and which
-    # building each room of those buildings is in (room id -> building id).
+    # Building-level permissions per building (of building-scoped roles, and of room-scoped
+    # ones for their room's building), and which building each room of those buildings is
+    # in (room id -> building id).
     building_permissions: dict[str, list[str]] = {}
     room_buildings: dict[str, str] = {}
     must_change_password: bool = False
@@ -151,6 +156,10 @@ def _audit_login(  # ruff: ignore[too-many-arguments, too-many-positional-argume
     ok: bool,
     reason=""
 ) -> None:
+    details: dict[str, str] = {"reason": reason} if reason else {}
+    if user is None and not ok:
+        # Not the name, but what finds its failure counter again after a restart (smp/core/throttle.py).
+        details["name_digest"] = name_digest(username)
     db.add(
         AuditLog(
             org_id=org_id,
@@ -160,7 +169,7 @@ def _audit_login(  # ruff: ignore[too-many-arguments, too-many-positional-argume
             action="core.auth.login" if ok else "core.auth.login_failed",
             target_type="user" if user else None,
             target_id=str(user.id) if user else None,
-            details={"reason": reason} if reason else {},
+            details=details,
             ip=client_ip(request),
             user_agent=(request.headers.get("user-agent") or "")[:400] or None,
         )
@@ -182,7 +191,7 @@ async def _start_session(db: AsyncSession, request: Request, response: Response,
         )
     )
     response.set_cookie(
-        settings.session_cookie_name,
+        session_cookie_name(),
         token,
         max_age=settings.session_ttl_hours * 3600,
         httponly=True,
@@ -190,6 +199,22 @@ async def _start_session(db: AsyncSession, request: Request, response: Response,
         samesite="strict",
         path="/",
     )
+    _delete_legacy_cookie(response)
+
+
+def _delete_legacy_cookie(response: Response) -> None:
+    """Drop the session cookie of the name before the __Host- prefix (context.session_token), if the browser has one."""
+    if legacy := legacy_session_cookie_name():
+        response.delete_cookie(legacy, path="/", secure=get_settings().cookie_secure, httponly=True, samesite="strict")
+
+
+def _find_user(candidates: list[User], typed: str) -> User | None:
+    """The account a login names: usernames don't differ by case (smp/core/usernames.py). A database from
+    before that rule may still hold two names differing only in case: then only the exact one is either."""
+    exact = [u for u in candidates if u.username == typed.strip()]
+    if exact:
+        return exact[0]
+    return candidates[0] if len(candidates) == 1 else None
 
 
 # How many seconds it takes to send a response for any kind of invalid login.
@@ -202,7 +227,6 @@ LOGIN_PENALTY_SECONDS: float = 1.0
 async def login(body: LoginIn, request: Request, response: Response, db: Annotated[AsyncSession, Depends(get_session)]) -> MeOut:  # ruff: ignore[line-too-long, undocumented-public-function]
     deadline = time.perf_counter() + LOGIN_PENALTY_SECONDS
 
-    registry = request.app.state.registry
     throttle: LoginThrottle = request.app.state.login_throttle
     bad = AppError(status.HTTP_401_UNAUTHORIZED, "auth.invalid_credentials", "invalid username or password")  # ruff: ignore[line-too-long]
     ip = client_ip(request) or "unknown"
@@ -225,22 +249,38 @@ async def login(body: LoginIn, request: Request, response: Response, db: Annotat
             raise unknown_unit()
         await asyncio.sleep(deadline - time.perf_counter())
         raise bad
-    if body.org and body.org != org.slug:  # a client that still names the school must name this host's
-        throttle.record_failure(body.username, org=org.id)
-        await asyncio.sleep(deadline - time.perf_counter())
-        raise bad
-    user = (
-        await db.execute(select(User).where(User.org_id == org.id, User.username == body.username))
-    ).scalar_one_or_none()
+    # Counted against the account until its outcome is recorded: parallel attempts are no extra guesses.
+    with throttle.checking(body.username, org.id):
+        return await _check_login(body, request, response, db, org, deadline)
+
+
+async def _check_login(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    body: LoginIn, request: Request, response: Response, db: AsyncSession, org: Organization, deadline: float
+) -> MeOut:
+    registry = request.app.state.registry
+    throttle: LoginThrottle = request.app.state.login_throttle
+    bad = AppError(status.HTTP_401_UNAUTHORIZED, "auth.invalid_credentials", "invalid username or password")  # ruff: ignore[line-too-long]
+    ip = client_ip(request) or "unknown"
+
+    # Whatever the case and surrounding spaces it is typed with (a phone writes "Anna"), as in the domain.
+    candidates = (
+        await db.execute(select(User).where(User.org_id == org.id, func.lower(User.username) == username_key(body.username)))
+    ).scalars().all()
+    user = _find_user(list(candidates), body.username)
 
     now = utcnow()
     ok, reason = False, "unknown or disabled user"
     refused: AppError | None = None  # a provider that can say more than "wrong": a locked or unreachable domain account
-    if (user is not None) and (not user.disabled):
-        provider = request.app.state.identity_providers.get(user.auth_source)
+    provider = request.app.state.identity_providers.get(user.auth_source) if user is not None else None
+    other_school = bool(body.org) and body.org != org.slug  # a client that still names the school must name this host's
+    if other_school:
+        reason = "the request names another school"
+    asked_dc = False  # the domain controller was asked (a domain user's check): it answered, or `refused` says it didn't
+    if (user is not None) and (not user.disabled) and (provider is not None) and not other_school:
+        asked_dc = user.auth_source == LDAP_SOURCE
         checked_hash = user.password_hash
         try:
-            ok = provider is not None and await provider.verify_password(user, body.password)
+            ok = await provider.verify_password(user, body.password)
         except AppError as e:
             refused, reason = e, e.code
         else:
@@ -255,10 +295,19 @@ async def login(body: LoginIn, request: Request, response: Response, db: Annotat
             current = await db.execute(select(User.password_hash).where(User.id == user.id).with_for_update())
             if current.scalar_one_or_none() != checked_hash:
                 ok, reason = False, "password changed meanwhile"
+    else:
+        # The same hashing, and the same wait for a free hash slot, as a wrong password (smp/core/security.py).
+        await verify_password_async(None, body.password)
 
     if not ok:
-        if refused is None or refused.status_code == status.HTTP_423_LOCKED:  # an unreachable domain is no guess
-            throttle.record_failure(body.username, org=org.id)
+        directory = request.app.state.identity_providers.get(LDAP_SOURCE)
+        if refused is None and not asked_dc and (outage := getattr(directory, "login_outage", None)) is not None:
+            # A unit with a domain whose controller is down answers every failed login with the same 503, not only
+            # those of domain accounts: else 401 against 503 would tell which names are domain accounts.
+            if (refused := await outage(org, body.password)) is not None:
+                reason = f"{reason}; {refused.code}"
+        # Counted alike whatever the answer: a 503 only for domain accounts would let their counters stand still.
+        throttle.record_failure(body.username, org=org.id)
         _audit_login(db, request, org.id, user, body.username, False, reason)
         try:
             await db.commit()
@@ -299,9 +348,9 @@ async def logout(request: Request, response: Response, db: AsyncSession = Depend
     user should still end up logged out (cookie cleared) instead of getting a 401."""
     settings = get_settings()
     check_origin(request)
-    if cookie := request.cookies.get(settings.session_cookie_name):
+    if cookie := session_token(request):
         sess = (
-            await db.execute(select(AuthSession).where(AuthSession.token_hash == hash_token(cookie)))
+            await db.execute(select(AuthSession).where(AuthSession.token_hash == hash_token(cookie[0])))
         ).scalar_one_or_none()
         if sess is not None:
             user = await db.get(User, sess.user_id)
@@ -318,7 +367,8 @@ async def logout(request: Request, response: Response, db: AsyncSession = Depend
             )
             await db.delete(sess)
             await db.commit()
-    response.delete_cookie(settings.session_cookie_name, path="/")
+    response.delete_cookie(session_cookie_name(), path="/", secure=settings.cookie_secure, httponly=True, samesite="strict")
+    _delete_legacy_cookie(response)
 
 
 @router.get("/me", response_model=MeOut)
@@ -355,6 +405,16 @@ async def change_password(body: PasswordChangeIn, response: Response, ctx: Ctx =
     if not throttle.allowed(ip, user.username, user.org_id):
         raise AppError(status.HTTP_429_TOO_MANY_REQUESTS, "auth.too_many_attempts", "too many attempts, try again later")
     throttle.record_attempt(ip)
+
+    # Counted against the account until its outcome is recorded, as in the login.
+    with throttle.checking(user.username, user.org_id):
+        await _change_password(body, response, ctx, user, domain, directory)
+
+
+async def _change_password(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    body: PasswordChangeIn, response: Response, ctx: Ctx, user: User, domain: bool, directory: DirectoryPasswords | None
+) -> None:
+    throttle: LoginThrottle = ctx.request.app.state.login_throttle
 
     async def wrong_current() -> NoReturn:
         throttle.record_failure(user.username, org=user.org_id)

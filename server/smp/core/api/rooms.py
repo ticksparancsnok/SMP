@@ -12,6 +12,7 @@ from sqlalchemy import column, func, select, table
 from smp.core.api import ORMModel
 from smp.core.context import Ctx, require
 from smp.core.errors import AppError
+from smp.core.inputs import FreeText, Name, not_null
 from smp.core.models import Building, Device, RoleAssignment, Room, TargetType
 from smp.core.policy import emit_policy_changed, remove_assignments_for
 
@@ -28,22 +29,28 @@ def _normalise_subnets(v: list[str] | None) -> list[str] | None:
     return [str(ipaddress.ip_network(s, strict=False)) for s in v]
 
 
+MAX_SUBNETS = 256
+
+
 class RoomIn(BaseModel):
-    name: str = Field(min_length=1, max_length=200)
+    name: Name
     building_id: uuid.UUID | None = None
-    description: str = ""
-    subnets: list[str] = []
+    description: FreeText = ""
+    subnets: list[str] = Field([], max_length=MAX_SUBNETS)
 
     v_subnets = field_validator("subnets")(_normalise_subnets)
 
 
 class RoomUpdate(BaseModel):
-    name: str | None = Field(None, min_length=1, max_length=200)
+    """Only what is sent changes; null only for building_id."""
+
+    name: Name | None = None
     building_id: uuid.UUID | None = None  # null moves the room out of its building
-    description: str | None = None
-    subnets: list[str] | None = None
+    description: FreeText | None = None
+    subnets: list[str] | None = Field(None, max_length=MAX_SUBNETS)
 
     v_subnets = field_validator("subnets")(_normalise_subnets)
+    v_null = field_validator("name", "description", "subnets", mode="before")(not_null)
 
 
 class RoomOut(ORMModel):
