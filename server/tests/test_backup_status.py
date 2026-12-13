@@ -179,6 +179,12 @@ def test_a_failed_run_is_reported_and_a_run_that_did_nothing_is_not(tmp_path):
     assert run_report(tmp_path / "b", "report_outcome 0") == []  # e.g. the lock was taken: nothing happened
 
 
+def test_the_reason_of_a_die_inside_a_command_substitution_reaches_the_card(tmp_path):
+    # (set -e inside: in a `|| true` context bash would ignore it and the run would go on past the first die)
+    calls = run_report(tmp_path, "set +e; (set -e; run_backup); true", "SMP_BACKUP_INTERVAL=daily\nSMP_BACKUP_KEEP_DAYS=abc\n")
+    assert calls[-1].endswith('--result=failed --message=SMP_BACKUP_KEEP_DAYS in .env is "abc": use a whole number of days, 1 or more')
+
+
 @pytest.mark.parametrize("fail", ["", "1"])
 def test_reporting_never_changes_the_exit_code_and_can_be_switched_off(tmp_path, fail):
     os.environ["STUB_FAIL"] = fail

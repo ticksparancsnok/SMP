@@ -60,6 +60,8 @@ windows = { version = "0.62", features = [
     "Win32_Security_Cryptography",            # DPAPI (key wrapping)
     "Win32_Storage_FileSystem",
     "Win32_System_Environment",               # %ProgramFiles% etc. in software rules
+    "Win32_System_Com",                       # the Start-menu shortcut (IShellLinkW, IPersistFile)
+    "Win32_System_Console",                   # the window: free the console of a double-click
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",                     # service <-> session helper
@@ -69,6 +71,7 @@ windows = { version = "0.62", features = [
     "Win32_System_StationsAndDesktops",       # keyboard/mouse block: back to the user's own desktop
     "Win32_System_SystemInformation",         # boot time (software: restart pending?)
     "Win32_System_Threading",                 # start the helper in the user's session
+    "Win32_UI_Controls",                      # the window: edit control messages (EM_SETSEL, ...)
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",        # remote control: SendInput
     "Win32_UI_Shell",                         # tray icon

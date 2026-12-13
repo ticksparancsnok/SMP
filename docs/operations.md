@@ -370,8 +370,11 @@ the unit: it is what the portal and `smp status` show (audited as `core.unit.ren
 
 **Computers (agent).** `./install.sh` also builds the Windows agent, and SMP offers it at
 `https://<smp address>/downloads/smp-agent.exe` (and under **Devices → Agent for
-Windows**, with its checksum): everything stays on your own server. On each PC run, as
-administrator, `smp-agent.exe install` (it asks for SMP's address). The
+Windows**, with its checksum): everything stays on your own server. The agent is built for
+the address `./install.sh` wrote as `SMP_AGENT_SERVER` in `.env` (the public name on hybrid and
+online, else the server's LAN address). On each PC double-click it (it asks for administrator
+rights and shows a small install window with that address filled in), or run, as administrator,
+`smp-agent.exe install` (`--server <address>` to use another). The
 PC then shows up in **Devices → Waiting for approval** with a fingerprint; approve it
 if the fingerprint matches what the PC printed, and put it in a room (fixed, or
 "by network" for laptops that move between rooms/VLANs). Teachers then see the room's
@@ -379,7 +382,10 @@ screens on the **Monitoring** page, while the page is open; the PCs show an SMP 
 icon all the time, in colour while their screen is being viewed. After that first
 install the agents update themselves to the version SMP offers (it comes with every SMP
 update; **Settings → Device agents** can switch it off), and reconnect by themselves
-when SMP was away. See [agent/README.md](../agent/README.md).
+when SMP was away. **Delete** on a PC's row, `smp-agent.exe uninstall` and the **Uninstall** button of
+the Start-menu entry **SMP Agent** remove it completely: the PC leaves SMP's domain, gets its own DNS
+back, the agent and its files go, and SMP removes the device and its computer account (**Retire**
+keeps the agent). See [agent/README.md](../agent/README.md).
 
 ## Software
 

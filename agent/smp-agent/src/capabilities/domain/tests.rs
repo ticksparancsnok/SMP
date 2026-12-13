@@ -162,6 +162,8 @@ fn the_whole_story_join_wait_restart_joined() {
     assert_eq!(rig.os.with(|o| o.joined_with.clone()), vec![blob()], "the decoded blob went to Windows");
     assert!(rig.os.with(|o| o.wait_for_network_set), "SyncForegroundPolicy");
     assert_eq!(rig.api.states(), ["joined_pending_reboot"]);
+    let saved = Store::new(rig.dir.path()).load();
+    assert_eq!((saved.joined_domain.as_deref(), saved.joined_netbios.as_deref()), (Some("example.test"), Some("EXAMPLE")));
     for _ in 0..5 {
         rig.step(30);
     }
@@ -504,6 +506,121 @@ fn the_whole_leave_story_unjoin_wait_restart_left() {
 }
 
 #[test]
+fn reporting_left_forgets_the_domain_this_agent_joined() {
+    let mut rig = Rig::joined_and_told_to_leave();
+    let mut saved = Store::new(rig.dir.path()).load();
+    saved.joined_domain = Some("example.test".into());
+    Store::new(rig.dir.path()).save(&saved).unwrap();
+    rig.step(1);
+    assert_eq!(Store::new(rig.dir.path()).load().joined_domain.as_deref(), Some("example.test"), "kept until the restart");
+    rig.os.reboot();
+    rig.step(60);
+    assert_eq!(rig.api.states().last().map(String::as_str), Some("left"));
+    let saved = Store::new(rig.dir.path()).load();
+    assert_eq!((saved.joined_domain, saved.joined_netbios), (None, None));
+}
+
+#[test]
+fn a_member_of_our_domain_is_remembered_as_joined_by_smp_whoever_joined_it() {
+    for leaving in [false, true] {
+        let mut rig = Rig::new();
+        rig.leaving = leaving;
+        rig.os.with(|o| o.membership = Membership::Domain("EXAMPLE".into()));
+        rig.configure(true);
+        rig.step(1);
+        let saved = Store::new(rig.dir.path()).load();
+        assert_eq!((saved.joined_domain.as_deref(), saved.joined_netbios.as_deref()), (Some("example.test"), Some("EXAMPLE")));
+    }
+}
+
+#[test]
+fn nothing_is_remembered_for_another_domain_or_without_a_domain_config() {
+    let mut rig = Rig::new();
+    rig.os.with(|o| o.membership = Membership::Domain("SCHOOL".into()));
+    rig.step(1);
+    assert_eq!(Store::new(rig.dir.path()).load().joined_domain, None);
+    rig.os.with(|o| o.membership = Membership::Domain("EXAMPLE".into()));
+    rig.engine.apply(Parsed::Off);
+    rig.step(1);
+    assert_eq!(Store::new(rig.dir.path()).load().joined_domain, None);
+}
+
+#[test]
+fn a_join_waiting_for_its_restart_is_not_unjoined_by_a_manual_uninstall() {
+    use super::{leave_on_uninstall, UninstallLeave};
+    let (os, api, dir) = uninstall_rig("EXAMPLE", Some(("example.test", "EXAMPLE")));
+    os.with(|o| o.membership = Membership::NotJoined);
+    let mut saved = Store::new(dir.path()).load();
+    saved.pending = Some(super::engine::pending_now(os.backend().as_ref(), "example.test"));
+    Store::new(dir.path()).save(&saved).unwrap();
+    assert_eq!(leave_on_uninstall(os.backend().as_ref(), Some(&api), dir.path()), UninstallLeave::JoinWaiting("example.test".into()));
+    assert_eq!((os.with(|o| o.leaves), api.with(|a| a.reports.len())), (0, 0));
+    os.reboot(); // the restart happened and the join didn't take
+    assert_eq!(leave_on_uninstall(os.backend().as_ref(), Some(&api), dir.path()), UninstallLeave::NotInDomain);
+}
+
+/// A PC in `member_of`, joined by an agent that noted `joined` (domain, netbios), for the manual uninstall.
+fn uninstall_rig(member_of: &str, joined: Option<(&str, &str)>) -> (FakeOs, FakeApi, tempfile::TempDir) {
+    let (os, api, dir) = (FakeOs::new(), FakeApi::new(), tempfile::tempdir().unwrap());
+    os.with(|o| o.membership = Membership::Domain(member_of.into()));
+    let saved = super::store::Saved {
+        joined_domain: joined.map(|j| j.0.into()),
+        joined_netbios: joined.map(|j| j.1.into()),
+        ..Default::default()
+    };
+    Store::new(dir.path()).save(&saved).unwrap();
+    (os, api, dir)
+}
+
+#[test]
+fn a_manual_uninstall_leaves_the_domain_this_agent_joined() {
+    use super::{leave_on_uninstall, UninstallLeave};
+    let (os, api, dir) = uninstall_rig("EXAMPLE", Some(("example.test", "EXAMPLE")));
+    let outcome = leave_on_uninstall(os.backend().as_ref(), Some(&api), dir.path());
+    assert_eq!(outcome, UninstallLeave::Left { domain: "example.test".into(), report: Ok(()) });
+    assert_eq!((os.with(|o| o.leaves), os.with(|o| o.restarts.len())), (1, 0), "no restart from the CLI");
+    assert_eq!(api.states(), ["left_pending_reboot"]);
+    assert_eq!(api.with(|a| a.reports[0].domain.clone()), Some("example.test".into()));
+    let saved = Store::new(dir.path()).load();
+    assert!(saved.leave_pending.is_some(), "the engine finishes the report after the restart");
+    // a second run (the remote uninstall after the service left) doesn't unjoin again
+    let again = leave_on_uninstall(os.backend().as_ref(), Some(&api), dir.path());
+    assert_eq!(again, UninstallLeave::AlreadyLeaving("EXAMPLE".into()));
+    assert_eq!(os.with(|o| o.leaves), 1);
+}
+
+#[test]
+fn a_manual_uninstall_leaves_alone_what_this_agent_did_not_join() {
+    use super::{leave_on_uninstall, UninstallLeave};
+    for (member_of, joined, older) in [
+        ("SCHOOL", Some(("example.test", "EXAMPLE")), false), // another (external) domain
+        ("EXAMPLE", None, true),                              // joined by hand or by an older agent
+    ] {
+        let (os, api, dir) = uninstall_rig(member_of, joined);
+        let outcome = leave_on_uninstall(os.backend().as_ref(), Some(&api), dir.path());
+        assert_eq!(outcome, UninstallLeave::Stays { domain: member_of.into(), by_older_agent: older });
+        assert_eq!((os.with(|o| o.leaves), api.with(|a| a.reports.len())), (0, 0));
+    }
+    let (os, api, dir) = uninstall_rig("EXAMPLE", Some(("example.test", "EXAMPLE")));
+    os.with(|o| o.membership = Membership::NotJoined);
+    assert_eq!(leave_on_uninstall(os.backend().as_ref(), Some(&api), dir.path()), UninstallLeave::NotInDomain);
+}
+
+#[test]
+fn a_failed_leave_or_report_never_stops_the_uninstall() {
+    use super::{leave_on_uninstall, UninstallLeave};
+    let (os, api, dir) = uninstall_rig("EXAMPLE", Some(("example.test", "EXAMPLE")));
+    os.with(|o| o.leave_result = Err("error 5: access denied".into()));
+    assert!(matches!(leave_on_uninstall(os.backend().as_ref(), Some(&api), dir.path()), UninstallLeave::Failed(e) if e.contains("access denied")));
+    assert_eq!(Store::new(dir.path()).load().leave_pending, None, "nothing was left, so no note");
+    os.with(|o| o.leave_result = Ok(()));
+    api.with(|a| a.report_fails = true);
+    let outcome = leave_on_uninstall(os.backend().as_ref(), Some(&api), dir.path());
+    assert!(matches!(outcome, UninstallLeave::Left { report: Err(_), .. }));
+    assert!(Store::new(dir.path()).load().leave_pending.is_some());
+}
+
+#[test]
 fn an_agent_restart_mid_leave_resumes_without_a_second_unjoin() {
     let mut rig = Rig::joined_and_told_to_leave();
     rig.os.with(|o| o.sessions = Ok(vec![Rig::working()]));
@@ -576,7 +693,8 @@ fn a_failing_unjoin_is_reported_and_retried_with_backoff_never_restarting() {
     rig.step(40);
     assert_eq!(rig.os.with(|o| o.leaves), 3);
     assert_eq!(rig.restarts(), 0);
-    assert!(!rig.dir.path().join("domainjoin.json").exists(), "nothing pending");
+    let saved = Store::new(rig.dir.path()).load();
+    assert_eq!((saved.pending, saved.leave_pending), (None, None), "nothing pending");
     // it works at last
     rig.os.with(|o| o.leave_result = Ok(()));
     rig.step(30 * 60);

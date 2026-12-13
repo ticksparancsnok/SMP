@@ -923,22 +923,27 @@ pc_server() {
     local mode host; mode=$(env_get SMP_ACCESS_MODE); host=$(env_get SMP_PUBLIC_HOSTNAME)
     if { [ "$mode" = hybrid ] || [ "$mode" = online ]; } && [ -n "$host" ]; then printf '%s%s' "$host" "$(public_port_suffix)"; else printf '%s' "$1"; fi
 }
-# lan_agent_name NAMES LAN_IP: which of SMP's names (comma separated, SMP_SERVER_NAMES) the PCs on the LAN should give
-# the agent: an IPv4 address (LAN_IP if it is one of them), else a name with a dot (not .local); status 1 if there is
-# none. Never a one-word host name: the school's DNS (the sinkhole) can't answer it, so Windows asks the LAN instead
-# (LLMNR, NetBIOS), where any machine can answer for it. Loopback and wildcards are no address for a PC.
-lan_agent_name() {
-    local n ip="" fqdn=""
-    for n in ${1//,/ }; do
-        case $n in localhost | 127.* | *'*'* | *.local) continue ;; esac
-        if [[ $n =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
-            if [ -z "$ip" ] || [ "$n" = "$2" ]; then ip=$n; fi
-        elif [ -z "$fqdn" ] && [[ $n == *.* ]]; then
-            fqdn=$n
-        fi
+# url_port NAME -> ":port" (or nothing) to put after NAME; status 1 if NAME can't be reached that way. SMP_HTTPS_PORT is the port
+# published on THIS host. The public name is reached on SMP_PUBLIC_PORT (default 443: frp, or the router's forward); and a stack bound
+# to 127.x (tools/new-school.sh) answers on this host only, not on the host's own names and addresses.
+url_port() {
+    local https_port bind_addr; https_port=$(env_get SMP_HTTPS_PORT); https_port=${https_port:-443}; bind_addr=$(env_get SMP_BIND_ADDR)
+    if [ "$(env_get SMP_ACCESS_MODE)" != local ] && [ "$1" = "$(env_get SMP_PUBLIC_HOSTNAME)" ]; then public_port_suffix; return 0; fi
+    case $1 in *'*'*) return 1 ;; esac  # a wildcard (several schools) is no address
+    case $bind_addr in 127.*) case $1 in localhost|127.0.0.1) ;; *) return 1 ;; esac ;; esac
+    [ "$https_port" = 443 ] || printf ':%s' "$https_port"
+}
+# first_lan_name: the first of SMP's names (the global `names`, SMP_SERVER_NAMES) that PCs can reach, with its port: the summary's
+# first address; localhost when there is no other. Never a one-word host name: the school's DNS (the sinkhole) can't answer it,
+# so Windows asks the LAN instead (LLMNR, NetBIOS), where any machine can answer for it.
+first_lan_name() {
+    local n p
+    for n in ${names//,/ }; do
+        case $n in localhost|127.0.0.1) continue ;; esac
+        [[ $n == *.* ]] || continue  # a one-word host name (an IPv4 address has dots)
+        if p=$(url_port "$n"); then printf '%s%s' "$n" "$p"; return 0; fi
     done
-    n=${ip:-$fqdn}
-    [ -n "$n" ] && printf '%s' "$n"
+    printf 'localhost%s' "$(url_port localhost)"
 }
 # policies_seed JOIN: first-time setup only, after the domain controller is healthy (a re-run or an upgrade never gets here):
 # with JOIN=yes the whole-school Agent DNS and Domain join policies, and in any case a Tunnel policy when the PCs reach the
@@ -1481,6 +1486,10 @@ if [ -f tools/preflight.sh ]; then
         warn "since the last build can't be built without them (check this server's DNS, firewall or proxy)."
     fi
 fi
+# The address PCs use for the server, compiled into the Windows agent (a build argument of the server image: `install` without
+# --server uses it, the install window shows it). Written on every run, so a change of access mode changes the next build.
+# shortcut: several schools (units) share the base install's agent build, so they get this address; their PCs pass --server.
+env_set SMP_AGENT_SERVER "$(pc_server "$(first_lan_name)")"
 step "Building the containers (the first build compiles the Windows agent too: allow 5-10 minutes, more on a small machine)"
 # The server image (the Windows agent, Rust) first, then the rest: one large compile at a time, so a
 # small machine doesn't run out of memory (the compilers size their jobs to it: tools/build-jobs.sh).
@@ -1634,41 +1643,25 @@ else
 fi
 
 # ------------------------------------------------------------------ summary
-https_port=$(env_get SMP_HTTPS_PORT)
-https_port=${https_port:-443}
 access_mode=$(env_get SMP_ACCESS_MODE)
 public_host=$(env_get SMP_PUBLIC_HOSTNAME)
-bind_addr=$(env_get SMP_BIND_ADDR)
-# SMP_HTTPS_PORT is the port published on THIS host. The public name is reached on SMP_PUBLIC_PORT (default 443: frp, or the router's forward); and a
-# stack bound to 127.x (tools/new-school.sh) answers on this host only, not on the host's own names and addresses.
-url_port() {  # url_port NAME -> ":port" (or nothing) to put after NAME; status 1 if NAME can't be reached that way
-    if [ "$access_mode" != local ] && [ "$1" = "$public_host" ]; then public_port_suffix; return 0; fi
-    case $1 in *'*'*) return 1 ;; esac  # a wildcard (several schools) is no address
-    case $bind_addr in 127.*) case $1 in localhost|127.0.0.1) ;; *) return 1 ;; esac ;; esac
-    [ "$https_port" = 443 ] || printf ':%s' "$https_port"
-}
 step "Done"
 say "School:      $school"
 say "Version:     SMP $(sh tools/version.sh release)"
 say "Open SMP:    https://localhost$(url_port localhost)/"
 for n in ${names//,/ }; do
     case $n in localhost|127.0.0.1) continue ;; esac
-    if p=$(url_port "$n"); then
-        say "             https://$n$p/"
-    fi
+    if p=$(url_port "$n"); then say "             https://$n$p/"; fi
 done
 say ""
-# The public name on hybrid/online, else the LAN address (lan_agent_name: never a one-word host name).
-agent_name=$(lan_agent_name "$names" "$lan") && agent_port=$(url_port "$agent_name") || agent_name="" agent_port=""
-pc_addr=$(pc_server "${agent_name:+$agent_name$agent_port}")
-if [ -n "$pc_addr" ]; then
-    say "PC agent:    https://$pc_addr/downloads/smp-agent.exe   (Windows 10/11; built with this server)"
-    say "             on each PC, as administrator: smp-agent.exe install --server $pc_addr"
-else
-    warn "PC agent:    SMP_SERVER_NAMES has no address the PCs can use (only localhost or one-word host names):"
-    warn "             add this server's LAN IP address to SMP_SERVER_NAMES in .env, run ./install.sh again, then on"
-    warn "             each PC, as administrator: smp-agent.exe install --server <that address>"
-fi
+pc_addr=$(env_get SMP_AGENT_SERVER)  # what was built into the agent (see "Building the containers"): the public name on hybrid/online, else the first LAN name
+say "PC agent:    https://$pc_addr/downloads/smp-agent.exe   (Windows 10/11; built with this server)"
+say "             on each PC, as administrator: smp-agent.exe install --server $pc_addr"
+case $pc_addr in
+    localhost* | 127.*)
+        warn "             SMP_SERVER_NAMES has no address the PCs can use (only localhost or one-word host names): add this"
+        warn "             server's LAN IP address to SMP_SERVER_NAMES in .env and run ./install.sh again (the agent is built for it)" ;;
+esac
 say "             (also in SMP: Devices -> Agent for Windows)"
 say ""
 if [ "$dns_port" = 53 ]; then

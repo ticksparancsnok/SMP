@@ -102,6 +102,8 @@ services:
         SMP_BUILD_JOBS: ${SMP_BUILD_JOBS:-}
         # 1: build the agent without the device tunnel when wintun.dll can't be downloaded (else the build fails)
         SMP_AGENT_NO_TUNNEL: ${SMP_AGENT_NO_TUNNEL:-}
+        # the address the Windows agent is built for (./install.sh writes it; agent/smp-agent/build.rs)
+        SMP_AGENT_SERVER: ${SMP_AGENT_SERVER:-}
     environment:
       # The password (SMP_DB_PASSWORD in .env) is not in the URL: it comes from the smp_db_password secret.
       SMP_DATABASE_URL: postgresql+asyncpg://smp@db:5432/smp

@@ -223,6 +223,18 @@ async def update_device(
     return d
 
 
+async def _ask_retiring(ctx: Ctx, d: Device) -> bool:
+    """Ask every module that is on whether the device must stay (Module.device_retiring: the PC leaves the domain first).
+    True: something waits; the caller sets `retiring_at`."""
+    org = await ctx.get_org()
+    waiting = False
+    async with ctx.db.begin_nested():  # all or nothing: a hook that raises leaves no earlier hook's change behind
+        for mod in ctx.registry:  # every on module is asked, so each one starts what it must
+            if module_on(ctx.registry, org, mod.name) and await mod.device_retiring(ctx.db, d):
+                waiting = True
+    return waiting
+
+
 @router.post("/{device_id}/retire", response_model=DeviceOut)
 async def retire_device(
     device_id: uuid.UUID, force: bool = False, ctx: Ctx = Depends(require("core.devices.write", any_room=True))
@@ -234,13 +246,7 @@ async def retire_device(
     _check_write_in(ctx, d.room_id)
     if d.status != DeviceStatus.ACTIVE:
         raise AppError(status.HTTP_409_CONFLICT, "core.device.not_active", "only an active device can be retired", status=d.status)
-    waiting = False
-    if not force:
-        org = await ctx.get_org()
-        async with ctx.db.begin_nested():  # all or nothing: a hook that raises leaves no earlier hook's change behind
-            for mod in ctx.registry:  # every on module is asked, so each one starts what it must
-                if module_on(ctx.registry, org, mod.name) and await mod.device_retiring(ctx.db, d):
-                    waiting = True
+    waiting = not force and await _ask_retiring(ctx, d)
     if waiting:
         d.retiring_at = datetime.now(UTC)
     else:
@@ -258,7 +264,7 @@ async def cancel_retire(device_id: uuid.UUID, ctx: Ctx = Depends(require("core.d
     _check_write_in(ctx, d.room_id)
     if d.retiring_at is None:
         raise AppError(status.HTTP_409_CONFLICT, "core.device.not_retiring", "this device is not being retired")
-    d.retiring_at = None
+    d.retiring_at = d.uninstall_requested_at = None  # an uninstall that waited for the leave is cancelled with it
     ctx.audit("core.device.retire_cancel", d, {"hostname": d.hostname})
     ctx.emit("core.device.updated", _event(d))
     await ctx.commit()
@@ -272,7 +278,7 @@ async def reactivate_device(device_id: uuid.UUID, ctx: Ctx = Depends(require("co
     _check_write_in(ctx, d.room_id)
     if d.status != DeviceStatus.RETIRED:
         raise AppError(status.HTTP_409_CONFLICT, "core.device.not_retired", "only a retired device can be reactivated", status=d.status)
-    d.status, d.retiring_at = DeviceStatus.ACTIVE, None
+    d.status, d.retiring_at, d.uninstall_requested_at = DeviceStatus.ACTIVE, None, None
     ctx.audit("core.device.reactivate", d, {"hostname": d.hostname})
     ctx.emit("core.device.updated", _event(d))
     await ctx.commit()
@@ -281,6 +287,8 @@ async def reactivate_device(device_id: uuid.UUID, ctx: Ctx = Depends(require("co
 
 async def remove_device(ctx: Ctx, d: Device, details: dict | None = None, actor: tuple[str, str] | None = None) -> None:
     """Delete a device with its assignments, audited and announced (shared with the agent's "I was uninstalled")."""
+    for mod in ctx.registry:  # while the device's rows still exist (the directory notes the PC left the domain)
+        await mod.device_removing(ctx.db, d)
     removed = await remove_assignments_for(ctx, TargetType.DEVICE, d.id)
     ctx.audit("core.device.delete", d, {"hostname": d.hostname, "removed_assignments": removed, **(details or {})}, actor=actor)
     ctx.emit("core.device.deleted", _event(d))
@@ -291,28 +299,28 @@ async def remove_device(ctx: Ctx, d: Device, details: dict | None = None, actor:
 
 @router.delete("/{device_id}", status_code=204, response_model=None, responses={202: {"model": DeviceOut}})
 async def delete_device(
-    device_id: uuid.UUID, response: Response, uninstall_agent: bool = False,
-    ctx: Ctx = Depends(require("core.devices.write", any_room=True)),
+    device_id: uuid.UUID, response: Response, ctx: Ctx = Depends(require("core.devices.write", any_room=True)),
 ) -> DeviceOut | None:
-    """Delete a device (204). With `uninstall_agent=true` the PC's agent is asked to uninstall itself first (202,
-    the device): it stays, with `uninstall_requested_at` set, until the agent confirms, which deletes it. Only an
-    active device whose agent reports the "uninstall" capability may be asked (else 409). A plain DELETE always
-    deletes at once, also while an uninstall is pending (the way out when the PC never comes back)."""
+    """Delete a device. An active device whose agent reports the "uninstall" capability is wiped first (202, the
+    device): the PC leaves the domain if SMP joined it, its agent uninstalls itself and removes its files, and the
+    agent's confirmation deletes the device. Meanwhile it stays, with `uninstall_requested_at` set. A PC that SMP
+    joined to its domain leaves it first (`retiring_at` is set meanwhile: the agent is told to uninstall once it has
+    left, see Module.uninstall_blocked). Everything else (an old agent, a retired device) is deleted at once (204),
+    and so is a device whose uninstall is already pending: the way out when the PC never comes back.
+    (Retire keeps the agent installed.)"""
     d = await ctx.get(Device, device_id)
     _check_write_in(ctx, d.room_id)
-    if not uninstall_agent:
+    if d.status != DeviceStatus.ACTIVE or "uninstall" not in (d.agent_capabilities or []) or d.uninstall_requested_at is not None:
         await remove_device(ctx, d)
         return None
-    if d.status != DeviceStatus.ACTIVE:
-        raise AppError(status.HTTP_409_CONFLICT, "core.device.not_active", "only an active device's agent can be uninstalled", status=d.status)
-    if "uninstall" not in (d.agent_capabilities or []):
-        raise AppError(status.HTTP_409_CONFLICT, "core.device.uninstall_unsupported",
-                       "this device's agent is too old to uninstall itself: update it first, or remove the device without it")
-    if d.uninstall_requested_at is None:
-        d.uninstall_requested_at = datetime.now(UTC)
-        ctx.audit("core.device.uninstall_request", d, {"hostname": d.hostname})
-        ctx.emit("core.device.updated", _event(d))  # wakes the PC's long-polling heartbeat
-        await ctx.commit()
+    d.uninstall_requested_at = datetime.now(UTC)
+    # The agent that can't leave uninstalls at once; the audit says which way it went.
+    leaving = "domain_leave" in (d.agent_capabilities or []) and await _ask_retiring(ctx, d)
+    if leaving:
+        d.retiring_at = d.retiring_at or d.uninstall_requested_at
+    ctx.audit("core.device.uninstall_request", d, {"hostname": d.hostname, "leaving_domain": leaving})
+    ctx.emit("core.device.updated", _event(d))  # wakes the PC's long-polling heartbeat
+    await ctx.commit()
     response.status_code = status.HTTP_202_ACCEPTED
     return DeviceOut.model_validate(d)
 

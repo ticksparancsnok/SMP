@@ -283,8 +283,6 @@ const en = {
   'code.core.device.retiring': 'This device is being retired: cancel the retire first.',
   'code.core.device.not_retired': 'Only a retired device can be reactivated.',
   'code.core.device.use_retire_actions': 'A device is retired and reactivated with the Retire and Reactivate buttons, not with the status field.',
-  'code.core.device.uninstall_unsupported':
-    'This device’s agent is too old to uninstall itself. Update it first, or remove the device without that option.',
   'code.classroom.bad_layout': 'Invalid seating plan: every computer must be in this room, each in its own cell.',
   'code.classroom.no_frame': 'No current screen.',
   'code.classroom.bad_logo': 'The logo must be a PNG image of at most {max_side}×{max_side} pixels.',
@@ -609,6 +607,13 @@ const en = {
   'devices.none': '– none –',
   'devices.notes': 'Notes',
   'devices.confirm_delete': 'Are you sure you want to delete the device {hostname}?',
+  'devices.confirm_delete_wipe':
+    'Delete the device {hostname}? The PC leaves the domain (if SMP joined it), its DNS is reset and the agent and its files are removed; then the device disappears from SMP. To keep the agent on the PC, retire the device instead.',
+  'devices.confirm_delete_old':
+    'Delete the device {hostname}? This agent is too old to remove itself: the device is removed from SMP at once; uninstall the agent on the PC by hand.',
+  'devices.confirm_remove_now':
+    'Remove {hostname} from SMP now, without waiting for the PC? If the PC comes back later, it has to be set up again.',
+  'devices.remove_now': 'Remove now',
   'devices.effective_title': 'Effective policies: {hostname}',
   'devices.effective_intro': 'What applies to this device right now, per module, and which assignment it comes from.',
   'devices.no_effective': 'No policy applies.',
@@ -728,17 +733,16 @@ const en = {
   'devices.retiring': 'Retiring: waiting for the PC to leave the domain and restart',
   'devices.retiring_short': 'Retiring',
   'devices.uninstalling': 'Uninstalling…',
-  'devices.uninstalling_title': 'Waiting for the PC to uninstall its agent; the device is deleted when it has. Remove it again to delete it now.',
-  'devices.remove_uninstall': 'Also uninstall the agent from the PC',
-  'devices.remove_uninstall_hint':
-    'The PC removes its agent the next time it contacts the server, and the device is then deleted. Until then it stays in the list as “Uninstalling…”. If the PC never comes back, remove the device again without this option.',
-  'devices.remove_uninstall_old': 'Its agent is too old for this: update it first.',
+  'devices.leaving_uninstalling': 'Leaving the domain, then uninstalling',
+  'devices.leaving_uninstalling_title':
+    'The PC first leaves the domain and restarts (its account is deleted from the domain with the device), then its agent is uninstalled and the device is deleted. Use Remove now to delete it at once.',
+  'devices.uninstalling_title': 'Waiting for the PC to uninstall its agent; the device is deleted when it has. Use Remove now to delete it at once.',
   'devices.confirm_retire':
     'Retire {hostname}? If the PC is in the domain, it first leaves the domain and restarts (when nobody is logged on, or at the nightly restart, so this can take a while and has no time limit). Only then is it retired. Afterwards only local accounts can log on to it.',
   'devices.confirm_force_retire':
     'Force retire {hostname}? It is retired at once, without waiting. If it is in the domain, it STAYS in the domain (its agent is too old to leave, or the PC is off), and its agent stops being served. Use this only for an old agent or a dead PC.',
   'devices.confirm_cancel_retire':
-    'Stop retiring {hostname}? If it has already left the domain, it joins the domain again.',
+    'Stop retiring {hostname}? If it has already left the domain, it joins the domain again. A pending agent uninstall is cancelled too.',
   'devices.confirm_reactivate':
     'Reactivate {hostname}? The PC comes back and its agent resumes with its old key, with no new approval. If it was in the domain, it joins the domain again.',
   'devices.status_retired_hint': 'A retired device is brought back with the Reactivate button.',

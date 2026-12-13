@@ -25,6 +25,26 @@ pub struct Saved {
     /// which would be wrong for a leave. (Same shape: the restart detection is shared.)
     #[serde(default)]
     pub leave_pending: Option<Pending>,
+    /// SMP's own domain the PC is a member of (the DNS name), set by the engine when it joins the
+    /// PC or sees it a member of the domain the server's config names (the server only configures
+    /// its own DC), kept until the PC reports `left`. A manual uninstall leaves only that domain.
+    #[serde(default)]
+    pub joined_domain: Option<String>,
+    /// The NetBIOS name of that domain, if the server gave one (Windows usually reports it
+    /// instead of the DNS name).
+    #[serde(default)]
+    pub joined_netbios: Option<String>,
+}
+
+impl Saved {
+    /// Is `name` (what Windows says the PC is a member of) the domain this agent joined?
+    /// Same matching as `DomainConfig::is_ours`.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))] // only `smp-agent uninstall` (Windows) calls it
+    pub fn joined_by_us(&self, name: &str) -> bool {
+        let (name, Some(domain)) = (name.trim(), self.joined_domain.as_deref()) else { return false };
+        let short = self.joined_netbios.as_deref().unwrap_or_else(|| domain.split('.').next().unwrap_or(""));
+        !name.is_empty() && (name.eq_ignore_ascii_case(domain) || name.eq_ignore_ascii_case(short))
+    }
 }
 
 pub struct Store {
@@ -68,6 +88,8 @@ mod tests {
             pending: Some(Pending { domain: "d".into(), uptime_s: 5, boot_unix: 6, joined_unix: 7, restart_requested: true }),
             last_join_unix: Some(7),
             leave_pending: Some(Pending { domain: "d".into(), uptime_s: 8, boot_unix: 9, joined_unix: 10, restart_requested: false }),
+            joined_domain: Some("ad.example.org".into()),
+            joined_netbios: Some("EXAMPLE".into()),
         };
         store.save(&saved).unwrap();
         assert_eq!(store.load(), saved);
@@ -84,5 +106,21 @@ mod tests {
         std::fs::write(dir.path().join("domainjoin.json"), br#"{"last_join_unix": 7}"#).unwrap();
         let saved = Store::new(dir.path()).load();
         assert_eq!((saved.last_join_unix, saved.leave_pending), (Some(7), None));
+        assert_eq!((saved.joined_domain, saved.joined_netbios), (None, None));
+    }
+
+    #[test]
+    fn only_the_domain_this_agent_joined_counts() {
+        let saved = |domain: Option<&str>, netbios: Option<&str>| Saved {
+            joined_domain: domain.map(Into::into),
+            joined_netbios: netbios.map(Into::into),
+            ..Saved::default()
+        };
+        let ours = saved(Some("ad.example.org"), Some("EXAMPLE"));
+        assert!(ours.joined_by_us("example") && ours.joined_by_us("AD.Example.ORG"));
+        assert!(!ours.joined_by_us("OTHER") && !ours.joined_by_us("") && !ours.joined_by_us("ad"));
+        let no_netbios = saved(Some("ad.example.org"), None);
+        assert!(no_netbios.joined_by_us("AD") && !no_netbios.joined_by_us("EXAMPLE"));
+        assert!(!saved(None, Some("EXAMPLE")).joined_by_us("EXAMPLE"), "joined by an older agent or by hand");
     }
 }

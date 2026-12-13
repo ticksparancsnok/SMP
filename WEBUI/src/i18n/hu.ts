@@ -277,8 +277,6 @@ const hu: Dictionary = {
   'code.core.device.retiring': 'Az eszköz kivezetése folyamatban van: előbb szakítsd meg a kivezetést.',
   'code.core.device.not_retired': 'Csak kivezetett eszközt lehet újra aktiválni.',
   'code.core.device.use_retire_actions': 'Az eszközt a Kivezetés és az Újraaktiválás gombbal lehet kivezetni és visszahozni, nem az állapot mezővel.',
-  'code.core.device.uninstall_unsupported':
-    'Ennek az eszköznek az ügynöke túl régi ahhoz, hogy magát eltávolítsa. Frissítsd előbb, vagy az eszközt ezen opció nélkül töröld.',
   'code.classroom.bad_layout': 'Érvénytelen ülésrend: minden gépnek ebben a teremben, külön cellában kell lennie.',
   'code.classroom.no_frame': 'Nincs friss képernyőkép.',
   'code.classroom.bad_logo': 'A logónak legfeljebb {max_side}×{max_side} pixeles PNG képnek kell lennie.',
@@ -602,6 +600,13 @@ const hu: Dictionary = {
   'devices.none': '– nincs –',
   'devices.notes': 'Megjegyzés',
   'devices.confirm_delete': 'Biztosan törlöd a gépet: {hostname}?',
+  'devices.confirm_delete_wipe':
+    'Törlöd a(z) {hostname} gépet? A gép elhagyja a tartományt (ha az SMP léptette be), a DNS-e visszaáll, az ügynök és a fájljai eltűnnek; utána az eszköz is eltűnik az SMP-ből. Ha az ügynököt a gépen szeretnéd hagyni, inkább vezesd ki az eszközt.',
+  'devices.confirm_delete_old':
+    'Törlöd a(z) {hostname} gépet? Ez az ügynök túl régi ahhoz, hogy magát eltávolítsa: az eszköz azonnal törlődik az SMP-ből; az ügynököt kézzel távolítsd el a gépen.',
+  'devices.confirm_remove_now':
+    'Azonnal eltávolítod a(z) {hostname} gépet az SMP-ből, a gép megvárása nélkül? Ha a gép később mégis jelentkezik, újra be kell állítani.',
+  'devices.remove_now': 'Eltávolítás most',
   'devices.effective_title': 'Érvényes szabályok: {hostname}',
   'devices.effective_intro': 'Ami most érvényes erre a gépre, modulonként, és hogy melyik hozzárendelésből jön.',
   'devices.no_effective': 'Nincs érvényes szabály.',
@@ -721,17 +726,16 @@ const hu: Dictionary = {
   'devices.retiring': 'Kivezetés folyamatban: várunk, hogy a gép elhagyja a tartományt és újrainduljon',
   'devices.retiring_short': 'Kivezetés folyamatban',
   'devices.uninstalling': 'Eltávolítás folyamatban…',
-  'devices.uninstalling_title': 'Várunk, hogy a gép eltávolítsa az ügynökét; utána az eszköz törlődik. Ha most azonnal törölnéd, töröld újra.',
-  'devices.remove_uninstall': 'Az ügynököt is távolítsa el a gépről',
-  'devices.remove_uninstall_hint':
-    'A gép a következő szerverkapcsolatkor eltávolítja az ügynökét, az eszköz pedig ezután törlődik. Addig „Eltávolítás folyamatban…” állapotban marad a listában. Ha a gép sosem jelentkezik, töröld az eszközt újra ezen opció nélkül.',
-  'devices.remove_uninstall_old': 'Az ügynöke túl régi ehhez: frissítsd előbb.',
+  'devices.leaving_uninstalling': 'Kilépés a tartományból, utána eltávolítás',
+  'devices.leaving_uninstalling_title':
+    'A gép először elhagyja a tartományt és újraindul (a fiókja az eszközzel együtt törlődik a tartományból), utána az ügynöke eltávolítja magát, és az eszköz törlődik. Az azonnali törléshez használd az „Eltávolítás most” gombot.',
+  'devices.uninstalling_title': 'Várunk, hogy a gép eltávolítsa az ügynökét; utána az eszköz törlődik. Az azonnali törléshez használd az „Eltávolítás most” gombot.',
   'devices.confirm_retire':
     'Kivezeted a(z) {hostname} gépet? Ha tartományban van, előbb elhagyja a tartományt és újraindul (amikor nincs bejelentkezett felhasználó, vagy az éjszakai újraindításkor, ezért eltarthat egy ideig, és nincs időkorlát). Csak ezután lesz kivezetve. Utána csak helyi fiókkal lehet bejelentkezni rá.',
   'devices.confirm_force_retire':
     'Kényszerítve kivezeted a(z) {hostname} gépet? Azonnal kivezetésre kerül, várakozás nélkül. Ha tartományban van, TARTOMÁNYBAN MARAD (az ügynöke túl régi a kilépéshez, vagy a gép ki van kapcsolva), és az ügynökét többé nem szolgáljuk ki. Csak régi ügynök vagy halott gép esetén használd.',
   'devices.confirm_cancel_retire':
-    'Megszakítod a(z) {hostname} kivezetését? Ha már elhagyta a tartományt, újra csatlakozik hozzá.',
+    'Megszakítod a(z) {hostname} kivezetését? Ha már elhagyta a tartományt, újra csatlakozik hozzá. A függő ügynök-eltávolítás is megszakad.',
   'devices.confirm_reactivate':
     'Újraaktiválod a(z) {hostname} gépet? A gép visszatér, az ügynöke a régi kulccsal folytatja, új jóváhagyás nélkül. Ha tartományban volt, újra csatlakozik hozzá.',
   'devices.status_retired_hint': 'A kivezetett eszközt az Újraaktiválás gombbal lehet visszahozni.',

@@ -497,10 +497,13 @@ export interface paths {
         post?: never;
         /**
          * Delete Device
-         * @description Delete a device (204). With `uninstall_agent=true` the PC's agent is asked to uninstall itself first (202,
-         *     the device): it stays, with `uninstall_requested_at` set, until the agent confirms, which deletes it. Only an
-         *     active device whose agent reports the "uninstall" capability may be asked (else 409). A plain DELETE always
-         *     deletes at once, also while an uninstall is pending (the way out when the PC never comes back).
+         * @description Delete a device. An active device whose agent reports the "uninstall" capability is wiped first (202, the
+         *     device): the PC leaves the domain if SMP joined it, its agent uninstalls itself and removes its files, and the
+         *     agent's confirmation deletes the device. Meanwhile it stays, with `uninstall_requested_at` set. A PC that SMP
+         *     joined to its domain leaves it first (`retiring_at` is set meanwhile: the agent is told to uninstall once it has
+         *     left, see Module.uninstall_blocked). Everything else (an old agent, a retired device) is deleted at once (204),
+         *     and so is a device whose uninstall is already pending: the way out when the PC never comes back.
+         *     (Retire keeps the agent installed.)
          */
         delete: operations["delete_device_api_v1_devices__device_id__delete"];
         options?: never;
@@ -1198,8 +1201,9 @@ export interface paths {
         put?: never;
         /**
          * Uninstalled
-         * @description The agent has uninstalled itself (body ignored). An uninstall the admin asked for deletes the device; one
-         *     nobody asked for (the PC's owner removed the agent) retires it, keeping it and its history.
+         * @description The agent has uninstalled itself (body ignored): the device is deleted, whether an admin asked for it (Delete)
+         *     or the PC's owner removed the agent by hand, so the PC and SMP end the same way (Retire is how to keep a device).
+         *     The directory module then deletes the PC's computer account if it left the domain.
          */
         post: operations["uninstalled_api_v1_agent_uninstalled_post"];
         delete?: never;
@@ -5529,9 +5533,7 @@ export interface operations {
     };
     delete_device_api_v1_devices__device_id__delete: {
         parameters: {
-            query?: {
-                uninstall_agent?: boolean;
-            };
+            query?: never;
             header?: never;
             path: {
                 device_id: string;

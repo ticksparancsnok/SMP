@@ -8,8 +8,14 @@
 //!       (as administrator) copy the exe to C:\Program Files\SMP, create the identity,
 //!       send the join request, register and start the "SMPAgent" service. Running it
 //!       again upgrades the exe.
-//!   smp-agent uninstall [--purge]               stop and remove the service
-//!                                               (--purge: also forget the identity)
+//!   smp-agent uninstall                         remove everything: leave SMP's domain (if the
+//!                                               agent joined the PC to it), reset DNS, remove the
+//!                                               service, the identity and both folders
+//!                                               (C:\ProgramData\SMP, C:\Program Files\SMP).
+//!                                               --purge / --remove-files are accepted and do
+//!                                               nothing more: that is always what happens.
+//!   smp-agent (no arguments)                    the window (gui.rs); `install` makes its
+//!                                               Start-menu entry (app_entry.rs)
 //!
 //! The service runs as SYSTEM and starts with Windows. If it crashes or exits with
 //! an error, Windows restarts it after 5 seconds. Every start re-applies these service
@@ -48,10 +54,16 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 // ------------------------------------------------------------------ install / uninstall
 
-pub fn install(server: Option<String>, building: Option<String>) -> Result<()> {
-    let server = match server {
-        Some(s) => s,
-        None => ask("SMP server address (e.g. https://192.168.1.10): ")?,
+/// `ask`: the command line may ask on the console (missing server or building); the window
+/// has no console and passes everything it needs.
+pub fn install(server: Option<String>, building: Option<String>, ask: bool) -> Result<()> {
+    let server = match (server, crate::core::api::built_for_server()) {
+        (Some(s), _) => s, // an explicit address always wins
+        (None, Some(built_in)) => {
+            println!("Using the server this agent was built for: {built_in}");
+            built_in.to_string()
+        }
+        (None, None) => ask_line("SMP server address (e.g. https://192.168.1.10): ")?,
     };
     let server = normalize_server(&server)?;
     if let Some(building) = &building {
@@ -78,7 +90,7 @@ pub fn install(server: Option<String>, building: Option<String>) -> Result<()> {
     let reply = send_first_join(&agent, &server);
     show_certificate(&mut agent, reply.is_some());
     let waiting = reply.as_ref().is_none_or(|r| !matches!(r.status.as_str(), "approved" | "rejected" | "retired"));
-    if building.is_none() && agent.state.building.is_none() && agent.state.device_id.is_none() && waiting {
+    if ask && building.is_none() && agent.state.building.is_none() && agent.state.device_id.is_none() && waiting {
         if let Some(answer) = ask_building()? {
             agent.set_building(&answer)?;
             // The first request is already with the server: send it again with the hint
@@ -116,6 +128,9 @@ pub fn install(server: Option<String>, building: Option<String>) -> Result<()> {
     apply_service_config(&service)?;
     service.start(&[] as &[&OsStr]).context("starting the service")?;
 
+    if let Err(e) = super::app_entry::create(&exe) {
+        println!("Couldn't make the Start-menu entry ({e:#}); the agent works without it.");
+    }
     println!("Installed: {} (service \"{DISPLAY_NAME}\"), server {server}.", exe.display());
     println!("Logs: {}", super::state_dir().join("logs").display());
     Ok(())
@@ -164,7 +179,7 @@ fn show_certificate(agent: &mut Agent, reached: bool) {
 /// "Which building is this PC in?" Enter skips. Too long: say so and ask again.
 fn ask_building() -> Result<Option<String>> {
     loop {
-        let answer = ask("Building in SMP (id or name, Enter to skip): ")?;
+        let answer = ask_line("Building in SMP (id or name, Enter to skip): ")?;
         match state::normalize_building(&answer) {
             Ok(building) => return Ok(building),
             Err(e) => println!("{e}"),
@@ -172,7 +187,47 @@ fn ask_building() -> Result<Option<String>> {
     }
 }
 
-pub fn uninstall(purge: bool, remove_files: bool) -> Result<()> {
+/// A PC this agent joined to the school's domain leaves it with the uninstall (same as the
+/// remote uninstall does); a PC in any other domain stays in it. Never restarts the PC.
+fn leave_domain(agent: Option<&Agent>) {
+    use crate::capabilities::domain::{api::ServerApi, leave_on_uninstall, UninstallLeave};
+    let api = agent.map(|a| ServerApi(a.client.clone()));
+    let backend = super::domain_backend();
+    match leave_on_uninstall(backend.as_ref(), api.as_ref().map(|a| a as _), &super::state_dir()) {
+        UninstallLeave::NotInDomain => {}
+        UninstallLeave::Stays { domain, by_older_agent: false } => {
+            println!("This PC stays in the domain {domain}: SMP didn't join it to that one.");
+        }
+        UninstallLeave::Stays { domain, by_older_agent: true } => println!(
+            "This PC stays in the domain {domain}: the agent service never saw it as SMP's own domain (it has not run with SMP's domain settings since the upgrade). To leave it, use Devices -> Delete in SMP, or leave it by hand."
+        ),
+        UninstallLeave::JoinWaiting(domain) => println!(
+            "A join to {domain} is waiting for this PC's restart: after the restart it will be in the domain without the agent; leave it by hand, or reinstall the agent and use Devices -> Delete."
+        ),
+        UninstallLeave::AlreadyLeaving(domain) => println!("This PC is already leaving the domain {domain}; restart it to finish."),
+        UninstallLeave::Left { domain, report } => {
+            println!("This PC left the domain {domain}; restart it to finish.");
+            if let Err(e) = report {
+                println!("SMP couldn't be told about it ({e}).");
+            }
+        }
+        UninstallLeave::Failed(e) => println!("Couldn't leave the domain ({e}); the PC stays in it, leave it by hand."),
+    }
+}
+
+/// The uninstall always removes everything: the domain (if SMP's), DNS, the service, the
+/// Start-menu entry, the identity and logs, and the program folder. The program folder holds
+/// the exe that is running, so from there it starts a copy of itself and waits for it (the
+/// copy's output is this console's); the copy deletes the folder once it has ended.
+pub fn uninstall() -> Result<()> {
+    if in_program_dir() && !is_uninstall_copy() {
+        let copy = copy_for_uninstall()?;
+        let status = std::process::Command::new(&copy).arg("uninstall").status().context("starting the uninstall")?;
+        if !status.success() {
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        return Ok(());
+    }
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .context("run as administrator")?;
     match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE) {
@@ -183,6 +238,7 @@ pub fn uninstall(purge: bool, remove_files: bool) -> Result<()> {
         }
         Err(_) => println!("The SMP Agent service isn't installed."),
     }
+    super::app_entry::remove();
     super::tray_visibility::remove_windows10_policy();
     // the DNS resolver's changes: the adapters' servers and the browser policy values
     match super::dns::restore_all(&super::state_dir()) {
@@ -190,35 +246,60 @@ pub fn uninstall(purge: bool, remove_files: bool) -> Result<()> {
         Err(e) => println!("Couldn't undo all of the DNS changes ({e}); run `smp-agent dns-restore` again, or fix the adapters' DNS settings by hand."),
     }
     // After the service is gone (it would join again as a new device) and its DNS resolver
-    // is undone (the server's name resolves again), before --purge deletes the identity
-    // that signs this. A failure never stops the uninstall.
-    match Agent::open(&state::default_path(), None).map_err(|e| format!("{e:#}")).and_then(|a| a.client.uninstalled().map_err(|e| e.to_string())) {
+    // is undone (the server's name resolves again), before the identity is deleted below
+    // (it signs this). A failure never stops the uninstall.
+    let agent = Agent::open(&state::default_path(), None).map_err(|e| format!("{e:#}"));
+    leave_domain(agent.as_ref().ok());
+    match agent.and_then(|a| a.client.uninstalled().map_err(|e| e.to_string())) {
         Ok(()) => println!("SMP was told that this computer no longer runs the agent."),
         Err(e) => println!("SMP couldn't be told that the agent was uninstalled ({e}); remove the device in SMP."),
     }
-    if purge {
-        let dir = super::state_dir();
-        // a session helper may still be closing its log file (it ends with the service)
-        let mut tries = 0;
-        while dir.exists() {
-            match std::fs::remove_dir_all(&dir) {
-                Err(_) if tries < 5 => {
-                    tries += 1;
-                    std::thread::sleep(Duration::from_secs(2));
-                }
-                result => {
-                    result.with_context(|| format!("deleting {}", dir.display()))?;
-                    println!("Deleted {} (identity and logs).", dir.display());
-                }
-            }
-        }
-    }
-    if remove_files {
+    // a session helper may still be closing its log file (it ends with the service)
+    let dir = super::state_dir();
+    remove_dir_retrying(&dir)?;
+    println!("Deleted {} (identity and logs).", dir.display());
+    if is_uninstall_copy() {
         delete_program_dir_later();
-    } else {
-        println!("You can delete {} now.", program_dir().display());
+    } else if program_dir().exists() {
+        remove_dir_retrying(&program_dir())?;
+        println!("Deleted {}.", program_dir().display());
     }
     Ok(())
+}
+
+fn remove_dir_retrying(dir: &std::path::Path) -> Result<()> {
+    let mut tries = 0;
+    while dir.exists() {
+        match std::fs::remove_dir_all(dir) {
+            Err(_) if tries < 5 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            result => result.with_context(|| format!("deleting {}", dir.display()))?,
+        }
+    }
+    Ok(())
+}
+
+/// The name the uninstall's copy of the exe has (in the program folder).
+const UNINSTALL_COPY: &str = "smp-agent.uninstall.exe";
+
+fn is_uninstall_copy() -> bool {
+    crate::platform::exe_path().file_name().is_some_and(|n| n.eq_ignore_ascii_case(UNINSTALL_COPY))
+}
+
+/// Does the running exe sit in C:\Program Files\SMP (where it can't delete its folder)?
+fn in_program_dir() -> bool {
+    let canonical = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+    crate::platform::exe_path().parent().and_then(canonical).is_some_and(|dir| Some(dir) == canonical(&program_dir()))
+}
+
+/// This exe, copied to C:\Program Files\SMP\smp-agent.uninstall.exe (only administrators
+/// write there). Fails while an earlier copy still runs: one uninstall at a time.
+fn copy_for_uninstall() -> Result<PathBuf> {
+    let copy = program_dir().join(UNINSTALL_COPY);
+    std::fs::copy(crate::platform::exe_path(), &copy).with_context(|| format!("copying to {}", copy.display()))?;
+    Ok(copy)
 }
 
 const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -226,22 +307,18 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
-/// The service's way to `smp-agent uninstall --purge`, started from SMP's "uninstall" flag
-/// (capabilities/uninstall.rs). The running exe can't be deleted and the service can't
-/// stop itself synchronously, so: copy the exe next to itself (C:\Program Files\SMP: only
-/// administrators write there) and start `uninstall --purge --remove-files` from the copy,
-/// detached from the service. That process stops and removes the service, undoes DNS and
-/// policies, tells the server, deletes the state folder and, after it ended itself, the
-/// program folder. The session helpers end with the service (their pipe closes).
+/// The detached way to `smp-agent uninstall`: SMP's "uninstall" flag (capabilities/uninstall.rs,
+/// from the service) and the window's Uninstall button. The running exe can't be deleted and
+/// the service can't stop itself synchronously, so: copy the exe to C:\Program Files\SMP
+/// (only administrators write there) and start `uninstall` from the copy, detached. That
+/// process leaves the domain (if SMP's), undoes DNS and policies, stops and removes the
+/// service, tells the server, deletes the state folder and, after it ended itself, the
+/// program folder (the copy with it). The session helpers end with the service (their pipe
+/// closes).
 pub fn start_remote_uninstall() -> Result<()> {
     use std::os::windows::process::CommandExt;
-    let exe = crate::platform::exe_path();
-    let copy = exe.with_file_name("smp-agent.uninstall.exe");
-    // fails while an earlier copy still runs: one uninstall at a time
-    std::fs::copy(&exe, &copy).with_context(|| format!("copying to {}", copy.display()))?;
-    let spawn = |flags: u32| {
-        std::process::Command::new(&copy).args(["uninstall", "--purge", "--remove-files"]).creation_flags(flags).spawn()
-    };
+    let copy = copy_for_uninstall()?;
+    let spawn = |flags: u32| std::process::Command::new(&copy).arg("uninstall").creation_flags(flags).spawn();
     spawn(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
         .or_else(|_| spawn(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP))
         .context("starting the uninstall")?;
@@ -312,6 +389,19 @@ fn program_dir() -> PathBuf {
     base.join("SMP")
 }
 
+/// The service's state for the window: None = not installed.
+pub fn service_state_text() -> Option<&'static str> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+    let service = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS).ok()?;
+    Some(match service.query_status().ok()?.current_state {
+        ServiceState::Running => "running",
+        ServiceState::Stopped => "stopped",
+        ServiceState::StartPending => "starting",
+        ServiceState::StopPending => "stopping",
+        _ => "installed",
+    })
+}
+
 pub fn stop_and_wait(service: &windows_service::service::Service) -> Result<()> {
     let status = service.query_status()?;
     if status.current_state == ServiceState::Stopped {
@@ -328,7 +418,7 @@ pub fn stop_and_wait(service: &windows_service::service::Service) -> Result<()> 
     bail!("the service didn't stop within 30 seconds")
 }
 
-fn ask(question: &str) -> Result<String> {
+fn ask_line(question: &str) -> Result<String> {
     print!("{question}");
     std::io::stdout().flush()?;
     let mut answer = String::new();

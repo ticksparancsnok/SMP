@@ -632,21 +632,28 @@ async function confirmLifecycle() {
   load() // also refreshes the domain state
 }
 
-// Remove asks first (a Modal, not confirm()): the admin may also have the PC's agent uninstall itself, which keeps the
-// device, "Uninstalling…", until the agent confirms. Without it the device is deleted at once.
+// Delete asks first (a Modal, not confirm()). An active device whose agent can uninstall is wiped: the PC leaves the
+// domain, resets its DNS and removes its agent and files, and the device stays, "Uninstalling…", until the agent
+// confirms. Any other device is deleted at once, and so is one whose wipe is already pending ("Remove now").
 const removing = ref<Device | null>(null)
-const alsoUninstall = ref(false)
 const canUninstall = (d: Device) => d.status === 'active' && !!d.agent_capabilities?.includes('uninstall')
+const removeText = (d: Device) =>
+  d.uninstall_requested_at
+    ? 'devices.confirm_remove_now'
+    : d.status !== 'active'
+      ? 'devices.confirm_delete'
+      : canUninstall(d)
+        ? 'devices.confirm_delete_wipe'
+        : 'devices.confirm_delete_old'
 function remove(d: Device) {
   removing.value = d
-  alsoUninstall.value = false
 }
 async function confirmRemove() {
   if (!removing.value) return
   const d = removing.value
   removing.value = null
   try {
-    await api.del(`/devices/${d.id}${alsoUninstall.value ? '?uninstall_agent=true' : ''}`)
+    await api.del(`/devices/${d.id}`)
     open.value = false
     load()
   } catch (e) {
@@ -821,8 +828,8 @@ async function showPolicies(d: Device) {
           <td v-if="cols.includes('status')" :data-label="t('common.status')">
             <div class="badges">
               <span class="badge" :class="deviceStatusClass(d.status)">{{ deviceStatusLabel(d.status) }}</span>
-              <span v-if="d.retiring_at" class="badge warning" :title="t('devices.retiring')">{{ t('devices.retiring_short') }}</span>
-              <span v-if="d.uninstall_requested_at" class="badge warning" :title="t('devices.uninstalling_title')">{{ t('devices.uninstalling') }}</span>
+              <span v-if="d.retiring_at && !d.uninstall_requested_at" class="badge warning" :title="t('devices.retiring')">{{ t('devices.retiring_short') }}</span>
+              <span v-if="d.uninstall_requested_at" class="badge warning" :title="t(d.retiring_at ? 'devices.leaving_uninstalling_title' : 'devices.uninstalling_title')">{{ t(d.retiring_at ? 'devices.leaving_uninstalling' : 'devices.uninstalling') }}</span>
               <template v-if="joinOf(d)">
                 <span class="badge" :class="d.status === 'retired' ? 'closed' : (JOIN_BADGE[joinOf(d)!.key] ?? '')" :title="joinTitle(d)">{{ joinLabel(joinOf(d)!.key) }}<template v-if="joinOf(d)!.info.repairing"> {{ t('devices.join_repairing') }}</template></span>
                 <span v-if="joinOf(d)!.info.leave_unsupported" class="badge danger" :title="t('devices.join_leave_unsupported_title')">{{ t('devices.join_leave_unsupported') }}</span>
@@ -868,7 +875,7 @@ async function showPolicies(d: Device) {
               <button v-if="d.status === 'active' && !d.retiring_at && canForce(d)" class="danger small" @click="lifecycle(d, 'force')">{{ t('devices.retire_force') }}</button>
               <template v-if="d.status === 'active' && d.retiring_at">
                 <button class="ghost small" @click="lifecycle(d, 'cancel')">{{ t('devices.retire_cancel') }}</button>
-                <button class="danger small" @click="lifecycle(d, 'force')">{{ t('devices.retire_force') }}</button>
+                <button v-if="!d.uninstall_requested_at" class="danger small" @click="lifecycle(d, 'force')">{{ t('devices.retire_force') }}</button>
               </template>
               <button v-if="d.status === 'retired'" class="ghost small" @click="lifecycle(d, 'reactivate')">{{ t('devices.reactivate') }}</button>
             </template>
@@ -962,7 +969,7 @@ async function showPolicies(d: Device) {
         <textarea id="dev-notes" v-model="form.notes" style="min-height: 60px"></textarea>
       </div>
       <div class="modal-foot">
-        <button v-if="edit && canWriteDevice(edit)" type="button" class="danger delete-device" @click="remove(edit)">{{ t('common.delete') }}</button>
+        <button v-if="edit && canWriteDevice(edit)" type="button" class="danger delete-device" @click="remove(edit)">{{ edit.uninstall_requested_at ? t('devices.remove_now') : t('common.delete') }}</button>
         <button type="button" class="ghost" @click="open = false">{{ t('common.cancel') }}</button>
         <button>{{ t('common.save') }}</button>
       </div>
@@ -983,16 +990,10 @@ async function showPolicies(d: Device) {
 
   <Modal v-if="removing" :title="t('common.delete')" @close="removing = null">
     <div class="stack">
-      <p>{{ t('devices.confirm_delete', { hostname: removing.hostname }) }}</p>
-      <div v-if="removing.status === 'active'" class="field">
-        <label class="check">
-          <input v-model="alsoUninstall" type="checkbox" :disabled="!canUninstall(removing)" /> {{ t('devices.remove_uninstall') }}
-        </label>
-        <span class="muted small">{{ canUninstall(removing) ? t('devices.remove_uninstall_hint') : t('devices.remove_uninstall_old') }}</span>
-      </div>
+      <p>{{ t(removeText(removing), { hostname: removing.hostname }) }}</p>
       <div class="modal-foot">
         <button type="button" class="ghost" @click="removing = null">{{ t('common.cancel') }}</button>
-        <button type="button" class="danger" @click="confirmRemove">{{ t('common.delete') }}</button>
+        <button type="button" class="danger" @click="confirmRemove">{{ removing.uninstall_requested_at ? t('devices.remove_now') : t('common.delete') }}</button>
       </div>
     </div>
   </Modal>

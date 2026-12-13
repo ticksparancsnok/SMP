@@ -581,6 +581,33 @@ def test_pc_server_is_the_public_name_on_hybrid_and_online(tmp_path: Path, env: 
     assert r.stdout == want
 
 
+@pytest.mark.parametrize(("env", "names", "want"), [
+    ("SMP_ACCESS_MODE=local\n", "localhost,127.0.0.1,lan.school,192.168.1.10", "lan.school"),
+    ("SMP_ACCESS_MODE=local\nSMP_HTTPS_PORT=8443\n", "localhost,192.168.1.10", "192.168.1.10:8443"),
+    ("SMP_ACCESS_MODE=local\nSMP_PUBLIC_HOSTNAME=smp.iskola.hu\n", "localhost,smp.iskola.hu,192.168.1.10", "smp.iskola.hu"),  # local mode: a name of SMP is a name
+    ("SMP_ACCESS_MODE=hybrid\nSMP_PUBLIC_HOSTNAME=smp.iskola.hu\n", "localhost,192.168.1.10,smp.iskola.hu", "smp.iskola.hu"),
+    ("SMP_ACCESS_MODE=online\nSMP_PUBLIC_HOSTNAME=smp.iskola.hu\nSMP_PUBLIC_PORT=8443\nSMP_AGENT_SERVER=old\n", "localhost,192.168.1.10", "smp.iskola.hu:8443"),
+    ("SMP_ACCESS_MODE=local\n", "localhost,*.base.hu,lan.school", "lan.school"),  # a wildcard is no address
+    ("SMP_ACCESS_MODE=local\nSMP_BIND_ADDR=127.0.0.1\n", "localhost,lan.school", "localhost"),  # a stack on 127.x answers here only
+])
+def test_the_agent_is_built_for_the_address_the_summary_shows(tmp_path: Path, env: str, names: str, want: str) -> None:
+    """install.sh writes SMP_AGENT_SERVER (the build argument of the agent) the way it shows PCs the address:
+    the public name on hybrid/online, else the first LAN name, with its port; every run, so a mode change counts."""
+    (tmp_path / ".env").write_text(env)
+    script = f'names="{names}"\nenv_set SMP_AGENT_SERVER "$(pc_server "$(first_lan_name)")"'
+    r = run(tmp_path, script, [])
+    assert r.returncode == 0, r.stderr
+    assert env_of(tmp_path)["SMP_AGENT_SERVER"] == want
+
+
+def test_install_writes_the_agent_server_before_it_builds() -> None:
+    text = INSTALL_SH.read_text()
+    assert 0 < text.index('env_set SMP_AGENT_SERVER') < text.index("dc build server")
+    compose = (ROOT / "docker-compose.yml").read_text()
+    assert "SMP_AGENT_SERVER: ${SMP_AGENT_SERVER:-}" in compose
+    assert "ARG SMP_AGENT_SERVER" in (ROOT / "server" / "Dockerfile").read_text()
+
+
 def test_answers_public_port_must_be_a_port(fresh: Path) -> None:
     r = answers_flow(fresh, ["SMP_PUBLIC_PORT=https"])
     assert r.returncode != 0 and "SMP_PUBLIC_PORT is not a port number" in r.stderr
@@ -762,15 +789,14 @@ def test_dc_ip_must_be_a_host_address_in_lan_mode(tmp_path: Path, access: str, d
         assert dc_ip in r.stdout and "logon fails" in r.stdout and "docker compose up -d samba-dc" in r.stdout
 
 
-@pytest.mark.parametrize(("names", "lan", "expected"), [
+@pytest.mark.parametrize(("names", "expected"), [
     # install.sh's own order: the host's short name first, then its full name and the LAN address
-    ("localhost,127.0.0.1,srv,srv.school.lan,192.168.1.10", "192.168.1.10", "192.168.1.10"),
-    ("localhost,127.0.0.1,10.0.0.7,srv,192.168.1.10", "192.168.1.10", "192.168.1.10"),  # the LAN address first
-    ("localhost,127.0.0.1,srv,10.0.0.7", "192.168.1.10", "10.0.0.7"),
-    ("localhost,127.0.0.1,srv,srv.local,srv.school.lan", "", "srv.school.lan"),  # no address: a name with a dot
-    ("localhost,127.0.0.1,srv,*.units.test", "192.168.1.10", ""),  # never a one-word host name
+    ("localhost,127.0.0.1,srv,srv.school.lan,192.168.1.10", "srv.school.lan"),
+    ("localhost,127.0.0.1,srv,192.168.1.10", "192.168.1.10"),
+    ("localhost,127.0.0.1,srv,*.units.test", "localhost"),  # never a one-word host name
 ])
-def test_the_agent_command_never_names_a_one_word_host(tmp_path: Path, names: str, lan: str, expected: str) -> None:
-    r = run(tmp_path, f'lan_agent_name "{names}" "{lan}" || echo "(none)"', None)
+def test_the_agent_command_never_names_a_one_word_host(tmp_path: Path, names: str, expected: str) -> None:
+    (tmp_path / ".env").write_text("SMP_ACCESS_MODE=local\n")
+    r = run(tmp_path, f'names="{names}"\nfirst_lan_name', [])
     assert r.returncode == 0, r.stderr
-    assert r.stdout.strip() == (expected or "(none)")
+    assert r.stdout.strip() == expected
