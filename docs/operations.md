@@ -26,9 +26,12 @@ it's newer than the installed one (`[release]` in `Version.toml`), shows what ch
 backs up the database (encrypted with `SMP_BACKUP_KEY` from `.env`) and the files it
 replaces into `backups/`, replaces the files and rebuilds. Your data, `.env` and the HTTPS
 certificate are kept, and SMP keeps running while the new version builds.
-If the new version doesn't build or start, it goes back to the previous one by itself;
+If the new version doesn't build or start, it goes back to the previous one by itself
+(the domain controller goes back to its backup only if the new version had already replaced
+it; after a failed build it keeps running as it was, with nothing lost);
 `./upgrade.sh --rollback` goes back later, files and database. Only the newest backup is
-kept. It compares `[release]`; a newer build of the same release (e.g. its components
+kept. Only one `./upgrade.sh` runs at a time: a second one started meanwhile stops at once
+(one waits for a scheduled backup that is running, up to 30 minutes). It compares `[release]`; a newer build of the same release (e.g. its components
 went from `1.0.3 B` to `1.0.3 C`) is installed with `./upgrade.sh --force-components`,
 which upgrades when any component's version differs (`./upgrade.sh` alone points this
 out). `--force` reinstalls or downgrades whatever the versions say. Before changing
@@ -64,13 +67,20 @@ and checked by reading them back, into `backups/scheduled/<date-time>/` in the i
 `./install.sh` asks how often on a new install; `SMP_BACKUP_INTERVAL` in `.env` is `off`,
 `hourly`, `daily` (the default, also for an `.env` without the line) or `weekly`, and
 `SMP_BACKUP_KEEP_DAYS` how many days they are kept (default 14; the newest one is always kept,
-and upgrade backups are never removed). After editing them run `./install.sh` again (or, as root,
+and upgrade backups are never removed). Backups of another database server are never removed
+either: after a rebuild, the backups you copy back into `backups/scheduled/` (or fetch from the
+remote) keep their old dates, and the new install's first scheduled run would otherwise remove
+them before you restored one. Delete those by hand once you no longer need them (the run says
+how many it kept). After editing them run `./install.sh` again (or, as root,
 `tools/backup.sh --install-timer`). The schedule is a systemd timer (a cron file where there is no
 systemd) installed by `./install.sh` and removed by `./uninstall.sh`; a run that failed shows in
 `journalctl -u smp-backup-*` and `systemctl status`. A backup is skipped while an upgrade runs.
 `tools/backup.sh --list` shows them; `tools/backup.sh --restore backups/scheduled/<date-time>`
 puts one back (the database, and the domain controller when the backup has it, each extra school's in its own `domain-<slug>.smpbackup`; everything done
-since is lost, the replaced database is kept as `smp_before_restore`). It only restores a backup
+since is lost, the replaced database is kept as `smp_before_restore`). If the domain controller
+can't go back to the backup (with a second domain controller it never does), this is found before
+anything is stopped, and it asks whether to restore only the database (with `--yes` it stops,
+nothing changed). It only restores a backup
 made by the version that is installed now: for an older version use `./upgrade.sh --rollback`.
 A backup only opens with the `SMP_BACKUP_KEY` in `.env`: keep `.env` and `secrets/` (the domain
 Administrator's password) safe **away from this server**, or the backups are no use after a disk
@@ -104,8 +114,8 @@ browser. On a computer that has one, with the same rclone version as in `tools/b
 (or "Use auto config?"), then paste the token when asked. After each copy SMP also removes the empty folders in the
 remote folder (`rclone rmdirs`), not only its own: use a folder that holds nothing else.
 
-Only the encrypted `*.smpbackup` files go out, plus `installed-version` and `db-revision` (the SMP version and
-the database revision, one line each, no secrets); only those are ever deleted on the remote. The copy comes after the local
+Only the encrypted `*.smpbackup` files go out, plus `installed-version`, `db-revision` and `db-cluster` (the SMP
+version, the database revision and the database server's identity, one line each, no secrets); only those are ever deleted on the remote. The copy comes after the local
 backup is finished. If it fails (no network, a full or wrong remote) the local backup is untouched, the run
 exits with an error (so `systemctl status` / the journal show it: `copy to ... failed`), and the next run copies
 what is missing. The backup is useless without `SMP_BACKUP_KEY`: that key must **not** only live on this server.

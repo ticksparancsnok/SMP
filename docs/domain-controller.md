@@ -464,7 +464,7 @@ What this leaves:
 
 ### Restore with two controllers
 
-`dc-restore` **refuses** when the volume's database or the backup's database has more than one DC (`nTDSDSA`). Putting an old copy of one DC back while the other holds newer changes is a "USN rollback": the two disagree for good. `upgrade.sh --rollback` will stop at this guard in a two-DC domain, by design.
+`dc-restore` **refuses** when the volume's database or the backup's database has more than one DC (`nTDSDSA`). Putting an old copy of one DC back while the other holds newer changes is a "USN rollback": the two disagree for good. `upgrade.sh --rollback` and `tools/backup.sh --restore` stop at this guard in a two-DC domain, by design, but before they stop or change anything: they first run `dc-restore --check` (the same checks, nothing changed, the DC may be running) and then ask whether to go back without the domain controller (with `--yes` they stop). A failed upgrade that goes back by itself leaves such a DC as it is.
 
 - **A broken replica:** do not restore it. Stop it, delete its volume, then on the first DC remove its old objects (`samba-tool domain demote --remove-other-dead-server=DC2`) and start a new replica on an empty volume. It copies everything again.
 - **The first DC's volume is lost, the replica lives:** seize (above); the domain works on the replica. Rebuilding `dc` from a backup (`--rebuild`, below) replaces the domain by the backup's, so it needs the replica gone for good first, and everything since the backup is lost.
@@ -541,6 +541,7 @@ The installer can also connect SMP to a domain controller the school already has
 What SMP does with it:
 
 - It reads users and groups over LDAP with a read-only account. Which groups are students and which are staff is set in Settings, Directory.
+- Each sync that changes users writes one audit entry (`directory.external_sync`): the users created, disabled and enabled, and for each updated user what changed (roles added or removed, old and new user name, display name, e-mail). An SMP account that is found by its user name but was bound to another directory object (that object is gone) now follows the new one and keeps its SMP roles; each such rebind gets an audit entry of its own (`directory.external_rebind`, with the old and new objectGUID and the roles it kept).
 - The PCs use the DC's address (`SMP_DC_IP`) as the DNS server for the AD zone. If they must use the DC's DNS for more, set the DNS upstream in Settings.
 
 What SMP does not do: it never changes that domain (no accounts, no passwords, no policies), and domain join and the baseline GPOs are not available. No `samba-dc` container runs, so no `domain` profile and no `ad_admin_password`.

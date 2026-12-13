@@ -199,7 +199,7 @@ DNS is the exception because the sinkhole (`dns-sinkhole`, CoreDNS on UDP and TC
 2. `forward`: the packet is accepted only if it goes to that address and port **and** was DNATed; the anti-spoofing drop and the `wg0` to `wg0` drop come first.
 3. `postrouting` (chain `dns_snat`): the same flow (peer source, destination sinkhole port 1053, DNATed, leaving through anything but `wg0`) is masqueraded, so the sinkhole sees the gateway container's Docker address and answers it. Replies are un-NATed by conntrack and go back through the tunnel.
 
-Consequences: the sinkhole's logs show the gateway's address, not the PC's tunnel address, for these queries. Per-device DNS policy therefore cannot use the source address of this path; it needs the device id carried in the query (Phase 5, agent side). Apart from LAN destinations (above) nothing else is translated: any other destination or port from a PC stays dropped, and so does a direct query to `sinkhole:1053` that was not DNATed. UDP and TCP both work (a truncated UDP answer is retried over TCP by the resolver).
+Consequences: the sinkhole sees the gateway's address, not the PC's tunnel address, for these queries. Per-device DNS policy therefore cannot use the source address of this path; it needs the device id carried in the query (Phase 5, agent side). Apart from LAN destinations (above) nothing else is translated: any other destination or port from a PC stays dropped, and so does a direct query to `sinkhole:1053` that was not DNATed. UDP and TCP both work (a truncated UDP answer is retried over TCP by the resolver).
 
 The feature does not depend on `peers.json`; with no peers nobody can use it, because the source must be a peer.
 
@@ -245,7 +245,7 @@ dig @10.77.0.1 example.com          # UDP
 dig +tcp @10.77.0.1 example.com     # TCP (large answers, fallback after a truncated UDP answer)
 ```
 
-A blocked name returns the block page address, an allowed one the real address. On the server: `docker compose logs dns-sinkhole` shows the queries with the gateway container's Docker address as the source (the masquerade). `docker compose --profile tunnel exec wg nft list ruleset` must show the chains `dns_dnat` and `dns_snat`, and the gateway log the line `DNS: queries to 10.77.0.1 port 53 from the tunnel go to <ip>:1053 (masqueraded)`.
+A blocked name returns the block page address, an allowed one the real address. (The sinkhole does not log lookups; to see their source while debugging, add `log` to its Corefile for the test, see `Site-blocker/readme.md`: it shows the gateway container's Docker address, the masquerade.) On the server: `docker compose --profile tunnel exec wg nft list ruleset` must show the chains `dns_dnat` and `dns_snat`, and the gateway log the line `DNS: queries to 10.77.0.1 port 53 from the tunnel go to <ip>:1053 (masqueraded)`.
 
 ## Tests
 
