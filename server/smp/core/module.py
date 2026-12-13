@@ -152,7 +152,8 @@ class Module:
 
     async def validate_settings(self, db: AsyncSession, org_id: uuid.UUID, body: dict[str, Any]) -> None:  # noqa: B027
         """Checks on a raw settings body that need the database (e.g. other units), before the model
-        fills in defaults. Raise AppError(422, ...) to refuse. Default: nothing to check."""
+        fills in defaults. `body` is what was sent over the stored settings (a field left out keeps
+        its stored value). Raise AppError(422, ...) to refuse. Default: nothing to check."""
 
     async def agent_config(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:
         """This module's section of a device agent's config (see modules/agent). Return

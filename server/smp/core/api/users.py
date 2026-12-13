@@ -37,7 +37,7 @@ from smp.core.otp import clear_otp, issue_otps, otp_state, readable_otp
 from smp.core.passwords import password_problem
 from smp.core.policy import emit_policy_changed, remove_assignments_for
 from smp.core.security import encrypt_secret, hash_password_async, require_secret_key
-from smp.core.tokens import delete_tokens_of
+from smp.core.tokens import delete_tokens_of, revoke_tokens_of
 from smp.core.uploads import read_limited
 from smp.core.usernames import check_username
 from smp.core.xlsx_users import (
@@ -515,6 +515,15 @@ async def _drop_tokens(ctx: Ctx, user: User, action: str) -> None:
         ctx.audit(action, user, {"username": user.username, "count": len(tokens), "tokens": tokens})
 
 
+async def _revoke_tokens(ctx: Ctx, user: User, action: str) -> None:
+    """Revoke the API tokens `user` created (and their child tokens) and audit which ones,
+    like _drop_tokens, but they stay listed as revoked. For a user who is disabled or
+    whose password someone else resets: the account may be in the wrong hands, and its
+    tokens must not keep working without it."""
+    if tokens := await revoke_tokens_of(ctx, user.id):
+        ctx.audit(action, user, {"username": user.username, "count": len(tokens), "tokens": tokens})
+
+
 def _event(u: User) -> dict:
     return {"id": str(u.id), "username": u.username}
 
@@ -948,6 +957,7 @@ async def update_user(user_id: uuid.UUID, body: UserUpdate, ctx: Ctx = Depends(r
         setattr(user, k, v)
     if changes.get("disabled"):
         await ctx.db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
+        await _revoke_tokens(ctx, user, "core.token.revoke_with_user_disabled")
     ctx.audit("core.user.update", user, changes, building_ids=_building_ids(acc.user_buildings(user)))
     ctx.emit("core.user.updated", _event(user))
     await ctx.commit()
@@ -1025,7 +1035,7 @@ async def set_groups(
 async def set_password(user_id: uuid.UUID, body: PasswordSet, ctx: Ctx = Depends(get_ctx)):
     """Reset: a given password (whoever may edit the user), or (body without password) a
     new one-time password (the same, or class teachers for their students). Either way
-    all sessions end and the user must choose a new password."""
+    all sessions end, the API tokens they created are revoked, and the user must choose a new password."""
     p = ctx.principal
     assert p is not None
     acc = await _access(ctx)
@@ -1103,6 +1113,7 @@ async def set_password(user_id: uuid.UUID, body: PasswordSet, ctx: Ctx = Depends
             await ctx.db.commit()
         raise
     await ctx.db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
+    await _revoke_tokens(ctx, user, "core.token.revoke_with_password_reset")
     ctx.audit(
         "core.user.password_reset",
         user,

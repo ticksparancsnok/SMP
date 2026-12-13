@@ -44,3 +44,23 @@ async def test_buildings_and_modules_cards(app, admin):
     async with login_scoped(app, "unit", [{"role": "unit_manager"}]) as u:
         uw = await widgets(u)
         assert uw["core.buildings"]["value"] == 2 and uw["core.modules"]["value"] == on
+
+
+async def test_a_failing_module_loses_only_its_own_cards(app, admin, monkeypatch):
+    """A module whose cards fail (here with a database error, so the transaction is rolled back) is left out;
+    the modules after it still show theirs."""
+    from sqlalchemy import text
+
+    core = app.state.registry.get("core")
+    assert list(app.state.registry)[0] is core  # the failing one comes first: every other module follows it
+
+    async def broken(ctx):
+        await ctx.db.execute(text("SELECT 1/0"))
+        return []
+
+    assert "shortlinks.mine" in await widgets(admin)
+    monkeypatch.setattr(core, "dashboard", broken)
+    r = await admin.get(f"{API}/dashboard")
+    assert r.status_code == 200, r.text
+    after = {w["id"] for w in r.json()}
+    assert "shortlinks.mine" in after and "core.users" not in after

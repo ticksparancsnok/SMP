@@ -310,11 +310,11 @@ async def test_agent_config_shapes(app, admin, monkeypatch):
     await configure(admin, lan_address="10.1.2.3", lan_port=5300, block_ip="10.1.2.99")  # the settings win
     s = await section_of(app, agent)
     assert s["lan"] == {"host": "10.1.2.3", "port": 5300} and s["block_ip"] == "10.1.2.99"
-    await configure(admin, lan_address="10.1.2.3")  # port 0: the environment's
+    await configure(admin, lan_port=0, block_ip="")  # port 0: the environment's (a field left out keeps its value)
     assert (await section_of(app, agent))["lan"] == {"host": "10.1.2.3", "port": 1053}
 
     monkeypatch.setattr(settings, "sinkhole_ip", "not an ip")  # a bad environment value is ignored
-    await configure(admin)
+    await configure(admin, lan_address="")
     assert "lan" not in await section_of(app, agent)
 
     # the tunnel route appears only while the tunnel is on for this PC

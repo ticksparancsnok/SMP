@@ -238,6 +238,7 @@ async def login(body: LoginIn, request: Request, response: Response, db: Annotat
     refused: AppError | None = None  # a provider that can say more than "wrong": a locked or unreachable domain account
     if (user is not None) and (not user.disabled):
         provider = request.app.state.identity_providers.get(user.auth_source)
+        checked_hash = user.password_hash
         try:
             ok = provider is not None and await provider.verify_password(user, body.password)
         except AppError as e:
@@ -247,6 +248,13 @@ async def login(body: LoginIn, request: Request, response: Response, db: Annotat
         # Every provider: a one-time password stops working when it expires.
         if ok and user.otp_expires_at is not None and user.otp_expires_at <= now:
             ok, reason = False, "one-time password expired"
+        # The password may have been changed while it was checked (a change ends every session, and this one is
+        # not there yet). The user's row stays locked until the session is stored, and a change locks it too:
+        # either the change comes first and this login fails, or the login does and the change ends its session.
+        if ok:
+            current = await db.execute(select(User.password_hash).where(User.id == user.id).with_for_update())
+            if current.scalar_one_or_none() != checked_hash:
+                ok, reason = False, "password changed meanwhile"
 
     if not ok:
         if refused is None or refused.status_code == status.HTTP_423_LOCKED:  # an unreachable domain is no guess
@@ -383,7 +391,10 @@ async def change_password(body: PasswordChangeIn, response: Response, ctx: Ctx =
             raise
         throttle.record_success(user.username, org=user.org_id)
     else:
-        user.password_hash = await hash_password_async(body.new_password)
+        new_hash = await hash_password_async(body.new_password)
+        # Locked until the commit: a login that checked the old password meanwhile fails, or its session is ended below.
+        await ctx.db.execute(select(User.id).where(User.id == user.id).with_for_update())
+        user.password_hash = new_hash
     was_forced = user.must_change_password
     user.must_change_password = False
     clear_otp(user)

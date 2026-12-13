@@ -200,6 +200,19 @@ async def test_module_settings(admin):
     assert (await admin.post("/api/v1/shortlinks/links", json={"target_url": "https://b.example"})).status_code == 409
 
 
+async def test_module_settings_body_may_hold_only_some(admin):
+    """Saving one setting (the block page's language) leaves the others as they were, not at their defaults."""
+    url = "/api/v1/modules/dns/settings"
+    assert (await admin.put(url, json={"staff_unfiltered": True, "block_page_language": "hu"})).status_code == 200
+    r = await admin.put(url, json={"block_page_language": "en"})
+    assert r.status_code == 200 and r.json()["staff_unfiltered"] is True and r.json()["block_page_language"] == "en"
+    got = (await admin.get(url)).json()
+    assert got["staff_unfiltered"] is True and got["block_page_language"] == "en"
+    # a value sent is still checked, and an explicit one still changes it
+    assert (await admin.put(url, json={"block_page_language": "de"})).status_code == 422
+    assert (await admin.put(url, json={"staff_unfiltered": False})).json()["staff_unfiltered"] is False
+
+
 async def test_shortlinks(app, admin, anon):
     r = await admin.post("/api/v1/shortlinks/links", json={"target_url": "https://moodle.example/course/1", "code": "info9"})
     assert r.status_code == 201
@@ -299,6 +312,20 @@ async def test_device_list_filters_by_status_and_online(admin):
     assert await names(status="pending") == ["pc-new"]
     assert await names(online="true") == ["pc-on"]
     assert (await admin.get("/api/v1/devices", params={"status": "bogus"})).status_code == 422
+
+
+async def test_device_pages_neither_skip_nor_repeat_devices(admin):
+    """Hostnames repeat (reinstalled, retired or manual entries): the list's order is still total, so
+    paging through it returns every device exactly once."""
+    made = {(await admin.post("/api/v1/devices", json={"hostname": h})).json()["id"]
+            for h in ["pc-same"] * 12 + ["pc-a", "pc-z"]}
+    seen: list[dict] = []
+    for offset in range(0, 14, 5):
+        page = (await admin.get("/api/v1/devices", params={"limit": 5, "offset": offset})).json()
+        assert page["total"] == 14
+        seen += page["items"]
+    assert len(seen) == 14 and {d["id"] for d in seen} == made
+    assert [(d["hostname"], d["id"]) for d in seen] == sorted((d["hostname"], d["id"]) for d in seen)
 
 
 async def test_serves_ui(tmp_path, migrated_db):

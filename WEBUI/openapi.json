@@ -866,7 +866,7 @@
      "users"
     ],
     "summary": "Set Password",
-    "description": "Reset: a given password (whoever may edit the user), or (body without password) a\nnew one-time password (the same, or class teachers for their students). Either way\nall sessions end and the user must choose a new password.",
+    "description": "Reset: a given password (whoever may edit the user), or (body without password) a\nnew one-time password (the same, or class teachers for their students). Either way\nall sessions end, the API tokens they created are revoked, and the user must choose a new password.",
     "operationId": "set_password_api_v1_users__user_id__password_post",
     "parameters": [
      {
@@ -3062,6 +3062,7 @@
      "platform"
     ],
     "summary": "Put Module Settings",
+    "description": "Save a module's settings. The body may hold only some of them: the others keep their stored values.",
     "operationId": "put_module_settings_api_v1_modules__name__settings_put",
     "parameters": [
      {
@@ -11000,6 +11001,18 @@
       ],
       "title": "Revoked At"
      },
+     "created_by": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Created By"
+     },
      "token": {
       "type": "string",
       "title": "Token"
@@ -11015,6 +11028,7 @@
      "expires_at",
      "last_used_at",
      "revoked_at",
+     "created_by",
      "token"
     ],
     "title": "TokenCreated"
@@ -11116,6 +11130,18 @@
        }
       ],
       "title": "Revoked At"
+     },
+     "created_by": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Created By"
      }
     },
     "type": "object",
@@ -11127,7 +11153,8 @@
      "created_at",
      "expires_at",
      "last_used_at",
-     "revoked_at"
+     "revoked_at",
+     "created_by"
     ],
     "title": "TokenOut"
    },

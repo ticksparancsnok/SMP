@@ -87,6 +87,99 @@ async def test_deleting_user_without_tokens_logs_no_token_entry(app, admin):
     assert (await admin.get("/api/v1/audit", params={"action": "core.token.delete_with_user"})).json() == []
 
 
+async def test_revoking_a_token_revokes_the_tokens_it_created(app, admin):
+    parent = (await admin.post("/api/v1/tokens", json={"name": "parent", "permissions": ["core.tokens.manage", "core.users.read"]})).json()
+    async with bearer(app, parent["token"]) as p:
+        child = (await p.post("/api/v1/tokens", json={"name": "child", "permissions": ["core.tokens.manage", "core.users.read"]})).json()
+    async with bearer(app, child["token"]) as c:
+        grandchild = (await c.post("/api/v1/tokens", json={"name": "grandchild", "permissions": ["core.users.read"]})).json()
+    keep = (await admin.post("/api/v1/tokens", json={"name": "dns-server", "permissions": ["core.users.read"]})).json()
+
+    # who made which is listed
+    listed = {t["name"]: t for t in (await admin.get("/api/v1/tokens")).json()}
+    me = (await admin.get("/api/v1/auth/me")).json()["id"]
+    assert listed["parent"]["created_by"] == me
+    assert listed["child"]["created_by"] == parent["id"] and listed["grandchild"]["created_by"] == child["id"]
+
+    assert (await admin.delete(f"/api/v1/tokens/{parent['id']}")).status_code == 204
+    for gone in (parent, child, grandchild):
+        async with bearer(app, gone["token"]) as t:
+            assert (await t.get("/api/v1/users")).status_code == 401, gone["name"]
+    async with bearer(app, keep["token"]) as t:
+        assert (await t.get("/api/v1/users")).status_code == 200
+    listed = {t["name"]: t for t in (await admin.get("/api/v1/tokens")).json()}
+    assert all(listed[n]["revoked_at"] for n in ("parent", "child", "grandchild")) and not listed["dns-server"]["revoked_at"]
+    entry = (await admin.get("/api/v1/audit", params={"action": "core.token.revoke"})).json()[0]
+    assert entry["target_id"] == parent["id"]
+    assert [t["name"] for t in entry["details"]["child_tokens"]] == ["child", "grandchild"]
+    assert child["token"] not in str(entry) and child["prefix"] not in str(entry)
+
+
+async def test_a_token_only_works_while_its_creators_do(app, admin):
+    """Checked on every request too, whatever ended the creator (a token revoked before revoking took its
+    children along, a user disabled outside the users API)."""
+    from sqlalchemy import update
+
+    from smp.core import db
+    from smp.core.db import utcnow
+    from smp.core.models import ApiToken, User
+
+    async with login_as(app, admin, "tok.owner", [{"role": "admin"}]) as owner:
+        parent = (await owner.post("/api/v1/tokens", json={"name": "parent", "permissions": ["core.tokens.manage", "core.users.read"]})).json()
+    async with bearer(app, parent["token"]) as p:
+        child = (await p.post("/api/v1/tokens", json={"name": "child", "permissions": ["core.users.read"]})).json()
+
+    async def works(token) -> bool:
+        async with bearer(app, token["token"]) as t:
+            return (await t.get("/api/v1/users")).status_code == 200
+
+    async def set_db(stmt) -> None:
+        async with db.sessionmaker()() as s:
+            await s.execute(stmt)
+            await s.commit()
+
+    assert await works(parent) and await works(child)
+    await set_db(update(User).where(User.username == "tok.owner").values(disabled=True))
+    assert not await works(parent) and not await works(child)
+    await set_db(update(User).where(User.username == "tok.owner").values(disabled=False))
+    assert await works(parent) and await works(child)
+    await set_db(update(ApiToken).where(ApiToken.name == "parent").values(revoked_at=utcnow()))
+    assert not await works(child)
+
+
+async def test_disabling_a_user_or_resetting_their_password_revokes_their_tokens(app, admin):
+    tokens, ids = {}, {}
+    for name in ("off.admin", "reset.admin"):
+        async with login_as(app, admin, name, [{"role": "admin"}]) as u:
+            tokens[name] = (await u.post("/api/v1/tokens", json={"name": name, "permissions": ["core.tokens.manage", "core.users.read"]})).json()
+        async with bearer(app, tokens[name]["token"]) as t:
+            tokens[name + ".child"] = (await t.post("/api/v1/tokens", json={"name": name + ".child", "permissions": ["core.users.read"]})).json()
+        ids[name] = (await admin.get("/api/v1/users", params={"q": name})).json()["items"][0]["id"]
+
+    async def works(name) -> bool:
+        async with bearer(app, tokens[name]["token"]) as t:
+            return (await t.get("/api/v1/users")).status_code == 200
+
+    assert all([await works(n) for n in tokens])
+    assert (await admin.patch(f"/api/v1/users/{ids['off.admin']}", json={"disabled": True})).status_code == 200
+    assert not await works("off.admin") and not await works("off.admin.child")
+    assert await works("reset.admin") and await works("reset.admin.child")
+    # enabled again: the tokens stay revoked
+    assert (await admin.patch(f"/api/v1/users/{ids['off.admin']}", json={"disabled": False})).status_code == 200
+    assert not await works("off.admin") and not await works("off.admin.child")
+
+    assert (await admin.post(f"/api/v1/users/{ids['reset.admin']}/password", json={})).status_code == 200
+    assert not await works("reset.admin") and not await works("reset.admin.child")
+
+    listed = {t["name"]: t for t in (await admin.get("/api/v1/tokens")).json()}
+    assert all(listed[n]["revoked_at"] for n in tokens)  # still listed, as revoked
+    for action, uid in (("core.token.revoke_with_user_disabled", ids["off.admin"]),
+                        ("core.token.revoke_with_password_reset", ids["reset.admin"])):
+        (entry,) = (await admin.get("/api/v1/audit", params={"action": action})).json()
+        assert entry["target_id"] == uid and entry["details"]["count"] == 2
+        assert tokens[f"{entry['details']['username']}"]["token"] not in str(entry)
+
+
 # --------------------------------------------------------------------------- 4/5: DNS allowlist, public suffixes, strict parsing
 
 

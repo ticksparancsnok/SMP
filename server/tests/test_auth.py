@@ -279,6 +279,35 @@ async def test_password_change_rotates_session(app, admin):
         assert (await stale.get("/api/v1/auth/me")).status_code == 401
 
 
+async def test_a_login_with_the_old_password_during_a_change_gets_no_session(app, admin, monkeypatch):
+    """The password is changed while a login is still checking the old one: that login fails, rather than
+    starting a session after the change ended them all."""
+    from smp.core.models import AuthSource
+    from tests.conftest import OWN_PW
+
+    local = app.state.identity_providers[AuthSource.LOCAL]
+    async with login_as(app, admin, "race.u", [{"role": "teacher"}]) as c:
+
+        class ChangedMeanwhile:
+            source = local.source
+
+            async def verify_password(self, user, password):
+                ok = await local.verify_password(user, password)
+                r = await c.post("/api/v1/auth/password", json={"current_password": OWN_PW, "new_password": "Masik-Jelszo-55"})
+                assert r.status_code == 204, r.text
+                return ok
+
+        monkeypatch.setitem(app.state.identity_providers, AuthSource.LOCAL, ChangedMeanwhile())
+        async with make_client(app) as late:
+            r = await login(late, "race.u", OWN_PW)
+            assert r.status_code == 401, r.text
+            assert (await late.get("/api/v1/auth/me")).status_code == 401
+        monkeypatch.setitem(app.state.identity_providers, AuthSource.LOCAL, local)
+        assert (await c.get("/api/v1/auth/me")).status_code == 200  # the change's own new session
+        async with make_client(app) as fresh:
+            assert (await login(fresh, "race.u", "Masik-Jelszo-55")).status_code == 200
+
+
 # --------------------------------------------------------------------------- SEC-05: streamed upload limit
 
 

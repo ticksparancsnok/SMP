@@ -297,7 +297,7 @@ export interface paths {
          * Set Password
          * @description Reset: a given password (whoever may edit the user), or (body without password) a
          *     new one-time password (the same, or class teachers for their students). Either way
-         *     all sessions end and the user must choose a new password.
+         *     all sessions end, the API tokens they created are revoked, and the user must choose a new password.
          */
         post: operations["set_password_api_v1_users__user_id__password_post"];
         delete?: never;
@@ -813,7 +813,10 @@ export interface paths {
         };
         /** Get Module Settings */
         get: operations["get_module_settings_api_v1_modules__name__settings_get"];
-        /** Put Module Settings */
+        /**
+         * Put Module Settings
+         * @description Save a module's settings. The body may hold only some of them: the others keep their stored values.
+         */
         put: operations["put_module_settings_api_v1_modules__name__settings_put"];
         post?: never;
         delete?: never;
@@ -3835,6 +3838,8 @@ export interface components {
             last_used_at: string | null;
             /** Revoked At */
             revoked_at: string | null;
+            /** Created By */
+            created_by: string | null;
             /** Token */
             token: string;
         };
@@ -3871,6 +3876,8 @@ export interface components {
             last_used_at: string | null;
             /** Revoked At */
             revoked_at: string | null;
+            /** Created By */
+            created_by: string | null;
         };
         /**
          * TunnelAutoOut

@@ -380,10 +380,34 @@ def check_origin(request: Request) -> None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "cross-origin request rejected")
 
 
+# How many tokens deep a token minted by a token may be found (a longer chain is refused).
+_MAX_TOKEN_CHAIN = 16
+
+
+async def _creator_ok(db: AsyncSession, token: ApiToken) -> bool:
+    """Does whoever created the token still stand behind it? Up the chain of tokens that
+    minted tokens, none may be revoked, and the user at its top must exist and not be
+    disabled. A token made with the `smp` command has no creator."""
+    creator = token.created_by
+    for _ in range(_MAX_TOKEN_CHAIN):
+        if creator is None:
+            return True
+        if (parent := await db.get(ApiToken, creator)) is not None:
+            if parent.revoked_at is not None:
+                return False
+            creator = parent.created_by
+            continue
+        user = await db.get(User, creator)
+        return user is not None and not user.disabled
+    return False
+
+
 async def _principal_from_bearer(db: AsyncSession, token: str, registry: ModuleRegistry) -> Principal | None:
     row = (await db.execute(select(ApiToken).where(ApiToken.token_hash == hash_token(token)))).scalar_one_or_none()
     now = utcnow()
     if row is None or row.revoked_at is not None or (row.expires_at and row.expires_at <= now):
+        return None
+    if not await _creator_ok(db, row):
         return None
     if row.last_used_at is None or now - row.last_used_at > _TOUCH_INTERVAL:
         row.last_used_at = now

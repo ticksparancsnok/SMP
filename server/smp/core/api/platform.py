@@ -23,6 +23,7 @@ from smp.core.models import ApiToken, AuditLog, ModuleSetting
 from smp.core.module import Widget
 from smp.core.orgs import feature_enabled, missing_requirements, module_on, required_by, set_feature
 from smp.core.security import new_token
+from smp.core.tokens import revoke_children
 
 router = APIRouter(tags=["platform"])
 log = logging.getLogger(__name__)
@@ -37,9 +38,9 @@ async def dashboard(ctx: Ctx = Depends(get_ctx)):
     A failing module only loses its own cards."""
     widgets: list[Widget] = []
     org = await ctx.get_org()
-    for m in ctx.registry:
-        if not module_on(ctx.registry, org, m.name):
-            continue
+    # Decided up front: the rollback after a failing card expires `org`, which can't be lazy-loaded here.
+    modules = [m for m in ctx.registry if module_on(ctx.registry, org, m.name)]
+    for m in modules:
         try:
             widgets.extend(await m.dashboard(ctx))
         except Exception:
@@ -169,15 +170,20 @@ async def get_module_settings(name: str, ctx: Ctx = Depends(settings_access("cor
 async def put_module_settings(
     name: str, body: dict[str, Any], ctx: Ctx = Depends(settings_access("core.settings.write"))
 ) -> dict[str, Any]:
+    """Save a module's settings. The body may hold only some of them: the others keep their stored values."""
     model = await _settings_model(ctx, name)
     mod = ctx.registry.get(name)
     assert mod is not None  # _settings_model answered 404 for an unknown module
+    row = await ctx.db.get(ModuleSetting, (ctx.org_id, name))
+    stored = dict(row.data or {}) if row is not None else {}
+    if name == "core":  # the school's name is the unit's own (below): the stored copy may lag
+        stored.pop("school_name", None)
+    body = {**stored, **body}
     await mod.validate_settings(ctx.db, ctx.org_id, body)
     try:
         data = model.model_validate(body).model_dump(mode="json")
     except ValidationError as e:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, e.errors(include_url=False)) from e
-    row = await ctx.db.get(ModuleSetting, (ctx.org_id, name))
     if row is None:
         row = ModuleSetting(org_id=ctx.org_id, module=name)
         ctx.db.add(row)
@@ -215,6 +221,7 @@ class TokenOut(ORMModel):
     expires_at: datetime | None
     last_used_at: datetime | None
     revoked_at: datetime | None
+    created_by: uuid.UUID | None  # the user, or the token, that created it (None: made with the `smp` command)
 
 
 class TokenCreated(TokenOut):
@@ -262,9 +269,14 @@ async def revoke_token(token_id: uuid.UUID, ctx: Ctx = Depends(require("core.tok
         raise AppError(
             status.HTTP_403_FORBIDDEN, "tokens.exceeds_permissions", "the token holds permissions you don't have"
         )
-    if t.revoked_at is None:
-        t.revoked_at = utcnow()
-        ctx.audit("core.token.revoke", t, {"name": t.name})
+    # The tokens it created go with it (and theirs): they hold nothing it did not.
+    children = await revoke_children(ctx, t)
+    if t.revoked_at is None or children:
+        t.revoked_at = t.revoked_at or utcnow()
+        details: dict[str, Any] = {"name": t.name}
+        if children:
+            details["child_tokens"] = [{"id": str(c.id), "name": c.name} for c in children]
+        ctx.audit("core.token.revoke", t, details)
         await ctx.commit()
 
 
