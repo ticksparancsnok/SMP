@@ -82,6 +82,9 @@ def agent_entry(package, action: str) -> dict[str, Any]:
         "install_args": package.install_args,
         "uninstall_command": package.uninstall_command,
         "detection": package.detection,
+        # .msi: the file's ProductCode as read at upload (None: not known, the agent reads it from the file).
+        # Not a detection rule: the agent still also checks an older file's code it recorded. Older agents ignore it.
+        "file_product_code": upload.product_code,
         "reboot": package.reboot,  # "never" | "if_required" | "always"
         "success_codes": package.success_codes,
         "timeout_s": package.timeout_s,

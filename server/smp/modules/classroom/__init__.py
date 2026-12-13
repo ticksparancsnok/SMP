@@ -214,11 +214,12 @@ class ClassroomModule(Module):
 
     def __init__(self) -> None:
         from smp.modules.classroom.remote import RemoteSessions
-        from smp.modules.classroom.watch import FrameStore, WatchRegistry
+        from smp.modules.classroom.watch import FrameStore, ScreenStates, WatchRegistry
 
         self.watches = WatchRegistry()
         self.frames = FrameStore()
         self.remote = RemoteSessions()
+        self.screens = ScreenStates()
 
     def router(self) -> APIRouter:
         from smp.modules.classroom.api import router
@@ -234,11 +235,36 @@ class ClassroomModule(Module):
         for subject in ("core.user.created", "core.user.deleted"):
             bus.subscribe(subject, guest_changed)
 
+        async def user_deleted(event: Event) -> None:
+            payload = event.payload or {}
+            if event.org_id is not None and payload.get("id") and payload.get("username"):
+                await self.forget_user_name(event.org_id, payload["username"], payload["id"])
+
+        bus.subscribe("core.user.deleted", user_deleted)
+
         async def modules_changed(event: Event) -> None:
             if event.payload.get("feature") == self.feature and event.org_id is not None:
                 await self.close_sessions(event.org_id)
 
         bus.subscribe("core.modules.changed", modules_changed)
+
+    @staticmethod
+    async def forget_user_name(org_id: uuid.UUID, username: str, user_id: str) -> None:
+        """A deleted user's name on the locks they made ("locked by") becomes a pseudonym (deleted_user_name)."""
+        from sqlalchemy import func, update
+
+        from smp.core import db as database
+        from smp.core.usernames import deleted_user_name
+        from smp.modules.classroom.models import ClassroomLock
+
+        try:
+            async with database.sessionmaker()() as s:
+                await s.execute(update(ClassroomLock).where(
+                    ClassroomLock.org_id == org_id, func.lower(ClassroomLock.locked_by) == username.lower(),
+                ).values(locked_by=deleted_user_name(user_id)).execution_options(synchronize_session=False))
+                await s.commit()
+        except Exception:  # noqa: BLE001 - a handler never raises
+            log.exception("classroom: could not replace a deleted user's name on the locks")
 
     async def close_sessions(self, org_id: uuid.UUID) -> None:
         """Monitoring was switched off for a unit: end its live watches and remote control sessions at once (the
@@ -280,8 +306,8 @@ class ClassroomModule(Module):
             section = await self._screen_config(db, device)
             if (lock := await lock_config(db, device)) is not None:
                 section["lock"] = lock  # unlocked PCs get no "lock" key at all
-            if (remote := await self._remote_config(db, device)) is not None:
-                section["remote"] = remote  # likewise: only the one PC being controlled
+            elif (remote := await self._remote_config(db, device)) is not None:
+                section["remote"] = remote  # likewise: only the one PC being controlled, and never while it is locked
         if exemption and device.logged_in_user:
             section["session_user"] = device.logged_in_user  # whom this config was made for (the agent's session guard)
         if exemption and self._siblings().get("directory") is not None and (sid := await staff_group_sid(db, device.org_id)):
@@ -289,6 +315,12 @@ class ClassroomModule(Module):
         # The agent wipes the profile of a guest after logoff (not tied to the exemption), and any it finds of a listed SID.
         section |= await _guest_config(db, device.org_id)
         return section
+
+    async def agent_config_off(self, db: AsyncSession, device) -> dict[str, Any] | None:
+        """Monitoring is off for the unit: nothing is watched, locked or controlled, but the PC still wipes guests'
+        profiles, so the guest keys still come, in a section that is otherwise off. No guest keys: no section."""
+        guest = await _guest_config(db, device.org_id)
+        return {"active": False} | guest if guest else None
 
     def _siblings(self) -> ModuleRegistry:
         assert self.registry is not None  # set when the module was registered

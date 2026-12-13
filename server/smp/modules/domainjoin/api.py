@@ -21,7 +21,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import delete, func, select
@@ -90,7 +90,7 @@ async def _reporting_device(s, found) -> Device:
 @router.post("/agent/blob", include_in_schema=False)
 async def blob(request: Request) -> JSONResponse:
     """The blob of a PC whose join is provisioned (a signed request). It stays available until the PC
-    reports that it joined, so a PC that crashed halfway can fetch it again."""
+    reports that it joined, so a PC that crashed halfway can fetch it again. Each fetch is audited."""
     found, _raw = await authenticate_agent(request)
     async with db.sessionmaker()() as s:
         device = await _enabled_device(s, found)
@@ -104,11 +104,15 @@ async def blob(request: Request) -> JSONResponse:
             _service(request).kick_background()
         if row is None or plain is None:
             raise AppError(status.HTTP_404_NOT_FOUND, "domainjoin.no_blob", "no join file is waiting for this computer")
-        if row.delivered_at is None:
+        # Every delivery is recorded (the blob holds the computer account's password): the first one, and any
+        # fetch after it (a PC that crashed halfway, or someone with its key).
+        again = row.delivered_at is not None
+        if not again:
             row.delivered_at = datetime.now(UTC)
-            _audit(s, found.org_id, "domainjoin.delivered", request, device,
-                   {"hostname": device.hostname, "machine_name": row.machine_name}, building_ids=await building_ids_of(s, device))
-            await s.commit()
+        _audit(s, found.org_id, "domainjoin.delivered", request, device,
+               {"hostname": device.hostname, "machine_name": row.machine_name, **({"again": True} if again else {})},
+               building_ids=await building_ids_of(s, device))
+        await s.commit()
         return JSONResponse({"machine_name": row.machine_name, "savefile_b64": plain}, headers={"Cache-Control": "no-store"})
 
 
@@ -131,7 +135,9 @@ class ReportOut(BaseModel):
 async def report(request: Request) -> ReportOut:
     """How the join went on the PC (a signed request). Everything is stored; a change of state is audited.
     The blob is deleted once the PC has joined, and when it can't use it (it stays after a failure: the
-    PC may try again). A PC that reports `left` while its device is being retired is retired now."""
+    PC may try again). A PC that reports `left` while its device is being retired is retired now.
+    A PC that reports `failed` while it was in our domain here is not in it (reinstalled from an image and
+    approved as the same device, or taken out by hand): it is given new join data at once, with its account."""
     found, raw = await authenticate_agent(request)
     try:
         body = ReportIn.model_validate_json(raw or b"{}")
@@ -157,6 +163,9 @@ async def report(request: Request) -> ReportOut:
             row.blob_enc = row.blob_created_at = None
         if body.state in (m.JOINED, m.JOINED_PENDING_REBOOT):
             row.attempts, row.next_attempt_at = 0, None
+        rejoin = body.state == m.FAILED and old_state in m.JOINED_TO_OURS and row.blob_enc is None and not wanted
+        if rejoin:  # the next pass asks the DC again, to reuse the PC's account (its SID stays in the row)
+            row.reuse, row.attempts, row.next_attempt_at = True, 0, None
         if wanted and body.state in m.JOINED_TO_OURS:
             await start_leave(s, device)  # a stale report must not undo the order to leave
         retired = wanted and body.state == m.LEFT and device.retiring_at is not None
@@ -183,6 +192,8 @@ async def report(request: Request) -> ReportOut:
         await request.app.state.bus.publish(Event(subject="core.device.updated", org_id=found.org_id, payload=event))
     if state in (m.LEFT, m.LEFT_PENDING_REBOOT, m.LEAVE_FAILED) and (not wanted or repairing):
         _service(request).kick_background()  # the leave was cancelled meanwhile (the PC joins again), or a repair goes on to the join
+    elif rejoin:
+        _service(request).kick_background()
     return ReportOut(state=state)
 
 
@@ -237,20 +248,47 @@ async def _entry(s, device: Device, row: DomainJoin | None, enabled: bool, org: 
     )
 
 
+# How many computers one status request may name (the Devices page asks for the rows it shows, in chunks).
+STATUS_IDS_MAX = 200
+
+
 @router.get("/status", response_model=list[DeviceJoin])
-async def join_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))) -> list[DeviceJoin]:
+async def join_status(
+    ctx: Ctx = Depends(require(READ_DEVICES, any_room=True)),
+    device_id: list[uuid.UUID] = Query(
+        default=[], max_length=STATUS_IDS_MAX, description="only these computers (repeat the parameter); none: every one"
+    ),
+) -> list[DeviceJoin]:
     stmt = ctx.select(Device).order_by(Device.hostname)
     if (rooms := ctx.principal.rooms_with(READ_DEVICES)) is not None:  # as in the Devices list
         stmt = stmt.where(Device.room_id.in_(rooms))
+    if device_id:
+        stmt = stmt.where(Device.id.in_(device_id))
     devices = list((await ctx.db.execute(stmt)).scalars())
-    rows = {r.device_id: r for r in (await ctx.db.execute(ctx.select(DomainJoin))).scalars()}
+    join_rows = ctx.select(DomainJoin)
+    if device_id:
+        join_rows = join_rows.where(DomainJoin.device_id.in_(device_id))
+    rows = {r.device_id: r for r in (await ctx.db.execute(join_rows)).scalars()}
     # Nobody assigned a domainjoin policy yet (the usual case): off for all, without a lookup per computer.
     any_policy = await ctx.db.scalar(
         select(PolicyAssignment.id).join(Policy, Policy.id == PolicyAssignment.policy_id)
         .where(PolicyAssignment.org_id == ctx.org_id, Policy.kind == KIND).limit(1)
     ) is not None
     org = await ctx.get_org()
-    return [await _entry(ctx.db, d, rows.get(d.id), any_policy and await domainjoin_policy(ctx.db, d) is not None, org) for d in devices]
+
+    async def enabled(d: Device) -> bool:
+        # A retired computer joins nothing: no policy is looked up for it (its row still shows where it was left).
+        return any_policy and d.status != DeviceStatus.RETIRED and await domainjoin_policy(ctx.db, d) is not None
+
+    out = [await _entry(ctx.db, d, rows.get(d.id), await enabled(d), org) for d in devices]
+    for entry, d in zip(out, devices, strict=True):
+        # The raw error text (the DC's or Windows' message, with DNs) only for who manages the PC; a reader of its
+        # room (a teacher) sees the state, and the fixed hints.
+        if entry.error and entry.error not in (NAME_HELP, NAME_TAKEN, NAME_TAKEN_DC) and not ctx.principal.can(
+            "core.devices.write", d.room_id
+        ):
+            entry.error = None
+    return out
 
 
 # --------------------------------------------------------------------------- retry

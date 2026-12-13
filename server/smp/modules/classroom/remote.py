@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import re
 import secrets
 import time
@@ -66,6 +67,7 @@ class RemoteSession:
         self.ended = asyncio.Event()
         self.end_reason = ""
         self.block_local = False  # the student's own keyboard and mouse blocked (teacher's choice)
+        self.block_changed_at = -math.inf  # time.monotonic() of the last change of block_local
 
     def seconds(self) -> int:
         return round(time.monotonic() - self.started)
@@ -172,4 +174,5 @@ def clean_events(raw: Any) -> list[dict[str, Any]]:
 
 
 def _is_number(v: Any) -> bool:
-    return isinstance(v, int | float) and not isinstance(v, bool) and v == v  # not NaN
+    # finite: JSON from a browser may carry NaN or Infinity (json.loads accepts them), which int() can't take
+    return isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)

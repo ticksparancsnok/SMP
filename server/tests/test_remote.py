@@ -108,7 +108,8 @@ async def setup(app, admin, n=1, capable=True):
     return room, agents, [d["id"] for d in devices]
 
 
-async def test_remote_control_flow(app, admin):
+async def test_remote_control_flow(app, admin, monkeypatch):
+    monkeypatch.setattr("smp.modules.classroom.api.BLOCK_INPUT_MIN_S", 0.0)  # (its own test below)
     room, (pc,), (device_id,) = await setup(app, admin)
     async with login_as(app, admin, "teacher.r", [{"role": "teacher", "room_id": room["id"]}]) as t:
         view = (await t.get(f"/api/v1/classroom/rooms/{room['id']}")).json()
@@ -335,3 +336,55 @@ def test_moves_are_merged():
     move = lambda x: {"t": "move", "x": x, "y": 0}  # noqa: E731
     click = {"t": "button", "b": 0, "down": True}
     assert coalesce_moves([move(1), move(2), click, move(3), move(4)]) == [move(2), click, move(4)]
+
+
+async def test_block_input_switches_are_throttled_and_wake_only_that_pc(app, admin):
+    """The student-input switch can't be flipped faster than once a second (each flip is audited and goes into the PC's
+    config), and it wakes the controlled PC's long poll only, not every PC's."""
+    from smp.core.events import Event
+
+    room, _agents, (device_id, _) = await setup(app, admin, n=2)
+    woken: list[Event] = []
+
+    async def note(event: Event) -> None:
+        woken.append(event)
+
+    app.state.bus.subscribe("agent.config.changed", note)
+    async with login_as(app, admin, "teacher.bi", [{"role": "teacher", "room_id": room["id"]}]) as t:
+        ws = await WsClient(app, f"/api/v1/classroom/devices/{device_id}/remote", cookie_of(t)).connect()
+        assert (await ws.json())["type"] == "ready"
+        for on in (True, False, True, False, True):
+            await ws.send({"block_input": on})
+        answers = [(await ws.json())["on"] for _ in range(5)]
+        assert answers == [True, True, True, True, True]  # the first flip counts; the rest come too soon
+        await asyncio.sleep(0.05)
+        flips = [e for e in woken if e.payload.get("reason", "").startswith("student input")]
+        assert len(flips) == 1 and flips[0].payload["only_device_id"] == device_id
+        await ws.leave()
+    entries = (await admin.get("/api/v1/audit", params={"action": "classroom.remote.block_input"})).json()
+    assert len(entries) == 1
+
+
+async def test_a_locked_pc_gets_no_remote_entry_and_control_ends(app, admin, monkeypatch):
+    """A lock that lands while control is starting: the PC's config carries the lock only, and the re-check ends
+    the session as locked."""
+    monkeypatch.setattr("smp.modules.classroom.api.REMOTE_RECHECK_S", 0.1)
+    room, (pc,), (device_id,) = await setup(app, admin)
+    async with login_as(app, admin, "teacher.lk", [{"role": "teacher", "room_id": room["id"]}]) as t:
+        ws = await WsClient(app, f"/api/v1/classroom/devices/{device_id}/remote", cookie_of(t)).connect()
+        assert (await ws.json())["type"] == "ready"
+        session = app.state.registry.get("classroom").remote.get(uuid.UUID(device_id))
+        # the lock is stored without ending the session (as when it commits between the handshake's check and the start)
+        from smp.core import db
+        from smp.core.models import Device
+        from smp.modules.classroom.models import ClassroomLock
+
+        async with db.sessionmaker()() as s:
+            device = await s.get(Device, uuid.UUID(device_id))
+            assert device is not None
+            s.add(ClassroomLock(org_id=device.org_id, room_id=uuid.UUID(room["id"]), device_id=device.id, message="x"))
+            await s.commit()
+        section = (await pc.heartbeat(capabilities=["classroom", "lock", "remote"])).json()["config"]["classroom"]
+        assert "lock" in section and "remote" not in section
+        assert await ws.close_code() == (4000, "classroom.remote_locked")
+        assert session is not None and session.end_reason == "locked"
