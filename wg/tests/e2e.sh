@@ -29,7 +29,7 @@ pass=0
 
 # wgm_down: remove the containers and the network (also before setup: a killed run leaves them)
 wgm_down() {
-    docker rm -f wgm-gw wgm-p0 wgm-pa1 wgm-pa2 wgm-pb1 wgm-dc0 wgm-dca wgm-dcb wgm-dns0 wgm-dnsa wgm-dnsb > /dev/null 2>&1
+    docker rm -f wgm-gw wgm-p0 wgm-pa1 wgm-pa2 wgm-pb1 wgm-dc0 wgm-dca wgm-dcb wgm-dns0 wgm-dnsa wgm-dnsb wgm-gw2 wgm-dclan > /dev/null 2>&1
     docker network rm "$NET" > /dev/null 2>&1
 }
 cleanup() {
@@ -291,6 +291,33 @@ jq -n '{version: 8, units: []}' > "$T/peers.new"; publish; wait_version 8
 expect "v1 PC is cut off again" 1 -- ping_ok wgm-p0 10.77.0.1
 [ -z "$(px wgm-gw ip -4 -o addr show dev wg0)" ] && ok "wg0 has no address" || bad "wg0 still has an address"
 [ "$(jq -c '.units' "$T/shared/status.json")" = "{}" ] && ok "status: empty units member" || bad "status units"
+
+# ---- 9. LAN mode: the DC's address while its container is away ---------------------------
+
+echo "== LAN-mode DC (SMP_DC_IP outside the tunnel subnet) on a second gateway"
+mkdir -p "$T/shared2" "$T/data2"
+# route_of: what the second gateway routes the LAN-mode DC address to ("blackhole", "via <address>" or nothing)
+route_of() { px wgm-gw2 ip -4 route show exact 192.0.2.50/32 | awk '$1 == "blackhole" { print "blackhole" } $2 == "via" { print "via " $3 }'; }
+wait_route() {  # wait_route WANT: until route_of prints WANT (a few polls)
+    for _ in $(seq 1 30); do
+        [ "$(route_of)" != "$1" ] || return 0
+        sleep 1
+    done
+    return 1
+}
+docker run -d --name wgm-gw2 --network "$NET" --ip 172.29.77.11 --read-only --tmpfs /run/wg:mode=0700 \
+    --cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_OVERRIDE --sysctl net.ipv4.ip_forward=1 \
+    -e SMP_DC_IP=192.0.2.50 -e SMP_WG_DC_HOST=wgm-dclan -e SMP_WG_DNS_UPSTREAM= \
+    -v "$here:/smp:ro" -v "$T/data2:/data" -v "$T/shared2:/shared" --entrypoint /bin/sh "$IMG" /smp/entrypoint.sh > /dev/null || exit 2
+wait_route blackhole && ok "LAN mode: no DC container yet: its address is a blackhole (never the default route to the host)" \
+    || bad "LAN mode: route while the DC is missing: '$(route_of)'"
+docker logs wgm-gw2 2>&1 | grep -q "never reachable through the tunnel: .*172\.29\.77\.1" && ok "the Docker host's bridge address is denied" \
+    || bad "deny list: $(docker logs wgm-gw2 2>&1 | grep 'never reachable')"
+stub dclan 192.0.2.50
+DCLAN=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}" wgm-dclan)
+wait_route "via $DCLAN" && ok "LAN mode: the DC is back: routed to its container" || bad "LAN mode: route with the DC up: '$(route_of)'"
+docker stop wgm-dclan > /dev/null
+wait_route blackhole && ok "LAN mode: the DC stopped: blocked again, not deleted" || bad "LAN mode: route after the DC stopped: '$(route_of)'"
 
 echo "-- gateway log"
 docker logs wgm-gw 2>&1 | tail -40

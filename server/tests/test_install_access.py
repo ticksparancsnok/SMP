@@ -241,7 +241,7 @@ def test_verify_declined_writes_no_tls_settings(fresh: Path, answer: str) -> Non
 def test_verify_with_a_ca_file(fresh: Path) -> None:
     ca = fresh / "ca.crt"
     ca.write_text(CA_PEM)
-    r = fresh_flow(fresh, [*FLOW, "tok", "y", str(ca), "manual"])  # a host name: the name is not asked
+    r = fresh_flow(fresh, [*FLOW, "tok", "y", str(ca), "", "manual"])  # empty name: the address
     assert r.returncode == 0, r.stderr
     env = env_of(fresh)
     assert env["SMP_FRP_TLS_VERIFY"] == "true"
@@ -253,7 +253,7 @@ def test_verify_with_a_ca_file(fresh: Path) -> None:
 
 
 def test_verify_with_the_system_cas_when_the_path_is_empty(fresh: Path) -> None:
-    r = fresh_flow(fresh, [*FLOW, "tok", "Y", "", "manual"])
+    r = fresh_flow(fresh, [*FLOW, "tok", "Y", "", "", "manual"])
     assert r.returncode == 0, r.stderr
     env = env_of(fresh)
     assert env["SMP_FRP_TLS_VERIFY"] == "true"
@@ -263,7 +263,7 @@ def test_verify_with_the_system_cas_when_the_path_is_empty(fresh: Path) -> None:
 def test_ca_path_with_a_tilde_and_padding(fresh: Path) -> None:
     (fresh / "ca.crt").write_text(CA_PEM)
     r = run(
-        fresh, "access_ask && access_save", [*FLOW, "tok", "yes", "  ~/ca.crt ", "manual"], env={**os.environ, "HOME": str(fresh)}
+        fresh, "access_ask && access_save", [*FLOW, "tok", "yes", "  ~/ca.crt ", "", "manual"], env={**os.environ, "HOME": str(fresh)}
     )
     assert r.returncode == 0, r.stderr
     assert env_of(fresh)["SMP_FRP_CA_B64"] == CA_B64
@@ -276,7 +276,7 @@ def test_bad_ca_answers_are_asked_again(fresh: Path) -> None:
     (fresh / "both.pem").write_text(CA_PEM + "-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n")
     (fresh / "ca.crt").write_text(CA_PEM)
     bad = ["missing.crt", str(fresh), "empty.crt", "text.txt", "key.pem", "both.pem"]
-    r = fresh_flow(fresh, [*FLOW, "tok", "y", *bad, "ca.crt", "manual"])
+    r = fresh_flow(fresh, [*FLOW, "tok", "y", *bad, "ca.crt", "", "manual"])
     assert r.returncode == 0, r.stderr
     assert r.stdout.count("cannot read the file") == 2  # missing, and a folder
     assert r.stdout.count("holds a private key") == 2
@@ -291,7 +291,7 @@ def test_bad_ca_answers_are_asked_again(fresh: Path) -> None:
 def test_pem_lookalike_is_refused_when_openssl_can_check(fresh: Path) -> None:
     (fresh / "fake.crt").write_text(FAKE_PEM)
     (fresh / "ca.crt").write_text(CA_PEM)
-    r = fresh_flow(fresh, [*FLOW, "tok", "y", "fake.crt", "ca.crt", "manual"])
+    r = fresh_flow(fresh, [*FLOW, "tok", "y", "fake.crt", "ca.crt", "", "manual"])
     assert r.returncode == 0, r.stderr
     assert "not a PEM certificate: fake.crt" in r.stdout
     assert env_of(fresh)["SMP_FRP_CA_B64"] == CA_B64
@@ -309,7 +309,7 @@ def test_without_openssl_the_pem_header_is_checked(fresh: Path, tmp_path_factory
     r = run(
         fresh,
         "! command -v openssl >/dev/null && access_ask && access_save",
-        [*FLOW, "tok", "y", "text.txt", "ca.crt", "manual"],
+        [*FLOW, "tok", "y", "text.txt", "ca.crt", "", "manual"],
         env={"PATH": str(bindir), "HOME": str(fresh)},
     )
     assert r.returncode == 0, r.stderr
@@ -326,6 +326,13 @@ def test_ip_address_asks_for_the_certificate_name(fresh: Path) -> None:
     assert env["SMP_FRP_SERVER_ADDR"] == "203.0.113.7"
     assert env["SMP_FRP_TLS_SERVER_NAME"] == "Frps.Iskola.hu"
     assert env["SMP_FRP_TLS_VERIFY"] == "true"
+
+
+def test_host_name_address_is_asked_for_the_certificate_name_too(fresh: Path) -> None:
+    # frps's certificate may be for another name than the address frpc dials
+    r = fresh_flow(fresh, [*FLOW, "tok", "y", "", "frps.iskola.hu", "manual"])
+    assert r.returncode == 0, r.stderr
+    assert env_of(fresh)["SMP_FRP_TLS_SERVER_NAME"] == "frps.iskola.hu"
 
 
 def test_ip_address_may_leave_the_name_empty(fresh: Path) -> None:
@@ -345,7 +352,7 @@ def test_ip_address_without_verify_asks_no_name(fresh: Path) -> None:
 
 def test_verify_with_letsencrypt_and_ca(fresh: Path) -> None:
     (fresh / "ca.crt").write_text(CA_PEM)
-    r = fresh_flow(fresh, [*FLOW, "tok", "y", "ca.crt", "letsencrypt", "a@iskola.hu", "cf-token"])
+    r = fresh_flow(fresh, [*FLOW, "tok", "y", "ca.crt", "", "letsencrypt", "a@iskola.hu", "cf-token"])
     assert r.returncode == 0, r.stderr
     env = env_of(fresh)
     assert env["SMP_FRP_CA_B64"] == CA_B64 and env["COMPOSE_PROFILES"] == "frp,acme"

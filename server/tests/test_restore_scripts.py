@@ -5,9 +5,11 @@
 """upgrade.sh (its lock, the rollback after a failed upgrade) and tools/backup.sh (restore, pruning), without
 Docker: a stand-in `docker` logs every call and answers from a folder of state files. No database needed."""
 
+import hashlib
 import io
 import os
 import shutil
+import stat
 import subprocess
 import tarfile
 import time
@@ -24,11 +26,20 @@ pytestmark = pytest.mark.skipif(
 
 # docker as the scripts call it. $FAKE holds: calls (the log), services (compose config --services), cid-<service>
 # (its running container), stopped-<service> (after `compose stop`), revision (the database's), refuse (dc-restore
-# --check refuses, as with a second domain controller). "decrypt" passes the file through as it is.
+# --check refuses, as with a second domain controller), remote-dirs and remote-md5 (rclone lsf and md5sum on the
+# remote), remote-fetch (what `rclone copy <remote>/<name>` downloads). "encrypt" and "decrypt" pass the data through
+# as it is; pg_dump prints "dump"; the one-off nginx container works on ./nginx.
 FAKE_DOCKER = r"""#!/bin/sh
-echo "$*" >>"$FAKE/calls"
+printf '%s\n' "$*" | head -n 1 >>"$FAKE/calls"
 case "$*" in
     "compose config --services") cat "$FAKE/services" ;;
+    *"--entrypoint tar nginx "*) tar -c -f - -C "$PWD/nginx" certs ;;
+    *"--entrypoint sh nginx -c "*)
+        eval "script=\${$#}"
+        sh -c "$(printf '%s' "$script" | sed "s|/etc/nginx|$PWD/nginx|g")" ;;
+    *"smp backup encrypt") cat ;;
+    *"rclone/rclone"*" lsf --dirs-only "*) cat "$FAKE/remote-dirs" ;;
+    *"rclone/rclone"*" md5sum --download "*) cat "$FAKE/remote-md5" ;;
     "compose ps -q --status running "*)
         svc=${*##* }
         [ -e "$FAKE/stopped-$svc" ] || cat "$FAKE/cid-$svc" 2>/dev/null || true ;;
@@ -38,6 +49,10 @@ case "$*" in
         cat >/dev/null
         if [ -e "$FAKE/refuse" ]; then echo "smp-dc: restore failed: the domain in the volume knows 2 domain controllers" >&2; exit 1; fi ;;
     *alembic_version*) cat "$FAKE/revision" ;;
+    *" pg_dump "*) echo dump ;;
+    *"rclone/rclone"*" copy b2:"*)
+        eval "dst=\${$#}"
+        mkdir -p "$PWD/backups/scheduled${dst#/data}" && cp -R "$FAKE/remote-fetch/." "$PWD/backups/scheduled${dst#/data}/" ;;
     *) cat >/dev/null ;;
 esac
 """
@@ -293,7 +308,8 @@ def test_backups_copied_from_another_server_are_not_pruned(tmp_path):
     # A rebuilt server: the old server's backups copied back with their dates, and the new install's first run.
     old = [made(smp, f"2026010{i}-030000", "7300000000000000001", 60 - i) for i in range(1, 4)]
     legacy = made(smp, "20251201-030000", None, 90)  # from before db-cluster was recorded: by its age, as before
-    made(smp, "20261213-030000", "7400000000000000002", 0)
+    for i in range(1, 15):  # (the new install's first 14 days: the newest 14 are kept whatever their age)
+        made(smp, f"202612{i:02d}-030000", "7400000000000000002", 14 - i)
     r = prune(smp, env)
     assert r.returncode == 0, r.stderr
     assert all(d.exists() for d in old)
@@ -304,9 +320,505 @@ def test_backups_copied_from_another_server_are_not_pruned(tmp_path):
 def test_old_backups_of_the_same_server_are_pruned(tmp_path):
     smp, env = folder(tmp_path)
     old = made(smp, "20260101-030000", "7300000000000000001", 30)
-    young = made(smp, "20261210-030000", "7300000000000000001", 3)
-    made(smp, "20261213-030000", "7300000000000000001", 0)
+    # 14 days of daily backups: the newest 14 are kept whatever their age, older ones go by their age
+    young = [made(smp, f"202612{i:02d}-030000", "7300000000000000001", 14 - i) for i in range(1, 15)]
     r = prune(smp, env)
     assert r.returncode == 0, r.stderr
-    assert not old.exists() and young.exists()
+    assert not old.exists() and all(d.exists() for d in young)
     assert "of another database server" not in r.stdout
+
+
+# ---- upgrade.sh: an upgrade that was cut off
+
+MARKER = "backups/.upgrade-in-progress"
+
+
+def test_an_unfinished_upgrade_is_not_reported_as_up_to_date(tmp_path):
+    smp, env = folder(tmp_path)
+    (smp / "backups").mkdir()
+    (smp / MARKER).write_text("backups/20260101-030000-from-1.0.0\n")
+    r = subprocess.run(["bash", "upgrade.sh", "--yes"], cwd=smp, env=env, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 1
+    assert "did not finish" in r.stderr and "./upgrade.sh --rollback" in r.stderr
+    assert "install.sh --fetch" not in r.stdout  # nothing was downloaded
+
+
+def test_the_installer_refuses_to_build_over_an_unfinished_upgrade(tmp_path):
+    smp = tmp_path / "smp"
+    (smp / "backups").mkdir(parents=True)
+    shutil.copy(ROOT / "install.sh", smp / "install.sh")
+    (smp / MARKER).write_text("backups/20260101-030000-from-1.0.0\n")
+    r = subprocess.run(["bash", "install.sh", "--local"], cwd=smp, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    assert r.returncode == 1 and "did not finish" in r.stderr and "./upgrade.sh --rollback" in r.stderr
+
+
+def test_going_back_ends_the_unfinished_upgrade(tmp_path):
+    smp, env = folder(tmp_path)
+    (tmp_path / "fake" / "cid-samba-dc").write_text("c0ffee\n")
+    backup = upgrade_backup(smp, "samba-dc c0ffee\n")
+    (smp / MARKER).write_text(f"{backup.relative_to(smp)}\n")
+    r = auto_rollback(smp, env, backup)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not (smp / MARKER).exists()
+
+
+# ---- upgrade.sh: nothing of the download runs before the question
+
+def trapped_release(tmp_path: Path, smp: Path) -> Path:
+    """A newer release (1.2.0) as a .tar.gz, whose scripts leave a file in $FAKE when they run."""
+    rel = tmp_path / "release" / "SMP-main"
+    for f in ("Version.toml", "docker-compose.yml", "install.sh", "upgrade.sh", "tools/db-backup.sh", "tools/backup.sh"):
+        (rel / f).parent.mkdir(parents=True, exist_ok=True)
+        (rel / f).write_text((smp / f).read_text())
+    (rel / "Version.toml").write_text('[release]\nversion = "1.2.0"\n')
+    (rel / "server").mkdir()
+    (rel / "server" / "Dockerfile").write_text("FROM scratch\n")
+    (rel / ".env.example").write_text("")
+    (rel / "tools" / "version.sh").write_text('touch "$FAKE/ran-version.sh"; echo 1.2.0\n')
+    (rel / "tools" / "release.sh").write_text('touch "$FAKE/ran-release.sh"\nsmp_plan() { return 1; }\n')
+    (rel / "tools" / "preflight.sh").write_text('touch "$FAKE/ran-preflight.sh"\nsmp_check_registries() { return 0; }\n')
+    archive = tmp_path / "release.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(rel, arcname="SMP-main")
+    return archive
+
+
+def upgrade_folder(tmp_path: Path) -> tuple[Path, dict[str, str], Path]:
+    smp, env = folder(tmp_path)
+    shutil.copy(ROOT / "install.sh", smp / "install.sh")  # the real --fetch
+    return smp, env, trapped_release(tmp_path, smp)
+
+
+def ran(tmp_path: Path) -> list[str]:
+    return sorted(p.name for p in (tmp_path / "fake").glob("ran-*"))
+
+
+def test_the_download_is_shown_with_the_installed_scripts_and_nothing_of_it_runs_before_the_answer(tmp_path):
+    smp, env, archive = upgrade_folder(tmp_path)
+    r = subprocess.run(["bash", "upgrade.sh", "--download-url", archive.as_uri()], cwd=smp, env=env, input="n\n",
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and "stopped; nothing was changed" in r.stderr, r.stdout + r.stderr
+    assert "available: SMP 1.2.0" in r.stdout and "release       1.1.0 -> " in r.stdout
+    assert "changed files" in r.stdout  # listed by the installed tools/release.sh
+    assert ran(tmp_path) == []
+    assert installed_version(smp) == "1.1.0" and not (smp / MARKER).exists()
+
+
+def test_after_the_answer_the_downloads_own_scripts_take_over(tmp_path):
+    smp, env, archive = upgrade_folder(tmp_path)
+    r = subprocess.run(["bash", "upgrade.sh", "--download-url", archive.as_uri()], cwd=smp, env=env, input="y\n",
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and "can't use this download" in r.stderr, r.stdout + r.stderr  # its smp_plan refuses
+    assert ran(tmp_path) == ["ran-release.sh"]
+    assert installed_version(smp) == "1.1.0" and not (smp / MARKER).exists()
+
+
+def test_a_download_that_counts_the_changes_differently_is_asked_about_again(tmp_path):
+    smp, env = folder(tmp_path)
+    shutil.copy(ROOT / "install.sh", smp / "install.sh")
+    # its release.sh: the real one, whose plan also adds a file the installed one didn't list
+    real = (ROOT / "tools" / "release.sh").read_text()
+    other = real + '\neval "$(declare -f smp_plan | sed 1s/smp_plan/_smp_plan_real/)"\n' \
+        'smp_plan() { _smp_plan_real "$@" && echo docs/extra.md >>"$3/added"; }\n'
+    archive = trapped_release(tmp_path, smp)
+    with tarfile.open(archive) as tar:
+        tar.extractall(tmp_path / "x", filter="data")
+    (tmp_path / "x" / "SMP-main" / "tools" / "release.sh").write_text(other)
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(tmp_path / "x" / "SMP-main", arcname="SMP-main")
+    r = subprocess.run(["bash", "upgrade.sh", "--download-url", archive.as_uri(), "--no-network-check"], cwd=smp, env=env,
+                       input="y\nn\n", capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and "stopped; nothing was changed" in r.stderr, r.stdout + r.stderr
+    assert "counts the changes differently" in r.stdout and "docs/extra.md" in r.stdout
+    assert installed_version(smp) == "1.1.0" and not (smp / MARKER).exists()
+
+
+def test_with_yes_the_downloads_scripts_run_without_a_question(tmp_path):
+    smp, env, archive = upgrade_folder(tmp_path)
+    r = subprocess.run(["bash", "upgrade.sh", "--yes", "--download-url", archive.as_uri()], cwd=smp, env=env,
+                       input="n\n", capture_output=True, text=True, timeout=60)  # (no question reads the "n")
+    assert "can't use this download" in r.stderr, r.stdout + r.stderr
+    assert ran(tmp_path) == ["ran-release.sh"]
+
+
+# ---- tools/backup.sh --restore: versions, the certificate, the units
+
+def test_restore_takes_an_older_versions_backup(tmp_path):
+    smp, env = folder(tmp_path, "server\n")
+    d = scheduled_backup(smp)
+    (d / "domain.smpbackup").unlink()
+    (d / "installed-version").write_text("1.0.0\n")
+    r = restore(smp, env, d, "yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "an older version: the database is brought up to SMP 1.1.0" in r.stdout
+    assert "compose stop server" in calls(tmp_path)
+
+
+def test_restore_refuses_a_newer_versions_backup_before_anything(tmp_path):
+    smp, env = folder(tmp_path, "server\n")
+    d = scheduled_backup(smp)
+    (d / "installed-version").write_text("9.9.9\n")
+    r = restore(smp, env, d, "yes")
+    assert r.returncode == 1 and "newer than the installed SMP 1.1.0" in r.stderr
+    assert calls(tmp_path) == ["info"]  # (is docker there?) and nothing else
+
+
+def test_restore_refuses_a_backup_with_migrations_this_version_lacks(tmp_path):
+    smp, env = folder(tmp_path, "server\n")
+    versions = smp / "server" / "smp" / "migrations" / "versions"
+    versions.mkdir(parents=True)
+    (versions / "20260101_0042_x.py").write_text("revision: str = '0042_x'\ndown_revision = None\n")
+    d = scheduled_backup(smp)
+    (d / "db-revision").write_text("0042_x\n")
+    assert subprocess.run(["bash", "-c", f'source tools/backup.sh; unknown_revisions "{d}"'], cwd=smp, env=env,
+                          capture_output=True, text=True, check=True).stdout == ""
+    (d / "db-revision").write_text("0043_from_a_dev_build\n")
+    r = restore(smp, env, d, "yes")
+    assert r.returncode == 1 and "0043_from_a_dev_build" in r.stderr
+    assert calls(tmp_path) == ["info"]  # (is docker there?) and nothing else
+
+
+def certs_tar(path: Path, files: dict[str, str]) -> None:
+    """What a certificate backup decrypts to: a tar of certs/."""
+    with tarfile.open(path, "w") as tar:
+        info = tarfile.TarInfo("certs")
+        info.type = tarfile.DIRTYPE
+        info.mode = 0o755
+        tar.addfile(info)
+        for name, text in files.items():
+            info = tarfile.TarInfo(f"certs/{name}")
+            info.size = len(text.encode())
+            info.mode = 0o600
+            tar.addfile(info, io.BytesIO(text.encode()))
+
+
+def test_restore_puts_the_certificate_back_and_keeps_the_replaced_one(tmp_path):
+    smp, env = folder(tmp_path, "server\nnginx\n")
+    certs = smp / "nginx" / "certs"
+    certs.mkdir(parents=True)
+    (certs / "fullchain.pem").write_text("made by the rebuilt server\n")
+    (certs / "privkey.pem").write_text("its key\n")
+    d = scheduled_backup(smp)
+    (d / "domain.smpbackup").unlink()
+    certs_tar(d / "certificate.smpbackup", {"fullchain.pem": "the one the PCs trust\n", "privkey.pem": "the old key\n",
+                                            ".self-signed-names": "smp.test 10.0.0.5"})
+    r = restore(smp, env, d, "yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (certs / "fullchain.pem").read_text() == "the one the PCs trust\n"
+    assert (certs / "privkey.pem").read_text() == "the old key\n"
+    assert (certs / ".self-signed-names").read_text() == "smp.test 10.0.0.5"
+    with tarfile.open(smp / "backups" / "certificate-before-restore.smpbackup") as tar:
+        kept = tar.extractfile("certs/fullchain.pem")
+        assert kept is not None and kept.read() == b"made by the rebuilt server\n"
+    assert "compose stop nginx" in calls(tmp_path) and "install.sh --local" in r.stdout  # nginx starts again with it
+
+
+def test_restore_puts_the_units_compose_file_back_and_restores_their_domains(tmp_path):
+    smp, env = folder(tmp_path, "server\nsamba-dc\nsamba-dc-a\n")
+    with (smp / ".env").open("a") as f:
+        f.write("COMPOSE_FILE=docker-compose.yml:docker-compose.units.yml\n")
+    d = scheduled_backup(smp)
+    dc_backup_file(d / "domain-a.smpbackup")
+    (d / "docker-compose.units.yml").write_text("services: {}\n")
+    r = restore(smp, env, d, "yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (smp / "docker-compose.units.yml").read_text() == "services: {}\n"
+    assert any(c.endswith("/smp/dc-restore samba-dc-a") for c in calls(tmp_path))
+
+
+def test_restore_stops_when_a_units_domain_would_not_go_back(tmp_path):
+    smp, env = folder(tmp_path)
+    d = scheduled_backup(smp)
+    dc_backup_file(d / "domain-a.smpbackup")
+    (d / "docker-compose.units.yml").write_text("services: {}\n")
+    r = restore(smp, env, d, "yes")
+    assert r.returncode == 1 and "nothing was changed" in r.stderr
+    assert "samba-dc-a" in r.stdout and "add docker-compose.units.yml to COMPOSE_FILE" in r.stdout
+    assert not [c for c in calls(tmp_path) if c.startswith("compose stop")]
+
+
+def test_a_units_domain_without_its_domain_controller_counts_as_not_restored(tmp_path):
+    smp, env = folder(tmp_path)
+    d = scheduled_backup(smp)
+    dc_backup_file(d / "domain-a.smpbackup")
+    r = subprocess.run(["bash", "-c", f'source tools/db-backup.sh; smp_dc_units_restore "{d}"'], cwd=smp, env=env,
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 1 and "domain-a.smpbackup was NOT restored" in r.stderr
+
+
+# ---- tools/backup.sh: the copy off the server
+
+def remote_folder(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    smp, env = folder(tmp_path)
+    with (smp / ".env").open("a") as f:
+        f.write("SMP_BACKUP_REMOTE=b2:bucket/smp\nSMP_BACKUP_KEEP_DAYS=14\n")
+    (smp / "secrets" / "rclone").mkdir(parents=True)
+    (smp / "secrets" / "rclone" / "rclone.conf").write_text("[b2]\n")
+    return smp, env
+
+
+def remote_push(smp: Path, env: dict[str, str], newest: Path, first: str) -> subprocess.CompletedProcess[str]:
+    script = f'source tools/backup.sh; here=$(pwd -P); remote_push "{newest}" {first}'
+    return subprocess.run(["bash", "-c", script], cwd=smp, env=env, capture_output=True, text=True, timeout=30)
+
+
+def test_the_remote_keeps_another_servers_backups_and_the_newest_ones(tmp_path):
+    smp, env = remote_folder(tmp_path)
+    newest = made(smp, "20261213-030000", "7400000000000000002", 0)
+    fake = tmp_path / "fake"
+    old = [f"2026010{i}-030000" for i in range(1, 5)]  # the server before the rebuild
+    mine = ["20261101-030000", *(f"202612{i:02d}-030000" for i in range(1, 15))]  # the newest 14 (14 days, daily) are kept
+    (fake / "remote-dirs").write_text("".join(f"{n}/\n" for n in old + mine))
+    (fake / "remote-md5").write_text("".join(f"0123456789abcdef0123456789abcdef  {n}/db-cluster\n" for n in old)
+                                     + "".join(f"{hashlib.md5(b'7400000000000000002\n').hexdigest()}  {n}/db-cluster\n" for n in mine))
+    r = remote_push(smp, env, newest, "no")
+    assert r.returncode == 0, r.stdout + r.stderr
+    [delete] = [c for c in calls(tmp_path) if "rclone/rclone" in c and " delete " in c]
+    for n in old + mine[1:]:
+        assert f"--filter - /{n}/**" in delete
+    assert "/20261101-030000/" not in delete  # this server's own, old enough: deleted by age as before
+    assert "4 backup(s) of another database server" in r.stdout
+
+
+def test_the_first_backup_of_an_install_deletes_nothing_on_the_remote(tmp_path):
+    smp, env = remote_folder(tmp_path)
+    newest = made(smp, "20261213-030000", "7400000000000000002", 0)
+    r = remote_push(smp, env, newest, "yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "no backups are deleted" in r.stdout
+    log = calls(tmp_path)
+    assert [c for c in log if " copy /data " in c] and not [c for c in log if " delete " in c]
+
+
+def test_fetching_from_the_remote_waits_for_no_one_and_takes_the_lock(tmp_path):
+    smp, env = remote_folder(tmp_path)
+    holder = hold_lock(smp, "backup, pid 1, since 2026-01-01 03:00:00")
+    try:
+        r = subprocess.run(["bash", "tools/backup.sh", "--remote-fetch", "20260101-030000"], cwd=smp, env=env,
+                           capture_output=True, text=True, timeout=30)
+    finally:
+        holder.kill()
+        holder.wait()
+    assert r.returncode == 1 and "another backup, or an upgrade, is running" in r.stderr
+    assert not [c for c in calls(tmp_path) if " copy " in c]
+
+
+# ---- nginx: the self-signed certificate
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="needs openssl")
+def test_a_certificate_put_back_without_its_names_file_is_kept(tmp_path):
+    certs = tmp_path / "certs"
+    certs.mkdir()
+    script = tmp_path / "15-smp-certificate.sh"
+    text = (ROOT / "nginx" / "entrypoint.d" / "15-smp-certificate.sh").read_text()
+    assert "dir=/etc/nginx/certs\n" in text
+    script.write_text(text.replace("dir=/etc/nginx/certs\n", f"dir={certs}\n"))
+
+    def start(names: str) -> str:
+        r = subprocess.run(["sh", str(script)], env={**os.environ, "SMP_NGINX_SERVER_NAMES": names},
+                           capture_output=True, text=True, check=True)
+        return r.stdout + r.stderr
+
+    assert "created a self-signed certificate" in start("smp.test 10.0.0.5 *.units.test")
+    first = (certs / "fullchain.pem").read_bytes()
+    (certs / ".self-signed-names").unlink()  # a backup of only the two .pem files
+    assert "up to date" in start("10.0.0.5 *.units.test smp.test")  # the same names, in another order
+    assert (certs / "fullchain.pem").read_bytes() == first
+    assert (certs / ".self-signed-names").read_text() == "10.0.0.5 *.units.test smp.test"  # (what older versions read)
+    # other names: the PC agents trust exactly this certificate, so it is kept, with a warning saying how to replace it
+    out = start("smp.test 10.0.0.6")
+    assert "WARNING" in out and "is kept" in out and "delete fullchain.pem" in out
+    assert (certs / "fullchain.pem").read_bytes() == first
+    (certs / "fullchain.pem").unlink()
+    (certs / "privkey.pem").unlink()
+    assert "created a self-signed certificate for: smp.test 10.0.0.6" in start("smp.test 10.0.0.6")
+    assert (certs / "fullchain.pem").read_bytes() != first
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="needs openssl")
+def test_a_name_that_looks_like_an_address_but_is_not_one_is_left_out(tmp_path):
+    certs = tmp_path / "certs"
+    certs.mkdir()
+    script = tmp_path / "15-smp-certificate.sh"
+    script.write_text((ROOT / "nginx" / "entrypoint.d" / "15-smp-certificate.sh").read_text()
+                      .replace("dir=/etc/nginx/certs\n", f"dir={certs}\n"))
+    r = subprocess.run(["sh", str(script)], env={**os.environ, "SMP_NGINX_SERVER_NAMES": "smp.test 192.168.1.300 10.1.1 10.0.0.5"},
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "'192.168.1.300'" in r.stderr and "'10.1.1'" in r.stderr
+    assert "created a self-signed certificate for: smp.test 10.0.0.5" in r.stdout
+
+
+# ---- tools/backup.sh: never fewer backups than the interval makes, whatever the clock says
+
+def test_pruning_keeps_as_many_backups_as_the_interval_makes_when_all_look_old(tmp_path):
+    smp, env = folder(tmp_path)
+    # the clock jumped a month ahead: every backup looks 30 days old
+    ds = [made(smp, f"202612{i:02d}-030000", "7300000000000000001", 30) for i in range(1, 17)]
+    r = prune(smp, env)  # 14 days, daily: 14 are kept
+    assert r.returncode == 0, r.stderr
+    assert [d.exists() for d in ds] == [False] * 2 + [True] * 14
+
+
+def test_how_many_backups_an_interval_makes(tmp_path):
+    smp, env = folder(tmp_path)
+    got = {}
+    for interval in ("hourly", "daily", "weekly"):
+        (smp / ".env").write_text(f"SMP_BACKUP_INTERVAL={interval}\n")
+        script = "source tools/backup.sh; echo $(keep_count 14) $(keep_count 1) $(keep_count 100)"
+        got[interval] = subprocess.run(["bash", "-c", script], cwd=smp, env=env, capture_output=True, text=True, check=True).stdout.split()
+    assert got == {"hourly": ["336", "24", "1000"], "daily": ["14", "2", "100"], "weekly": ["2", "2", "15"]}
+
+
+# ---- tools/backup.sh: the last run's outcome on disk (backups/scheduled/.last-run)
+
+def last_run(smp: Path) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in (smp / "backups" / "scheduled" / ".last-run").read_text().splitlines())
+
+
+def test_a_stopped_domain_controller_keeps_the_database_backup_and_fails_the_run(tmp_path):
+    smp, env = folder(tmp_path)  # samba-dc is configured, but not running (no cid-samba-dc)
+    (smp / "nginx" / "certs").mkdir(parents=True)
+    (smp / "nginx" / "certs" / "fullchain.pem").write_text("cert")
+    r = subprocess.run(["bash", "tools/backup.sh", "run"], cwd=smp, env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "samba-dc isn't running" in r.stderr and "NOT in the backup: samba-dc" in r.stderr
+    [made_dir] = [d for d in (smp / "backups" / "scheduled").iterdir() if not d.name.startswith(".")]
+    assert (made_dir / "database.smpbackup").read_text() == "dump\n" and not (made_dir / "domain.smpbackup").exists()
+    last = last_run(smp)
+    assert last["result"] == "failed" and last["skipped"] == "samba-dc" and last["remote"] == "off"
+    assert last["last_ok_at"] == ""
+    assert stat.S_IMODE((smp / "backups").stat().st_mode) == 0o700
+
+
+def test_the_last_good_run_is_remembered_after_a_failed_one(tmp_path):
+    smp, env = folder(tmp_path)
+    (smp / "backups" / "scheduled").mkdir(parents=True)
+    script = ("source tools/backup.sh; BACKUP_DONE=yes; REMOTE_STATE=ok; report_outcome 0; ok=$(last_run_get last_ok_at);"
+              " BACKUP_DONE=no; LAST_ERROR='the database backup failed'; report_outcome 1; echo \"$ok\"")
+    r = subprocess.run(["bash", "-c", script], cwd=smp, env=env, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    last = last_run(smp)
+    assert last["result"] == "failed" and last["message"] == "the database backup failed"
+    assert last["last_ok_at"] == r.stdout.strip() != ""
+
+
+# ---- tools/backup.sh: restore from a backups/scheduled that is a link to another disk
+
+def test_restore_follows_a_linked_backup_folder(tmp_path):
+    smp, env = folder(tmp_path)
+    elsewhere = tmp_path / "disk2" / "scheduled"
+    elsewhere.mkdir(parents=True)
+    (smp / "backups").mkdir()
+    (smp / "backups" / "scheduled").symlink_to(elsewhere)
+    (tmp_path / "fake" / "cid-samba-dc").write_text("c0ffee\n")
+    r = restore(smp, env, scheduled_backup(smp), "yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "is not in backups/scheduled" not in r.stderr
+
+
+# ---- tools/backup.sh: the copy off the server, append-only remotes, fetching back
+
+def test_a_remote_that_must_not_be_pruned_gets_only_copies(tmp_path):
+    smp, env = remote_folder(tmp_path)
+    with (smp / ".env").open("a") as f:
+        f.write("SMP_BACKUP_REMOTE_PRUNE=no\n")
+    newest = made(smp, "20261213-030000", "7400000000000000002", 0)
+    r = remote_push(smp, env, newest, "no")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "nothing is deleted there" in r.stdout
+    log = [c for c in calls(tmp_path) if "rclone/rclone" in c]
+    assert [c for c in log if " copy /data " in c]
+    assert not [c for c in log if " delete " in c or " rmdirs " in c or " deletefile " in c]
+
+
+def test_a_wrong_prune_setting_stops_the_copy(tmp_path):
+    smp, env = remote_folder(tmp_path)
+    with (smp / ".env").open("a") as f:
+        f.write("SMP_BACKUP_REMOTE_PRUNE=sometimes\n")
+    r = remote_push(smp, env, made(smp, "20261213-030000", "7400000000000000002", 0), "no")
+    assert r.returncode != 0 and "use yes or no" in r.stderr
+
+
+def test_a_fetched_backup_without_its_version_is_not_kept(tmp_path):
+    smp, env = remote_folder(tmp_path)
+    got = tmp_path / "fake" / "remote-fetch"
+    got.mkdir()
+    (got / "database.smpbackup").write_text("dump")
+    r = subprocess.run(["bash", "tools/backup.sh", "--remote-fetch", "20260101-030000"], cwd=smp, env=env,
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 1 and "has no installed-version" in r.stderr
+    assert not (smp / "backups" / "scheduled" / "20260101-030000").exists()
+    (got / "installed-version").write_text("1.1.0\n")
+    r = subprocess.run(["bash", "tools/backup.sh", "--remote-fetch", "20260101-030000"], cwd=smp, env=env,
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    assert (smp / "backups" / "scheduled" / "20260101-030000" / "installed-version").exists()
+
+
+# ---- upgrade.sh: a backup folder whose upgrade stopped before it changed any file
+
+def test_going_back_skips_a_backup_whose_upgrade_changed_nothing(tmp_path):
+    smp, env = folder(tmp_path)
+    (tmp_path / "fake" / "cid-samba-dc").write_text("c0ffee\n")
+    good = upgrade_backup(smp, "samba-dc c0ffee\n")
+    cut = smp / "backups" / "20260102-030000-from-1.1.0"
+    cut.mkdir()
+    (cut / "installed-version").write_text("1.1.0\n")  # no changed-files.txt: its upgrade stopped before
+    script = 'source upgrade.sh; source tools/db-backup.sh; rollback_to "" 1.1.0 yes auto'
+    r = subprocess.run(["bash", "-c", script], cwd=smp, env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (good / "ROLLED-BACK").exists() and not (cut / "ROLLED-BACK").exists()
+
+
+def test_going_back_from_an_upgrade_cut_off_while_backing_up_changes_nothing(tmp_path):
+    smp, env = folder(tmp_path)
+    cut = smp / "backups" / "20260102-030000-from-1.1.0"
+    cut.mkdir(parents=True)
+    (cut / "database.smpbackup").write_text("dump")
+    (smp / MARKER).write_text(f"{cut.relative_to(smp)}\n")
+    r = subprocess.run(["bash", "upgrade.sh", "--rollback", "--yes"], cwd=smp, env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "cut off before it changed any file" in r.stdout
+    assert not cut.exists() and not (smp / MARKER).exists()
+    assert not [c for c in calls(tmp_path) if "pg_restore" in c or c.startswith("compose stop")]
+
+
+# ---- tools/monitor.sh: the backup and stack checks
+
+def monitor(smp: Path, env: dict[str, str], check: str) -> tuple[bool, str]:
+    script = f'source <(sed \'/^main "$@"$/d\' "{ROOT / "tools" / "monitor.sh"}"); TMPF=$(mktemp); if {check}; then echo OK; fi; echo "$MSG"'
+    r = subprocess.run(["bash", "-c", script], cwd=smp, env=env, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return r.stdout.startswith("OK\n"), r.stdout
+
+
+def test_monitor_fails_a_backup_dated_in_the_future(tmp_path):
+    smp, env = folder(tmp_path)
+    made(smp, time.strftime("%Y%m%d-%H%M%S", time.localtime(time.time() + 3 * 86400)), None, 0)
+    ok, out = monitor(smp, env, f'check_backup "{smp}" 30')
+    assert not ok and "in the future" in out
+
+
+def test_monitor_reads_the_last_runs_outcome(tmp_path):
+    smp, env = folder(tmp_path)
+    made(smp, time.strftime("%Y%m%d-%H%M%S"), None, 0)
+    last = smp / "backups" / "scheduled" / ".last-run"
+    assert monitor(smp, env, f'check_backup "{smp}" 30')[0]  # no .last-run (older versions): only the age
+    last.write_text("at=x\nresult=ok\nremote=ok\nskipped=\nlast_ok_at=x\nmessage=\n")
+    assert monitor(smp, env, f'check_backup "{smp}" 30')[0]
+    last.write_text("at=x\nresult=ok\nremote=failed\nskipped=\nlast_ok_at=x\nmessage=the copy to b2:x failed\n")
+    ok, out = monitor(smp, env, f'check_backup "{smp}" 30')
+    assert not ok and "NOT copied off the server: the copy to b2:x failed" in out
+    last.write_text("at=x\nresult=failed\nremote=off\nskipped=samba-dc-a\nlast_ok_at=x\nmessage=\n")
+    ok, out = monitor(smp, env, f'check_backup "{smp}" 30')
+    assert not ok and "left out what wasn't running: samba-dc-a" in out
+
+
+def test_monitor_names_a_service_whose_container_is_gone(tmp_path):
+    smp, env = folder(tmp_path)
+    bin_dir = tmp_path / "bin"
+    (bin_dir / "docker").write_text('#!/bin/sh\ncase "$*" in\n  "compose ps -a "*) echo "server running healthy" ;;\n'
+                                    '  "compose config --services") printf "server\\nsamba-dc\\n" ;;\nesac\n')
+    ok, out = monitor(smp, env, f'check_stack "{smp}"')
+    assert not ok and "samba-dc(missing)" in out

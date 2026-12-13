@@ -34,13 +34,13 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Build image (agent/Dockerfile.build)
         run: docker build -t smp-agent-build -f agent/Dockerfile.build agent
 
       # Downloaded crates and build output, kept between runs until Cargo.lock or the toolchain changes
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/cargo
@@ -79,7 +79,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       # It only reads Cargo.toml and the sources: no build, so the runner's own cargo will do.
       - run: cargo install cargo-machete --version 0.10.1 --locked
       # A false positive (a crate used only through a macro, say): list it in smp-agent/Cargo.toml

@@ -17,7 +17,13 @@
 #    SMP on your own server) and compares its [release] version in Version.toml with the
 #    installed one: nothing to do if it isn't newer (--force reinstalls / downgrades)
 # 3. shows what changes: each component's version, and the files added, changed and
-#    removed (files someone edited here are pointed out), then asks
+#    removed (files someone edited here are pointed out), then asks. Nothing of the download runs before
+#    the answer (HTTPS, no signature): this is shown with the INSTALLED tools/version.sh and tools/release.sh.
+#    Only after a yes (or with --yes) does the download's own tools/release.sh work out the changes again
+#    (asking once more if it counts them differently) and its tools/preflight.sh check the network. The
+#    question reviews what changes, not the new code: to read a release first, download the .tar.gz
+#    yourself, read it, then upgrade with --download-url and --sha256 of that archive (any other download
+#    is then refused).
 # 4. backs up, into backups/<time>-from-<version>/:
 #      database.smpbackup  the whole database, encrypted with SMP_BACKUP_KEY from .env
 #                          (tools/db-backup.sh); checked by reading it back
@@ -70,6 +76,12 @@
 # runs during an upgrade or a rollback (it skips; a running one is waited for first). A second
 # ./upgrade.sh started meanwhile stops at once instead of waiting (the lock file says who holds it).
 #
+# From the backup until it has finished (or gone back), backups/.upgrade-in-progress names the upgrade's backup. Ctrl-C,
+# a TERM or the SSH connection dropping no longer stop it half way: the step that was running fails and the upgrade
+# goes back by itself as above (after a dropped connection its output goes to <backup>/upgrade.log). If it is cut off
+# anyway (a power cut, kill -9), the file stays: the next ./upgrade.sh, ./install.sh and tools/backup.sh --restore
+# refuse to run, and ./upgrade.sh --rollback (which takes that backup) goes back to before it.
+#
 # PCs update their agent by themselves to the one the new version offers (within a few
 # minutes, see agent/README.md "Updates"; Settings -> Device agents can switch it off).
 set -euo pipefail
@@ -87,6 +99,7 @@ yesno() {  # yesno "question" y|n   -> exit status 0 for yes
     [[ $reply =~ ^[Yy] ]]
 }
 env_get() { sed -n "s/^$1=//p" .env | tail -n 1; }  # never `source` .env
+UPGRADE_MARKER=backups/.upgrade-in-progress  # an upgrade's backup folder while it runs (see the top)
 show_list() {  # show_list FILE TITLE: up to 25 paths, then a count
     local n
     n=$(wc -l <"$1")
@@ -94,6 +107,18 @@ show_list() {  # show_list FILE TITLE: up to 25 paths, then a count
     say "$2 ($n):"
     head -n 25 "$1" | sed 's/^/    /'
     [ "$n" -le 25 ] || say "    ... and $((n - 25)) more"
+}
+show_plan() {  # show_plan PLAN_DIR NEW_VERSION: the files smp_plan (tools/release.sh) found to add, change and remove
+    show_list "$1/added" "new files"
+    show_list "$1/changed" "changed files"
+    show_list "$1/removed" "removed files (not in $2 any more)"
+    if [ -s "$1/modified" ]; then
+        warn "Changed here by hand since they were installed (the backup keeps your version):"
+        sed 's/^/    /' "$1/modified"
+    fi
+    if [ ! -s "$1/added" ] && [ ! -s "$1/changed" ] && [ ! -s "$1/removed" ]; then
+        say "no files differ"
+    fi
 }
 versions_table() {  # versions_table OLD_VERSION_TOML NEW_VERSION_TOML
     local s old new
@@ -199,8 +224,14 @@ main() {
     # Taken before anything of the installation is read: a run that waited works from what is installed
     # after the wait. Whoever holds it writes what it is into the file; another upgrade or rollback that
     # holds it is not waited for (this run would repeat its work from a stale start): this one stops.
+    # .env holds the database password and the keys; one made by hand may be readable by everyone
+    if [ -f .env ] && [ -n "$(find .env -maxdepth 0 -perm /077 2>/dev/null)" ]; then
+        warn ".env could be read by other users of this server (it holds the database password and the keys): chmod 600 .env"
+        chmod 600 .env || warn "can't change it: run chmod 600 .env yourself"
+    fi
     if command -v flock >/dev/null; then
         mkdir -p -m 700 backups
+        chmod 700 backups  # (mkdir -m doesn't change a folder that exists already)
         exec 9>>backups/.lock
         if ! flock -n 9; then
             local holder
@@ -222,10 +253,15 @@ main() {
     # shellcheck source=tools/db-backup.sh
     source tools/db-backup.sh
 
+    # An upgrade that was cut off (a power cut, kill -9) left new files with old or mixed containers: only going back
+    # to before it is safe, never an upgrade on top of it.
+    local unfinished=""
+    [ ! -f "$UPGRADE_MARKER" ] || unfinished=$(head -n 1 "$UPGRADE_MARKER")
     if [ $rollback = yes ]; then
-        rollback_to "$rollback_dir" "$installed" "$assume_yes" manual
+        rollback_to "${rollback_dir:-$unfinished}" "$installed" "$assume_yes" manual
         return
     fi
+    [ -z "$unfinished" ] || die "the upgrade that backed up into $unfinished/ did not finish: run ./upgrade.sh --rollback to go back to before it (files, database and domain), then upgrade again. (If you finished it by hand and SMP works, delete $UPGRADE_MARKER.)"
 
     # ---------------------------------------------------------------- 2. download
     step "Downloading"
@@ -235,13 +271,13 @@ main() {
     trap "rm -rf '$work'" EXIT
     bash ./install.sh --fetch "$work/smp" "${fetch_args[@]}" || die "couldn't download SMP (see above)"
     new=$work/smp
-    offered=$(sh "$new/tools/version.sh" release "$new/Version.toml")
-    case $(sh "$new/tools/version.sh" --compare "$installed" "$offered") in
+    # Until the question below, only the installed scripts run: the download is just read (Version.toml, its files).
+    offered=$(sh tools/version.sh release "$new/Version.toml") || die "can't read the download's version (its Version.toml)"
+    case $(sh tools/version.sh --compare "$installed" "$offered") in
         lt) say "available: SMP $offered" ;;
         eq)
             # Same release; its components may still have moved on (1.0.3 B -> 1.0.3 C).
             local changed
-            # (the installed version.sh: it came with this upgrade.sh, so it knows --diff)
             changed=$(sh tools/version.sh --diff Version.toml "$new/Version.toml") \
                 || die "can't compare the component versions (see above)"
             if [ $force = yes ]; then
@@ -272,30 +308,46 @@ main() {
 
     # ---------------------------------------------------------------- 3. what changes
     step "What changes"
+    # (the installed release.sh: the download's runs only after the question)
     # shellcheck source=tools/release.sh
-    source "$new/tools/release.sh"
-    smp_plan "$new" "$here" "$work/plan" || die "can't use this download (see above)"
+    source tools/release.sh
+    smp_plan "$new" "$here" "$work/shown" || die "can't use this download (see above)"
     versions_table Version.toml "$new/Version.toml"
     say ""
-    show_list "$work/plan/added" "new files"
-    show_list "$work/plan/changed" "changed files"
-    show_list "$work/plan/removed" "removed files (not in $offered any more)"
-    if [ -s "$work/plan/modified" ]; then
-        warn "Changed here by hand since they were installed (the backup keeps your version):"
-        sed 's/^/    /' "$work/plan/modified"
-    fi
-    if [ ! -s "$work/plan/added" ] && [ ! -s "$work/plan/changed" ] && [ ! -s "$work/plan/removed" ]; then
-        say "no files differ"
-    fi
+    show_plan "$work/shown" "$offered"
     local agent_old agent_new
     agent_old=$(sh tools/version.sh agent 2>/dev/null || echo "?")
-    agent_new=$(sh tools/version.sh agent "$new/Version.toml")
+    agent_new=$(sh tools/version.sh agent "$new/Version.toml" 2>/dev/null || echo "?")
     if [ "$agent_old" != "$agent_new" ]; then
         say ""
         say "The PC agent changes ($agent_old -> $agent_new): the PCs install it by themselves within a"
         say "few minutes after the upgrade (unless Settings -> Device agents switched that off)."
     fi
     [ $db_backup = yes ] || [ $replica = yes ] || warn "--no-db-backup: no database backup (and none of the domain controller, if there is one); a rollback could only put the files back."
+    say ""
+    if [ $replica = yes ]; then
+        say "Upgrade the FIRST domain controller's host before this one, and check its dbcheck (docs/domain-controller.md, \"Upgrading\")."
+        say "No domain backup is made here: a replica is never restored, a broken one is re-joined."
+    fi
+    if [ $assume_yes = no ]; then
+        yesno "Upgrade SMP $installed to $offered now?" y || die "stopped; nothing was changed"
+    fi
+
+    # From here on the download's own scripts run. Its release.sh, the newest logic, puts the files in place:
+    # it works out the changes once more, and if it counts them otherwise than shown above, that is shown and asked.
+    # shellcheck source=tools/release.sh
+    source "$new/tools/release.sh"
+    smp_plan "$new" "$here" "$work/plan" || die "can't use this download (see above); nothing was changed"
+    local l
+    for l in added changed removed; do
+        [ "$(cat "$work/shown/$l")" != "$(cat "$work/plan/$l")" ] || continue
+        warn "SMP $offered's own tools/release.sh counts the changes differently from what was shown above:"
+        show_plan "$work/plan" "$offered"
+        if [ $assume_yes = no ]; then
+            yesno "Upgrade with these changes?" y || die "stopped; nothing was changed"
+        fi
+        break
+    done
     if [ $net_check = yes ] && [ -f "$new/tools/preflight.sh" ]; then  # (older downloads don't have it)
         # The rebuild downloads what changed (Python, npm, Rust, Go packages). Without
         # internet access it would fail halfway and roll back: find out now instead.
@@ -309,19 +361,12 @@ main() {
         fi
         say "package registries reachable"
     fi
-    say ""
-    if [ $replica = yes ]; then
-        say "Upgrade the FIRST domain controller's host before this one, and check its dbcheck (docs/domain-controller.md, \"Upgrading\")."
-        say "No domain backup is made here: a replica is never restored, a broken one is re-joined."
-    fi
-    if [ $assume_yes = no ]; then
-        yesno "Upgrade SMP $installed to $offered now?" y || die "stopped; nothing was changed"
-    fi
 
     # ---------------------------------------------------------------- 4. backup
     local backup cert_before cert_after db_size="" dc_size="" dc_state=0 unit_n="" unit_svcs f
     backup=backups/$(date +%Y%m%d-%H%M%S)-from-${installed// /}
     mkdir -p -m 700 backups
+    chmod 700 backups
     mkdir -p "$backup"
     # What runs now, to come back to if the upgrade fails (rollback_to).
     printf '%s\n' "$installed" >"$backup/installed-version"
@@ -356,14 +401,29 @@ main() {
     # only if the new version replaced its container (rollback_to, dc_unchanged).
     [ $replica = yes ] || dc_containers >"$backup/dc-containers" || rm -f "$backup/dc-containers"
 
+    # Until it has finished or gone back: the marker (see the top), and signals that don't stop this script half way.
+    # Ctrl-C and a dropped connection reach the running step too, which fails, so the upgrade goes back by itself below.
+    printf '%s\n' "$backup" >"$UPGRADE_MARKER"
+    trap ':' INT TERM
+    # shellcheck disable=SC2064  # expand now: $backup is local to main()
+    trap "exec >>'$here/$backup/upgrade.log' 2>&1 </dev/null" HUP  # (the terminal is gone)
+
     # ---------------------------------------------------------------- 5. files
     step "Replacing the files"
     cert_before=$(sha256sum nginx/certs/fullchain.pem 2>/dev/null | cut -d' ' -f1 || true)
     cp Version.toml "$work/installed-Version.toml"
     if ! smp_apply "$new" "$here" "$work/plan" "$here/$backup"; then
+        # The lists (changed-files.txt, ...) are written once every old file is backed up, before any is replaced:
+        # without them the backing up failed (a full disk, Ctrl-C) and no file of the installation was touched.
+        if [ ! -f "$backup/changed-files.txt" ]; then
+            rm -rf -- "$backup"
+            rm -f "$UPGRADE_MARKER"
+            die "backing up the files that change failed (see above; a full disk?): nothing was changed, SMP $installed runs as before"
+        fi
         warn "Replacing the files failed (see above); putting the previous ones back."
         smp_restore_files "$here/$backup" "$here" || die "putting them back failed too: the previous files are in $backup/ (./upgrade.sh --rollback $backup)"
         date '+%Y-%m-%d %H:%M:%S' >"$backup/ROLLED-BACK"
+        rm -f "$UPGRADE_MARKER"
         die "the upgrade was undone; SMP $installed is unchanged (its containers kept running)"
     fi
     say "$(cat "$work/plan/added" "$work/plan/changed" | wc -l) files written, $(wc -l <"$work/plan/removed") removed; previous copies: $backup/"
@@ -374,8 +434,16 @@ main() {
     else
         step "Rebuilding with SMP $offered's installer"
     fi
-    local started=yes
-    if [ $replica = yes ]; then replica_up || started=no; else bash ./install.sh --local || started=no; fi
+    local started=yes dc_failed=no
+    rm -f "$work/install-status"
+    if [ $replica = yes ]; then
+        replica_up || started=no
+    elif ! SMP_UPGRADE_RUNNING=1 SMP_INSTALL_STATUS="$work/install-status" bash ./install.sh --local; then
+        started=no
+        # Only the domain controller didn't become healthy (in 10 minutes): SMP itself runs and serves users, so going
+        # back would import the database backup and lose what they did since. The DC is left to finish (see the summary).
+        [ "$(cat "$work/install-status" 2>/dev/null)" != dc-not-healthy ] || started=yes dc_failed=yes
+    fi
     if [ $started = no ]; then
         printf '\n%sSMP %s did not build or start (see above): going back to %s.%s\n' "$R" "$offered" "$installed" "$N"
         if ! (rollback_to "$backup" "$offered" yes auto); then
@@ -394,6 +462,8 @@ main() {
         warn "Multi-unit (several schools on one instance) is still being tested and is not stable yet. Use a single-unit install for production."
         sh tools/units.sh || warn "tools/units.sh failed (see above): the units run as before; run it again once the cause is fixed."
     fi
+    rm -f "$UPGRADE_MARKER"
+    trap - INT TERM HUP
 
     # ---------------------------------------------------------------- 7. summary
     cert_after=$(sha256sum nginx/certs/fullchain.pem 2>/dev/null | cut -d' ' -f1 || true)
@@ -404,6 +474,14 @@ main() {
     say "backup:   $backup/ (${db_size:+database $db_size, }${dc_size:+domain $dc_size, }${unit_n:+$unit_n unit domain(s), }the previous files; ./upgrade.sh --rollback goes back)"
     prune_backups "$backup"
     check_certificate "$cert_before" "$cert_after"
+    if [ $dc_failed = yes ]; then
+        warn ""
+        warn "WARNING: the domain controller did not become healthy within 10 minutes (see above); the rest of SMP $offered runs."
+        warn "Samba may still be converting its database: follow it with docker compose logs -f samba-dc. If it doesn't"
+        warn "recover, ./upgrade.sh --rollback $backup goes back to SMP $installed (files, database and domain; work done"
+        warn "in SMP since the upgrade is lost)."
+        return 1
+    fi
     dc_dbcheck
     [ $replica = no ] || replica_check
 }
@@ -547,11 +625,19 @@ rollback_to() {
     if [ -z "$dir" ]; then  # the newest one not rolled back yet (names start with the time)
         local d
         for d in backups/*-from-*/; do
-            if [ -d "$d" ] && [ ! -e "$d/ROLLED-BACK" ]; then dir=$d; fi
+            # (one without changed-files.txt is incomplete: its upgrade stopped before it changed any file)
+            if [ -d "$d" ] && [ -f "$d/changed-files.txt" ] && [ ! -e "$d/ROLLED-BACK" ]; then dir=$d; fi
         done
         [ -n "$dir" ] || die "no upgrade backup to go back to in backups/"
     fi
     dir=${dir%/}
+    # An upgrade cut off (a power cut, kill -9) while it was still backing up the files had changed nothing yet.
+    if [ ! -f "$dir/changed-files.txt" ] && [ -f "$UPGRADE_MARKER" ] && [ "$(head -n 1 "$UPGRADE_MARKER")" = "$dir" ]; then
+        say "The upgrade that backed up into $dir/ was cut off before it changed any file: SMP $installed is as it was."
+        rm -rf -- "$dir"
+        rm -f "$UPGRADE_MARKER"
+        return 0
+    fi
     [ -f "$dir/changed-files.txt" ] || die "$dir is not a backup made by upgrade.sh"
     [ ! -e "$dir/ROLLED-BACK" ] || warn "$dir was rolled back to before ($(cat "$dir/ROLLED-BACK")); doing it again."
     target_version=$(cat "$dir/installed-version" 2>/dev/null || sh tools/version.sh release "$dir/Version.toml" 2>/dev/null || sh tools/version.sh release)
@@ -659,6 +745,9 @@ rollback_to() {
         docker compose stop server </dev/null
         smp_db_restore "$dir/database.smpbackup" || die "restoring failed (see above); the server is stopped. Fix it and run ./upgrade.sh --rollback $dir again"
         say "database restored"
+        # installers uploaded since the backup: kept a while, not deleted at the next start (an older db-backup.sh lacks it)
+        ! declare -F smp_software_hold >/dev/null || smp_software_hold \
+            || warn "can't tell SMP to keep the uploaded installers for now (see above): installers uploaded since the upgrade are deleted when SMP starts"
     fi
     if [ $have_dc = yes ]; then
         step "Restoring the domain controller (it is offline until it's back up)"
@@ -675,9 +764,10 @@ rollback_to() {
     if is_replica; then
         replica_up || die "the replica $target_version did not start (see above)"
     else
-        bash ./install.sh --local || die "SMP $target_version did not start (see above)"
+        SMP_UPGRADE_RUNNING=1 bash ./install.sh --local || die "SMP $target_version did not start (see above)"
     fi
     date '+%Y-%m-%d %H:%M:%S' >"$dir/ROLLED-BACK"
+    rm -f "$UPGRADE_MARKER"  # (back at a version as it was installed: nothing is half done any more)
     step "Back at SMP $target_version"
     check_certificate "$cert_before" "$(sha256sum nginx/certs/fullchain.pem 2>/dev/null | cut -d' ' -f1 || true)"
     [ $have_db = no ] || say "The database from before the rollback is kept as smp_before_restore (until the next restore)."

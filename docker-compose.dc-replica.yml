@@ -101,6 +101,12 @@ services:
       timeout: 15s
       retries: 3
       start_period: 180s   # the first start joins the domain (a few minutes)
+    # rotated at 10 MB, five files kept (Docker's default json-file log never rotates), as in docker-compose.yml
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     restart: unless-stopped
 
 networks:

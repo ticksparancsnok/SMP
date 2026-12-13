@@ -5,6 +5,7 @@
 """`smp unit compose`: docker-compose.units.yml for the units after the first (smp/cli.py)."""
 
 import ipaddress
+from pathlib import Path
 
 import pytest
 import yaml
@@ -69,6 +70,10 @@ def test_two_units_make_sinkholes_for_both_and_a_dc_for_the_second():
     assert {v["target"] for v in server["volumes"] if isinstance(v, dict)} == {"/units/a/dns-sync-token", "/units/b/dns-sync-token"}
     assert token["bind"] == {"create_host_path": False}
     assert doc["services"]["wg"] == {"environment": {"SMP_WG_DNS_UPSTREAM": ""}, "networks": ["default", "unit-a", "unit-b"]}
+    # the units' own services rotate their logs like the main file's (x-logging there)
+    main_logging = yaml.safe_load((Path(__file__).resolve().parents[2] / "docker-compose.yml").read_text())["x-logging"]
+    for name in ("dns-sinkhole-a", "dns-sinkhole-b", "samba-dc-b"):
+        assert doc["services"][name]["logging"] == main_logging, name
 
 
 def test_unit_without_domain_gets_only_a_sinkhole_and_one_without_tunnel_no_dc():
@@ -142,6 +147,7 @@ def test_cli_compose_and_list(org):
     # one unit: nothing to make
     r = smp("unit", "compose")
     assert r.returncode == 0 and yaml.safe_load(r.stdout) == {"services": {}} and smp("unit", "compose", "--list").stdout == ""
+    assert smp("unit", "set-hostname", "--slug", "default", "--hostname", "a.smp.tools").returncode == 0
     assert smp("unit", "add", "--slug", "b", "--name", "School B", "--hostname", "b.smp.tools", "--ad-domain", "ad.b.smp.tools",
                "--netbios", "bschool", "--tunnel-subnet", "10.77.1.0/24").returncode == 0
     assert smp("unit", "add", "--slug", "c", "--name", "School C", "--hostname", "c.smp.tools").returncode == 0
