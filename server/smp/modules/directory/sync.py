@@ -20,11 +20,14 @@ Order, which matters:
 Computer accounts (made by the domain-join phase, never here) are adopted by name below OU=SMP, mapped by objectGUID and
 moved with their device's room (a modifyDN of the same object: deleting a computer account breaks the PC's trust). Their
 password, SPNs and everything else are never written; only the location, the disabled flag and the description of an account
-whose device was deleted in SMP (disabled, moved to OU=Unassigned, purged after the retention like a user).
+whose device was deleted in SMP (disabled, moved to OU=Unassigned, purged after the retention like a user), or retired while
+its PC never left the domain (disabled where it is, enabled again when the device is reactivated; never purged).
 
 Objects are found by objectGUID (the mapping). An object that is not mapped yet is adopted when it is
 where we would create it: an OU by its DN, a user or group (below OU=SMP only) by sAMAccountName. That is
-how a lost or restored database recovers. Only mapped objects are ever deleted.
+how a lost or restored database recovers. Only mapped objects are ever deleted. An account or group that another unit
+has mapped (two units in one domain, which `smp unit add` no longer allows) is never adopted: that is an error of the
+user or group instead, and the objects both units manage already are named in the warnings.
 """
 
 from __future__ import annotations
@@ -78,8 +81,10 @@ log = logging.getLogger(__name__)
 
 # LDAP result codes after which creating a user is not retried the careful way
 _NO_FALLBACK = {32, 50, 68}  # noSuchObject, insufficientAccessRights, entryAlreadyExists
+RC_ALREADY_EXISTS = 68  # entryAlreadyExists: a rename or move to a name that is taken
 MAX_ERRORS = 100
 REMOVED_PREFIX = "device removed from SMP on "  # the description of the account of a deleted device
+RETIRED_PREFIX = "device retired in SMP on "  # ... of a device retired while its PC still held the account
 
 
 def random_password() -> str:
@@ -151,18 +156,37 @@ class Outcome:
         return sum(self.writes.values())
 
 
+def current_names(tree: Tree, mapping: dict[tuple[str, str], MapEntry]) -> dict[tuple[str, str], tuple[str | None, str]]:
+    """(kind, key) -> (key of the mapped OU it is in, else None; its CN or OU name) of every mapped object in the
+    directory now: desired.build lets an object keep the name it has (BuildContext.current)."""
+    objs = {k: o for k, m in mapping.items() if not m.drop and (o := tree.objs.get(m.guid)) is not None}
+    ou_key = {norm_dn(o.dn): key for (kind, key), o in objs.items() if kind == KIND_OU}
+    out: dict[tuple[str, str], tuple[str | None, str]] = {}
+    for k, o in objs.items():
+        if name := (o.one("ou") if o.kind == "ou" else o.one("cn")):
+            out[k] = (ou_key.get(norm_dn(parent_dn(o.dn))), name)
+    return out
+
+
 class Reconciler:
     def __init__(
         self, ld: LdapDir, desired: Desired, tree: Tree, foreign: Foreign | None, mapping: dict[tuple[str, str], MapEntry],
         *, now: datetime, retention_days: int, domain: str, only_users: set[str] | None = None,
-        only_ous: set[str] | None = None,
+        only_ous: set[str] | None = None, elsewhere: dict[str, str] | None = None,
     ) -> None:
         self.ld, self.desired, self.tree, self.foreign = ld, desired, tree, foreign
         self.mapping = mapping
+        # objectGUID -> slug of the other unit (in the same domain) that has the object mapped: never adopted here
+        self.elsewhere = elsewhere or {}
+        self.refused: dict[tuple[str, str], str] = {}  # (kind, key) -> the unit whose object was not adopted for it
+        self.shared: dict[str, list[str]] = {}  # other unit -> names of objects this unit has mapped too (from before)
         self.now, self.retention_days, self.domain = now, retention_days, domain
         self.only_users = only_users  # a single-user sync: only the fixed OUs and these users
         self.need_ous = self._with_parents(only_ous or set())  # ... and these building/room OUs (with their parents)
         self.out = Outcome()
+        # Renames that found their name taken (_relocate_safely): (object, RDN attribute, name, parent DN, what), tried again
+        # at the end of the step (_retry_names)
+        self._later: list[tuple[AObj, str, str, str, str]] = []
         self.obj: dict[tuple[str, str], AObj] = {}  # (kind, key) -> the directory object, as it is now
         self.owner: dict[str, tuple[str, str]] = {g: (m.kind, m.key) for (_, _), m in mapping.items() if (g := m.guid)}
         self.orig_dn_guid = {norm_dn(o.dn): o.guid for o in tree.objs.values()}  # member values name DNs as read
@@ -213,13 +237,18 @@ class Reconciler:
 
     def _find(self, key: tuple[str, str], want: str, adopt) -> AObj | None:
         m = self.mapping.get(key)
-        obj = self.tree.objs.get(m.guid) if m else None
+        obj = self.tree.objs.get(m.guid) if m and not m.drop else None
         if obj is not None and obj.kind != want:
             obj = None
+        if obj is not None and want != "ou" and (other := self.elsewhere.get(obj.guid)) is not None:
+            self.shared.setdefault(other, []).append(obj.one("sAMAccountName") or obj.dn)  # mapped by both: left as it was
         if obj is None:
             cand = adopt()
             if cand is not None and cand.kind == want and self.owner.get(cand.guid, key) == key:
-                obj = cand  # not made by us (or its mapping was lost), but exactly where we would put it
+                if want != "ou" and (other := self.elsewhere.get(cand.guid)) is not None:
+                    self.refused[key] = other  # another unit's account or group of the same name: never taken over
+                else:
+                    obj = cand  # not made by us (or its mapping was lost), but exactly where we would put it
         if obj is not None:
             self.owner[obj.guid] = key
             self.obj[key] = obj
@@ -263,8 +292,8 @@ class Reconciler:
     def _relocate(self, obj: AObj, attr: str, name: str, parent: str) -> None:
         """Give `obj` the RDN `attr=name` below `parent` (one modifyDN renames and moves)."""
         moved = norm_dn(parent_dn(obj.dn)) != norm_dn(parent)
-        if obj.one(attr) == name and not moved:
-            return
+        if not moved and (obj.one(attr) == name or naming.same_rdn_but_spacing(obj.one(attr), name)):
+            return  # (a name SMP made before it collapsed runs of spaces stays: to Samba it is the same name)
         old_dn, old_sam = obj.dn, obj.one("sAMAccountName")
         new_dn = self.ld.rename(old_dn, f"{attr}={escape(name)}", parent if moved else None)
         obj.dn = new_dn
@@ -272,6 +301,36 @@ class Reconciler:
         self.tree.reindex(obj, old_dn, old_sam)
         if obj.kind == "ou":
             self.tree.rebase(old_dn, new_dn)
+
+    def _relocate_safely(self, obj: AObj, attr: str, name: str, parent: str, key: str, what: str) -> None:
+        """_relocate, where a name that is taken blocks nothing: by an object SMP does not manage, or by one of its own that
+        gets another name later in this run (two names swapped). The object then gets the name with a suffix of its key
+        (naming.suffixed) for now, and the plain name is tried again at the end of the step (_retry_names) and in every
+        later run."""
+        try:
+            self._relocate(obj, attr, name, parent)
+        except LdapOpError as e:
+            if e.code != RC_ALREADY_EXISTS:
+                raise
+            alt = naming.suffixed(name, key)
+            if norm_dn(parent_dn(obj.dn)) != norm_dn(parent) or obj.one(attr) != alt:
+                self._relocate(obj, attr, alt, parent)
+            self._later.append((obj, attr, name, parent, what))
+
+    def _retry_names(self) -> None:
+        """The plain names _relocate_safely could not give: free by now when their holder was renamed after them."""
+        later, self._later = self._later, []
+        for obj, attr, name, parent, what in later:
+            try:
+                self._relocate(obj, attr, name, parent)
+            except (DirectoryError, WriteRefused):
+                raise
+            except LdapOpError as e:
+                if e.code != RC_ALREADY_EXISTS:
+                    self._err(f"{what}: {_why(e)}")
+                    continue
+                self.out.warnings.append(f"{what}: the name {name!r} is taken in the directory by an object SMP does not "
+                                         f"manage; it is called {obj.one(attr)!r} until that name is free")
 
     # ------------------------------------------------------------------ 1. OUs
 
@@ -285,6 +344,7 @@ class Reconciler:
                 raise
             except Exception as e:  # noqa: BLE001 - one object must not stop the run
                 self._err(f"OU {d.name!r}: {_why(e)}")
+        self._retry_names()
 
     def _ensure_ou(self, d: DOu) -> None:
         if d.parent is None:
@@ -304,7 +364,7 @@ class Reconciler:
             obj = AObj(dn=dn, guid=guid, kind="ou", sid=sid, attrs={"ou": [d.name]})
             self.tree.add(obj)
         else:
-            self._relocate(obj, "OU", d.name, parent)
+            self._relocate_safely(obj, "OU", d.name, parent, d.key, f"OU {d.name!r}")
         self._map(key, obj)
 
     # ------------------------------------------------------------------ 2. users
@@ -319,6 +379,7 @@ class Reconciler:
                 raise
             except Exception as e:  # noqa: BLE001
                 self._err(f"user {d.username!r}: {_why(e)}", d.key, d.building_ids)
+        self._retry_names()
 
     def _ensure_user(self, d: DUser) -> None:
         parent_obj = self.obj.get((KIND_OU, d.ou))
@@ -327,20 +388,36 @@ class Reconciler:
             return
         key = (KIND_USER, d.key)
         obj = self._find(key, "user", lambda: self.tree.by_sam.get(d.sam.lower()))
+        if obj is None and (other := self.refused.get(key)) is not None:
+            self._err(f"user {d.username!r}: the logon name {d.sam} is an account of unit {other!r} (the two units share "
+                      "the domain); not taken over", d.key, d.building_ids)
+            return
         if obj is None:
             obj = self._create_user(d, f"CN={escape(d.name)},{parent_obj.dn}")
         else:
-            self._relocate(obj, "CN", d.name, parent_obj.dn)
+            # Each step on its own, the most important first: a name that can't be had (a rename, a logon name in use)
+            # must never keep an account enabled that is disabled in SMP.
+            want_bits = (UAC_DISABLED if d.disabled else 0) | (UAC_PASSWD_CANT_CHANGE if d.guest else 0)
+            if obj.uac & (UAC_DISABLED | UAC_PASSWD_CANT_CHANGE) != want_bits:
+                self._apply_changes(obj, {"userAccountControl": [
+                    ((obj.uac or UAC_NORMAL) & ~(UAC_DISABLED | UAC_PASSWD_CANT_CHANGE)) | want_bits]})
+            failed: list[str] = []
             changes: dict[str, list[Any]] = {}
             self._want(obj, changes, "sAMAccountName", d.sam)
             self._want(obj, changes, "userPrincipalName", d.upn)
             self._want(obj, changes, "displayName", d.display_name)
             self._want(obj, changes, "mail", d.mail)
             self._want(obj, changes, "description", d.description)
-            want_bits = (UAC_DISABLED if d.disabled else 0) | (UAC_PASSWD_CANT_CHANGE if d.guest else 0)
-            if obj.uac & (UAC_DISABLED | UAC_PASSWD_CANT_CHANGE) != want_bits:
-                changes["userAccountControl"] = [((obj.uac or UAC_NORMAL) & ~(UAC_DISABLED | UAC_PASSWD_CANT_CHANGE)) | want_bits]
-            self._apply_changes(obj, changes)
+            try:
+                self._apply_changes(obj, changes)
+            except LdapOpError as e:
+                failed.append(_why(e))
+            try:
+                self._relocate_safely(obj, "CN", d.name, parent_obj.dn, d.key, f"user {d.username!r}")
+            except LdapOpError as e:
+                failed.append(_why(e))
+            if failed:  # reported, and the rest (the mapping, the guest's password) is done all the same
+                self._err(f"user {d.username!r}: {'; '.join(failed)}", d.key, d.building_ids)
         buildings = [str(b) for b in d.building_ids]
         if (last_set := obj.pwd_last_set) is not None:  # a user made in this run has no value here (it is "must change" anyway)
             self.out.pwd_last_set[d.key] = (last_set, buildings)
@@ -358,8 +435,7 @@ class Reconciler:
         assert d.guest_password is not None  # ruff: ignore[assert]
         if obj.pwd_last_set is None or obj.pwd_last_set == recorded:
             return None
-        self.ld.modify(obj.dn, {"unicodePwd": [encode_password(d.guest_password)]})
-        self.ld.modify(obj.dn, {"pwdLastSet": ["-1"]})
+        self.ld.modify(obj.dn, {"unicodePwd": [encode_password(d.guest_password)], "pwdLastSet": ["-1"]})  # one modify: all or nothing
         now_set = self.ld.read_pwd_last_set(obj.dn)
         obj.attrs["pwdlastset"] = [str(now_set)] if now_set is not None else []
         self.out.audits.append(AuditItem("directory.guest_password_restored", "user", d.key, {"username": d.username},
@@ -400,7 +476,24 @@ class Reconciler:
 
     # ------------------------------------------------------------------ 2b. computers
 
+    def _holder(self, obj: AObj | None) -> str | None:
+        """The device whose domain join holds this computer account (its objectSid), if any."""
+        return self.desired.computer_sids.get((obj.sid or "").upper()) if obj is not None and obj.sid else None
+
+    def _release_taken_over(self) -> None:
+        """A computer account whose SID another device's domain join holds (a PC that took over a retired PC's account with
+        Retry join) is that device's. A mapping of it under any other device is let go (nothing is written to the account):
+        the holder adopts it, and the other device, deleted later, doesn't disable the account in use."""
+        for (kind, key), m in self.mapping.items():
+            if kind != KIND_COMPUTER or m.drop:
+                continue
+            if (dev := self._holder(self.tree.objs.get(m.guid))) is not None and dev != key:
+                log.warning("directory: the computer account %s is device %s's now; device %s lets go of it", m.sam, dev, key)
+                m.drop = True
+                self.owner.pop(m.guid, None)
+
     def _computers(self) -> None:
+        self._release_taken_over()
         for d in self.desired.computers:
             try:
                 self._ensure_computer(d)
@@ -422,7 +515,18 @@ class Reconciler:
         its device's room. An account that is not there yet is not made here: the domain join creates it."""
         key = (KIND_COMPUTER, d.key)
         m = self.mapping.get(key)
-        obj = self._find(key, "computer", lambda: self.tree.by_computer_sam.get(d.sam.lower()) if d.sam else None)
+
+
+        def by_name() -> AObj | None:
+            cand = self.tree.by_computer_sam.get(d.sam.lower()) if d.sam else None
+            # The retired device, which still has the name, doesn't get back the account its replacement holds.
+            return None if self._holder(cand) not in (None, d.key) else cand
+
+        obj = self._find(key, "computer", by_name)
+        if obj is None and (other := self.refused.get(key)) is not None:
+            self._err(f"computer {d.name or d.key!r}: {d.sam} is a computer account of unit {other!r} (the two units share the "
+                      "domain); not taken over")
+            return
         if obj is None:
             if m is not None and not m.drop and m.state == STATE_ACTIVE:
                 m.drop = True  # it is gone from the directory (hand-deleted): forget it; adopted again if it comes back
@@ -433,7 +537,18 @@ class Reconciler:
             return
         self._move(obj, parent_obj.dn)
         changes: dict[str, list[Any]] = {}
-        if (obj.one("description") or "").startswith(REMOVED_PREFIX):  # the device is in SMP again: undo what the removal did
+        if d.disabled:
+            # Retired while its PC may still hold the account's password (a forced retire: a lost or stolen PC): disabled,
+            # so that password logs on to the domain no more. An account a person disabled already is left as it is.
+            if not (obj.uac or 0) & UAC_DISABLED:
+                changes["description"] = [f"{RETIRED_PREFIX}{self.now.date().isoformat()}"]
+                changes["userAccountControl"] = [(obj.uac or UAC_NORMAL) | UAC_DISABLED]
+                self.out.audits.append(AuditItem(
+                    "directory.computer.disable", "device", d.key,
+                    {"computer": d.sam or obj.one("sAMAccountName"), "reason": "device retired in SMP"},
+                    [str(b) for b in d.building_ids] or None))
+        elif (obj.one("description") or "").startswith((REMOVED_PREFIX, RETIRED_PREFIX)):
+            # The device is in SMP (or active) again, or another PC took the account over: undo what the removal did
             changes["description"] = []
             if obj.uac & UAC_DISABLED:
                 changes["userAccountControl"] = [obj.uac & ~UAC_DISABLED]
@@ -451,6 +566,7 @@ class Reconciler:
                 raise
             except Exception as e:  # noqa: BLE001
                 self._err(f"group {g.name!r}: {_why(e)}")
+        self._retry_names()
 
     def _ensure_group(self, g: DGroup) -> None:
         parent_obj = self.obj.get((KIND_OU, g.ou))
@@ -459,6 +575,9 @@ class Reconciler:
             return
         key = (g.kind, g.key)
         obj = self._find(key, "group", lambda: self.tree.by_sam.get(g.sam.lower()))
+        if obj is None and (other := self.refused.get(key)) is not None:
+            self._err(f"group {g.name!r}: {g.sam} is a group of unit {other!r} (the two units share the domain); not taken over")
+            return
         if obj is None:
             dn = f"CN={escape(g.name)},{parent_obj.dn}"
             attrs = {"sAMAccountName": g.sam, "description": g.description, "groupType": GROUP_TYPE_GLOBAL_SECURITY}
@@ -468,11 +587,11 @@ class Reconciler:
                 "cn": [g.name], "samaccountname": [g.sam], "description": [g.description]})
             self.tree.add(obj)
         else:
-            self._relocate(obj, "CN", g.name, parent_obj.dn)
             changes: dict[str, list[Any]] = {}
             self._want(obj, changes, "sAMAccountName", g.sam)
             self._want(obj, changes, "description", g.description or None)
             self._apply_changes(obj, changes)
+            self._relocate_safely(obj, "CN", g.name, parent_obj.dn, g.key, f"group {g.name!r}")
         self._map(key, obj, state=STATE_ACTIVE)
 
     # ------------------------------------------------------------------ 4. memberships
@@ -647,7 +766,11 @@ class Reconciler:
             buildings = m.data.get("buildings") or None
             try:
                 if obj is not None:
-                    self.ld.delete(obj.dn)
+                    # With what is below it (a PC's BitLocker recovery keys, a published printer): AD refuses a plain
+                    # delete of an object that has children, which would fail every run.
+                    self.ld.delete(obj.dn, tree=True)
+                    for child in self.tree.children_of(obj.dn):
+                        self.tree.remove(child)
                     self.tree.remove(obj)
                 m.drop = True
             except (DirectoryError, WriteRefused):
@@ -655,9 +778,13 @@ class Reconciler:
             except Exception as e:  # noqa: BLE001
                 self._err(f"purging the account {m.sam or key}: {_why(e)}", key if kind == KIND_USER else None, buildings)
                 continue
+            # The account's SID stays in the entry: a PC that was off until now still has that user's local profile, and
+            # the SID is what it can be found by once the account is gone from the domain.
+            details: dict[str, Any] = {"reason": f"disabled for {self.retention_days} days after the deletion in SMP"}
+            if m.sid:
+                details["sid"] = m.sid
             self.out.audits.append(AuditItem(
-                f"directory.{kind}.purge", "device" if kind == KIND_COMPUTER else "user", key,
-                {"reason": f"disabled for {self.retention_days} days after the deletion in SMP"}, buildings))
+                f"directory.{kind}.purge", "device" if kind == KIND_COMPUTER else "user", key, details, buildings))
 
     # ------------------------------------------------------------------ the end
 
@@ -686,4 +813,8 @@ class Reconciler:
             "ous": sum(1 for m in live if m.kind == KIND_OU),
         }
         self.out.writes = self.ld.writes
-        self.out.warnings = list(self.desired.warnings)
+        self.out.warnings = [*self.desired.warnings, *self.out.warnings]
+        for other, names in sorted(self.shared.items()):
+            self.out.warnings.append(
+                f"{len(names)} accounts and groups are managed by unit {other!r} too, as the two units share the domain "
+                f"{self.domain} (each unit needs a domain of its own); for example: {', '.join(sorted(names)[:10])}")

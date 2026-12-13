@@ -271,7 +271,8 @@ def test_ldaps_checks_the_ca_and_the_host_name(pki, servers):
     bound_over_tls(srv, connect(srv, "127.0.0.1", pki, starttls=False))
     other = Pki(pki.folder / "other", "Someone else's CA")
     srv = servers([other.server("127.0.0.1")], ldaps=True)
-    assert "certificate" in refused_before_the_bind(srv, connect(srv, "127.0.0.1", pki, starttls=False))
+    # refused before the bind; the message is the TLS library's own (OpenSSL and GnuTLS word it differently)
+    refused_before_the_bind(srv, connect(srv, "127.0.0.1", pki, starttls=False))
     srv = servers([pki.server(NAME, label="named")], ldaps=True)  # right CA, another name
     refused_before_the_bind(srv, connect(srv, "127.0.0.1", pki, starttls=False))
 

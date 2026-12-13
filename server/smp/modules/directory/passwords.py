@@ -15,6 +15,12 @@ account, which has that right on OU=SMP), and checks passwords by binding as the
 
 Everything blocking runs in a thread. Problems are DirectoryErrors; the identity provider (identity.py)
 turns them into the API's AppErrors.
+
+A password is written only while no directory sync of the school runs (`directory_lock`), and only to the account whose
+objectGUID the mapping names: a sync moves and renames accounts, so the DN remembered for one user may by then be another
+user's. An account that is not where the mapping says is found again (a sync) before anything is written. When it was
+written is kept in the mapping row (`pwd_set_at`, committed before the lock is let go): the sync must not take a password
+set just now for the one-time password that expired before it (retire_expired_otp).
 """
 
 from __future__ import annotations
@@ -22,21 +28,22 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 
 from smp.core.config import get_settings
-from smp.core.db import sessionmaker
+from smp.core.db import sessionmaker, utcnow
 from smp.core.identity import LDAP_SOURCE
 from smp.core.models import User
 from smp.core.orgs import Unit
 from smp.core.roles import is_guest
 from smp.modules.directory import ldapconn
-from smp.modules.directory.ldapclient import MODIFY_REPLACE, Connection, LdapError
+from smp.modules.directory.ldapclient import MODIFY_REPLACE, SCOPE_BASE, Connection, LdapError
 from smp.modules.directory.ldapconn import DirectoryError, encode_password
-from smp.modules.directory.ldapdir import read_pwd_last_set
-from smp.modules.directory.lookup import dn_of_user, unit_of_org_id, upn_of
-from smp.modules.directory.models import KIND_USER, DirectoryObject
+from smp.modules.directory.ldapdir import parse_entry, parse_guid, read_pwd_last_set
+from smp.modules.directory.lookup import account_of_user, unit_of_org_id, upn_of
+from smp.modules.directory.models import KIND_USER, STATE_ACTIVE, DirectoryObject
 from smp.modules.directory.service import directory_lock, ensure_users, external_refused
 
 log = logging.getLogger(__name__)
@@ -105,35 +112,105 @@ def _modify(conn: Connection, dn: str, changes: dict, what: str) -> None:
 
 
 def _reset(conn: Connection, dn: str, password: str, *, must_change: bool, unlock: bool) -> None:
-    """Reset-Password: unicodePwd replace, then the "must change" flag, and the unlock."""
+    """Reset-Password: unicodePwd replace, the "must change" flag and the unlock, in ONE modify: the directory applies all
+    of it or nothing (two modifies could leave the new password set for good, as no one's to change, when the second
+    failed)."""
     if "\x00" in password:
         raise PasswordRejected("the password contains a NUL character")
-    _modify(conn, dn, {"unicodePwd": [(MODIFY_REPLACE, [encode_password(password)])]}, "the password")
-    flags: dict = {"pwdLastSet": [(MODIFY_REPLACE, ["0" if must_change else "-1"])]}
+    changes: dict = {
+        "unicodePwd": [(MODIFY_REPLACE, [encode_password(password)])],
+        "pwdLastSet": [(MODIFY_REPLACE, ["0" if must_change else "-1"])],
+    }
     if unlock:
-        flags["lockoutTime"] = [(MODIFY_REPLACE, ["0"])]
-    _modify(conn, dn, flags, "the password flags")
+        changes["lockoutTime"] = [(MODIFY_REPLACE, ["0"])]
+    _modify(conn, dn, changes, "the password")
 
 
-def _reset_one(unit: Unit, dn: str, password: str, *, must_change: bool, unlock: bool) -> int | None:
+def _check_guid(conn: Connection, dn: str, guid: str) -> None:
+    """Is the object at `dn` the account with this objectGUID? Else _NoSuchObject: the remembered DN is stale."""
+    try:
+        entries = conn.search(dn, "(objectClass=*)", SCOPE_BASE, ["objectGUID"])
+    except LdapError as e:
+        raise DirectoryError("directory.unavailable", f"cannot reach the domain controller: {e}") from e
+    if not entries:
+        if (conn.result or {}).get("result") == RC_NO_SUCH_OBJECT:
+            raise _NoSuchObject
+        raise _fail(conn, "reading the account")
+    raw = (parse_entry(entries[0])[1].get("objectguid") or [b""])[0]
+    if len(raw) != 16 or parse_guid(raw) != guid.lower():
+        log.info("directory: %s is not the account SMP knows there any more; looking for it again", dn)
+        raise _NoSuchObject
+
+
+def _reset_one(unit: Unit, dn: str, guid: str, password: str, *, must_change: bool, unlock: bool) -> int | None:
     """Returns pwdLastSet after the reset when the account is not left "must change" (else None)."""
     with ldapconn.service_connection(unit) as conn:
+        _check_guid(conn, dn, guid)
         _reset(conn, dn, password, must_change=must_change, unlock=unlock)
         return None if must_change else read_pwd_last_set(conn, dn)
 
 
-def _reset_many(unit: Unit, items: list[tuple[str, str, bool]]) -> list[tuple[DirectoryError | None, int | None]]:
-    """One connection (to the unit's DC) for many accounts (an import; `must_change` False for a guest): per account the
-    error where it didn't work, else None and pwdLastSet (when not "must change")."""
+def _reset_many(unit: Unit, items: list[tuple[str, str, str, bool]]) -> list[tuple[DirectoryError | None, int | None]]:
+    """One connection (to the unit's DC) for many accounts (an import; `must_change` False for a guest), each item
+    (dn, objectGUID, password, must_change): per account the error where it didn't work, else None and pwdLastSet (when
+    not "must change")."""
     out: list[tuple[DirectoryError | None, int | None]] = []
     with ldapconn.service_connection(unit) as conn:
-        for dn, password, must_change in items:
+        for dn, guid, password, must_change in items:
             try:
+                _check_guid(conn, dn, guid)
                 _reset(conn, dn, password, must_change=must_change, unlock=True)
                 out.append((None, None if must_change else read_pwd_last_set(conn, dn)))
             except DirectoryError as e:
                 out.append((e, None))
     return out
+
+
+_FILETIME_EPOCH = datetime(1601, 1, 1, tzinfo=UTC)
+PWD_SET_AT = "pwd_set_at"  # mapping row data: when SMP last wrote the account's password (ISO time)
+
+
+def filetime_to_datetime(value: int) -> datetime | None:
+    """pwdLastSet as a time (None for 0, "must change at next logon", and for what is no time at all)."""
+    if value <= 0:
+        return None
+    try:
+        return _FILETIME_EPOCH + timedelta(microseconds=value // 10)
+    except OverflowError:
+        return None
+
+
+def _read_set_at(unit: Unit, dn: str, guid: str) -> datetime | None:
+    with ldapconn.service_connection(unit) as conn:
+        _check_guid(conn, dn, guid)
+        value = read_pwd_last_set(conn, dn)
+    return filetime_to_datetime(value) if value is not None else None
+
+
+async def password_set_at(user: User) -> datetime | None:
+    """When the user's domain password was last set, as the domain says now; None when it must be changed at the next
+    logon, or the user has no account. Raises DirectoryError when the domain can't be asked."""
+    async with sessionmaker()() as s:
+        found = await account_of_user(s, user)
+        unit = await unit_of_org_id(user.org_id, s)
+    if found is None:
+        return None
+    return await asyncio.to_thread(_read_set_at, unit, *found)
+
+
+def _retire_one(unit: Unit, dn: str, guid: str, password: str) -> None:
+    with ldapconn.service_connection(unit) as conn:
+        _check_guid(conn, dn, guid)
+        _reset(conn, dn, password, must_change=True, unlock=False)
+
+
+async def retire_expired_otp(unit: Unit, dn: str, guid: str) -> None:
+    """Take away a one-time password that expired: the account gets a random password nobody knows, still "must change at
+    next logon", so neither the old login slip nor a password chosen with it at a PC works any more. Called by the sync
+    (service.py) under its lock. Raises DirectoryError."""
+    from smp.modules.directory.sync import random_password
+
+    await asyncio.to_thread(_retire_one, unit, dn, guid, random_password())
 
 
 # --------------------------------------------------------------------------- the account
@@ -157,46 +234,55 @@ def _become_domain_user(user: User) -> None:
     user.password_hash = None
 
 
-async def _dn(db, user: User, *, refresh: bool = False) -> str:
-    """The DN of the user's account: as the last sync knew it, or (no account yet, or `refresh`) after making sure
-    the account exists and is where it should be."""
-    if not refresh and (dn := await dn_of_user(db, user)) is not None:
-        return dn
-    return (await ensure_users(db, [user]))[user.id]
+async def _account(db, user: User, *, refresh: bool = False) -> tuple[str, str]:
+    """(DN, objectGUID) of the user's account: as the last sync knew them, or (no account yet, or `refresh`) after making
+    sure the account exists and is where it should be."""
+    if not refresh and (found := await account_of_user(db, user)) is not None:
+        return found
+    await ensure_users(db, [user])
+    if (found := await account_of_user(db, user)) is None:
+        raise DirectoryError("directory.sync_failed", f"{user.username}: the account could not be created")
+    return found
 
 
 async def _record_guest_password(db, user: User, last_set: int | None) -> None:
     """A guest's password was just set: remember the account's pwdLastSet in the mapping row, so the sync can tell a later
     change in the domain from this one (sync.py, _keep_guest_password)."""
+    await _record(db, user, {"guest_pwd_set": last_set} if last_set is not None else {})
+
+
+async def _record(db, user: User, data: dict) -> None:
+    """Add `data` to the user's mapping row (not committed)."""
     row = (await db.execute(select(DirectoryObject).where(
         DirectoryObject.org_id == user.org_id, DirectoryObject.kind == KIND_USER, DirectoryObject.smp_key == str(user.id),
     ))).scalar_one_or_none()
-    if row is not None and last_set is not None:
-        row.data = {**(row.data or {}), "guest_pwd_set": last_set}  # a new dict: JSON columns do not see in-place changes
+    if row is not None and data:
+        row.data = {**(row.data or {}), **data}  # a new dict: JSON columns do not see in-place changes
 
 
 async def _reset_account(db, user: User, password: str, *, must_change: bool, unlock: bool) -> None:
-    dn = await _dn(db, user)
+    dn, guid = await _account(db, user)
     unit = await unit_of_org_id(user.org_id, db)
     guest = is_guest(ra.role for ra in user.roles)
 
-    async def reset(dn: str) -> None:
-        if not guest:
-            await asyncio.to_thread(_reset_one, unit, dn, password, must_change=must_change, unlock=unlock)
-            return
-        # Not while a sync runs, and its pwdLastSet committed before the next may start: a sync that read the guest's old
-        # password from the database and this account after the change would "restore" the old one and record it as SMP's.
+    async def reset(dn: str, guid: str) -> None:
+        # Not while a sync runs (it moves and renames accounts: see the module docstring). A guest's pwdLastSet is committed
+        # before the next may start: a sync that read the guest's old password from the database and this account after the
+        # change would "restore" the old one and record it as SMP's.
         async with directory_lock(user.org_id), sessionmaker()() as s:
-            last_set = await asyncio.to_thread(_reset_one, unit, dn, password, must_change=must_change, unlock=unlock)
-            await _record_guest_password(s, user, last_set)
+            set_at = utcnow()
+            last_set = await asyncio.to_thread(_reset_one, unit, dn, guid, password, must_change=must_change, unlock=unlock)
+            if guest:
+                await _record_guest_password(s, user, last_set)
+            await _record(s, user, {PWD_SET_AT: set_at.isoformat()})
             await s.commit()
 
     try:
-        await reset(dn)
+        await reset(dn, guid)
     except _NoSuchObject:
         # The remembered DN is stale (the account moved, or was removed by hand): find or make it again.
-        dn = await _dn(db, user, refresh=True)
-        await reset(dn)
+        dn, guid = await _account(db, user, refresh=True)
+        await reset(dn, guid)
 
 
 async def set_password(db, user: User, password: str, *, must_change: bool) -> None:
@@ -242,24 +328,29 @@ async def adopt_users(db, accounts: Sequence[tuple[User, str]]) -> list[tuple[Us
         return []
     failed: list[tuple[User, DirectoryError]] = []
     try:
-        dns = await ensure_users(db, [u for u, _ in todo])
+        await ensure_users(db, [u for u, _ in todo])
     except DirectoryError as e:
         if e.code != "directory.sync_failed" or len(todo) == 1:
             return [(u, e) for u, _ in todo]
-        # One account could not be made: the others were (and are remembered). Find out which, one by one.
-        dns = {}
-        for user, _ in todo:
+        # One account could not be made: the others were (and are remembered). Find out which, one by one (below).
+    rows = await db.execute(select(DirectoryObject.smp_key, DirectoryObject.dn, DirectoryObject.object_guid).where(
+        DirectoryObject.org_id == todo[0][0].org_id, DirectoryObject.kind == KIND_USER, DirectoryObject.state == STATE_ACTIVE,
+        DirectoryObject.smp_key.in_([str(u.id) for u, _ in todo])))
+    accounts_of = {key: (dn, guid) for key, dn, guid in rows}  # user id (text) -> (DN, objectGUID)
+    for user, _ in todo:
+        if str(user.id) not in accounts_of:
             try:
-                dns[user.id] = await _dn(db, user)
+                accounts_of[str(user.id)] = await _account(db, user)
             except DirectoryError as e2:
                 failed.append((user, e2))
-    todo = [(u, p) for u, p in todo if u.id in dns]
+    todo = [(u, p) for u, p in todo if str(u.id) in accounts_of]
     if not todo:
         return failed
     try:
         unit = await unit_of_org_id(todo[0][0].org_id, db)
-        results = await asyncio.to_thread(
-            _reset_many, unit, [(dns[u.id], p, not is_guest(ra.role for ra in u.roles)) for u, p in todo])
+        async with directory_lock(todo[0][0].org_id):  # not while a sync moves accounts (see the module docstring)
+            results = await asyncio.to_thread(
+                _reset_many, unit, [(*accounts_of[str(u.id)], p, not is_guest(ra.role for ra in u.roles)) for u, p in todo])
     except DirectoryError as e:
         return failed + [(u, e) for u, _ in todo]
     for (user, _), (error, last_set) in zip(todo, results, strict=True):

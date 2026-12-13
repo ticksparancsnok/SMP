@@ -41,6 +41,8 @@ class FakeAD:
     def __init__(self) -> None:
         self.groups: dict[str, dict] = {}
         self.users: dict[str, dict] = {}
+        self.guid_searches: list[str] = []  # the objects looked up by objectGUID (does it still exist?)
+        self.search_fails = False  # those lookups are refused
         self._rid = 1000
         self.group(STUDENTS_DN, "Students")
         self.group(STAFF_DN, "Staff")
@@ -83,6 +85,9 @@ class FakeAD:
 
     def search(self, conn: SimpleNamespace, base: str, flt: str) -> list[Entry]:
         conn.result = {"result": 0}
+        if self.search_fails and flt.startswith("(objectGUID="):
+            conn.result = {"result": 50, "description": "insufficientAccessRights"}
+            return []
         if m := re.fullmatch(r"\(&\(objectClass=group\)\(sAMAccountName=(.*)\)\)", flt):
             return [self.entry(dn, g, {"sAMAccountName": g["sam"]}) for dn, g in self.groups.items()
                     if g["sam"].lower() == m.group(1).lower()]
@@ -96,6 +101,10 @@ class FakeAD:
             return [self.entry(dn, u, {"sAMAccountName": u["sam"], "displayName": u["name"], "mail": u["mail"],
                                        "userAccountControl": str(u["uac"])})
                     for dn, u in self.users.items() if dn in self.reachable(gdn)]
+        if m := re.fullmatch(r"\(objectGUID=((?:\\[0-9a-f]{2}){16})\)", flt):  # one object, by its GUID
+            want = uuid.UUID(bytes_le=bytes.fromhex(m.group(1).replace("\\", "")))
+            self.guid_searches.append(str(want))
+            return [self.entry(dn, d, {}) for dn, d in [*self.users.items(), *self.groups.items()] if d["guid"] == want]
         raise AssertionError(f"unexpected search {flt!r}")
 
     def connection(self) -> SimpleNamespace:
@@ -255,20 +264,72 @@ async def test_the_audit_names_what_changed_for_each_user(app, org, ad):
     ]
 
 
-async def test_an_account_bound_to_another_directory_object_gets_its_own_audit_entry(app, org, ad):
-    old_guid = str(uuid.uuid4())  # the object it followed is gone from the directory
-    boss = await mk_local(org, "boss", auth="ldap", external_id=old_guid, roles=[("unit_manager", None)])
-    dn = ad.user("boss", STUDENTS_DN)
+async def test_a_reused_logon_name_does_not_take_over_the_old_user(app, org, ad):
+    """A user bound to a directory object that was deleted keeps nothing for a new account of the same name: the new one is
+    skipped (audited once), and the old user, kept enabled only by a role SMP gave it, is disabled and logged out."""
+    boss_dn = ad.user("boss", STAFF_DN)
+    ad.user("keeper", STUDENTS_DN)  # a group that returns nobody removes nothing: keep one member in each
+    ad.user("tanar", STAFF_DN)
     await settings(org)
     await sync(org)
-    new_guid = str(ad.users[dn]["guid"])
-    assert (await stored_user("boss")).external_id == new_guid
-    (entry,) = await audits("directory.external_rebind")
+    old_guid = str(ad.users[boss_dn]["guid"])
+    async with db.sessionmaker()() as s:
+        boss = (await s.execute(select(User).where(User.username == "boss"))).scalar_one()
+        s.add(RoleAssignment(org_id=org.id, user_id=boss.id, role="unit_manager"))
+        s.add(AuthSession(org_id=org.id, user_id=boss.id, token_hash="b" * 64, expires_at=boss.created_at))
+        await s.commit()
+    # the account is deleted in the directory; someone new gets the logon name, as a student
+    del ad.users[boss_dn]
+    ad.groups[STAFF_DN]["members"].remove(boss_dn)
+    new_dn = ad.user("boss", STUDENTS_DN)
+    new_guid = str(ad.users[new_dn]["guid"])
+    counts = await sync(org)
+    boss = await stored_user("boss")
+    assert boss.external_id == old_guid and boss.disabled is True and counts["disabled"] == 1 and counts["skipped"] == 1
+    assert roles_of(boss) == {("unit_manager", True)}  # nothing of the student's, and the SMP role is not touched
+    async with db.sessionmaker()() as s:
+        assert (await s.execute(select(AuthSession))).first() is None  # logged out
+    assert not await audits("directory.external_rebind")
+    (entry,) = await audits("directory.external_rebind_refused")
     assert (entry.target_type, entry.target_id, entry.actor_name) == ("user", str(boss.id), "directory")
-    assert entry.details == {"user": "boss", "old_guid": old_guid, "new_guid": new_guid, "dn": dn,
-                             "roles": ["unit_manager"]}
+    assert entry.details == {"user": "boss", "bound_guid": old_guid, "new_guid": new_guid, "dn": new_dn,
+                             "roles": ["teacher", "unit_manager"]}  # what it held when the new account showed up
+    assert "boss" in (await audits("directory.external_sync"))[-1].details["disabled"]
     await sync(org)
-    assert len(await audits("directory.external_rebind")) == 1  # once, not at every run
+    assert len(await audits("directory.external_rebind_refused")) == 1  # once, not at every run
+    assert (await stored_user("boss")).disabled is True
+
+
+async def test_a_domain_user_bound_to_no_object_yet_is_found_by_name(app, org, ad):
+    boss = await mk_local(org, "boss", auth="ldap", roles=[("unit_manager", None)])  # a domain user, not bound yet
+    dn = ad.user("boss", STAFF_DN)
+    await settings(org)
+    await sync(org)
+    u = await stored_user("boss")
+    assert (u.id, u.external_id, u.disabled) == (boss.id, str(ad.users[dn]["guid"]), False)
+    assert roles_of(u) == {("unit_manager", True), ("teacher", True)}
+
+
+async def test_a_user_with_an_smp_role_who_left_the_groups_stays_while_the_object_exists(app, org, ad):
+    dn = ad.user("it.admin", STAFF_DN)
+    ad.user("tanar", STAFF_DN)
+    await settings(org)
+    await sync(org)
+    async with db.sessionmaker()() as s:
+        u = (await s.execute(select(User).where(User.username == "it.admin"))).scalar_one()
+        s.add(RoleAssignment(org_id=org.id, user_id=u.id, role="admin"))
+        await s.commit()
+    ad.groups[STAFF_DN]["members"].remove(dn)  # out of the groups, but the account still exists
+    counts = await sync(org)
+    u = await stored_user("it.admin")
+    assert (u.disabled, counts["disabled"], roles_of(u)) == (False, 0, {("admin", True)})
+    assert ad.guid_searches == [str(ad.users[dn]["guid"])]  # asked whether it still exists, and it does
+    # a failed lookup concludes nothing
+    del ad.users[dn]
+    ad.search_fails = True
+    assert (await sync(org))["disabled"] == 0 and (await stored_user("it.admin")).disabled is False
+    ad.search_fails = False
+    assert (await sync(org))["disabled"] == 1 and (await stored_user("it.admin")).disabled is True
 
 
 async def test_a_user_who_left_both_groups_is_disabled_and_enabled_again(app, org, ad):

@@ -19,7 +19,7 @@ import pytest
 
 from smp.core.config import get_settings
 from smp.modules.directory import desired, ldapconn, naming
-from smp.modules.directory.ldapclient import MODIFY_ADD, MODIFY_DELETE, Entry, LdapError
+from smp.modules.directory.ldapclient import MODIFY_ADD, MODIFY_DELETE, MODIFY_REPLACE, Entry, LdapError
 from smp.modules.directory.ldapconn import DirectoryError
 from smp.modules.directory.ldapdir import LdapDir, WriteRefused, is_below, norm_dn, parse_guid, parse_sid
 from smp.modules.directory.service import _work
@@ -97,11 +97,12 @@ class Sim:
         self.mapping: dict[tuple[str, str], MapEntry] = {}
         self.now = NOW
         self.retention = 30
+        self.elsewhere: dict[str, str] = {}  # objectGUID -> the other unit (same domain) that has it mapped
 
     def run(self, only: set[uuid.UUID] | None = None) -> Outcome:
         self.dc.clear_writes()
         out = _work(self.dc.info, self.snap, self.mapping, STAFF_ROLES, self.retention,
-                    {str(u) for u in only} if only is not None else None, self.now)
+                    {str(u) for u in only} if only is not None else None, self.now, elsewhere=self.elsewhere)
         self.mapping = {k: m for k, m in self.mapping.items() if not m.drop}
         return out
 
@@ -142,6 +143,23 @@ def test_sam_valid():
     for bad in ("", " a", "a ", "a.", "...", "a@b", 'a"b', "a/b", "a\\b", "a[b", "a:b", "a;b", "a|b", "a=b", "a,b", "a+b",
                 "a*b", "a?b", "a<b", "a>b", "a\x01b"):
         assert not naming.sam_valid(bad), bad
+    assert naming.sam_valid("a" * 18 + "😀") and not naming.sam_valid("a" * 19 + "😀")  # the emoji is two UTF-16 units
+
+
+def test_names_are_cut_to_the_domains_limits_in_utf16_units():
+    """Samba counts a CN's 64, a displayName's 256 and a description's 1024 in UTF-16 units: an emoji is two."""
+    assert naming.utf16_len("aé😀") == 4 and naming.cut_utf16("😀" * 40, 64) == "😀" * 32
+    assert naming.cut_utf16("a" + "😀" * 40, 64) == "a" + "😀" * 31  # never half a character
+    assert naming.cut_utf16("short", 64) == "short" and naming.cut_utf16("ab", 0) == ""
+    cn = naming.clean_rdn("Kiss Anna " + "🎉" * 60)
+    assert naming.utf16_len(cn) <= naming.RDN_MAX and cn.startswith("Kiss Anna 🎉")
+    long = naming.suffixed("🎉" * 60, "key")
+    assert naming.utf16_len(long) <= naming.RDN_MAX and long.endswith(")")
+    snap = school()
+    snap.users.append(su("emoji", "student", display="🎉" * 300))
+    out = desired.build(snap, desired.BuildContext(domain="ad.test", staff_roles=STAFF_ROLES))
+    u = next(d for d in out.users if d.username == "emoji")
+    assert naming.utf16_len(u.display_name) <= 256 and naming.utf16_len(u.name) <= naming.RDN_MAX
 
 
 def test_generated_sam_is_short_valid_stable_and_avoids_taken():
@@ -179,6 +197,31 @@ def test_name_allocator_is_deterministic_and_case_insensitive():
     long = naming.NameAllocator()
     long.take("x" * 64, "1")
     assert len(long.take("x" * 64, "2")) <= 64
+
+
+def test_names_samba_treats_as_equal():
+    assert naming.clean_rdn("  Kiss \t  Anna  ") == "Kiss Anna"
+    same = [("Kiss Anna", "Kiss  Anna"), ("Kiss Anna", "kiss anna "), ("Σίσυφος", "σίσυφοσ"), ("Ügyeletes", "ÜGYELETES")]
+    for one, other_name in same:
+        assert naming.rdn_key(one) == naming.rdn_key(other_name), (one, other_name)
+    assert naming.rdn_key("Straße") != naming.rdn_key("STRASSE")  # one character each: Samba does not make ß "SS"
+    assert naming.same_rdn_but_spacing("Kiss  Anna", "Kiss Anna") and not naming.same_rdn_but_spacing("Kiss Anna", "Kiss Anna")
+    assert not naming.same_rdn_but_spacing("kiss anna", "Kiss Anna") and not naming.same_rdn_but_spacing(None, "x")
+    a = naming.NameAllocator()
+    assert a.take("Kiss Anna", "1") == "Kiss Anna"
+    for n, other in enumerate(("Kiss  Anna", "KISS ANNA", "kiss anna ")):
+        assert a.take(other, str(n + 2)).startswith(f"{other.rstrip()} (")
+    sigma = naming.NameAllocator()
+    sigma.take("Informatika σ", "1")
+    assert sigma.take("Informatika ς", "2") != "Informatika ς"
+
+
+def test_name_allocator_lets_a_claimed_name_stay_with_its_holder():
+    a = naming.NameAllocator()
+    a.claim("Kiss Anna", "newer")  # has it in the directory already
+    first = a.take("Kiss  Anna", "older")  # comes first in the order, but the name is taken
+    assert first != "Kiss  Anna" and first.startswith("Kiss  Anna (")
+    assert a.take("Kiss Anna", "newer") == "Kiss Anna"
 
 
 # --------------------------------------------------------------------------- the desired state
@@ -508,10 +551,12 @@ def test_purge_after_the_retention_period(dc):
     out = sim.clean()
     assert dc.find(sam) and out.audits == []
     sim.now = NOW + timedelta(days=30, minutes=1)
+    sid = sim.entry("user", anna.id).sid
     out = sim.clean()
     with pytest.raises(KeyError):
         dc.find(sam)
     assert [a.action for a in out.audits] == ["directory.user.purge"] and out.writes["delete"] == 1
+    assert sid and out.audits[0].details["sid"] == sid  # what the PCs' leftover profile can still be found by
     assert ("user", str(anna.id)) not in sim.mapping
     assert sim.run().total_writes == 0
 
@@ -943,6 +988,51 @@ def test_user_bind(dc):
     assert ldapconn.user_bind("a@ad.test", "x") == "unavailable"
 
 
+def test_logon_checks_pause_while_the_dc_does_not_answer(dc, monkeypatch):
+    """A DC that hangs or is down: after a few logon checks in a row that could not reach it, the next ones are refused at
+    once for a while instead of each waiting for the timeout (and holding a logon thread)."""
+    made: list[str] = []
+    dc_down = True
+
+    def factory(info, user, password):
+        made.append(user)
+        assert info.op_timeout == ldapconn.LOGON_RECEIVE_TIMEOUT_S  # a short timeout for a person who waits
+        if dc_down:
+            return UnreachableMock(dc.server, user=SYNC_DN, password=SYNC_PASSWORD)
+        return DirMock(dc.server, user=SYNC_DN, password=password)
+
+    ldapconn.set_connection_factory(factory)
+    for _ in range(ldapconn.LOGON_FAILURES_TO_PAUSE):
+        assert ldapconn.user_bind("a@ad.test", "x") == "unavailable"
+    assert len(made) == ldapconn.LOGON_FAILURES_TO_PAUSE
+    dc_down = False
+    made.clear()
+    assert ldapconn.user_bind("smp-sync@ad.test", SYNC_PASSWORD) == "unavailable" and made == []  # not even tried
+    monkeypatch.setattr(ldapconn, "LOGON_PAUSE_S", 0.0)
+    ldapconn._pause.result(ldapconn._dc_key(None), reached=False)  # one more failure, and the pause is over at once
+    assert ldapconn.user_bind("smp-sync@ad.test", SYNC_PASSWORD) == "ok" and len(made) == 1
+    monkeypatch.setattr(ldapconn, "LOGON_PAUSE_S", 30.0)
+    ldapconn._pause.result(ldapconn._dc_key(None), reached=False)
+    assert not ldapconn._pause.paused(ldapconn._dc_key(None))  # the answer started the count again
+
+
+async def test_too_many_waiting_logon_checks_are_refused_not_queued(dc, monkeypatch):
+    made: list[str] = []
+
+    def factory(info, user, password):
+        made.append(user)
+        return DirMock(dc.server, user=SYNC_DN, password=password)
+
+    ldapconn.set_connection_factory(factory)
+    monkeypatch.setattr(ldapconn, "_logon_waiting", ldapconn.LOGON_MAX_WAITING)
+    assert await ldapconn.user_bind_async("smp-sync@ad.test", SYNC_PASSWORD) == "unavailable"
+    with pytest.raises(DirectoryError):
+        await ldapconn.account_dn_async(str(uuid.uuid4()))
+    assert made == []
+    monkeypatch.setattr(ldapconn, "_logon_waiting", 0)
+    assert await ldapconn.user_bind_async("smp-sync@ad.test", SYNC_PASSWORD) == "ok" and made == ["smp-sync@ad.test"]
+
+
 def test_user_bind_when_the_domain_is_not_configured(monkeypatch):
     monkeypatch.setattr(get_settings(), "ad_domain", "")
     assert ldapconn.user_bind("a@ad.test", "x") == "unavailable"
@@ -1134,12 +1224,52 @@ def test_a_deleted_device_disables_and_moves_its_account_and_purges_it_after_the
     sim.now = NOW + timedelta(days=29, hours=23)
     out = sim.clean()
     assert dc.has(gone) and out.audits == [] and out.total_writes == 0
+    # Windows keeps a BitLocker recovery key below the account: the purge removes the account with what is below it
+    key = f"CN=2026-01-05T10:00:00-00:00{{0D5A2E1A-0000-0000-0000-000000000000}},{gone}"
+    dc.add_entry(key, {"objectClass": ["top", "msFVE-RecoveryInformation"], "objectGUID": [uuid.uuid4().bytes_le]})
     sim.now = NOW + timedelta(days=30, minutes=1)
     out = sim.clean()
-    assert not dc.has(gone) and dc.has(other) and dict(out.writes) == {"delete": 1}
+    assert not dc.has(gone) and not dc.has(key) and dc.has(other) and dict(out.writes) == {"delete": 1}
     assert [(a.action, a.building_ids) for a in out.audits] == [("directory.computer.purge", [str(main.id)])]
     assert ("computer", str(dev.device_id)) not in sim.mapping and out.counts["computers_pending_purge"] == 0
     assert sim.run().total_writes == 0
+
+
+def test_a_device_retired_without_leaving_the_domain_has_its_account_disabled_until_it_is_back(dc):
+    snap = school()
+    lab1 = next(r for r in snap.rooms if r.name == "Lab 1")
+    main = next(b for b in snap.buildings if b.name == "Main")
+    sim = Sim(dc, snap)
+    sim.clean()
+    dev = pc("PC-01", lab1)
+    sim.snap.computers = [dev]
+    dn = add_account(dc, "PC-01", f"OU=Lab 1,OU=Main,{COMPUTERS}")
+    secret = secrets_of(dc, dn)
+    sim.clean()
+
+    sim.snap.computers = [SComputer(dev.device_id, dev.name, lab1.id, disable=True)]  # retired at once (forced)
+    out = sim.clean()
+    e = attrs_of(dc, dn)  # disabled where it is: the room OU, the mapping stays active (never purged)
+    assert e["userAccountControl"] == [str(WS_TRUST | 0x2)] and e["description"] == ["device retired in SMP on 2026-11-29"]
+    assert secrets_of(dc, dn) == secret and dict(out.writes) == {"modify": 1}
+    assert sim.entry("computer", dev.device_id).state == "active" and out.counts["computers_pending_purge"] == 0
+    (audit,) = out.audits
+    assert (audit.action, audit.target_id, audit.building_ids) == ("directory.computer.disable", str(dev.device_id), [str(main.id)])
+    assert sim.run().total_writes == 0
+    sim.now = NOW + timedelta(days=400)
+    assert sim.clean().total_writes == 0 and dc.has(dn)
+
+    sim.snap.computers = [dev]  # reactivated: enabled again, the description cleared
+    sim.clean()
+    e = attrs_of(dc, dn)
+    assert e["userAccountControl"] == [str(WS_TRUST)] and "description" not in e
+
+    # An account a person disabled by hand is not touched, and so is not enabled again on a reactivate either.
+    assert dc.conn.modify(dn, {"userAccountControl": [(MODIFY_REPLACE, [str(WS_TRUST | 0x2)])]})
+    sim.snap.computers = [SComputer(dev.device_id, dev.name, lab1.id, disable=True)]
+    assert sim.clean().total_writes == 0
+    sim.snap.computers = [dev]
+    assert sim.clean().total_writes == 0 and attrs_of(dc, dn)["userAccountControl"] == [str(WS_TRUST | 0x2)]
 
 
 def test_the_account_of_a_device_that_is_back_is_enabled_again_and_one_that_is_gone_is_forgotten(dc):
@@ -1249,3 +1379,150 @@ def test_a_partial_run_makes_only_the_requested_room_ou_path(dc):
     assert dc.has(f"OU=Lab 1,OU=Main,{COMPUTERS}") and dc.has(f"OU=Unassigned,{COMPUTERS}")
     assert not dc.has(f"OU=Annex,{COMPUTERS}") and not dc.has(f"OU=Gym,OU=No building,{COMPUTERS}")  # the others wait for the full run
     assert not any(k[0] == "computer" for k in sim.mapping) and dc.names_under(STUDENTS) == []
+
+
+# --------------------------------------------------------------------------- names Samba treats as equal
+
+
+def test_names_that_differ_only_in_spacing_or_case_get_different_names(dc):
+    a, b = su("anna1", display="Kiss Anna"), su("anna2", display="Kiss  Anna")
+    c1, c2 = group("Informatika szakkör", a), group("Informatika  szakkör", b)
+    d = build(Snapshot([a, b], [c1, c2]))
+    names = {u.username: u.name for u in d.users}
+    assert names["anna1"] == "Kiss Anna" and names["anna2"].startswith("Kiss Anna (")
+    classes = sorted(g.name for g in d.groups if g.kind == "group")
+    assert classes[0] == "Informatika szakkör" and classes[1].startswith("Informatika szakkör (")
+    sim = Sim(dc, Snapshot([a, b], [c1, c2]))
+    sim.clean()
+    assert sim.run().total_writes == 0
+
+
+def rename(dc: FakeDC, dn: str, rdn_text: str) -> str:
+    """Rename an object behind the sync's back (as an older version of SMP left it)."""
+    assert dc.conn.modify_dn(dn, rdn_text)
+    return f"{rdn_text},{','.join(dn.split(',')[1:])}"
+
+
+def test_an_account_named_with_two_spaces_by_an_older_version_is_left_as_it_is(dc):
+    old = su("anna1", display="Kiss  Anna")
+    sim = Sim(dc, Snapshot([old]))
+    sim.clean()
+    dn = rename(dc, f"CN=Kiss Anna,{STUDENTS}", "CN=Kiss  Anna")  # what SMP made before it collapsed the spaces
+    sim.clean()
+    out = sim.clean()
+    assert out.total_writes == 0 and dc.has(dn)  # no rename: to Samba it is the name SMP wants
+    newcomer = su("anna2", display="Kiss Anna")
+    sim.snap.users.append(newcomer)
+    out = sim.clean()
+    assert dict(out.writes) == {"add": 1, "members": 1} and dc.has(dn)  # the old one keeps its name, the newcomer gets a suffix
+    created = sim.entry("user", newcomer.id).dn
+    assert created.startswith("CN=Kiss Anna (") and created.endswith(STUDENTS)
+    assert sim.run().total_writes == 0
+
+
+def test_a_working_account_keeps_its_name_when_an_older_user_is_renamed_to_it(dc):
+    older, newer = su("anna1", display="Nagy Anna"), su("anna2", display="Kiss Anna")
+    sim = Sim(dc, Snapshot([older, newer]))
+    sim.clean()
+    newer_dn = sim.entry("user", newer.id).dn
+    assert newer_dn == f"CN=Kiss Anna,{STUDENTS}"
+    sim.snap.users = [SUser(older.id, older.username, "kiss  anna", None, False, False, older.created_at, older.assignments),
+                      newer]
+    out = sim.clean()
+    assert dict(out.writes) == {"move": 1, "modify": 1}  # the older one's rename and display name; nothing of the newer one's
+    assert dc.has(newer_dn) and sim.entry("user", newer.id).dn == newer_dn
+    assert sim.entry("user", older.id).dn.startswith("CN=kiss anna (")
+    assert sim.run().total_writes == 0
+
+
+# --------------------------------------------------------------------------- two units in one domain
+
+
+def test_an_account_another_unit_has_mapped_is_never_adopted(dc):
+    sim = Sim(dc, school())
+    sim.clean()
+    theirs = dc.find("anna")[0]  # as if unit B's sync had made it: the same domain, the same OU=SMP
+    their_guid = parse_guid(dc.raw(theirs)["objectGUID"][0])
+    ours = Sim(dc, Snapshot([su("anna", display="Anna Masik")]))
+    ours.elsewhere = {their_guid: "b"}
+    before = dc.entries()[theirs]
+    out = ours.run()
+    assert [e.message for e in out.errors] == [
+        "user 'anna': the logon name anna is an account of unit 'b' (the two units share the domain); not taken over"]
+    assert ("user", str(ours.snap.users[0].id)) not in ours.mapping and dc.entries()[theirs] == before
+    assert not [w for w in dc.writes if norm_dn(w[1]) == norm_dn(theirs)]
+    # an object both units have mapped already (from before) is left as it was, and named in the warnings
+    ours.mapping[("user", str(ours.snap.users[0].id))] = MapEntry("user", str(ours.snap.users[0].id), their_guid, None, "anna", theirs)
+    out = ours.run()
+    assert any("managed by unit 'b' too" in w and "anna" in w for w in out.warnings)
+
+
+# --------------------------------------------------------------------------- a computer account taken over by a replacement
+
+
+def test_a_retired_pc_does_not_get_back_the_account_its_replacement_took_over(dc):
+    snap = school()
+    lab1 = next(r for r in snap.rooms if r.name == "Lab 1")
+    sim = Sim(dc, snap)
+    sim.clean()
+    old, new = pc("PC-01", lab1), pc("PC-01", lab1)  # the retired PC still has the name; its replacement too
+    dn = add_account(dc, "PC-01", f"OU=Lab 1,OU=Main,{COMPUTERS}")
+    sid = parse_sid(dc.raw(dn)["objectSid"][0])
+    sim.snap.computers = [old, new]
+    sim.snap.computer_sids = {sid: new.device_id}  # Retry join handed the account (its SID) to the replacement
+    sim.clean()
+    assert sim.entry("computer", new.device_id).dn == dn and ("computer", str(old.device_id)) not in sim.mapping
+    # a mapping made before this was respected is let go, and the old device's deletion leaves the account alone
+    sim.mapping.pop(("computer", str(new.device_id)))
+    sim.mapping[("computer", str(old.device_id))] = MapEntry("computer", str(old.device_id), parse_guid(dc.raw(dn)["objectGUID"][0]),
+                                                             sid, "PC-01$", dn)
+    sim.clean()
+    assert ("computer", str(old.device_id)) not in sim.mapping and sim.entry("computer", new.device_id).dn == dn
+    sim.snap.computers = [new]
+    out = sim.clean()
+    assert out.total_writes == 0 and not int(attrs_of(dc, dn)["userAccountControl"][0]) & 2
+
+
+# --------------------------------------------------------------------------- a name that is taken blocks nothing else
+
+
+def _with(u: SUser, **changes) -> SUser:
+    return SUser(**{**u.__dict__, **changes})
+
+
+def test_two_users_that_swap_names_and_are_disabled_get_both(dc):
+    one, two = su("anna1", display="Nagy Anna"), su("anna2", display="Kiss Anna")
+    sim = Sim(dc, Snapshot([one, two]))
+    sim.clean()
+    guids = {u.id: sim.entry("user", u.id).guid for u in (one, two)}
+    sim.snap.users = [_with(one, display_name="Kiss Anna", disabled=True), _with(two, display_name="Nagy Anna", disabled=True)]
+    out = sim.run()
+    assert out.fatal is None and not out.errors and not out.warnings, [e.message for e in out.errors]
+    assert dc.find("anna1") == (f"CN=Kiss Anna,{STUDENTS}", dc.find("anna1")[1])
+    assert dc.find("anna2")[0] == f"CN=Nagy Anna,{STUDENTS}"
+    assert dc.find("anna1")[1]["userAccountControl"] == ["514"] and dc.find("anna2")[1]["userAccountControl"] == ["514"]
+    assert {u.id: sim.entry("user", u.id).guid for u in (one, two)} == guids
+    assert sim.run().total_writes == 0
+
+
+def test_a_name_held_by_an_unmanaged_object_does_not_keep_the_account_enabled(dc):
+    anna = su("anna", display="Nagy Anna")
+    sim = Sim(dc, Snapshot([anna]))
+    sim.clean()
+    stray = f"CN=Kiss Anna,{STUDENTS}"
+    dc.add_entry(stray, {"objectClass": ["top", "person", "organizationalPerson", "user"], "sAMAccountName": "handmade",
+                         "objectGUID": [uuid.uuid4().bytes_le], "objectSid": [sid_bytes(4100)]})
+    sim.snap.users = [_with(anna, display_name="Kiss Anna", disabled=True, email="anna@example.org")]
+    out = sim.run()
+    assert out.fatal is None and not out.errors, [e.message for e in out.errors]
+    dn, attrs = dc.find("anna")
+    assert attrs["userAccountControl"] == ["514"] and attrs["mail"] == ["anna@example.org"]
+    assert dn.startswith("CN=Kiss Anna (") and dn.endswith(f",{STUDENTS}") and dc.has(stray)
+    assert any("Kiss Anna" in w and "does not manage" in w for w in out.warnings)
+    assert sim.entry("user", anna.id).dn == dn
+    # the plain name is taken again in every run, until the other object is gone
+    assert sim.run().total_writes == 0
+    dc.conn.delete(stray)
+    sim.run()
+    assert dc.find("anna")[0] == stray
+    assert sim.run().total_writes == 0

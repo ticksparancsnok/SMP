@@ -20,7 +20,8 @@ files anew.
 
 The files appear only once the DC has started. Until then the module reports "DC not ready"
 and retries later. The LDAP client (ldapclient.py, python-ldap) is synchronous: everything here is called from a
-thread (asyncio.to_thread), never from the event loop; user_bind_async() is the async wrapper.
+thread (asyncio.to_thread), never from the event loop; user_bind_async() is the async wrapper (on threads of its own:
+LOGON_THREADS).
 
 Where to connect and which certificate to accept is decided in _endpoint(): that is the one place to change it (a
 pinned CA, hostname check included); ldapclient.py does the TLS.
@@ -40,8 +41,11 @@ import json
 import logging
 import os
 import re
+import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -49,7 +53,7 @@ from urllib.parse import urlsplit
 
 from smp.core.config import get_settings
 from smp.core.orgs import Unit
-from smp.modules.directory.ldapclient import Connection, Endpoint, LdapConnection, LdapError
+from smp.modules.directory.ldapclient import SCOPE_SUBTREE, Connection, Endpoint, LdapConnection, LdapError
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +62,17 @@ DEFAULT_SHARE_DIR = "/dc-share"
 CONNECT_TIMEOUT_S = 10  # the background sync
 INTERACTIVE_CONNECT_TIMEOUT_S = 3  # a person is waiting (creating a user, a password reset, a logon check)
 RECEIVE_TIMEOUT_S = 120  # one operation; a big paged search is a series of operations
+LOGON_RECEIVE_TIMEOUT_S = 10  # one operation of a logon check (the bind): a DC that accepts but does not answer
+
+# Logon checks (user_bind_async) run on threads of their own, never on the event loop's default executor (which also
+# hashes local passwords and runs the directory sync): a domain controller that hangs takes at most these threads, and at
+# most LOGON_MAX_WAITING checks wait for one; more are answered "unavailable" at once.
+LOGON_THREADS = 4
+LOGON_MAX_WAITING = 16
+# After LOGON_FAILURES_TO_PAUSE logon checks in a row could not reach a unit's domain controller (no connection, a
+# timeout), the next ones are answered "unavailable" at once for LOGON_PAUSE_S; then one is tried again.
+LOGON_FAILURES_TO_PAUSE = 3
+LOGON_PAUSE_S = 30.0
 
 # Results of user_bind().
 BIND_OK = "ok"
@@ -92,6 +107,7 @@ class DirInfo:
     ca_file: str  # path of ca.pem
     password_file: str  # path of sync-password
     connect_timeout: float = CONNECT_TIMEOUT_S  # seconds to open the connection
+    op_timeout: float = RECEIVE_TIMEOUT_S  # seconds one operation (the bind included) may take
     # External DC only (all empty/False for the Samba DC): the bind account as configured (a UPN or a DN), the name
     # the certificate must carry besides the URL's host, and the flag. ca_file "" = the system's CAs.
     bind_user: str = ""
@@ -212,9 +228,9 @@ def _endpoint(info: DirInfo) -> Endpoint:
             raise DirectoryError("directory.not_configured", "SMP_EXT_DC_URL has no host", 409)
         ssl_on = u.scheme.lower() == "ldaps"
         return Endpoint(u.hostname, u.port or (636 if ssl_on else 389), starttls=not ssl_on, ca_file=info.ca_file,
-                        tls_name=info.tls_name, connect_timeout=info.connect_timeout, timeout=RECEIVE_TIMEOUT_S)
+                        tls_name=info.tls_name, connect_timeout=info.connect_timeout, timeout=info.op_timeout)
     return Endpoint(u.hostname or f"dc.{info.domain}", u.port or 636, starttls=False, ca_file=info.ca_file,
-                    connect_timeout=info.connect_timeout, timeout=RECEIVE_TIMEOUT_S)
+                    connect_timeout=info.connect_timeout, timeout=info.op_timeout)
 
 
 def _default_factory(info: DirInfo, user: str, password: str) -> Connection:
@@ -227,10 +243,12 @@ _factory: ConnectionFactory = _default_factory
 
 
 def set_connection_factory(factory: ConnectionFactory | None) -> ConnectionFactory:
-    """Replace how connections are made (None restores the real one); returns the previous factory."""
+    """Replace how connections are made (None restores the real one); returns the previous factory. Forgets which domain
+    controllers did not answer logon checks (they are other ones now)."""
     global _factory
     previous = _factory
     _factory = factory or _default_factory
+    _pause.reset()
     return previous
 
 
@@ -331,25 +349,75 @@ def classify_bind_failure(result: dict) -> str:
     return _BIND_DATA.get(m.group(1).lower(), BIND_BAD) if m else BIND_BAD
 
 
+class _Pause:
+    """Per domain controller (the unit's domain): how many logon checks in a row could not reach it, and until when the
+    next ones are not even tried (LOGON_FAILURES_TO_PAUSE, LOGON_PAUSE_S). Shared by the logon threads."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._failures: dict[str, int] = {}
+        self._until: dict[str, float] = {}
+
+    def paused(self, key: str) -> bool:
+        with self._lock:
+            return time.monotonic() < self._until.get(key, 0.0)
+
+    def result(self, key: str, reached: bool) -> None:
+        with self._lock:
+            if reached:
+                self._failures.pop(key, None)
+                self._until.pop(key, None)
+                return
+            n = self._failures[key] = self._failures.get(key, 0) + 1
+            if n >= LOGON_FAILURES_TO_PAUSE:
+                self._until[key] = time.monotonic() + LOGON_PAUSE_S
+                if n == LOGON_FAILURES_TO_PAUSE:
+                    log.warning("directory: the domain controller of %s did not answer %d logon checks in a row; logons "
+                                "of its users are refused for %d s at a time until it answers again", key or "the install",
+                                n, LOGON_PAUSE_S)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._failures.clear()
+            self._until.clear()
+
+
+_pause = _Pause()
+_logon_pool = ThreadPoolExecutor(max_workers=LOGON_THREADS, thread_name_prefix="smp-dc-logon")
+_logon_waiting = 0  # logon checks handed to _logon_pool and not finished (event loop only)
+
+
+def _dc_key(unit: Unit | None) -> str:
+    return _where(unit)[1]
+
+
 def user_bind(upn: str, password: str, unit: Unit | None = None) -> str:
     """Check a user's password against the unit's domain (the unit the user belongs to; `upn` names that domain): "ok", "must_change" (right password, but it has to be
-    changed first), "bad", "locked", "disabled" or "unavailable" (the DC can't be asked). Blocking.
+    changed first), "bad", "locked", "disabled" or "unavailable" (the DC can't be asked). Blocking. `upn` may also be
+    the account's DN (an external DC: account_dn).
 
-    Every wrong password counts towards the domain's lockout, as a logon at a PC would."""
+    Every wrong password counts towards the domain's lockout, as a logon at a PC would. A short timeout
+    (LOGON_RECEIVE_TIMEOUT_S): a person waits, and a DC that hangs must not hold a logon for minutes."""
     if not upn or not password or "\x00" in password or "\x00" in upn:
         return BIND_BAD  # an empty password would be an anonymous bind, which "succeeds"
     r = readiness(unit)
     if r.info is None:
         return BIND_UNAVAILABLE
+    key = _dc_key(unit)
+    if _pause.paused(key):
+        return BIND_UNAVAILABLE
     try:
-        conn = _factory(replace(r.info, connect_timeout=INTERACTIVE_CONNECT_TIMEOUT_S), upn, password)
+        conn = _factory(replace(r.info, connect_timeout=INTERACTIVE_CONNECT_TIMEOUT_S, op_timeout=LOGON_RECEIVE_TIMEOUT_S),
+                        upn, password)
     except Exception:  # noqa: BLE001
         log.warning("directory: cannot build a connection for a user bind", exc_info=True)
         return BIND_UNAVAILABLE
     try:
         ok = _bind(conn)
     except DirectoryError:
+        _pause.result(key, reached=False)
         return BIND_UNAVAILABLE
+    _pause.result(key, reached=True)
     try:
         if ok:
             return BIND_OK if conn.bound else BIND_UNAVAILABLE
@@ -358,9 +426,63 @@ def user_bind(upn: str, password: str, unit: Unit | None = None) -> str:
         _close(conn)
 
 
+async def _on_logon_thread[T](fn: Callable[..., T], *args: object, busy: T) -> T:
+    """fn(*args) on a logon thread (see LOGON_THREADS); `busy` when too many logon checks wait already."""
+    global _logon_waiting
+    if _logon_waiting >= LOGON_MAX_WAITING:
+        log.warning("directory: %d logon checks are waiting for the domain controller; refusing more for now", _logon_waiting)
+        return busy
+    _logon_waiting += 1
+    try:
+        return await asyncio.get_running_loop().run_in_executor(_logon_pool, fn, *args)
+    finally:
+        _logon_waiting -= 1
+
+
 async def user_bind_async(upn: str, password: str, unit: Unit | None = None) -> str:
-    """user_bind() in a thread, for the event loop."""
-    return await asyncio.to_thread(user_bind, upn, password, unit)
+    """user_bind() on a logon thread, for the event loop."""
+    return await _on_logon_thread(lambda: user_bind(upn, password, unit), busy=BIND_UNAVAILABLE)
+
+
+def guid_filter(guid: str) -> str:
+    """An LDAP filter for the object with this objectGUID (the 16 bytes, each escaped)."""
+    return "(objectGUID=" + "".join(f"\\{b:02x}" for b in uuid.UUID(guid).bytes_le) + ")"
+
+
+def account_dn(guid: str, unit: Unit | None = None) -> str | None:
+    """The DN of the account with this objectGUID in the unit's domain, looked up as the bind account; None when there is
+    none (deleted). Raises DirectoryError when the DC can't be asked. Blocking.
+
+    For the logon check of a user an external DC holds: the bind then names that very account. A name (`sam@domain`)
+    would be resolved by the DC to whichever account has it as its userPrincipalName, or to a new account that was
+    given the logon name after the one SMP knows was renamed or deleted."""
+    info = require_ready(unit)
+    with service_connection(unit) as conn:
+        try:
+            entries = conn.search(info.base_dn, guid_filter(guid), SCOPE_SUBTREE, ["objectGUID"])
+        except LdapError as e:
+            raise DirectoryError("directory.unavailable", f"cannot reach the domain controller: {e}") from e
+        if not entries and conn.result.get("result") not in (0, None):
+            raise DirectoryError("directory.unavailable", f"looking up an account failed: {conn.result.get('message') or conn.result}")
+        return entries[0].dn if len(entries) == 1 else None
+
+
+async def account_dn_async(guid: str, unit: Unit | None = None) -> str | None:
+    """account_dn() on a logon thread (it is part of a logon check). Raises DirectoryError as account_dn() does, also when
+    too many logon checks wait already."""
+
+    def look_up() -> str | None | DirectoryError:
+        try:
+            return account_dn(guid, unit)
+        except DirectoryError as e:
+            return e
+
+    busy: str | None | DirectoryError = DirectoryError("directory.unavailable",
+                                                       "too many logon checks are waiting for the domain controller")
+    found = await _on_logon_thread(look_up, busy=busy)
+    if isinstance(found, DirectoryError):
+        raise found
+    return found
 
 
 def encode_password(password: str) -> bytes:

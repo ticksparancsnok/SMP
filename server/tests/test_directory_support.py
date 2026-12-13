@@ -7,7 +7,7 @@ connection interface (smp/modules/directory/ldapclient.py `Connection`), behavin
 
 It generates objectGUID/objectSid, sets the RDN attribute (cn, ou) of what is added or renamed, moves the children of
 a renamed or moved OU, makes `member` values follow a renamed, moved or deleted object, refuses to delete an object
-that has children, and keeps sAMAccountName and userPrincipalName unique. Searches understand the filters the module
+that has children (unless the Tree Delete control is sent), and keeps sAMAccountName and userPrincipalName unique. Searches understand the filters the module
 sends (&, |, !, equality, presence; values compared case-insensitively), not the extensible match of external.py
 (tests/test_external_sync.py has its own stand-in for that). Every write is recorded so the tests can count them and
 check where they went.
@@ -313,11 +313,15 @@ class DirMock(Connection):
                 if not entry["member"]:
                     del entry["member"]
 
-    def delete(self, dn: str) -> bool:
+    def delete(self, dn: str, *, tree: bool = False) -> bool:
         if not self._exists(dn):
             return self._done(32, "no such object")
-        if any(is_below(k, dn) for k in self._dit):
+        below = [k for k in self._dit if is_below(k, dn)]
+        if below and not tree:
             return self._done(66, "not allowed on non-leaf")
+        for k in below:  # the Tree Delete control: everything below goes too
+            del self._dit[k]
+            self._drop_links(k)
         del self._dit[dn]
         self._log.append(("delete", dn))
         self._drop_links(dn)

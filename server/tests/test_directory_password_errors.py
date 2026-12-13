@@ -32,19 +32,21 @@ class Conn(Connection):
         return answer is None
 
 
-def test_reset_writes_the_password_then_the_flags():
+def test_reset_writes_the_password_and_the_flags_in_one_modify():
+    """All or nothing: a second modify that failed would leave the new password set for good, unseen by anyone."""
     c = Conn()
     pw._reset(c, DN, "Tavaszi-Szel-42", must_change=True, unlock=True)
     assert c.modifies == [
-        (DN, {"unicodePwd": [(MODIFY_REPLACE, [encode_password("Tavaszi-Szel-42")])]}),
-        (DN, {"pwdLastSet": [(MODIFY_REPLACE, ["0"])], "lockoutTime": [(MODIFY_REPLACE, ["0"])]}),
+        (DN, {"unicodePwd": [(MODIFY_REPLACE, [encode_password("Tavaszi-Szel-42")])],
+              "pwdLastSet": [(MODIFY_REPLACE, ["0"])], "lockoutTime": [(MODIFY_REPLACE, ["0"])]}),
     ]
 
 
 def test_own_change_neither_forces_a_change_nor_unlocks():
     c = Conn()
     pw._reset(c, DN, "Tavaszi-Szel-42", must_change=False, unlock=False)
-    assert c.modifies[1] == (DN, {"pwdLastSet": [(MODIFY_REPLACE, ["-1"])]})
+    assert c.modifies == [(DN, {"unicodePwd": [(MODIFY_REPLACE, [encode_password("Tavaszi-Szel-42")])],
+                                "pwdLastSet": [(MODIFY_REPLACE, ["-1"])]})]
 
 
 def test_a_nul_in_the_password_is_refused_before_anything_is_sent():
@@ -62,7 +64,7 @@ def test_policy_refusals_say_the_password_rules_were_not_met(rc):
         pw._reset(c, DN, "weak", must_change=True, unlock=True)
     assert e.value.code == "directory.password_rejected" and e.value.status == 422
     assert e.value.reason == "0000052D: Constraint violation"
-    assert len(c.modifies) == 1  # the flags are not touched after a refused password
+    assert len(c.modifies) == 1
 
 
 def test_a_vanished_account_is_told_apart_so_the_caller_can_look_it_up_again():
@@ -72,11 +74,12 @@ def test_a_vanished_account_is_told_apart_so_the_caller_can_look_it_up_again():
 
 
 def test_other_refusals_are_the_directory_being_unavailable():
-    c = Conn(None, {"result": pw.RC_INSUFFICIENT_ACCESS, "description": "insufficientAccessRights"})
+    c = Conn({"result": pw.RC_INSUFFICIENT_ACCESS, "description": "insufficientAccessRights"})
     with pytest.raises(DirectoryError) as e:
         pw._reset(c, DN, "Tavaszi-Szel-42", must_change=True, unlock=True)
     assert type(e.value) is DirectoryError and e.value.code == "directory.unavailable"
-    assert "the password flags" in e.value.message and "insufficientAccessRights" in e.value.message
+    assert "the password" in e.value.message and "insufficientAccessRights" in e.value.message
+    assert len(c.modifies) == 1  # nothing was half done: the one modify was refused as a whole
 
 
 def test_a_refusal_without_a_text_names_the_result_code():

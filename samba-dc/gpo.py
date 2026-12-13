@@ -22,6 +22,8 @@ Usage (entrypoint.sh):
                               3 = something is still missing (an OU or a role group that the
                               directory sync has not made yet): call again later, 2 = a setting
                               or a same-named GPO of someone else is in the way (do not retry), 1 = failed (retry)
+    gpo.py sig                a checksum of the SMP server's settings files ("none" when there is none to
+                              read): the entrypoint's loop settles again when it changes
     gpo.py selftest           offline checks of the pure parts (no Samba needed)
 
 How: no network and no password. Like the rest of the entrypoint, this talks to the domain's
@@ -46,11 +48,16 @@ stopped (the start) and running (the retries, until the directory sync has made 
 - Local administrators (O9): GptTmpl.inf puts the groups SMP-Admins and SMP-UnitManagers
   (OU=Roles,OU=SMP) into the PCs' local group Administrators, by SID (see the docs). They exist
   only after the directory sync's first run, so `settle` reports 3 until both are there.
+- Profiles of purged users: the server lists the SIDs of the user accounts it deleted for good lately in
+  /dc-jobs/settings/purged-sids.json; the ones of this domain go next to the profile cleanup script in SYSVOL
+  (smp-purged-sids.txt), which removes the local profiles that are still left of them.
 """
 
+import hashlib
 import json
 import os
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -64,6 +71,16 @@ SYSVOL = "/var/lib/samba/sysvol"
 TEMPLATES = os.environ.get("SMP_GPO_TEMPLATES", "/smp/gpo")
 # Written by the SMP server (server/smp/modules/agent/dcsettings.py): {"repair_agent": false} = leave the agent repair script out.
 SETTINGS_FILE = os.environ.get("SMP_GPO_SETTINGS_FILE", "/dc-jobs/settings/gpo.json")
+SETTINGS_MAX_BYTES = 4096
+# Written by the SMP server too: {"sids": [...]}, the SIDs of the user accounts its directory sync deleted for good
+# lately. The computers' startup script removes the local profiles that are still left of them (see wanted_computers).
+PURGED_SIDS_FILE = os.environ.get("SMP_GPO_PURGED_SIDS_FILE", "/dc-jobs/settings/purged-sids.json")
+PURGED_SIDS_MAX = 2000                  # the server sends at most this many (the newest)
+PURGED_SIDS_MAX_BYTES = 256 * 1024
+PURGED_SIDS_NAME = "smp-purged-sids.txt"   # next to the cleanup script in SYSVOL
+# A domain account's SID, nothing else: S-1-5-21-<three numbers>-<RID>, each at most 32 bits. Checked again against
+# this domain's own SID in settle, and RIDs below 1000 (the built-in accounts) are never taken.
+SID_RE = re.compile(r"S-1-5-21-([0-9]{1,10})-([0-9]{1,10})-([0-9]{1,10})-([0-9]{1,10})")
 NTACL_XATTR = "user.NTACL"   # smb.conf: acl_xattr:security_acl_name (entrypoint.sh); same for the life of the volume
 
 EXIT_DONE, EXIT_FAILED, EXIT_CONFIG, EXIT_PENDING = 0, 1, 2, 3
@@ -101,6 +118,7 @@ class Settings(TypedDict):
     profile_max_age_days: int
     public_host: str
     repair_agent: bool
+    purged_sids: list[str]
     notes: list[str]
 
 
@@ -108,7 +126,9 @@ class BaseContext(TypedDict):
     domain: str
     students_ou: str
     guests_ou: str
+    disabled_ou: str
     admin_sids: list[str]
+    purged_sids: list[str]   # of this domain only
 
 
 class Context(BaseContext):
@@ -138,6 +158,7 @@ class LdbMessage(Protocol):
 
 class SamDBLike(Protocol):
     def get_default_basedn(self) -> LdbDn: ...
+    def get_domain_sid(self) -> str: ...
     def search(self, base: str, scope: int, expression: str | None = None,
                attrs: list[str] | None = None) -> Sequence[LdbMessage]: ...
     def add(self, message: dict[str, str]) -> None: ...
@@ -184,14 +205,82 @@ def _int_setting(env: Mapping[str, str], name: str, default: int, lo: int, hi: i
     return int(raw)
 
 
+def read_settings_file(path: str, max_bytes: int = SETTINGS_MAX_BYTES) -> bytes | None:
+    """The content of the SMP server's settings file, or None when there is none to read. The file is in a folder the
+    server owns and this runs as root (before Samba starts, too), so only a plain file is read: a link is not followed
+    (O_NOFOLLOW), a FIFO or a device is not waited for (O_NONBLOCK, then a regular file only), and a file over
+    max_bytes counts as none."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = b""
+        while len(data) <= max_bytes:
+            chunk = os.read(fd, max_bytes + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+        return data if len(data) <= max_bytes else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def settings_sig(path: str, max_bytes: int = SETTINGS_MAX_BYTES) -> str:
+    data = read_settings_file(path, max_bytes)
+    return "none" if data is None else hashlib.sha256(data).hexdigest()
+
+
+def all_settings_sig(env: Mapping[str, str]) -> str:
+    """One checksum of both files the server writes ("none" when neither can be read)."""
+    a = settings_sig(env.get("SMP_GPO_SETTINGS_FILE") or SETTINGS_FILE)
+    b = settings_sig(env.get("SMP_GPO_PURGED_SIDS_FILE") or PURGED_SIDS_FILE, PURGED_SIDS_MAX_BYTES)
+    if a == "none" and b == "none":
+        return "none"
+    return hashlib.sha256(f"{a} {b}".encode()).hexdigest()
+
+
 def repair_agent_wanted(path: str) -> bool:
     """The server's "Repair the agent at boot" setting. A missing or unreadable file (an old server, no queue folder)
     means on: the baseline as it always was."""
-    try:
-        with open(path, "rb") as f:
-            return json.loads(f.read(4096)).get("repair_agent") is not False
-    except (OSError, ValueError, AttributeError):
+    data = read_settings_file(path)
+    if data is None:
         return True
+    try:
+        return json.loads(data).get("repair_agent") is not False
+    except (ValueError, AttributeError):
+        return True
+
+
+def purged_sids_wanted(path: str, notes: list[str]) -> list[str]:
+    """The SIDs in the server's purged-users file: sorted, each once, only what is a domain account's SID (SID_RE,
+    numbers within 32 bits, RID 1000 or more). Anything else in the list is skipped (a note says how much); a missing,
+    unreadable or malformed file, or one with more than PURGED_SIDS_MAX entries, means none."""
+    data = read_settings_file(path, PURGED_SIDS_MAX_BYTES)
+    if data is None:
+        return []
+    try:
+        raw = json.loads(data).get("sids")
+    except (ValueError, AttributeError):
+        raw = None
+    if not isinstance(raw, list) or len(raw) > PURGED_SIDS_MAX:
+        notes.append(f"{path} is not a list of at most {PURGED_SIDS_MAX} SIDs: no profiles of purged users are removed")
+        return []
+    out: set[str] = set()
+    bad = 0
+    for s in raw:
+        m = SID_RE.fullmatch(s) if isinstance(s, str) else None
+        if m is None or any(int(n) > 0xFFFFFFFF for n in m.groups()) or int(m.group(4)) < 1000:
+            bad += 1
+            continue
+        out.add(s)
+    if bad:
+        notes.append(f"{path}: {bad} entr{'y is' if bad == 1 else 'ies are'} not a domain account's SID and skipped")
+    return sorted(out)
 
 
 def read_settings(env: Mapping[str, str]) -> Settings:
@@ -202,8 +291,10 @@ def read_settings(env: Mapping[str, str]) -> Settings:
         "profile_max_age_days": _int_setting(env, "SMP_GPO_PROFILE_MAX_AGE_DAYS", 30, 0, 3650, "days a student profile may stay unused; 0 = off (guest profiles are cleaned regardless)"),
         "public_host": "",
         "repair_agent": repair_agent_wanted(env.get("SMP_GPO_SETTINGS_FILE") or SETTINGS_FILE),
+        "purged_sids": [],
         "notes": [],
     }
+    cfg["purged_sids"] = purged_sids_wanted(env.get("SMP_GPO_PURGED_SIDS_FILE") or PURGED_SIDS_FILE, cfg["notes"])
     host = (env.get("SMP_PUBLIC_HOSTNAME") or "").strip().lower().rstrip(".")
     if host and not HOSTNAME_RE.match(host):
         cfg["notes"].append(f"SMP_PUBLIC_HOSTNAME '{host}' is not a host name: the agent repair script is left out")
@@ -371,7 +462,13 @@ def wanted_computers(cfg: Settings, ctx: Context) -> Built:
     # always: guest profiles are removed at every boot; -MaxAgeDays 0 only switches the student rule off
     name = "smp-profile-cleanup.ps1"
     files[GPT_PATH_SCRIPTS + name] = template(name)
-    commands.append((ps, '{}"{}{}" -MaxAgeDays {} -StudentsOu "{}" -GuestsOu "{}"'.format(ps_args, unc, name, cfg["profile_max_age_days"], ctx["students_ou"], ctx["guests_ou"])))
+    cleanup = '{}"{}{}" -MaxAgeDays {} -StudentsOu "{}" -GuestsOu "{}" -DisabledOu "{}"'.format(
+        ps_args, unc, name, cfg["profile_max_age_days"], ctx["students_ou"], ctx["guests_ou"], ctx["disabled_ou"])
+    if ctx["purged_sids"]:
+        # the users deleted for good lately (the server's list): their leftover profiles go too (see the script)
+        files[GPT_PATH_SCRIPTS + PURGED_SIDS_NAME] = "".join(s + "\r\n" for s in ctx["purged_sids"]).encode("ascii")
+        cleanup += f' -PurgedSidsFile "{unc}{PURGED_SIDS_NAME}"'
+    commands.append((ps, cleanup))
     if cfg["public_host"] and cfg["repair_agent"]:
         name = "smp-agent-repair.ps1"
         files[GPT_PATH_SCRIPTS + name] = template(name)
@@ -659,6 +756,14 @@ def link_one(db: SamDBLike, ou_dn: str, gpo_guid: str, base_dn: str) -> LinkResu
 # ---- settle ------------------------------------------------------------------------
 
 
+def of_domain(sids: Iterable[str], domain_sid: str) -> list[str]:
+    """The SIDs of accounts of the domain domain_sid (S-1-5-21-a-b-c): never a PC's local account or another domain's."""
+    if not re.fullmatch(r"S-1-5-21-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}", domain_sid):
+        return []
+    prefix = domain_sid + "-"
+    return [s for s in sids if SID_RE.fullmatch(s) and s.startswith(prefix)]
+
+
 def settle(domain: str) -> int:
     try:
         cfg = read_settings(os.environ)
@@ -671,10 +776,14 @@ def settle(domain: str) -> int:
     base_dn = str(db.get_default_basedn())
     smp_ou = f"OU=SMP,{base_dn}"
     sids = role_group_sids(db, smp_ou)
+    purged = of_domain(cfg["purged_sids"], str(db.get_domain_sid()))
+    if len(purged) < len(cfg["purged_sids"]):
+        warn(f"{len(cfg['purged_sids']) - len(purged)} SID(s) in the server's purged-users list are not of this domain: skipped")
     ctx_base: BaseContext = {
         "domain": domain, "students_ou": f"OU=Students,OU=Users,{smp_ou}",
-        "guests_ou": f"OU=Guests,OU=Users,{smp_ou}",
+        "guests_ou": f"OU=Guests,OU=Users,{smp_ou}", "disabled_ou": f"OU=Disabled,OU=Users,{smp_ou}",
         "admin_sids": [sids[n] for n in ADMIN_GROUP_NAMES if n in sids],
+        "purged_sids": purged,
     }
     pending: list[str] = []
     missing = [n for n in ADMIN_GROUP_NAMES if n not in sids]
@@ -754,6 +863,46 @@ def selftest() -> None:
             with open(f, "wb") as fh:
                 fh.write(body)
             check(read_settings(env)["repair_agent"] is want, f"settings file {body!r}")
+        check(settings_sig(f) == hashlib.sha256(b'{"repair_agent": 0}').hexdigest() and settings_sig(f + ".x") == "none", "settings checksum")
+        # only a plain file of at most SETTINGS_MAX_BYTES is read: a link, a FIFO (it would block) or a big file = none
+        os.remove(f)
+        target = os.path.join(d, "real.json")
+        with open(target, "wb") as fh:
+            fh.write(b'{"repair_agent": false}')
+        os.symlink(target, f)
+        check(read_settings(env)["repair_agent"] is True and settings_sig(f) == "none", "a link is not followed")
+        os.remove(f)
+        os.mkfifo(f)
+        check(read_settings(env)["repair_agent"] is True and settings_sig(f) == "none", "a FIFO is not read")
+        os.remove(f)
+        with open(f, "wb") as fh:
+            fh.write(b'{"repair_agent": false}' + b" " * SETTINGS_MAX_BYTES)
+        check(read_settings(env)["repair_agent"] is True and settings_sig(f) == "none", "a big file is not read")
+        # the purged users' SIDs: only well-formed domain account SIDs, sorted, each once
+        pf = os.path.join(d, "purged-sids.json")
+        penv = {"SMP_GPO_SETTINGS_FILE": f + ".none", "SMP_GPO_PURGED_SIDS_FILE": pf}
+        check(read_settings(penv)["purged_sids"] == [] and all_settings_sig(penv) == "none", "no purged-users file = none")
+        good: list[object] = ["S-1-5-21-10-20-30-1105", "S-1-5-21-10-20-30-1000", "S-1-5-21-10-20-30-1105", "S-1-5-21-4294967295-1-2-4294967295"]
+        junk: list[object] = ["S-1-5-21-10-20-30-500", "S-1-5-21-10-20-30-999", "S-1-5-32-544", "S-1-5-21-10-20-30-1105\n", " S-1-5-21-10-20-30-1106",
+               "S-1-5-21-10-20-30-\uff11\uff12\uff13\uff14", "S-1-5-21-4294967296-1-2-1000", "S-1-5-21-10-20-1000", "S-1-5-21-10-20-30-40-1000",
+               "s-1-5-21-10-20-30-1107", "S-1-5-21-10-20-30-1108\" -x", 1105, None, ["S-1-5-21-10-20-30-1109"]]
+        with open(pf, "w") as tf:
+            json.dump({"sids": good + junk}, tf)
+        pcfg = read_settings(penv)
+        check(pcfg["purged_sids"] == ["S-1-5-21-10-20-30-1000", "S-1-5-21-10-20-30-1105", "S-1-5-21-4294967295-1-2-4294967295"], f"purged SIDs: {pcfg['purged_sids']!r}")
+        check(any(f"{len(junk)} entries" in n for n in pcfg["notes"]), "skipped SIDs are noted")
+        sig1 = all_settings_sig(penv)
+        check(sig1 != "none", "the purged-users file is part of the checksum")
+        for body in (b'{"sids": "S-1-5-21-10-20-30-1000"}', b"[]", b"x", json.dumps({"sids": ["S-1-5-21-10-20-30-1000"] * (PURGED_SIDS_MAX + 1)}).encode()):
+            with open(pf, "wb") as fh:
+                fh.write(body)
+            check(read_settings(penv)["purged_sids"] == [], f"purged-users file {body[:40]!r} = none")
+        check(all_settings_sig(penv) != sig1, "a changed purged-users file changes the checksum")
+        os.remove(pf)
+        os.symlink(target, pf)
+        check(read_settings(penv)["purged_sids"] == [] and all_settings_sig(penv) == "none", "a link as the purged-users file is not followed")
+    check(of_domain(["S-1-5-21-10-20-30-1000", "S-1-5-21-10-20-31-1000", "S-1-5-21-10-20-301-1000", "S-1-5-21-1-10-20-30-1000"], "S-1-5-21-10-20-30") == ["S-1-5-21-10-20-30-1000"], "only this domain's SIDs")
+    check(of_domain(["S-1-5-21-10-20-30-1000"], "") == [] and of_domain(["S-1-5-21-10-20-30-1000"], "S-1-5-21-10-20") == [], "no or odd domain SID = none")
     cfg = read_settings({"SMP_GPO_SETTINGS_FILE": "/nonexistent/gpo.json"})
     check(cfg["staff_lock_minutes"] == 10 and cfg["cached_logons"] == 50 and cfg["profile_max_age_days"] == 30 and cfg["public_host"] == "" and cfg["repair_agent"], "defaults")
     for bad in ({"SMP_GPO_CACHED_LOGONS": "51"}, {"SMP_GPO_STAFF_LOCK_MINUTES": "-1"}, {"SMP_GPO_PROFILE_MAX_AGE_DAYS": "x"}, {"SMP_GPO_STAFF_LOCK_MINUTES": "99999999"}):
@@ -765,11 +914,17 @@ def selftest() -> None:
     check(read_settings({"SMP_PUBLIC_HOSTNAME": "SMP.School.hu."})["public_host"] == "smp.school.hu", "host name normalised")
     check(read_settings({"SMP_PUBLIC_HOSTNAME": 'a" b'})["public_host"] == "", "bad host name dropped")
 
-    ctx: Context = {"domain": "ad.x.lan", "guid": "{G}", "students_ou": "OU=Students,OU=Users,OU=SMP,DC=ad,DC=x,DC=lan", "guests_ou": "OU=Guests,OU=Users,OU=SMP,DC=ad,DC=x,DC=lan", "admin_sids": ["S-1-5-21-1-2-3-1111"]}
+    ctx: Context = {"domain": "ad.x.lan", "guid": "{G}", "students_ou": "OU=Students,OU=Users,OU=SMP,DC=ad,DC=x,DC=lan", "guests_ou": "OU=Guests,OU=Users,OU=SMP,DC=ad,DC=x,DC=lan", "disabled_ou": "OU=Disabled,OU=Users,OU=SMP,DC=ad,DC=x,DC=lan", "admin_sids": ["S-1-5-21-1-2-3-1111"], "purged_sids": []}
     files, mext, uext = wanted_computers({**cfg, "public_host": "smp.x.hu"}, ctx)
     check(sorted(files) == sorted([GPT_PATH_TMPL, GPT_PATH_SCRIPTS + "smp-agent-repair.ps1", GPT_PATH_SCRIPTS + "smp-profile-cleanup.ps1", GPT_PATH_SCRIPTS_INI, "Machine/Registry.pol"]), f"computer files: {sorted(files)!r}")
     ini = files[GPT_PATH_SCRIPTS_INI].decode("utf-16")
-    check('-MaxAgeDays 30 -StudentsOu "OU=Students' in ini and '-GuestsOu "OU=Guests,OU=Users,OU=SMP' in ini and "-Server \"https://smp.x.hu\"" in ini and "\\\\ad.x.lan\\SysVol\\ad.x.lan\\Policies\\{G}\\Machine\\Scripts\\Startup\\" in ini, "scripts.ini")
+    check('-MaxAgeDays 30 -StudentsOu "OU=Students' in ini and '-DisabledOu "OU=Disabled,OU=Users,OU=SMP,DC=ad' in ini and '-GuestsOu "OU=Guests,OU=Users,OU=SMP' in ini and "-Server \"https://smp.x.hu\"" in ini and "\\\\ad.x.lan\\SysVol\\ad.x.lan\\Policies\\{G}\\Machine\\Scripts\\Startup\\" in ini, "scripts.ini")
+    check(GPT_PATH_SCRIPTS + PURGED_SIDS_NAME not in files and "-PurgedSidsFile" not in ini, "no purged users = no list, no parameter")
+    files, _, _ = wanted_computers(cfg, {**ctx, "purged_sids": ["S-1-5-21-1-2-3-1105", "S-1-5-21-1-2-3-1200"]})
+    ini = files[GPT_PATH_SCRIPTS_INI].decode("utf-16")
+    check(files[GPT_PATH_SCRIPTS + PURGED_SIDS_NAME] == b"S-1-5-21-1-2-3-1105\r\nS-1-5-21-1-2-3-1200\r\n"
+          and '-DisabledOu "OU=Disabled,OU=Users,OU=SMP,DC=ad,DC=x,DC=lan" -PurgedSidsFile "\\\\ad.x.lan\\SysVol\\ad.x.lan\\Policies\\{G}\\Machine\\Scripts\\Startup\\smp-purged-sids.txt"' in ini,
+          "purged users: the SID list next to the script, passed to it")
     files, _, _ = wanted_computers({**cfg, "public_host": "smp.x.hu", "repair_agent": False}, ctx)
     check(GPT_PATH_SCRIPTS + "smp-agent-repair.ps1" not in files and "smp-agent-repair" not in files[GPT_PATH_SCRIPTS_INI].decode("utf-16") and GPT_PATH_SCRIPTS + "smp-profile-cleanup.ps1" in files, "repair off leaves only the repair script out")
     files, mext, _ = wanted_computers({**cfg, "profile_max_age_days": 0}, {**ctx, "admin_sids": []})
@@ -796,6 +951,9 @@ def selftest() -> None:
 def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[1] == "selftest":
         selftest()
+        return 0
+    if len(argv) == 2 and argv[1] == "sig":
+        print(all_settings_sig(os.environ))
         return 0
     if len(argv) == 3 and argv[1] == "settle":
         try:

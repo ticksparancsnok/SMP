@@ -107,6 +107,30 @@ rebuild_stage() {
         || die "the rebuilt sam.ldb cannot be opened; the volume was not changed"
 }
 
+# samba_running: a Samba serves this volume right now, in this container or in another one (the restore
+# normally runs in a container of its own, next to the stopped DC's): Samba's sockets in the volume
+# answer only while it runs (a stopped Samba leaves the socket files, which then refuse connections).
+samba_running() {
+    pidof samba > /dev/null 2>&1 && return 0
+    python3 -I -c '
+import socket, sys
+for path in sys.argv[1:]:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(3)
+    try:
+        s.connect(path)
+    except OSError:
+        continue
+    finally:
+        s.close()
+    sys.exit(0)
+sys.exit(1)
+' "$data/private/ldapi" "$data/private/ldap_priv/ldapi" "$data/ntp_signd/socket" 2> /dev/null
+}
+if [ "$check" = 0 ] && samba_running; then
+    die "the domain controller is running on this volume: stop it first (docker compose stop samba-dc), then run this again. Nothing was changed"
+fi
+
 [ ! -e "$old" ] || die "$old exists: an earlier restore stopped half way. The domain that was in the volume before it is in there; move its contents back into $data (or delete $old) and try again"
 [ "$rebuild" = 0 ] || [ ! -e "$data/private/sam.ldb" ] \
     || die "--rebuild needs a volume without a domain, and this one holds a database (a controller that still lives must never be overwritten). Nothing was changed. If the whole domain is lost, remove the volume (docker compose --profile domain down, then docker volume rm <project>_sambadata) and run this again"

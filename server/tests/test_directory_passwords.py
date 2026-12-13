@@ -58,6 +58,7 @@ class Dc(FakeDC):
         super().__init__(share)
         self.forced: dict[str, str] = {}  # upn -> what user_bind must answer ("locked", "unavailable", ...)
         self.binds: list[str] = []
+        self.unreachable = False  # every logon check answers "unavailable"
 
     def factory(self, info, user, password):
         return PolicyMock(self.server, user=SYNC_DN, password=SYNC_PASSWORD)
@@ -79,6 +80,8 @@ class Dc(FakeDC):
 
     def user_bind(self, upn: str, password: str, unit=None) -> str:
         self.binds.append(upn)
+        if self.unreachable:
+            return ldapconn.BIND_UNAVAILABLE
         if upn in self.forced:
             return self.forced[upn]
         for dn, attrs in self.entries(BASE).items():
@@ -269,6 +272,37 @@ async def test_expired_otp_is_refused_for_domain_users_too(app, admin, dc):
     await settle()
 
 
+def filetime(when) -> str:
+    """A time as AD's pwdLastSet has it."""
+    from datetime import UTC, datetime
+
+    return str(int((when - datetime(1601, 1, 1, tzinfo=UTC)).total_seconds()) * 10_000_000)
+
+
+async def test_a_password_set_at_the_pc_after_the_otp_expired_does_not_log_in(app, admin, dc):
+    from datetime import timedelta
+
+    from smp.core.db import utcnow
+
+    await create(admin, "diak.keso")
+    await create(admin, "diak.idoben")
+    await settle()
+    expired = utcnow() - timedelta(hours=1)
+    async with db.sessionmaker()() as s:
+        for u in (await s.execute(select(User).where(User.username.in_(["diak.keso", "diak.idoben"])))).scalars():
+            u.otp_expires_at = expired
+        await s.commit()
+    dc.set_password_directly("diak.keso", OWN_PW, filetime(expired + timedelta(minutes=30)))  # with the expired slip
+    dc.set_password_directly("diak.idoben", OWN_PW, filetime(expired - timedelta(days=1)))  # before it expired
+    r = (await login(app, "diak.keso", OWN_PW))[1]
+    assert r.status_code == 401
+    assert (await user_row("diak.keso")).otp_expires_at is not None
+    assert (await login(app, "diak.idoben", OWN_PW))[1].status_code == 200
+    row = await user_row("diak.idoben")
+    assert row.otp_expires_at is None and row.otp_secret is None and not row.must_change_password
+    await settle()
+
+
 # --------------------------------------------------------------------------- logon results
 
 
@@ -282,17 +316,43 @@ async def test_login_results_of_the_domain(app, admin, dc):
     for answer in ("bad", "disabled"):
         dc.forced[upn] = answer
         assert (await login(app, "diak.bind", OWN_PW))[1].status_code == 401
-    dc.forced[upn] = "locked"
+    dc.forced[upn] = "locked"  # answered like a wrong password: "locked" would tell that the name is an account
     r = (await login(app, "diak.bind", OWN_PW))[1]
-    assert r.status_code == 423 and r.json()["code"] == "auth.account_locked"
+    assert r.status_code == 401 and r.json()["code"] == "auth.invalid_credentials"
     dc.forced[upn] = "unavailable"
     r = (await login(app, "diak.bind", OWN_PW))[1]
     assert r.status_code == 503 and r.json()["code"] == "auth.directory_unavailable"
     failed = (await admin.get("/api/v1/audit", params={"action": "core.auth.login_failed"})).json()
-    assert {e["details"]["reason"] for e in failed} >= {"auth.account_locked", "auth.directory_unavailable", "bad password"}
+    assert {e["details"]["reason"] for e in failed} >= {"auth.directory_unavailable", "bad password"}
     del dc.forced[upn]
     app.state.login_throttle.reset()
     assert (await login(app, "diak.bind", OWN_PW))[1].status_code == 200
+    await settle()
+
+
+async def test_while_the_dc_is_down_every_failed_login_gets_the_same_answer(app, org, admin, dc):
+    """A domain account, a name that is no account and a local account with a wrong password: all 503 while the DC can't
+    be reached (401 against 503 would tell which names are domain accounts), all counted alike, and all 401 again once
+    it is back. The DC is asked for the others with an account that cannot exist, never with the typed password."""
+    await create(admin, "diak.down")
+    dc.set_password_directly("diak.down", OWN_PW)
+    dc.unreachable = True
+    dc.binds.clear()
+    for name, password in (("diak.down", OWN_PW), ("nincs.ilyen", OWN_PW), ("admin", "rossz-jelszo-1")):
+        r = (await login(app, name, password))[1]
+        assert r.status_code == 503 and r.json()["code"] == "auth.directory_unavailable", name
+    assert dc.binds[0] == "diak.down@ad.test" and all(b.startswith("smp-no-account-") and b.endswith("@ad.test") for b in dc.binds[1:])
+    assert len(dc.binds) == 3
+    throttle = app.state.login_throttle
+    assert [len(throttle._failures[throttle._key(n, org.id)]) for n in ("diak.down", "nincs.ilyen", "admin")] == [1, 1, 1]
+    failed = (await admin.get("/api/v1/audit", params={"action": "core.auth.login_failed"})).json()
+    assert any(e["details"].get("reason", "").endswith("auth.directory_unavailable") and e["target_id"] is None for e in failed)
+    dc.unreachable = False
+    app.state.login_throttle.reset()
+    for name, password in (("diak.down", "rossz-jelszo-1"), ("nincs.ilyen", OWN_PW), ("admin", "rossz-jelszo-1")):
+        r = (await login(app, name, password))[1]
+        assert r.status_code == 401 and r.json()["code"] == "auth.invalid_credentials", name
+    assert (await login(app, "admin", ADMIN_PW))[1].status_code == 200  # no DC is asked for a right local password
     await settle()
 
 
@@ -397,6 +457,41 @@ async def test_class_teacher_reset_switches_the_student(app, admin, dc):
         r = await teacher.post(f"/api/v1/users/{mine['id']}/password", json={})
         assert r.status_code == 200 and dc.password_of("diak.mine") == r.json()["one_time_password"]
         assert (await teacher.post(f"/api/v1/users/{me['id']}/password", json={})).status_code == 403
+    await settle()
+
+
+async def test_a_reset_reaches_the_users_own_account_even_when_its_remembered_dn_is_now_anothers(app, admin, dc):
+    """A sync moves and renames accounts and stores their new DNs only at its end: the DN remembered for one user can
+    name another user's account by then. The password goes to the account with the user's objectGUID."""
+    from smp.modules.directory.models import DirectoryObject
+
+    a, b = await create(admin, "diak.a", password=STRONG), await create(admin, "diak.b", password=STRONG)
+    await settle()
+    b_dn = dc.user_dn("diak.b")
+    async with db.sessionmaker()() as s:
+        row = (await s.execute(select(DirectoryObject).where(DirectoryObject.smp_key == a["id"]))).scalar_one()
+        row.dn = b_dn  # A's account moved away and B's took its old place
+        await s.commit()
+    r = await admin.post(f"/api/v1/users/{a['id']}/password", json={})
+    assert r.status_code == 200, r.text
+    assert dc.password_of("diak.a") == r.json()["one_time_password"] and dc.password_of("diak.b") == STRONG
+    assert b["id"] != a["id"]
+    await settle()
+
+
+async def test_a_reset_waits_for_a_running_sync(app, admin, dc):
+    import asyncio
+
+    created = await create(admin, "diak.var")
+    await settle()
+    row = await user_row("diak.var")
+    async with dirservice.directory_lock(row.org_id):  # a sync of the school is running
+        task = asyncio.create_task(admin.post(f"/api/v1/users/{created['id']}/password", json={"password": "Masik-Jelszo-55"}))
+        await asyncio.sleep(0.5)
+        assert not task.done() and dc.password_of("diak.var") != "Masik-Jelszo-55"
+    r = await task
+    assert r.status_code == 200, r.text
+    assert dc.password_of("diak.var") == "Masik-Jelszo-55"
     await settle()
 
 

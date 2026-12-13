@@ -9,11 +9,13 @@ SMP never writes to the external directory. Per run (`sync_external`):
   1. the two groups of the directory settings (external_student_group, external_staff_group; a sAMAccountName or a DN)
      are looked up, and their members, nested groups included (the AD matching rule 1.2.840.113556.1.4.1941), read;
   2. every member becomes an SMP user (`auth_source=ldap`, no password here, `external_id` = objectGUID), found again
-     by that GUID, else by user name if that user is a domain user already; a local user of the same name is left alone;
+     by that GUID, else by user name if that user is a domain user not bound to a directory object yet; a local user of
+     the same name, and one bound to another object (a reused logon name), are left alone and the member is skipped;
   3. the sync owns only the school-wide `student` and `teacher` assignments of those users (never admin, manager,
      building- or room-scoped ones, never a `local_only` user) and makes them match the groups;
-  4. a user disabled in the directory (userAccountControl bit 2), or who left both groups and has no other role, is
-     disabled in SMP, and enabled again when back (only if this sync disabled it). Nothing is ever deleted.
+  4. a user disabled in the directory (userAccountControl bit 2), who left both groups and has no other role, or whose
+     directory object is gone (deleted: its logon name may be given to someone else), is disabled in SMP and logged out,
+     and enabled again when back (only if this sync disabled it). Nothing is ever deleted.
 
 A group that cannot be found changes nothing for its role (a typo must not strip everyone) and is reported in "errors".
 The staff group's objectSid is kept as the mapping row `rolegroup/staff`, which `lookup.staff_group_sid()` reads.
@@ -24,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -51,6 +54,7 @@ GROUP_ATTRS = ["sAMAccountName", "objectGUID", "objectSid"]
 USER_ATTRS = ["sAMAccountName", "userPrincipalName", "displayName", "mail", "objectGUID", "objectSid", "userAccountControl"]
 MAX_LISTED = 100  # names kept in the audit entry of a run
 EXT_DISABLED = "ext_disabled"  # DirectoryObject.data flag: this sync disabled the user (and may enable it again)
+REBIND_REFUSED = "rebind_refused"  # DirectoryObject.data: the objectGUID last refused for the user's name (audited once)
 
 
 @dataclass
@@ -126,6 +130,27 @@ def _members(ld: LdapDir, base_dn: str, group_dn: str) -> dict[str, _Person]:
     return out
 
 
+_guid_filter = ldapconn.guid_filter
+
+
+def _gone(unit: Unit, guids: list[str]) -> set[str]:
+    """Which of these objectGUIDs name no object in the directory any more (deleted). One that can't be looked up counts
+    as there: nothing is concluded from a failed read."""
+    if not guids:
+        return set()
+    info = ldapconn.require_ready(unit)
+    out: set[str] = set()
+    with ldapconn.service_connection(unit, patient=True) as conn:
+        ld = LdapDir(conn, info)
+        for guid in guids:
+            try:
+                if not ld._paged(info.base_dn, _guid_filter(guid), ["objectGUID"]):
+                    out.add(guid)
+            except (LdapOpError, ValueError):
+                continue
+    return out
+
+
 def _read(unit: Unit, refs: dict[str, str]) -> _Read:
     info = ldapconn.require_ready(unit)
     out = _Read()
@@ -161,7 +186,10 @@ def _set_roles(u: User, want: dict[str, bool]) -> tuple[list[str], list[str]]:
     return added, removed
 
 
-async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read) -> dict[str, Any]:
+async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read,
+                 gone: Callable[[list[str]], Awaitable[set[str]]] | None = None) -> dict[str, Any]:
+    """Make SMP's users match what was read. `gone`: which of the given objectGUIDs are deleted in the directory (None: not
+    asked)."""
     counts: dict[str, Any] = {"users": 0, "created": 0, "updated": 0, "disabled": 0, "enabled": 0, "skipped": 0,
                               "students": len(read.members.get(STUDENT, {})), "staff": len(read.members.get(TEACHER, {}))}
     people: dict[str, _Person] = {g: p for m in read.members.values() for g, p in m.items()}
@@ -266,21 +294,28 @@ async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read)
             u = synced.get(guid)
             if u is None and (c := named.get(sam)) is not None:
                 # Only a domain user is taken by name; a local one (or the break-glass admin) is not ours.
-                if c.local_only or c.auth_source != LDAP_SOURCE or (c.external_id and c.external_id in ext_guids):
+                if c.local_only or c.auth_source != LDAP_SOURCE:
                     log.warning("directory: external user %s not synced: a local user has that name", sam)
                     counts["skipped"] += 1
                     continue
+                if c.external_id and c.external_id != guid:
+                    # The SMP user follows another directory object (perhaps deleted, its logon name given to someone
+                    # new): never bound to this one, which would get the user's SMP roles. Audited once per new object;
+                    # a person renames or deletes the SMP user if the new account really is that person.
+                    counts["skipped"] += 1
+                    log.warning("directory: external user %s not synced: the SMP user of that name follows another "
+                                "directory object", sam)
+                    row = rows.get(str(c.id))
+                    if row is not None and (row.data or {}).get(REBIND_REFUSED) != guid:
+                        row.data = {**(row.data or {}), REBIND_REFUSED: guid}
+                        s.add(AuditLog(
+                            org_id=org_id, actor_type="system", actor_name="directory",
+                            action="directory.external_rebind_refused", target_type="user", target_id=str(c.id),
+                            details={"user": c.username, "bound_guid": c.external_id, "new_guid": guid, "dn": p.dn,
+                                     "roles": sorted({ra.role for ra in c.roles})},
+                        ))
+                    continue
                 u = c
-                if u.external_id and u.external_id != guid:
-                    # The account was bound to another directory object, which is gone: it now follows this one,
-                    # keeping its SMP roles. Worth an entry of its own.
-                    s.add(AuditLog(
-                        org_id=org_id, actor_type="system", actor_name="directory", action="directory.external_rebind",
-                        target_type="user", target_id=str(u.id),
-                        details={"user": u.username, "old_guid": u.external_id, "new_guid": guid, "dn": p.dn,
-                                 "roles": sorted({ra.role for ra in u.roles})},
-                    ))
-                    log.info("directory: external user %s now follows another directory object", u.username)
                 u.external_id = guid
             ad_off = bool(p.uac & UAC_DISABLED)
             name = p.name or p.sam
@@ -331,6 +366,13 @@ async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read)
                     note(u, "core.user.updated")
                 if not read.errors and not u.roles:
                     await set_disabled(u, True, guid, "left the groups")
+        # Users kept enabled by roles SMP gave them whose directory object is gone (deleted): nobody can log on as them
+        # with it, and their logon name may be given to someone new, so they are disabled (and logged out) too.
+        left = [guid for guid, u in synced.items() if u.id not in done and guid not in ext_guids and not u.disabled
+                and any(ra.role not in (STUDENT, TEACHER) or ra.room_id or ra.building_id for ra in u.roles)]
+        if gone is not None and left:
+            for guid in sorted(await gone(left)):
+                await set_disabled(synced[guid], True, guid, "its directory object is gone")
 
         if TEACHER in read.groups:
             g = read.groups[TEACHER]
@@ -374,6 +416,15 @@ async def sync_external(app: Any, unit: Unit) -> dict[str, Any]:
     refs = {role: ref.strip() for role, ref in ((STUDENT, cfg.external_student_group), (TEACHER, cfg.external_staff_group))
             if ref.strip()}
     read = await asyncio.to_thread(_read, unit, refs) if refs else _Read()
-    counts = await _apply(app, unit.org_id, refs, read)
+
+    async def gone(guids: list[str]) -> set[str]:
+        try:
+            return await asyncio.to_thread(_gone, unit, guids)
+        except Exception:  # noqa: BLE001 - nobody is disabled on a failed read; the next run asks again
+            log.warning("directory: could not check whether the directory objects of %d users still exist", len(guids),
+                        exc_info=True)
+            return set()
+
+    counts = await _apply(app, unit.org_id, refs, read, gone if refs else None)
     counts["errors"] = read.errors
     return counts
