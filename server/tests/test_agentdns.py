@@ -116,6 +116,9 @@ def fresh_proxy(app, monkeypatch):
     """The proxy remembers devices and tunables between tests (the app lives for the whole run)."""
     proxy = app.state.registry.get("agentdns").proxy
     proxy._devices.clear()
+    proxy._unit_devices.clear()
+    proxy._unknown.clear()
+    proxy._inflight.clear()
     proxy._addresses.clear()
     proxy.ttl, proxy.negative_ttl, proxy.max_entries = 60.0, 10.0, 8192
     proxy.udp_timeout, proxy.tcp_timeout, proxy.retries, proxy.max_inflight = 3.0, 3.0, 1, 256
@@ -708,3 +711,64 @@ async def test_status_list_follows_the_devices_list(app, admin):
         assert (await student.get(STATUS)).status_code == 403
     async with make_client(app) as anon:
         assert (await anon.get(STATUS)).status_code == 401
+
+
+async def test_no_timed_agent_dns_while_computers_join_the_domain(app, admin):
+    """A joined PC needs the agent's resolver for the AD zone at all times: a schedule or an end date on Agent DNS is
+    refused while Domain join is assigned, and Domain join is refused while such an Agent DNS assignment exists."""
+    from datetime import timedelta
+
+    from smp.core.models import Organization
+
+    schedule = await admin.post("/api/v1/schedules", json={
+        "name": "School hours", "windows": [{"days": [0, 1, 2, 3, 4], "start": "08:00", "end": "16:00"}]})
+    assert schedule.status_code == 201, schedule.text
+    agentdns = (await admin.post("/api/v1/policies", json={"kind": "agentdns", "name": "a", "data": {}})).json()["id"]
+    join = (await admin.post("/api/v1/policies", json={"kind": "domainjoin", "name": "j", "data": {}})).json()["id"]
+    soon = (datetime.now(UTC) + timedelta(days=30)).isoformat()
+
+    async def assign(policy_id: str, **more):
+        return await admin.post("/api/v1/policy-assignments", json={"policy_id": policy_id, "target_type": "org", **more})
+
+    timed = await assign(agentdns, schedule_id=schedule.json()["id"])  # no domain join yet: fine
+    assert timed.status_code == 201, timed.text
+    r = await assign(join)
+    assert r.status_code == 422 and r.json()["code"] == "agentdns.timed_with_domain_join"
+    assert (await admin.delete(f"/api/v1/policy-assignments/{timed.json()['id']}")).status_code == 204
+    assert (await assign(agentdns)).status_code == 201  # always on
+    assert (await assign(join)).status_code == 201
+    for more in ({"schedule_id": schedule.json()["id"]}, {"ends_at": soon}):
+        r = await assign(agentdns, **more)
+        assert r.status_code == 422 and r.json()["code"] == "agentdns.timed_with_domain_join", more
+
+    async with db.sessionmaker()() as s:  # the Domain feature switched off: nothing to protect
+        org = (await s.execute(select(Organization))).scalars().first()
+        assert org is not None
+        org.disabled_modules = [*(org.disabled_modules or []), "domainjoin"]
+        await s.commit()
+    assert (await assign(agentdns, ends_at=soon)).status_code == 201
+
+
+async def test_status_for_the_computers_asked_for(app, admin):
+    """The Devices page asks for the rows it shows: only those come back (never one the caller can't read); a
+    retired computer is not looked up."""
+    b1, (r1,) = await make_building("Main", ["A1"])
+    b2, (r2,) = await make_building("Annex", ["B1"])
+    await switch(admin, "org")
+    _, d1 = await pc(app, admin, r1)
+    _, d2 = await pc(app, admin, r2)
+    _, d3 = await pc(app, admin, r1)
+
+    async def asked(client, *ids):
+        r = await client.get(STATUS, params={"device_id": list(ids)})
+        assert r.status_code == 200, r.text
+        return {e["device_id"]: e for e in r.json()}
+
+    assert set(await asked(admin, d1, d2)) == {d1, d2}
+    assert set(await asked(admin)) == {d1, d2, d3}  # none named: every one, as before
+    async with login_scoped(app, "mgr.asked", [{"role": "manager", "building_id": b1}]) as manager:
+        assert set(await asked(manager, d1, d2)) == {d1}
+    assert (await admin.get(STATUS, params={"device_id": [str(uuid.uuid4()) for _ in range(201)]})).status_code == 422
+    assert (await asked(admin, d3))[d3]["enabled"] is True
+    assert (await admin.post(f"/api/v1/devices/{d3}/retire", params={"force": "true"})).status_code == 200
+    assert (await asked(admin, d3))[d3]["enabled"] is False

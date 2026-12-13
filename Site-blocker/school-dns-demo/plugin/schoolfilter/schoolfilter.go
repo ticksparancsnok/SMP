@@ -68,39 +68,63 @@ func (s *SchoolFilter) Name() string { return "schoolfilter" }
 
 func (s *SchoolFilter) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
 	state := request.Request{W: w, Req: r}
-	_, blocked := s.blocklist.Match(state.Name())
-	qtype := state.QType()
-	if !blocked || (qtype != dns.TypeA && qtype != dns.TypeAAAA && qtype != dns.TypeHTTPS && qtype != dns.TypeSVCB) {
-		// Upstreams set by the control plane: ask them here. None: the Corefile's forward, as before.
-		if upstreams := s.blocklist.Upstreams(); len(upstreams) > 0 {
-			return s.forwardTo(ctx, upstreams, w, r)
-		}
-		return plugin.NextOrFailure(s.Name(), s.Next, ctx, w, r)
+	if _, blocked := s.blocklist.Match(state.Name()); blocked {
+		return writeReply(state, w, s.blockedReply(r))
 	}
+	// Upstreams set by the control plane: ask them here. None: the Corefile's forward, as before.
+	if upstreams := s.blocklist.Upstreams(); len(upstreams) > 0 {
+		return s.forwardTo(ctx, upstreams, w, r)
+	}
+	return plugin.NextOrFailure(s.Name(), s.Next, ctx, w, r)
+}
 
+// blockedReply is the answer for a blocked name, whatever the query type: A is the sinkhole (the block
+// page), AAAA is :: (no IPv6 address: the client falls back to IPv4 and the block page instead of
+// connecting to itself), and every other type (HTTPS, SVCB, CNAME, MX, TXT, ANY, ...) gets an empty
+// NOERROR answer, so nothing about the real name leaks through another query type.
+func (s *SchoolFilter) blockedReply(r *dns.Msg) *dns.Msg {
 	reply := new(dns.Msg)
 	reply.SetReply(r)
 	reply.Authoritative = true
 	reply.RecursionAvailable = true
-	if qtype == dns.TypeHTTPS || qtype == dns.TypeSVCB {
-		if err := w.WriteMsg(reply); err != nil {
-			return dns.RcodeServerFailure, err
-		}
-		return dns.RcodeSuccess, nil
+	if len(r.Question) == 0 {
+		return reply
 	}
-	header := dns.RR_Header{Name: state.Name(), Class: dns.ClassINET, Ttl: blockTTL}
-	switch qtype {
+	q := r.Question[0]
+	header := dns.RR_Header{Name: q.Name, Class: dns.ClassINET, Ttl: blockTTL}
+	switch q.Qtype {
 	case dns.TypeA:
 		header.Rrtype = dns.TypeA
 		reply.Answer = []dns.RR{&dns.A{Hdr: header, A: s.sinkhole.To4()}}
 	case dns.TypeAAAA:
 		header.Rrtype = dns.TypeAAAA
-		reply.Answer = []dns.RR{&dns.AAAA{Hdr: header, AAAA: net.IPv6loopback}}
+		reply.Answer = []dns.RR{&dns.AAAA{Hdr: header, AAAA: net.IPv6unspecified}}
 	}
-	if err := w.WriteMsg(reply); err != nil {
-		return dns.RcodeServerFailure, err
+	return reply
+}
+
+// blockedTarget: does one of the answer's CNAME (or DNAME) records lead to a blocked name? A
+// name that is not on the lists but is an alias of a blocked one is blocked too; a name the allowlist
+// covers itself is left alone (the school allowed it explicitly).
+func (s *SchoolFilter) blockedTarget(qname string, reply *dns.Msg) bool {
+	if s.blocklist.Allowed(qname) {
+		return false
 	}
-	return dns.RcodeSuccess, nil
+	for _, rr := range reply.Answer {
+		var target string
+		switch rr := rr.(type) {
+		case *dns.CNAME:
+			target = rr.Target
+		case *dns.DNAME:
+			target = rr.Target
+		default:
+			continue
+		}
+		if _, blocked := s.blocklist.Match(target); blocked {
+			return true
+		}
+	}
+	return false
 }
 
 // upstreamTimeout: per server, so a dead primary costs this much before the secondary is asked.
@@ -108,42 +132,63 @@ func (s *SchoolFilter) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dn
 // PCs within seconds. Keep it equal to BLOCK_TTL in server/smp/modules/agentdns/__init__.py.
 const blockTTL = 10
 
-const upstreamTimeout = 2 * time.Second
+var upstreamTimeout = 2 * time.Second // a var for the tests
 
 // forwardTo asks the servers in order and answers with the first usable reply: no reply (timeout,
 // refused connection) or SERVFAIL/REFUSED moves on to the next, and the last reply is the answer if
-// none is usable. A server that gave no reply is asked last for upstreamDownFor, so a dead primary
-// doesn't cost its timeout on every query. Answers are cached for a short while (answerCache); only
-// names the blocklist let through get here, so the cache never delays a block.
+// none is usable. A server that gave no reply upstreamDownAfter times in a row is asked last for
+// upstreamDownFor, so a dead primary doesn't cost its timeout on every query (one slow answer does
+// not count as dead). Answers are cached for a short while (answerCache); only names the blocklist
+// let through get here, so the cache never delays a block.
+//
+// An NXDOMAIN from a later server while the first one (the primary: in the usual setup the school's
+// domain controller) gave no reply is not trusted: the name may well exist there (the AD zone, which a
+// public secondary does not know). The next servers are still asked, and if none of them is the primary
+// answering, the client gets SERVFAIL, not cached, so it asks again instead of remembering "no such name".
 func (s *SchoolFilter) forwardTo(ctx context.Context, upstreams []string, w dns.ResponseWriter, r *dns.Msg) (int, error) {
 	state := request.Request{W: w, Req: r}
 	key, cacheable := cacheKeyOf(r)
 	from := strings.Join(upstreams, ",")
 	if cacheable {
 		if reply := s.cache.get(key, from, r, time.Now()); reply != nil {
-			return writeReply(state, w, reply)
+			return s.answer(state, w, r, reply)
 		}
 	}
 	var reply *dns.Msg
 	var lastErr error
+	primaryReplied, untrusted := false, false
 	for _, addr := range healthyFirst(upstreams, time.Now()) {
 		got, err := exchange(ctx, state.Proto(), addr, r)
 		if err != nil {
-			upstreamDown.Store(addr, time.Now().Add(upstreamDownFor))
+			noReply(addr, time.Now())
 			lastErr = err
 			continue
 		}
-		upstreamDown.Delete(addr)
+		replied(addr)
 		reply = got
-		if got.Rcode != dns.RcodeServerFailure && got.Rcode != dns.RcodeRefused {
+		primaryReplied = primaryReplied || addr == upstreams[0]
+		untrusted = got.Rcode == dns.RcodeNameError && !primaryReplied
+		if !untrusted && got.Rcode != dns.RcodeServerFailure && got.Rcode != dns.RcodeRefused {
 			break
 		}
 	}
 	if reply == nil {
 		return dns.RcodeServerFailure, lastErr
 	}
+	if untrusted {
+		return dns.RcodeServerFailure, fmt.Errorf("NXDOMAIN for %s from a fallback server while %s gave no reply", state.Name(), upstreams[0])
+	}
 	if cacheable {
 		s.cache.put(key, from, reply, time.Now())
+	}
+	return s.answer(state, w, r, reply)
+}
+
+// answer writes the upstream's reply, or the block answer when it is an alias of a blocked name
+// (blockedTarget). Checked on every answer, cached ones too, so a list change applies at once.
+func (s *SchoolFilter) answer(state request.Request, w dns.ResponseWriter, r, reply *dns.Msg) (int, error) {
+	if s.blockedTarget(state.Name(), reply) {
+		return writeReply(state, w, s.blockedReply(r))
 	}
 	return writeReply(state, w, reply)
 }
@@ -161,13 +206,46 @@ func writeReply(state request.Request, w dns.ResponseWriter, reply *dns.Msg) (in
 
 const upstreamDownFor = 30 * time.Second
 
-var upstreamDown sync.Map // addr -> time.Time until which it is asked last
+// upstreamDownAfter: replies a server must miss in a row before it is asked last. One slow answer (a busy
+// domain controller) must not send every name to the secondary for upstreamDownFor.
+const upstreamDownAfter = 3
 
-// healthyFirst: the servers in their order, those that recently gave no reply moved to the end (still asked).
+type upstreamHealth struct {
+	misses int       // replies missed in a row
+	until  time.Time // asked last until then
+}
+
+var (
+	upstreamMu   sync.Mutex
+	upstreamDown = map[string]upstreamHealth{} // addr -> its missed replies; only the configured servers
+)
+
+// noReply: the server gave no reply; after upstreamDownAfter in a row it is asked last for upstreamDownFor.
+func noReply(addr string, now time.Time) {
+	upstreamMu.Lock()
+	defer upstreamMu.Unlock()
+	h := upstreamDown[addr]
+	h.misses++
+	if h.misses >= upstreamDownAfter {
+		h.until = now.Add(upstreamDownFor)
+	}
+	upstreamDown[addr] = h
+}
+
+// replied: the server answered, so it is healthy again.
+func replied(addr string) {
+	upstreamMu.Lock()
+	defer upstreamMu.Unlock()
+	delete(upstreamDown, addr)
+}
+
+// healthyFirst: the servers in their order, those marked down (noReply) moved to the end (still asked).
 func healthyFirst(upstreams []string, now time.Time) []string {
+	upstreamMu.Lock()
+	defer upstreamMu.Unlock()
 	var up, down []string
 	for _, addr := range upstreams {
-		if until, ok := upstreamDown.Load(addr); ok && now.Before(until.(time.Time)) {
+		if now.Before(upstreamDown[addr].until) {
 			down = append(down, addr)
 		} else {
 			up = append(up, addr)
@@ -176,13 +254,21 @@ func healthyFirst(upstreams []string, now time.Time) []string {
 	return append(up, down...)
 }
 
-// exchange: over the client's transport; a truncated UDP answer is asked again over TCP.
+// exchange: over the client's transport; a truncated UDP answer is asked again over TCP. The query goes
+// upstream with a random ID of its own (the client's may be guessable: DNS over HTTPS queries all have ID
+// 0), so a forged answer has to guess it; the reply gets the client's ID back.
 func exchange(ctx context.Context, proto, addr string, r *dns.Msg) (*dns.Msg, error) {
+	query := r.Copy()
+	query.Id = dns.Id()
 	c := dns.Client{Net: proto, Timeout: upstreamTimeout}
-	reply, _, err := c.ExchangeContext(ctx, r, addr)
+	reply, _, err := c.ExchangeContext(ctx, query, addr)
 	if err == nil && reply.Truncated && proto == "udp" {
 		c.Net = "tcp"
-		reply, _, err = c.ExchangeContext(ctx, r, addr)
+		query.Id = dns.Id()
+		reply, _, err = c.ExchangeContext(ctx, query, addr)
+	}
+	if err == nil {
+		reply.Id = r.Id
 	}
 	return reply, err
 }
@@ -226,10 +312,14 @@ func setup(c *caddy.Controller) error {
 		return c.Errf("invalid IPv4 sinkhole address %q", sinkholeArg)
 	}
 	httpAddr := ":8080"
-	if len(args) == 3 {
+	if len(args) >= 3 {
 		httpAddr = args[2]
 	}
-	syncToken := os.Getenv("DNS_SYNC_TOKEN")
+	// (a token that can't be read disables only the API, like a missing one: DNS keeps working)
+	syncToken, err := envOrFile("DNS_SYNC_TOKEN")
+	if err != nil {
+		log.Printf("[ERROR] schoolfilter: %v", err)
+	}
 	if len(args) == 4 {
 		syncToken = args[3]
 	}
@@ -323,6 +413,27 @@ func (s *SchoolFilter) routes() http.Handler {
 	return mux
 }
 
+// envOrFile reads a secret setting: the variable NAME, or when it is empty the file named by NAME_FILE (a Docker
+// secret, which `docker inspect` doesn't show; surrounding white space is dropped). A missing NAME_FILE counts as not
+// set; one that can't be read is an error.
+func envOrFile(name string) (string, error) {
+	if v := os.Getenv(name); v != "" {
+		return v, nil
+	}
+	path := os.Getenv(name + "_FILE")
+	if path == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("%s_FILE: %w", name, err)
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
 // requireToken accepts only "Authorization: Bearer <DNS_SYNC_TOKEN>". With no
 // token configured the API is disabled rather than open.
 func (s *SchoolFilter) requireToken(next http.HandlerFunc) http.HandlerFunc {
@@ -392,18 +503,22 @@ func (s *SchoolFilter) handleImport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not parse hosts file", http.StatusBadRequest)
 		return
 	}
+	// Every name is checked before the lists change: a bad one leaves them as they were.
 	now := time.Now().UTC().Format(time.RFC3339)
 	for _, domain := range domains {
-		if err := s.blocklist.Add(Entry{
+		if _, err := normalizeDomain(domain); err != nil {
+			http.Error(w, "invalid imported domain", http.StatusBadRequest)
+			return
+		}
+	}
+	for _, domain := range domains {
+		_ = s.blocklist.Add(Entry{ // checked above
 			Domain:            domain,
 			IncludeSubdomains: true,
 			Reason:            "imported",
 			AddedBy:           "imported by: " + username,
 			AddedAt:           now,
-		}); err != nil {
-			http.Error(w, "invalid imported domain", http.StatusBadRequest)
-			return
-		}
+		})
 	}
 	if err := s.blocklist.Save(s.blocklistPath); err != nil {
 		log.Printf("[ERROR] schoolfilter: %v", err)
@@ -536,12 +651,12 @@ func (s *SchoolFilter) handleBlockPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Language", lang)
 	w.Header().Set("Cache-Control", "no-store") // it depends on the blocklist and ?lang=
+	// Who added the entry is not shown: the page is public, and staff login names are no visitor's business.
 	if err := blockPageTemplate.ExecuteTemplate(w, blockPageFiles[lang], struct {
 		Domain     string
 		Reason     string
-		AddedBy    string
 		Confidence *float64
-	}{host, entry.Reason, entry.AddedBy, entry.Confidence}); err != nil {
+	}{host, entry.Reason, entry.Confidence}); err != nil {
 		log.Printf("render block page: %v", err)
 	}
 }

@@ -142,7 +142,7 @@ async def test_several_units_write_a_v2_file(app, two_units, gateway_dir):
     assert by_id["default"] == {
         "id": "default", "subnet": "10.77.1.0/24", "gateway_address": "10.77.1.1",
         "peers": [{"public_key": k, "address": f"10.77.1.{16 + i}"} for i, k in enumerate(a_keys)],
-        "allow": ["10.77.1.2,any,any", "10.77.1.2,udp,53"], "dc_ip": "10.77.1.2", "dc_host": "samba-dc-default",
+        "allow": ["10.77.1.2,any,any", "10.77.1.2,udp,53"], "dc_ip": "10.77.1.2", "dc_host": "samba-dc",  # .env's DC
     }
     assert by_id["b"] == {
         "id": "b", "subnet": "10.77.2.0/24", "gateway_address": "10.77.2.1",
@@ -293,10 +293,49 @@ async def test_saving_the_settings_is_unchanged_with_one_unit(app, org):
         await module.validate_settings(s, org.id, {"subnet": "10.77.0.0/16"})
 
 
+async def test_a_subnet_overlapping_smps_own_docker_networks_is_refused(app, org, monkeypatch):
+    """The gateway ignores every later peer list (for every unit) when a tunnel subnet overlaps one of its docker
+    networks, so the settings refuse it: SMP's own network with any number of units, the units' range with several."""
+    module = app.state.registry.get("tunnel")
+    monkeypatch.delenv("SMP_DOCKER_SUBNET", raising=False)
+    async with db.sessionmaker()() as s:
+        for subnet in ("172.31.0.0/16", "172.31.255.0/27"):
+            with pytest.raises(AppError) as e:
+                await module.validate_settings(s, org.id, {"subnet": subnet})
+            assert (e.value.code, e.value.params) == ("tunnel.subnet_reserved", {"subnet": subnet, "other": "172.31.255.0/24"})
+        await module.validate_settings(s, org.id, {"subnet": "172.30.0.0/24"})  # one unit: no unit networks
+        monkeypatch.setenv("SMP_DOCKER_SUBNET", "10.200.0.0/24")  # moved in .env: that one counts
+        await module.validate_settings(s, org.id, {"subnet": "172.31.0.0/16"})
+        with pytest.raises(AppError):
+            await module.validate_settings(s, org.id, {"subnet": "10.200.0.0/16"})
+
+
+async def test_with_several_units_the_unit_network_range_is_reserved_too(app, two_units, gateway_dir, monkeypatch):
+    monkeypatch.delenv("SMP_UNIT_NETWORK_BASE", raising=False)
+    module = app.state.registry.get("tunnel")
+    c_id, b_id = two_units["c"][0], two_units["b"][0]
+    async with db.sessionmaker()() as s:
+        with pytest.raises(AppError) as e:
+            await module.validate_settings(s, c_id, {"subnet": "172.30.0.0/24"})
+        assert e.value.code == "tunnel.subnet_reserved" and e.value.params["other"] == "172.30.0.0/16"
+    # Saved before this check: only that unit is left out of the gateway's list, the others still get theirs.
+    await svc(app).render()
+    async with db.sessionmaker()() as s:
+        setting = await s.get(ModuleSetting, (b_id, "tunnel"))
+        assert setting is not None
+        setting.data = {"endpoint_lan": "192.168.1.10", "subnet": "172.30.0.0/24"}
+        await s.commit()
+        assert await unit_problem(s, b_id) == "subnet_reserved"
+        assert await unit_problem(s, two_units["a"][0]) is None
+    assert await svc(app).render() is True
+    assert [u["id"] for u in peers_json(gateway_dir)["units"]] == ["default"]
+
+
 # --------------------------------------------------------------------------- the CLI
 
 
 async def test_cli_unit_add_with_a_tunnel_subnet(org):
+    assert smp("unit", "set-hostname", "--slug", "default", "--hostname", "a.smp.tools").returncode == 0  # needed before a second unit
     r = smp("unit", "add", "--slug", "b", "--name", "B", "--hostname", "b.smp.tools", "--tunnel-subnet", "10.77.5.0/24")
     assert r.returncode == 0, r.stderr
     assert "default" in r.stderr  # the other unit has no subnet of its own: told so
@@ -321,3 +360,78 @@ async def test_cli_unit_add_with_a_tunnel_subnet(org):
             "--dc-ip", "10.77.6.5")
     assert r.returncode == 0, r.stderr
     assert ["f", "f.smp.tools", "-", "10.77.6.5", "10.77.6.0/24", "F"] in [line.split("\t") for line in smp("unit", "list").stdout.splitlines()]
+
+
+async def test_the_unit_configured_in_env_routes_to_the_main_dc(app, two_units, gateway_dir):
+    """The oldest unit without a domain of its own is the .env one: its DC is the main file's samba-dc; a unit with a
+    domain of its own has samba-dc-<slug>, and so does any other (no such container: no route rather than a wrong one)."""
+    async with db.sessionmaker()() as s:
+        unit_b = await s.get(Organization, two_units["b"][0])
+        assert unit_b is not None
+        unit_b.ad_domain = "ad.b.smp.tools"
+        await s.commit()
+    await svc(app).render()
+    by_id = {u["id"]: u for u in peers_json(gateway_dir)["units"]}
+    assert by_id["default"]["dc_host"] == "samba-dc" and by_id["b"]["dc_host"] == "samba-dc-b"
+
+
+async def test_a_key_registered_in_one_unit_is_refused_in_another(app, two_units, gateway_dir):
+    """The gateway serves every unit: another unit's computer must not take (and so cut off) a key in use."""
+    import httpx
+
+    from tests.test_agent import FakeAgent
+
+    class UnitBAgent(FakeAgent):
+        async def post(self, path: str, body: dict, **kw) -> httpx.Response:
+            raw = json.dumps(body).encode()
+            transport = httpx.ASGITransport(app=self.app, client=(self.ip, 50000))
+            async with httpx.AsyncClient(transport=transport, base_url="http://b.smp.tools") as c:
+                return await c.post(path, content=raw, headers=self.headers(path, raw))
+
+    a_keys = two_units["a"][1]
+    agent = UnitBAgent(app)
+    async with db.sessionmaker()() as s:
+        b = await s.get(Organization, two_units["b"][0])
+        assert b is not None
+        b.hostname = "b.smp.tools"
+        s.add(Device(org_id=b.id, hostname="b-new", status=DeviceStatus.ACTIVE, agent_id=agent.fingerprint,
+                     agent_public_key=agent.public_key))
+        await s.commit()
+    r = await register(agent, a_keys[0])
+    assert (r.status_code, r.json()["code"]) == (409, "tunnel.key_in_use"), r.text
+    assert (await register(agent)).status_code == 200  # a key of its own is fine
+    await svc(app).render()
+    by_id = {u["id"]: u for u in peers_json(gateway_dir)["units"]}
+    assert a_keys[0] in [p["public_key"] for p in by_id["default"]["peers"]]
+
+
+async def test_a_key_stored_in_two_units_before_stays_with_the_first(app, two_units, gateway_dir):
+    a_keys = two_units["a"][1]
+    async with db.sessionmaker()() as s:  # registered twice before registration refused it
+        peer = (await s.execute(select(TunnelPeer).where(TunnelPeer.org_id == two_units["b"][0]))).scalar_one()
+        peer.public_key = a_keys[0]
+        await s.commit()
+    await svc(app).render()
+    by_id = {u["id"]: u for u in peers_json(gateway_dir)["units"]}
+    assert a_keys[0] in [p["public_key"] for p in by_id["default"]["peers"]]
+    assert a_keys[0] not in [p["public_key"] for p in by_id["b"]["peers"]]
+
+
+async def test_the_overlap_error_does_not_name_the_other_unit(app, two_units):
+    module = app.state.registry.get("tunnel")
+    async with db.sessionmaker()() as s:
+        with pytest.raises(AppError) as e:
+            await module.validate_settings(s, two_units["c"][0], {"subnet": "10.77.2.0/25"})
+    assert e.value.code == "tunnel.subnet_overlap" and e.value.params == {"subnet": "10.77.2.0/25"}
+    assert "b" not in str(e.value.detail).split() and "10.77.2.0/24" not in str(e.value.detail)
+
+
+async def test_a_subnet_no_tunnel_can_use_is_refused(app, org):
+    module = app.state.registry.get("tunnel")
+    async with db.sessionmaker()() as s:
+        for subnet in ("127.77.0.0/16", "169.254.0.0/16", "198.18.0.0/16", "240.0.0.0/16", "0.77.0.0/16"):
+            with pytest.raises(AppError) as e:
+                await module.validate_settings(s, org.id, {"subnet": subnet})
+            assert (e.value.status_code, e.value.code) == (422, "tunnel.subnet_unusable"), subnet
+        for subnet in ("10.77.0.0/16", "172.20.0.0/16", "192.168.50.0/24", "100.100.0.0/16"):
+            await module.validate_settings(s, org.id, {"subnet": subnet})

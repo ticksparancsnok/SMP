@@ -14,6 +14,7 @@ import uuid
 import pytest
 
 from smp.core.errors import AppError
+from smp.core.events import Event
 from smp.modules.agentdns import proxy as proxy_mod
 from smp.modules.agentdns.proxy import DeviceEntry, DohProxy, _UdpQuery, query_name
 
@@ -150,6 +151,35 @@ async def test_unknown_devices_are_remembered_shorter():
     assert loads == ["k" * 64, "u" * 64, "u" * 64]
 
 
+async def test_made_up_keys_cost_one_address_only_a_few_lookups():
+    """A new random key per request would cost a database lookup each: an address gets miss_budget lookups that find
+    nothing per miss_window, then unknown keys are refused without one. Its real PCs (and other addresses) still pass."""
+    p = DohProxy()
+    now = [100.0]
+    p.clock = lambda: now[0]
+    loads: list[str] = []
+    known = entry()
+
+    async def load(fp):
+        loads.append(fp)
+        return known if fp == "k" * 64 else None
+
+    p._load = load  # type: ignore[method-assign]
+    assert await p.device("k" * 64, "192.0.2.7") is known
+    await p.on_event(Event(subject="core.device.updated", org_id=uuid.uuid4(), payload={}))  # a device event empties the cache: the real PC must be looked up again later
+    for i in range(p.miss_budget + 30):
+        assert await p.device(f"{i:064x}", "192.0.2.7") is None
+    assert len(loads) == 1 + p.miss_budget  # no lookups once over the budget
+    assert await p.device("k" * 64, "192.0.2.7") is known  # the address's real PC is not held back
+    assert await p.device("f" * 64, "198.51.100.1") is None and loads[-1] == "f" * 64  # another address is not either
+    before = len(loads)
+    for i in range(p.miss_budget + 5):  # an IPv6 client counts by its /64, whatever address in it it uses
+        await p.device(f"{i + 1000:064x}", f"2001:db8:1:2::{i + 1:x}")
+    assert len(loads) - before == p.miss_budget
+    now[0] += p.miss_window + 1  # a new window: lookups again
+    assert await p.device("e" * 64, "192.0.2.7") is None and loads[-1] == "e" * 64
+
+
 async def test_device_cache_stays_within_max_entries():
     p = DohProxy()
     p.max_entries = 3
@@ -206,8 +236,65 @@ async def test_host_name_cache_cannot_be_filled_by_strangers(monkeypatch):
 
 async def test_over_the_inflight_cap_is_503_with_retry_after():
     p = DohProxy()
-    p.inflight = p.max_inflight
+    p._inflight["a"] = p.inflight = p.max_inflight
     with pytest.raises(AppError) as e:
-        await p.resolve(("dns", 53), wire(b"a"))
+        await p.resolve(("dns", 53), wire(b"a"), "a")
     assert e.value.status_code == 503 and e.value.headers == {"Retry-After": "1"}
-    assert p.inflight == p.max_inflight  # a refused query doesn't count
+    assert p.inflight == p.max_inflight and p._inflight == {"a": p.max_inflight}  # a refused query doesn't count
+
+
+async def test_one_units_slow_sinkhole_does_not_block_the_others():
+    """The in-flight cap is per unit: unit a's queries hang, unit b's still go through."""
+    p = DohProxy()
+    p.max_inflight, p.max_inflight_total = 2, 3
+    hang = asyncio.Event()
+    asked: list[object] = []
+
+    async def address(upstream):
+        return upstream
+
+    async def udp(address, query):
+        asked.append(address)
+        if address[0] == "slow":
+            await hang.wait()
+        return answer_to(query)
+
+    p._address = address  # type: ignore[method-assign]
+    p._udp = udp  # type: ignore[method-assign]
+    slow = [asyncio.create_task(p.resolve(("slow", 53), wire(b"a", qid=i), "a")) for i in range(2)]
+    await asyncio.sleep(0)
+    with pytest.raises(AppError) as e:  # unit a's share is used up
+        await p.resolve(("slow", 53), wire(b"a"), "a")
+    assert e.value.status_code == 503
+    assert await p.resolve(("fast", 53), wire(b"b"), "b") == answer_to(wire(b"b"))  # unit b is not affected
+    assert p._inflight == {"a": 2}
+
+    blocker = asyncio.create_task(p.resolve(("slow", 53), wire(b"c"), "c"))  # the total: 3 now
+    await asyncio.sleep(0)
+    with pytest.raises(AppError):
+        await p.resolve(("fast", 53), wire(b"b"), "b")
+    hang.set()
+    await asyncio.gather(*slow, blocker)
+    assert p.inflight == 0 and p._inflight == {}
+
+
+async def test_device_cache_is_shared_out_by_unit():
+    """A unit with many PCs evicts its own entries only, and unknown keys have a cache of their own."""
+    p = DohProxy()
+    p.max_entries, p.max_unknown = 2, 2
+    loads: list[str] = []
+
+    async def load(fp):
+        loads.append(fp)
+        return None if fp.startswith("x") else entry(fp[0])
+
+    p._load = load  # type: ignore[method-assign]
+    await p.device("b1")
+    for fp in ("a1", "a2", "a3", "x1", "x2", "x3"):
+        await p.device(fp)
+    assert list(p._devices) == ["b1", "a2", "a3"]  # unit a pushed out its own oldest, not unit b's
+    assert list(p._unknown) == ["x2", "x3"]
+    loads.clear()
+    b1 = await p.device("b1")
+    assert b1 is not None and b1.org_id == "b" and await p.device("x3") is None
+    assert loads == []  # both still cached

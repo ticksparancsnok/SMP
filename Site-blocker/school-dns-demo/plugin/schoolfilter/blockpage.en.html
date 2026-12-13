@@ -33,7 +33,6 @@
     <dl>
       <dt>Requested domain</dt><dd>{{.Domain}}</dd>
       <dt>Reason</dt><dd>{{if .Reason}}{{.Reason}}{{else}}The school's content filter policy{{end}}</dd>
-      <dt>Added by</dt><dd>{{.AddedBy}}</dd>
       {{with .Confidence}}<dt>AI confidence</dt><dd>{{printf "%.2f" .}}</dd>{{end}}
     </dl>
   </main>

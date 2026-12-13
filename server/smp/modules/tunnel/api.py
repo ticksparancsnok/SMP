@@ -18,7 +18,7 @@ import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
@@ -96,6 +96,13 @@ async def register(request: Request) -> RegisterOut:
         if (net := await effective_subnet(s, found.org_id)) is None:  # several units, none of its own for this one
             raise AppError(status.HTTP_403_FORBIDDEN, "tunnel.not_enabled", "this school has no tunnel network")
 
+        # A key is one computer's, in every unit: the gateway serves all units, so a key registered in two would have to
+        # be dropped from both (another unit's computer could cut this one off by reusing its public key).
+        own_key = await s.scalar(select(TunnelPeer.public_key).where(TunnelPeer.device_id == found.id))
+        if own_key != key and await s.scalar(
+                select(TunnelPeer.id).where(TunnelPeer.public_key == key, TunnelPeer.device_id != found.id).limit(1)):
+            raise AppError(status.HTTP_409_CONFLICT, "tunnel.key_in_use", "another computer already uses this key")
+
         details: dict[str, str | bool]
         for _ in range(ALLOCATION_TRIES):
             # Looked up again each time: after a rollback the objects of the failed attempt are gone.
@@ -130,7 +137,7 @@ async def register(request: Request) -> RegisterOut:
             except IntegrityError:
                 await s.rollback()
                 taken = await s.scalar(select(TunnelPeer.id).where(
-                    TunnelPeer.org_id == found.org_id, TunnelPeer.public_key == key, TunnelPeer.device_id != found.id))
+                    TunnelPeer.public_key == key, TunnelPeer.device_id != found.id))
                 if taken is not None:  # another computer has this key: a copied image, say
                     raise AppError(status.HTTP_409_CONFLICT, "tunnel.key_in_use",
                                    "another computer already uses this key") from None
@@ -196,13 +203,27 @@ class DeviceTunnel(BaseModel):
     state: str = "off"
 
 
+# How many computers one status request may name (the Devices page asks for the rows it shows, in chunks).
+STATUS_IDS_MAX = 200
+
+
 @router.get("/status", response_model=list[DeviceTunnel])
-async def tunnel_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))) -> list[DeviceTunnel]:
+async def tunnel_status(
+    ctx: Ctx = Depends(require(READ_DEVICES, any_room=True)),
+    device_id: list[uuid.UUID] = Query(
+        default=[], max_length=STATUS_IDS_MAX, description="only these computers (repeat the parameter); none: every one"
+    ),
+) -> list[DeviceTunnel]:
     stmt = ctx.select(Device).order_by(Device.hostname)
     if (rooms := ctx.principal.rooms_with(READ_DEVICES)) is not None:  # as in the Devices list
         stmt = stmt.where(Device.room_id.in_(rooms))
+    if device_id:
+        stmt = stmt.where(Device.id.in_(device_id))
     devices = list((await ctx.db.execute(stmt)).scalars())
-    peers = {p.device_id: p for p in (await ctx.db.execute(ctx.select(TunnelPeer))).scalars()}
+    peer_rows = ctx.select(TunnelPeer)
+    if device_id:
+        peer_rows = peer_rows.where(TunnelPeer.device_id.in_(device_id))
+    peers = {p.device_id: p for p in (await ctx.db.execute(peer_rows)).scalars()}
     net = await effective_subnet(ctx.db, ctx.org_id)  # None: several units and none of its own: no tunnel
     # Nobody assigned a tunnel policy yet (the usual case): off for all, without a lookup per computer.
     any_policy = await ctx.db.scalar(
@@ -216,7 +237,8 @@ async def tunnel_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))
     for d in devices:
         peer = peers.get(d.id)
         registered = net is not None and peer is not None and allocator.in_pool(net, peer.address)
-        enabled = net is not None and any_policy and await tunnel_enabled(ctx.db, d)
+        # A retired computer has no tunnel: no policy is looked up for it.
+        enabled = net is not None and any_policy and d.status != DeviceStatus.RETIRED and await tunnel_enabled(ctx.db, d)
         out.append(DeviceTunnel(
             device_id=d.id,
             enabled=enabled,

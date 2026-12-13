@@ -23,8 +23,9 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, Query, Request, status
+from httpx import HTTPStatusError  # by name: tests replace the module `httpx` here
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import ARRAY, String, bindparam, func, or_, select, text
+from sqlalchemy import ARRAY, String, bindparam, delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +34,7 @@ from smp.core.api import Page
 from smp.core.config import get_settings
 from smp.core.context import Ctx, client_ip, require
 from smp.core.errors import AppError
+from smp.core.inputs import LIKE_ESCAPE, contains_pattern
 from smp.core.models import ModuleSetting, Organization
 from smp.core.orgs import iter_orgs
 from smp.core.uploads import read_limited
@@ -141,6 +143,21 @@ class SyncStatusOut(BaseModel):
     # The block page's default language (DNS settings; admins change it on the Site
     # blocker page, visitors can switch it on the page itself).
     block_page_language: Literal["hu", "en"] = "hu"
+    max_entries: int = imports.MAX_BLOCKLIST_ENTRIES  # the most `entries` may be (hand-added and imported)
+    # The sinkhole refused the last sync as too big (it keeps its older lists): remove imports until it fits.
+    sync_too_large: bool = False
+
+
+class ImportBatchOut(BaseModel):
+    """One import on the blocklist: its entries share addedBy and addedAt."""
+
+    addedBy: str
+    addedAt: datetime
+    entries: int
+
+
+class DeletedOut(BaseModel):
+    deleted: int
 
 
 def row_to_out(row: DnsBlocklistEntry, allow: dict | None = None) -> EntryOut:
@@ -346,10 +363,12 @@ async def heal_sinkholes(registry) -> list[uuid.UUID]:
     from smp.core.orgs import feature_enabled, iter_orgs  # ruff: ignore[import-outside-top-level]
 
     async with db.sessionmaker()() as s:
-        units = [(o.id, await sinkhole_target(s, o.id)) for o in await iter_orgs(s) if feature_enabled(registry, o, "dns")]
+        units = [o.id for o in await iter_orgs(s) if feature_enabled(registry, o, "dns")]
     healed = []
-    for org_id, target in units:
+    for org_id in units:
         try:
+            async with db.sessionmaker()() as s:
+                target = await sinkhole_target(s, org_id)  # a unit without a sinkhole of its own is skipped (below)
             error = await sinkhole_load_error(target)
             if error is None:
                 continue
@@ -372,12 +391,30 @@ async def sinkhole_state(target: SinkholeTarget) -> tuple[int, int, str, tuple[s
     return int(data["entries"]), int(data["allowlist"]), str(data["blockPageLanguage"]), tuple(data.get("upstreams") or ())
 
 
+class SyncTooLarge(httpx.HTTPError):
+    """The sinkhole refused the lists as too big (413). Sending the same lists again would be refused the same way."""
+
+
 _sync_locks: dict[uuid.UUID, asyncio.Lock] = {}
 # What each school's sinkhole was last sent (SyncPayload.state()): tells an agentdns settings change that matters to it
 # from one that does not, and lets resync_all notice a sinkhole that lost its lists. None: the last push failed, so one
 # is owed. Missing: unknown (the server just started), so the first resync_all pushes.
 _pushed: dict[uuid.UUID, tuple[int, int, str, tuple[str, ...]] | None] = {}
 RESYNC_S = 60.0  # how often resync_all looks at the sinkholes: one small GET each while nothing is wrong
+# Units whose sinkhole refused their lists as too big -> their counts then (list_counts). resync_all does not build and
+# send them again until the counts change: a change of the lists (or of their size) is needed for a different answer.
+_too_large: dict[uuid.UUID, tuple[int, int]] = {}
+
+_COUNT_SQL = text("""
+    SELECT (SELECT count(*) FROM dns_blocklist_entries b WHERE b.org_id = :org),
+           (SELECT count(*) FROM dns_allowlist_entries a WHERE a.org_id = :org)
+""")
+
+
+async def list_counts(s: AsyncSession, org_id: uuid.UUID) -> tuple[int, int]:
+    """How many rows the unit's blocklist and allowlist have (cheap, unlike sync_payload)."""
+    n_block, n_allow = (await s.execute(_COUNT_SQL, {"org": org_id})).one()
+    return int(n_block), int(n_allow)
 
 
 async def sync_org(org_id: uuid.UUID) -> None:
@@ -386,13 +423,23 @@ async def sync_org(org_id: uuid.UUID) -> None:
     lock = _sync_locks.setdefault(org_id, asyncio.Lock())
     async with lock:
         async with db.sessionmaker()() as s:
+            counts = await list_counts(s, org_id)
             payload = await sync_payload(s, org_id)
             target = await sinkhole_target(s, org_id)
         try:
             await push_to_sinkhole(payload, target)
-        except Exception:
+        except HTTPStatusError as e:
             _pushed[org_id] = None  # resync_all retries; the sinkhole keeps its old lists until then
+            if e.response.status_code == status.HTTP_413_CONTENT_TOO_LARGE:
+                _too_large[org_id] = counts
+                log.error("DNS sinkhole of unit %s refused its lists as too big (%d blocklist entries): it keeps its "
+                          "older lists until imports are removed", org_id, payload.entries)
+                raise SyncTooLarge(str(e)) from e
             raise
+        except Exception:
+            _pushed[org_id] = None
+            raise
+        _too_large.pop(org_id, None)
         _pushed[org_id] = payload.state()
 
 
@@ -408,32 +455,87 @@ async def upstreams_changed(org_id: uuid.UUID) -> bool:
 async def resync_all() -> None:
     """Push to every school's sinkhole that is not known to hold what we last sent: after a failed push, after the
     server's start, and when a sinkhole came back without its lists (no data volume) or was changed by another
-    process (`smp dns-sync`). A sinkhole that does not answer is skipped quietly until it does. Never raises.
+    process (`smp dns-sync`). A sinkhole that does not answer is skipped quietly until it does. The units are
+    looked at side by side, so one slow sinkhole does not hold up the others. Never raises.
     shortcut: only the counts, the language and the servers are compared, so a failed push is always retried,
     but a same-size change made behind our back is not noticed; `smp dns-sync` fixes that."""
     async with db.sessionmaker()() as s:
         orgs = await iter_orgs(s)
-    for org in orgs:
-        try:
+    await asyncio.gather(*(_resync_one(org) for org in orgs))
+
+
+async def _resync_one(org: Organization) -> None:
+    """resync_all for one unit. Never raises."""
+    try:
+        async with db.sessionmaker()() as s:
+            target = await sinkhole_target(s, org.id)
+        held = await sinkhole_state(target)
+    except (httpx.HTTPError, ValueError, KeyError) as e:  # no sinkhole of its own, unreachable, or not its answer
+        log.debug("DNS sinkhole of %s not checked: %s", org.slug, e)
+        return
+    if _pushed.get(org.id) == held:  # (None and missing never equal a state)
+        return
+    try:
+        if org.id in _too_large:  # refused as too big: only lists of another size can get a different answer
             async with db.sessionmaker()() as s:
-                target = await sinkhole_target(s, org.id)
-            held = await sinkhole_state(target)
-        except (httpx.HTTPError, ValueError, KeyError) as e:  # no sinkhole of its own, unreachable, or not its answer
-            log.debug("DNS sinkhole of %s not checked: %s", org.slug, e)
-            continue
-        if _pushed.get(org.id) == held:  # (None and missing never equal a state)
-            continue
-        try:
-            await sync_org(org.id)
-            log.info("DNS sinkhole of %s resynchronised", org.slug)
-        except Exception as e:  # noqa: BLE001 - one school's trouble must not stop the others
-            log.warning("DNS sinkhole of %s: resynchronising failed: %s", org.slug, e)
+                if await list_counts(s, org.id) == _too_large[org.id]:
+                    return
+        await sync_org(org.id)
+        log.info("DNS sinkhole of %s resynchronised", org.slug)
+    except Exception as e:  # noqa: BLE001 - one school's trouble must not stop the others
+        log.warning("DNS sinkhole of %s: resynchronising failed: %s", org.slug, e)
+
+
+# How long a list edit waits for its push before it answers. The change is saved either way; a push that takes longer
+# (a slow or stalled sinkhole) goes on in the background, and a failed one is repeated by resync_all within a minute.
+SYNC_WAIT_S = 10.0
+_edit_locks: dict[uuid.UUID, asyncio.Lock] = {}
+# Per unit, the push for edits that has not started yet: edits made while an earlier push still runs share it (it reads
+# the lists when its turn comes, so it carries all of them), instead of queueing one push each behind a slow sinkhole.
+_waiting: dict[uuid.UUID, asyncio.Task[None]] = {}
+_running: set[asyncio.Task[None]] = set()  # pushes nobody waits for any more (kept until done)
+
+
+async def _push_for_edits(org_id: uuid.UUID) -> None:
+    async with _edit_locks.setdefault(org_id, asyncio.Lock()):
+        _waiting.pop(org_id, None)  # from here on this push may have read the lists: a later edit needs another one
+        await sync_org(org_id)  # looked up at call time (tests replace sync_org)
+
+
+def _push_finished(task: asyncio.Task[None]) -> None:
+    _running.discard(task)
+    if not task.cancelled() and (exc := task.exception()) is not None:
+        log.warning("DNS sinkhole push after a list change failed (retried within a minute): %s", exc)
+
+
+def push_soon(org_id: uuid.UUID) -> asyncio.Task[None]:
+    """The push that will carry every change committed so far: the one already waiting, or a new one."""
+    task = _waiting.get(org_id)
+    if task is None:
+        task = asyncio.get_running_loop().create_task(_push_for_edits(org_id), name=f"dns-sync-{org_id}")
+        _waiting[org_id] = task
+        _running.add(task)
+        task.add_done_callback(_push_finished)
+    return task
 
 
 async def sync_sinkhole(ctx: Ctx) -> None:
-    """After a change (committed): push the school's full state (also: `smp dns-sync`)."""
+    """After a change (committed): push the school's full state (also: `smp dns-sync`). Waits for the push at most
+    SYNC_WAIT_S; a slower one goes on in the background and the change is answered as saved."""
+    task = push_soon(ctx.org_id)
+    done, _ = await asyncio.wait({task}, timeout=SYNC_WAIT_S)
+    if not done:
+        log.info("DNS sinkhole of unit %s is slow: the list change was saved and is pushed in the background", ctx.org_id)
+        return
     try:
-        await sync_org(ctx.org_id)
+        task.result()
+    except SyncTooLarge as exc:
+        raise AppError(
+            status.HTTP_502_BAD_GATEWAY,
+            "dns.sync_too_large",
+            "the change was saved, but the lists are too big for the DNS sinkhole, which keeps its older lists: "
+            "remove imported lists",
+        ) from exc
     except httpx.HTTPError as exc:
         raise AppError(
             status.HTTP_502_BAD_GATEWAY,
@@ -477,12 +579,12 @@ async def list_blocklist(
     so it is never sent whole (the sinkhole gets it through sync_payload())."""
     stmt = ctx.select(DnsBlocklistEntry)
     if q and (q := q.strip()):
-        like = f"%{q}%"
+        like = contains_pattern(q)  # q's own % and _ match only themselves
         stmt = stmt.where(
             or_(
-                DnsBlocklistEntry.domain.ilike(like),
-                DnsBlocklistEntry.reason.ilike(like),
-                DnsBlocklistEntry.added_by.ilike(like),
+                DnsBlocklistEntry.domain.ilike(like, escape=LIKE_ESCAPE),
+                DnsBlocklistEntry.reason.ilike(like, escape=LIKE_ESCAPE),
+                DnsBlocklistEntry.added_by.ilike(like, escape=LIKE_ESCAPE),
             )
         )
     total = await ctx.db.scalar(stmt.with_only_columns(func.count()).order_by(None))
@@ -491,9 +593,20 @@ async def list_blocklist(
     return Page(items=[row_to_out(row, allow) for row in rows.scalars()], total=total or 0)
 
 
+def _full(entries: int) -> AppError:
+    return AppError(
+        status.HTTP_422_UNPROCESSABLE_CONTENT, "dns.blocklist_full",
+        f"the blocklist has {entries} entries, the most it may have: remove an import first",
+        max=imports.MAX_BLOCKLIST_ENTRIES, entries=entries,
+    )
+
+
 @router.post("/blocklist", response_model=EntryOut, status_code=201)
 async def create_entry(body: EntryIn, ctx: Ctx = Depends(require(WRITE))):
     domain = _valid_domain(body.domain)
+    entries = await ctx.db.scalar(select(func.count()).where(DnsBlocklistEntry.org_id == ctx.org_id)) or 0
+    if entries >= imports.MAX_BLOCKLIST_ENTRIES:
+        raise _full(entries)
     allow = by_domain(await _allowlist(ctx))
     if (covering := match(domain, allow)) is not None:
         raise AppError(
@@ -523,6 +636,48 @@ async def create_entry(body: EntryIn, ctx: Ctx = Depends(require(WRITE))):
     await ctx.commit()
     await sync_sinkhole(ctx)
     return row_to_out(row, allow)
+
+
+# Before /blocklist/{entry_id}: the same method and prefix.
+_IMPORTED = DnsBlocklistEntry.added_by.startswith(imports.IMPORTED_BY, autoescape=True)
+
+
+@router.get("/blocklist/import-batches", response_model=list[ImportBatchOut])
+async def list_import_batches(ctx: Ctx = Depends(require(READ))) -> list[ImportBatchOut]:
+    """The imports on the blocklist, newest first: one row per import (its entries share addedBy and addedAt), with
+    how many of its entries are still there."""
+    rows = await ctx.db.execute(
+        select(DnsBlocklistEntry.added_by, DnsBlocklistEntry.added_at, func.count())
+        .where(DnsBlocklistEntry.org_id == ctx.org_id, _IMPORTED)
+        .group_by(DnsBlocklistEntry.added_by, DnsBlocklistEntry.added_at)
+        .order_by(DnsBlocklistEntry.added_at.desc(), DnsBlocklistEntry.added_by)
+        .limit(1000)
+    )
+    return [ImportBatchOut(addedBy=by, addedAt=at, entries=n) for by, at, n in rows]
+
+
+@router.delete("/blocklist/import-batches", response_model=DeletedOut)
+async def delete_import_batch(
+    ctx: Ctx = Depends(require(WRITE)),
+    added_by: str = Query(..., min_length=1, max_length=200, description="addedBy of the import (list_import_batches)"),
+    added_at: datetime = Query(..., description="addedAt of the import"),
+) -> DeletedOut:
+    """Remove every entry one import added that is still on the blocklist (hand-added entries are never touched)."""
+    result = await ctx.db.execute(
+        delete(DnsBlocklistEntry)
+        .where(DnsBlocklistEntry.org_id == ctx.org_id, _IMPORTED, DnsBlocklistEntry.added_by == added_by,
+               DnsBlocklistEntry.added_at == added_at)
+        .execution_options(synchronize_session=False)
+    )
+    deleted = result.rowcount or 0  # type: ignore[attr-defined]
+    if not deleted:
+        raise AppError(status.HTTP_404_NOT_FOUND, "not_found", "import not found", entity="import")
+    ctx.audit("dns.blocklist.import_delete", None, {"addedBy": added_by, "addedAt": added_at.isoformat(), "deleted": deleted},
+              target_type="dns_blocklist")
+    ctx.emit("dns.blocklist.updated", {"deleted": deleted})
+    await ctx.commit()
+    await sync_sinkhole(ctx)
+    return DeletedOut(deleted=deleted)
 
 
 @router.delete("/blocklist/{entry_id}", status_code=204)
@@ -693,10 +848,12 @@ async def check_domain(domain: str, ctx: Ctx = Depends(require(READ))) -> dict:
 async def sync_status(ctx: Ctx = Depends(require(READ))):
     count = await ctx.db.scalar(select(func.count()).where(DnsBlocklistEntry.org_id == ctx.org_id))
     allowed = await ctx.db.scalar(select(func.count()).where(DnsAllowlistEntry.org_id == ctx.org_id))
+    language = (await _dns_settings(ctx.db, ctx.org_id)).block_page_language
     sinkhole_url = ""
     try:
         target = await sinkhole_target(ctx.db, ctx.org_id)
         sinkhole_url = target.url
+        await ctx.db.rollback()  # read only: the connection goes back to the pool while the sinkhole is asked (up to 3 s)
         sync_configured = await sinkhole_answers(target)
     except httpx.HTTPError:  # SinkholeNotConfigured
         sync_configured = False
@@ -706,5 +863,7 @@ async def sync_status(ctx: Ctx = Depends(require(READ))):
         builtin_blocklist=list(BUILTIN_BLOCKLIST),
         sinkhole_url=sinkhole_url,
         sync_configured=sync_configured,
-        block_page_language=(await _dns_settings(ctx.db, ctx.org_id)).block_page_language,
+        block_page_language=language,
+        max_entries=imports.MAX_BLOCKLIST_ENTRIES,
+        sync_too_large=ctx.org_id in _too_large,
     )

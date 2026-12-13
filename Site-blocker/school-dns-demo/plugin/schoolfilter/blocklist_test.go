@@ -116,7 +116,7 @@ func TestPrivateDNSDefaultsAreBlockedAndAllowlistCanOverride(t *testing.T) {
 	if err := list.Replace(nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	for _, domain := range []string{"dns.google", "mozilla.cloudflare-dns.com", "mask.icloud.com", "sub.mask-h2.icloud.com"} {
+	for _, domain := range []string{"dns.google", "mozilla.cloudflare-dns.com", "mask.icloud.com", "sub.mask-h2.icloud.com", "dns.mullvad.net", "adblock.dns.mullvad.net", "doh.dns.sb", "dns.alidns.com"} {
 		if _, blocked := list.Match(domain); !blocked {
 			t.Errorf("%s should be blocked by default", domain)
 		}
@@ -423,4 +423,107 @@ func TestUnloadableBlocklistKeepsDNSUp(t *testing.T) {
 	if reloaded, err := LoadBlocklist(path); err != nil || reloaded.Count() != 1 {
 		t.Errorf("after the sync the file must load: %v", err)
 	}
+}
+
+func TestSetupReadsTheHTTPAddressNextToASyncToken(t *testing.T) {
+	t.Setenv("BLOCKLIST_PATH", filepath.Join(t.TempDir(), "blocklist.json"))
+	t.Setenv("SINKHOLE_IP", "")
+	c := caddy.NewTestController("dns", "schoolfilter blocklist.json 127.0.0.1 127.0.0.1:18080 secret-token")
+	if err := setup(c); err != nil {
+		t.Fatal(err)
+	}
+	plugins := dnsserver.GetConfig(c).Plugin
+	filter, ok := plugins[len(plugins)-1](nil).(*SchoolFilter)
+	if !ok {
+		t.Fatal("setup added no schoolfilter")
+	}
+	if filter.httpAddr != "127.0.0.1:18080" || filter.syncToken != "secret-token" {
+		t.Errorf("httpAddr %q, token %q: want the Corefile's", filter.httpAddr, filter.syncToken)
+	}
+}
+
+func TestSetupReadsTheSyncTokenFromAFile(t *testing.T) {
+	t.Setenv("BLOCKLIST_PATH", filepath.Join(t.TempDir(), "blocklist.json"))
+	t.Setenv("SINKHOLE_IP", "")
+	token := filepath.Join(t.TempDir(), "dns_sync_token")
+	if err := os.WriteFile(token, []byte("from-the-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setupToken := func() string {
+		c := caddy.NewTestController("dns", "schoolfilter blocklist.json 127.0.0.1 127.0.0.1:18080")
+		if err := setup(c); err != nil {
+			t.Fatal(err)
+		}
+		plugins := dnsserver.GetConfig(c).Plugin
+		filter, ok := plugins[len(plugins)-1](nil).(*SchoolFilter)
+		if !ok {
+			t.Fatal("setup added no schoolfilter")
+		}
+		return filter.syncToken
+	}
+	t.Setenv("DNS_SYNC_TOKEN", "")
+	t.Setenv("DNS_SYNC_TOKEN_FILE", token)
+	if got := setupToken(); got != "from-the-file" {
+		t.Errorf("token %q: want the file's, without the line break", got)
+	}
+	t.Setenv("DNS_SYNC_TOKEN", "from-the-variable")
+	if got := setupToken(); got != "from-the-variable" {
+		t.Errorf("token %q: the variable wins over the file", got)
+	}
+	t.Setenv("DNS_SYNC_TOKEN", "")
+	t.Setenv("DNS_SYNC_TOKEN_FILE", filepath.Join(t.TempDir(), "missing"))
+	if got := setupToken(); got != "" {
+		t.Errorf("token %q: a missing file is no token (the API stays disabled)", got)
+	}
+}
+
+func TestHostsFilesInIPv6AndLoopbackFormImport(t *testing.T) {
+	hosts := `:: ads.example
+::1 v6.example
+127.0.0.2 lo.example
+::1 localhost ip6-localhost ip6-loopback
+ff02::1 ip6-allnodes
+0.0.0.0 0.0.0.0
+`
+	domains, err := ParseHosts(strings.NewReader(hosts))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"ads.example", "v6.example", "lo.example"}
+	if !reflect.DeepEqual(domains, want) {
+		t.Fatalf("ParseHosts() = %#v, want %#v", domains, want)
+	}
+}
+
+func TestImportedNamesAreNamesTheListsAccept(t *testing.T) {
+	content := "||..^\n|.\n||.^\n..\n||a..b.example^\n0.0.0.0 .lead.example\nok.example\n"
+	domains, err := ParseHosts(strings.NewReader(content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"ok.example"}; !reflect.DeepEqual(domains, want) {
+		t.Fatalf("ParseHosts() = %#v, want %#v", domains, want)
+	}
+	for _, d := range domains {
+		if _, err := normalizeDomain(d); err != nil {
+			t.Errorf("%q: %v", d, err)
+		}
+	}
+}
+
+func FuzzImportedNamesAreAccepted(f *testing.F) {
+	for _, seed := range []string{"||..^", "0.0.0.0 a.example", ":: x.y", "|.", "a..b"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, line string) {
+		domains, err := ParseHosts(strings.NewReader(line))
+		if err != nil {
+			return
+		}
+		for _, d := range domains {
+			if normalized, err := normalizeDomain(d); err != nil || normalized != d {
+				t.Errorf("ParseHosts(%q) gave %q, which the lists refuse", line, d)
+			}
+		}
+	})
 }

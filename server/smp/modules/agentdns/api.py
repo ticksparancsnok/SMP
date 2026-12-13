@@ -16,18 +16,20 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from smp.core.context import Ctx, require
+from smp.core.context import Ctx, client_ip, require
 from smp.core.errors import AppError
-from smp.core.models import Device, Policy, PolicyAssignment
+from smp.core.models import Device, DeviceStatus, Policy, PolicyAssignment
+from smp.modules.agent import crypto
 from smp.modules.agent.api import _json
 from smp.modules.agentdns import KIND, AgentDnsModule, effective_policy, load_settings, unfiltered_target
-from smp.modules.agentdns.proxy import MAX_QUERY, DohProxy, blocked_answer, check_query
+from smp.modules.agentdns.proxy import MAX_QUERY, DohProxy, blocked_answer, check_query, unauthorized
 
 router = APIRouter()
 
@@ -36,7 +38,7 @@ router = APIRouter()
 READ_DEVICES = "core.devices.read"
 CONTENT_TYPE = "application/dns-message"
 MAX_STATE = 4096  # bytes: the report is a few short fields
-MAX_REPORTS = 20_000  # devices kept in memory (AgentDnsModule.reports)
+MAX_REPORTS = 20_000  # devices kept in memory (AgentDnsModule.reports); when full, the biggest unit gives way
 REPORT_GRACE = 11 * 60.0  # seconds after the server's start: the agents' 10-minute report interval and a minute more
 
 
@@ -69,7 +71,7 @@ async def query(request: Request) -> Response:
     proxy = _proxy(request)
     body = await _read_body(request)
     path = request.url.path + (f"?{request.url.query}" if request.url.query else "")
-    entry = await proxy.authenticate(request.method, path, request.headers, body)
+    entry = await proxy.authenticate(request.method, path, request.headers, body, client=client_ip(request))
     if not entry.enabled:
         raise AppError(status.HTTP_403_FORBIDDEN, "agentdns.not_enabled", "DNS filtering is not enabled for this computer")
     try:
@@ -78,11 +80,11 @@ async def query(request: Request) -> Response:
         raise AppError(status.HTTP_400_BAD_REQUEST, "agentdns.bad_query", str(e)) from None
     answer = None
     if entry.unfiltered is not None:  # a staff PC: the unfiltered upstream, the filtered path when that fails
-        answer = await proxy.resolve_unfiltered(entry.unfiltered, body)
+        answer = await proxy.resolve_unfiltered(entry.unfiltered, body, entry.org_id)
     if answer is None:  # not unfiltered (or the unfiltered path failed): the extra block list of its place, then the sinkhole
         answer = blocked_answer(body, entry.extra_block) if entry.extra_block else None
     if answer is None:
-        answer = await proxy.resolve(entry.upstream, body)
+        answer = await proxy.resolve(entry.upstream, body, entry.org_id)
     return Response(answer, media_type=CONTENT_TYPE, headers={"Cache-Control": "no-store"})
 
 
@@ -92,6 +94,8 @@ class StateIn(BaseModel):
     route: str | None = Field(None, max_length=16)  # lan | tunnel | doh
     unfiltered: bool = False
     config_version: str | None = Field(None, max_length=64)
+    # Browser block list entries the agent dropped (it keeps the rest); newer agents only, empty when none.
+    browser_list_problem: str | None = Field(None, max_length=500)
 
 
 class Reported(StateIn):
@@ -102,16 +106,39 @@ class Reported(StateIn):
 @router.post("/agent/state", status_code=status.HTTP_204_NO_CONTENT, include_in_schema=False)
 async def report_state(request: Request) -> Response:
     """The agent's own view of its resolver (it sends this on every change and every 10 minutes). Signed
-    like a query; the latest report per device is kept in memory."""
+    like a query (over the path with its query string), and, unlike a query, refused when the same signed request
+    comes again (the agent module's replay guard, as for every other agent request); the latest report per
+    device is kept in memory."""
     proxy = _proxy(request)
     body = await _read_body(request, MAX_STATE)
-    entry = await proxy.authenticate(request.method, request.url.path, request.headers, body)
+    path = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    entry = await proxy.authenticate(request.method, path, request.headers, body)
+    _first_time(request)
     reports = _module(request).reports
     reports.pop(entry.device_id, None)  # re-inserted last: the oldest go first when full
     reports[entry.device_id] = Reported(**_json(body, StateIn).model_dump(), received_at=datetime.now(UTC), org_id=entry.org_id)
-    while len(reports) > MAX_REPORTS:
-        del reports[next(iter(reports))]
+    if len(reports) > MAX_REPORTS:
+        _make_room(reports)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def _first_time(request: Request) -> None:
+    """401 unless this request's signature is new (the agent module's replay guard, shared with every agent
+    endpoint that changes something)."""
+    key = crypto.replay_key(request.headers.get("x-smp-signature", ""))
+    if key is None or not request.app.state.registry.get("agent").replay.first_time(key.hex()):
+        raise unauthorized("replayed")
+
+
+def _make_room(reports: dict[uuid.UUID, Reported]) -> None:
+    """Drop the oldest reports of the unit that has the most, until MAX_REPORTS are left: a unit with many PCs
+    never pushes out the reports of a smaller one."""
+    counts = Counter(r.org_id for r in reports.values())
+    while len(reports) > MAX_REPORTS:
+        biggest = counts.most_common(1)[0][0]
+        oldest = next(d for d, r in reports.items() if r.org_id == biggest)
+        del reports[oldest]
+        counts[biggest] -= 1
 
 
 # --------------------------------------------------------------------------- status
@@ -128,11 +155,22 @@ class DeviceDns(BaseModel):
     awaiting_report: bool = False
 
 
+# How many computers one status request may name (the Devices page asks for the rows it shows, in chunks).
+STATUS_IDS_MAX = 200
+
+
 @router.get("/status", response_model=list[DeviceDns])
-async def dns_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))) -> list[DeviceDns]:
+async def dns_status(
+    ctx: Ctx = Depends(require(READ_DEVICES, any_room=True)),
+    device_id: list[uuid.UUID] = Query(
+        default=[], max_length=STATUS_IDS_MAX, description="only these computers (repeat the parameter); none: every one"
+    ),
+) -> list[DeviceDns]:
     stmt = ctx.select(Device).order_by(Device.hostname)
     if (rooms := ctx.principal.rooms_with(READ_DEVICES)) is not None:  # as in the Devices list
         stmt = stmt.where(Device.room_id.in_(rooms))
+    if device_id:
+        stmt = stmt.where(Device.id.in_(device_id))
     devices = list((await ctx.db.execute(stmt)).scalars())
     # Nobody assigned the policy yet (the usual case): off for all, without a lookup per computer.
     any_policy = await ctx.db.scalar(
@@ -145,7 +183,8 @@ async def dns_status(ctx: Ctx = Depends(require(READ_DEVICES, any_room=True))) -
     grace = time.monotonic() - module.started < REPORT_GRACE
     out: list[DeviceDns] = []
     for d in devices:
-        policy = await effective_policy(ctx.db, d) if any_policy else None
+        # A retired computer runs no resolver: no policy is looked up for it.
+        policy = await effective_policy(ctx.db, d) if any_policy and d.status != DeviceStatus.RETIRED else None
         on = policy is not None and policy.enabled
         unfiltered = (policy is not None and on and settings is not None
                       and await unfiltered_target(ctx.db, ctx.registry, d, settings) is not None)

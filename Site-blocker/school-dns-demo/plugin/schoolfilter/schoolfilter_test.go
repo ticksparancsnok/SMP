@@ -418,14 +418,78 @@ func TestUpstreamsAcceptBracketedIPv6(t *testing.T) {
 
 func TestHealthyFirstMovesARecentlyDeadServerLast(t *testing.T) {
 	now := time.Now()
-	upstreamDown.Store("10.0.0.1:53", now.Add(upstreamDownFor))
-	upstreamDown.Store("10.0.0.3:53", now.Add(-time.Second)) // expired
-	defer upstreamDown.Delete("10.0.0.1:53")
-	defer upstreamDown.Delete("10.0.0.3:53")
+	for i := 0; i < upstreamDownAfter; i++ {
+		noReply("10.0.0.1:53", now)
+		noReply("10.0.0.3:53", now.Add(-upstreamDownFor-time.Second)) // long ago: expired
+	}
+	defer replied("10.0.0.1:53")
+	defer replied("10.0.0.3:53")
 	got := healthyFirst([]string{"10.0.0.1:53", "10.0.0.2:53", "10.0.0.3:53"}, now)
 	want := []string{"10.0.0.2:53", "10.0.0.3:53", "10.0.0.1:53"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestOneMissedReplyDoesNotMarkAServerDown(t *testing.T) {
+	now := time.Now()
+	defer replied("10.0.0.9:53")
+	for i := 1; i < upstreamDownAfter; i++ {
+		noReply("10.0.0.9:53", now)
+		if got := healthyFirst([]string{"10.0.0.9:53", "10.0.0.8:53"}, now); got[0] != "10.0.0.9:53" {
+			t.Fatalf("after %d missed replies the server is asked last already: %v", i, got)
+		}
+	}
+	noReply("10.0.0.9:53", now)
+	if got := healthyFirst([]string{"10.0.0.9:53", "10.0.0.8:53"}, now); got[0] != "10.0.0.8:53" {
+		t.Fatalf("after %d missed replies in a row: %v, want it last", upstreamDownAfter, got)
+	}
+	replied("10.0.0.9:53") // one answer: healthy again
+	if got := healthyFirst([]string{"10.0.0.9:53", "10.0.0.8:53"}, now); got[0] != "10.0.0.9:53" {
+		t.Fatalf("a server that answered again is still last: %v", got)
+	}
+}
+
+// serve: ServeDNS's rcode and what it wrote (nil: nothing, CoreDNS then answers with the rcode).
+func serve(s *SchoolFilter, name string) (int, *dns.Msg) {
+	q := new(dns.Msg)
+	q.SetQuestion(name, dns.TypeA)
+	w := &testDNSResponseWriter{}
+	rcode, _ := s.ServeDNS(context.Background(), w, q)
+	return rcode, w.msg
+}
+
+func TestNXDOMAINFromTheSecondaryIsNotTrustedWhileThePrimaryGivesNoReply(t *testing.T) {
+	old := upstreamTimeout
+	upstreamTimeout = 200 * time.Millisecond
+	defer func() { upstreamTimeout = old }()
+	dead, err := net.ListenPacket("udp", "127.0.0.1:0") // the domain controller, too slow to answer
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dead.Close()
+	defer replied(dead.LocalAddr().String())
+	public, publicHits := fakeUpstream(t, "", dns.RcodeNameError) // knows nothing of the AD zone
+	s := &SchoolFilter{blocklist: &Blocklist{entries: map[string]Entry{}, allow: map[string]Entry{}}}
+	if err := s.blocklist.SetUpstreams([]string{dead.LocalAddr().String(), public}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if rcode, m := serve(s, "dc.school.lan."); rcode != dns.RcodeServerFailure || m != nil {
+			t.Fatalf("query %d: rcode %d, reply %v; want SERVFAIL (the name may exist on the primary)", i, rcode, m)
+		}
+	}
+	if publicHits.Load() != 2 {
+		t.Errorf("the untrusted NXDOMAIN was cached: the secondary was asked %d times, want 2", publicHits.Load())
+	}
+
+	// The primary answered (SERVFAIL here): the secondary's NXDOMAIN is the answer.
+	failing, _ := fakeUpstream(t, "", dns.RcodeServerFailure)
+	if err := s.blocklist.SetUpstreams([]string{failing, public}); err != nil {
+		t.Fatal(err)
+	}
+	if rcode, m := serve(s, "nothing.example."); rcode != dns.RcodeSuccess || m == nil || m.Rcode != dns.RcodeNameError {
+		t.Errorf("primary SERVFAIL, secondary NXDOMAIN: rcode %d, reply %v; want the NXDOMAIN", rcode, m)
 	}
 }
 
@@ -624,5 +688,134 @@ func TestAnswerCache(t *testing.T) {
 	}
 	if c.get(key, "up", q, now) != nil {
 		t.Error("an EDNS answer was given to a question without EDNS")
+	}
+}
+
+func TestBlockedNamesGetNoRealAnswerForAnyQueryType(t *testing.T) {
+	s := &SchoolFilter{blocklist: NewBlocklist(), sinkhole: net.ParseIP("10.0.0.9")}
+	if err := s.blocklist.Add(Entry{Domain: "blocked.example", IncludeSubdomains: true}); err != nil {
+		t.Fatal(err)
+	}
+	upstream, hits := fakeUpstream(t, "10.0.0.1", dns.RcodeSuccess)
+	if err := s.blocklist.SetUpstreams([]string{upstream}); err != nil {
+		t.Fatal(err)
+	}
+	for _, qtype := range []uint16{dns.TypeCNAME, dns.TypeMX, dns.TypeTXT, dns.TypeANY, dns.TypeNS, dns.TypeSOA, dns.TypeSRV} {
+		q := new(dns.Msg)
+		q.SetQuestion("www.blocked.example.", qtype)
+		w := &testDNSResponseWriter{}
+		if _, err := s.ServeDNS(context.Background(), w, q); err != nil {
+			t.Fatal(err)
+		}
+		if w.msg == nil || w.msg.Rcode != dns.RcodeSuccess || len(w.msg.Answer) != 0 {
+			t.Errorf("%s: %v, want an empty NOERROR answer", dns.TypeToString[qtype], w.msg)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Errorf("a blocked name went upstream %d times", hits.Load())
+	}
+	// AAAA is the unspecified address, not the client's own loopback.
+	q := new(dns.Msg)
+	q.SetQuestion("blocked.example.", dns.TypeAAAA)
+	w := &testDNSResponseWriter{}
+	if _, err := s.ServeDNS(context.Background(), w, q); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.msg.Answer) != 1 || !w.msg.Answer[0].(*dns.AAAA).AAAA.Equal(net.IPv6unspecified) {
+		t.Errorf("AAAA: %v, want ::", w.msg)
+	}
+}
+
+// aliasUpstream answers every query with a CNAME of the name to target, and target's address.
+func aliasUpstream(t *testing.T, target string) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		name := r.Question[0].Name
+		m.Answer = []dns.RR{
+			&dns.CNAME{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 60}, Target: target},
+			&dns.A{Hdr: dns.RR_Header{Name: target, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("10.0.0.7")},
+		}
+		_ = w.WriteMsg(m)
+	})}
+	started := make(chan struct{})
+	srv.NotifyStartedFunc = func() { close(started) }
+	go func() { _ = srv.ActivateAndServe() }()
+	<-started
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return pc.LocalAddr().String()
+}
+
+func TestAnAliasOfABlockedNameIsBlocked(t *testing.T) {
+	s := &SchoolFilter{blocklist: NewBlocklist(), sinkhole: net.ParseIP("10.0.0.9")}
+	if err := s.blocklist.apply(blocklistFile{
+		Entries:   []Entry{{Domain: "blocked.example", IncludeSubdomains: true, AddedBy: "admin", AddedAt: "2026-11-22T00:00:00Z"}},
+		Allowlist: []Entry{{Domain: "allowed.example", IncludeSubdomains: true, AddedBy: "admin", AddedAt: "2026-11-22T00:00:00Z"}},
+		Upstreams: []string{aliasUpstream(t, "cdn.blocked.example.")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // the second answer comes from the cache: checked all the same
+		if m := ask(t, s, "mirror.example."); len(m.Answer) != 1 || !m.Answer[0].(*dns.A).A.Equal(net.ParseIP("10.0.0.9")) {
+			t.Errorf("an alias of a blocked name: %v, want the sinkhole", m)
+		}
+	}
+	// A name the school allowed itself keeps its real answer.
+	if m := ask(t, s, "www.allowed.example."); len(m.Answer) != 2 {
+		t.Errorf("an allowlisted alias: %v, want the upstream's answer", m)
+	}
+}
+
+func TestUpstreamQueriesGetARandomID(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := make(chan uint16, 16)
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		ids <- r.Id
+		m := new(dns.Msg)
+		m.SetReply(r)
+		_ = w.WriteMsg(m)
+	})}
+	started := make(chan struct{})
+	srv.NotifyStartedFunc = func() { close(started) }
+	go func() { _ = srv.ActivateAndServe() }()
+	<-started
+	t.Cleanup(func() { _ = srv.Shutdown() })
+
+	seen := map[uint16]bool{}
+	for i := range 8 {
+		q := new(dns.Msg)
+		q.SetQuestion(fmt.Sprintf("name%d.example.", i), dns.TypeA)
+		q.Id = 0 // as every query that came over DNS over HTTPS
+		reply, err := exchange(context.Background(), "udp", pc.LocalAddr().String(), q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reply.Id != 0 {
+			t.Errorf("reply ID %d, want the client's 0", reply.Id)
+		}
+		seen[<-ids] = true
+	}
+	if len(seen) < 2 {
+		t.Errorf("the upstream saw the IDs %v, want random ones", seen)
+	}
+}
+
+func TestBlockPageDoesNotNameWhoAddedTheSite(t *testing.T) {
+	s, h := newTestFilter(t, testToken)
+	if err := s.blocklist.Add(Entry{Domain: "blocked.example", IncludeSubdomains: true, AddedBy: "kovacs.janos"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/?lang=hu", "/?lang=en"} {
+		if page := blockPageFor(t, h, path); strings.Contains(page, "kovacs.janos") {
+			t.Errorf("block page %s names who added the site", path)
+		}
 	}
 }
