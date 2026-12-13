@@ -46,6 +46,9 @@ let timer: number | undefined
 let watching = '' // room id we told the server we watch
 let wanted = '' // room the current keep-alive loop is for ('' once stopped)
 let generation = 0 // bumped by every tick/stop: only the newest keep-alive loop continues
+// Set when the page is left. Loading the room is awaited before the first keep-alive,
+// so a tick can still be started after that: it must not watch the room again.
+let unmounted = false
 
 function localStorageGet(key: string): string | null {
   try {
@@ -83,7 +86,7 @@ async function tick() {
   window.clearTimeout(timer)
   const mine = ++generation
   const room = roomId.value
-  if (document.hidden || !room) return
+  if (unmounted || document.hidden || !room) return
   wanted = room
   try {
     const out = await api.post<WatchOut>(`/classroom/rooms/${room}/watch`, {
@@ -175,6 +178,7 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
+  unmounted = true
   window.removeEventListener('keydown', onEscape)
   document.removeEventListener('visibilitychange', onVisibility)
   window.removeEventListener('pagehide', onPageHide)

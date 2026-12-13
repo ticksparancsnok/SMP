@@ -339,13 +339,14 @@ watch(statusFilter, firstPage)
 watch([limit, offset], load)
 
 onMounted(async () => {
+  // Started before anything is awaited: leaving the page meanwhile must still stop them.
+  document.addEventListener('visibilitychange', onVisibility)
+  refresher = window.setInterval(refresh, REFRESH_MS)
   load()
   loadJoinRequests()
   // the agent version SMP offers: PCs on another one are about to update themselves
   if (canWrite.value) download.value = await api.get<AgentDownload>('/agent/download').catch(() => null)
   rooms.value = await api.get<Room[]>('/rooms').catch(() => [])
-  document.addEventListener('visibilitychange', onVisibility)
-  refresher = window.setInterval(refresh, REFRESH_MS)
 })
 onBeforeUnmount(() => {
   window.clearInterval(refresher)
