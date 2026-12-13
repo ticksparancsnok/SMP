@@ -57,6 +57,8 @@ async function teacherReset(u: User) {
 const exporting = ref(false)
 
 const exportMenu = ref<HTMLDetailsElement | null>(null)
+// An export holds at most this many users (the server's limit, smp/core/api/users.py): with more, say so.
+const EXPORT_MAX = 20_000
 
 /** Export exactly what the current filters show (all pages, not just this one).
  *  'list' = Név | Felhasználónév | Osztály; 'credentials' = the same plus each user's
@@ -85,7 +87,11 @@ function imported() {
 }
 
 
+// Only the newest request's answer is shown: an older one (slower, for the filter as it
+// was while typing) must not overwrite it.
+let loadSeq = 0
 async function load() {
+  const mine = ++loadSeq
   try {
     const page = await api.get<Page<User>>('/users', {
       q: q.value,
@@ -94,11 +100,12 @@ async function load() {
       limit: limit.value,
       offset: offset.value,
     })
+    if (mine !== loadSeq) return
     users.value = page.items
     total.value = page.total
     error.value = ''
   } catch (e) {
-    error.value = errorText(e)
+    if (mine === loadSeq) error.value = errorText(e)
   }
 }
 
@@ -173,6 +180,9 @@ function saved() {
     <details ref="exportMenu" class="menu">
       <summary class="button ghost" :aria-disabled="exporting">{{ t('users.export') }}</summary>
       <div class="menu-items card">
+        <p v-if="total > EXPORT_MAX" class="muted small" role="note">
+          {{ t('users.export_capped', { max: EXPORT_MAX.toLocaleString(), total: total.toLocaleString() }) }}
+        </p>
         <button type="button" class="ghost" @click="exportXlsx('list')">
           {{ t('users.export_list') }}
           <span class="muted small">{{ t('users.export_list_hint') }}</span>
@@ -253,7 +263,10 @@ function saved() {
               </span>
             </div>
           </td>
-          <td class="muted nowrap" :data-label="t('users.last_login')">{{ fmtRelative(u.last_login_at) }}</td>
+          <td class="muted nowrap" :data-label="t('users.last_login')">
+            <!-- shown only to who manages the account (as the activation state); null otherwise, not "never" -->
+            {{ u.can_reset_password ? fmtRelative(u.last_login_at) : '–' }}
+          </td>
           <td class="actions">
             <div v-if="!canWrite && u.can_reset_password" class="actions">
               <button class="ghost small" @click="teacherReset(u)">{{ t('users.new_otp') }}</button>

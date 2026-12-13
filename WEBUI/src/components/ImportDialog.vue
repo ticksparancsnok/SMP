@@ -30,8 +30,8 @@ function toggleBuilding(id: string) {
   buildingIds.value = s
 }
 // The preview depends on the buildings (a class may exist in another one): redo it.
-watch(buildingIds, async () => {
-  if (file.value && !done.value) preview.value = await run(true)
+watch(buildingIds, () => {
+  if (file.value && !done.value) refreshPreview()
 })
 
 const file = ref<File | null>(null)
@@ -45,9 +45,12 @@ const canImport = computed(() => !!preview.value && !rowErrors.value.length && p
 // Row problems come with a code; the English `error` is the fallback.
 const issueText = (e: ImportResult['errors'][number]) => tOr(`code.${e.code}`, e.error, e.params ?? {})
 
-async function run(dryRun: boolean): Promise<ImportResult | null> {
+let running = 0 // requests in flight: busy while any is
+let previewSeq = 0 // only the newest preview counts (the file or the buildings changed meanwhile)
+
+async function run(dryRun: boolean, current = () => true): Promise<ImportResult | null> {
   if (!file.value) return null
-  busy.value = true
+  busy.value = ++running > 0
   error.value = ''
   try {
     return await api.upload<ImportResult>('/users/import', file.value, XLSX, {
@@ -58,20 +61,29 @@ async function run(dryRun: boolean): Promise<ImportResult | null> {
     // 422 carries the same ImportResult shape with the row errors.
     const detail = e instanceof ApiError ? (e.detail as ImportResult | undefined) : undefined
     if (detail && Array.isArray(detail.errors)) return detail
-    error.value = errorText(e)
+    if (current()) error.value = errorText(e)
     return null
   } finally {
-    busy.value = false
+    busy.value = --running > 0
   }
 }
 
-async function onFile(ev: Event) {
+async function refreshPreview() {
+  const mine = ++previewSeq
+  const current = () => mine === previewSeq
+  const r = await run(true, current)
+  if (current() && !done.value) preview.value = r
+}
+
+function onFile(ev: Event) {
   file.value = (ev.target as HTMLInputElement).files?.[0] ?? null
   preview.value = done.value = null
-  if (file.value) preview.value = await run(true)
+  previewSeq++ // a preview of the previous file still on its way is dropped
+  if (file.value) refreshPreview()
 }
 
 async function doImport() {
+  previewSeq++ // the import's own answer replaces any preview still on its way
   const r = await run(false)
   if (r && !r.errors.length) {
     done.value = r

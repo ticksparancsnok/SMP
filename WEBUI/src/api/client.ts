@@ -5,6 +5,7 @@
 // Thin fetch wrapper for /api/v1. Auth is the HttpOnly session cookie set by
 // /auth/login, so there is no token handling here.
 import { t, tOr, type Params } from '../i18n'
+import { noteServerDate } from '../serverClock'
 
 export class ApiError extends Error {
   constructor(
@@ -29,6 +30,19 @@ export function setPasswordChangeHandler(fn: () => void) {
   onPasswordChangeRequired = fn
 }
 
+// ---------------------------------------------------------------- activity
+
+/** The server ends a session nobody used for a while (SMP_SESSION_IDLE_MINUTES). A request made
+ *  when nobody has touched the page for a minute (a page refreshing itself, the classroom
+ *  keep-alive) says it is a background one, so a page left open on a signed-in PC doesn't keep
+ *  the session alive. Loading the page counts as using it. */
+export const BACKGROUND_HEADER = 'x-smp-background'
+const ACTIVE_MS = 60_000
+let lastActivity = Date.now()
+for (const ev of ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart', 'scroll']) {
+  window.addEventListener(ev, () => (lastActivity = Date.now()), { capture: true, passive: true })
+}
+
 interface Options {
   query?: Query
   body?: unknown // JSON-encoded
@@ -43,6 +57,7 @@ async function send(method: string, path: string, opts: Options = {}): Promise<R
     for (const item of Array.isArray(v) ? v : [v]) url.searchParams.append(k, String(item))
   }
   const headers: Record<string, string> = {}
+  if (Date.now() - lastActivity > ACTIVE_MS) headers[BACKGROUND_HEADER] = '1'
   let body: BodyInit | undefined
   if (opts.file) {
     headers['content-type'] = opts.fileType || opts.file.type || 'application/octet-stream'
@@ -58,6 +73,7 @@ async function send(method: string, path: string, opts: Options = {}): Promise<R
     headers,
     body,
   })
+  noteServerDate(res.headers.get('date'))
   if (!res.ok) throw failure(path, res.status, res.statusText, await res.text().catch(() => ''))
   return res
 }
@@ -82,7 +98,9 @@ function failure(path: string, status: number, statusText: string, text: string)
     if (typeof body.code === 'string') code = body.code
     if (body.params && typeof body.params === 'object') params = body.params
   } catch {
-    /* not JSON */
+    // Not JSON: an error page of the proxy (nginx) in front of the server, not the server's answer.
+    if (status === 429) detail = t('error.rate_limited')
+    else if (status === 502 || status === 503 || status === 504) detail = t('error.unavailable')
   }
   // Safety net: an admin reset this user's password while they were using the app.
   if (status === 403 && (code === 'auth.password_change_required' || detail === 'password change required'))

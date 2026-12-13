@@ -69,4 +69,32 @@ router.beforeEach(async (to) => {
   return true
 })
 
+// After an upgrade the hashed chunks an open tab knows of are gone, so a lazy route's
+// import fails ("Failed to fetch dynamically imported module") and the menu seems to do
+// nothing. Load the target page from the server instead: that brings the new build.
+// Only once per target within a minute, so a server that is really down doesn't loop.
+const CHUNK_ERROR = /dynamically imported module|module script failed|Unable to preload CSS/i
+const RELOAD_KEY = 'smp.chunkReload'
+
+export function isChunkLoadError(err: unknown): boolean {
+  return err instanceof Error && CHUNK_ERROR.test(err.message)
+}
+
+export function reloadForChunkError(err: unknown, fullPath: string, go = (path: string) => location.assign(path)): boolean {
+  if (!isChunkLoadError(err)) return false
+  try {
+    const last = JSON.parse(sessionStorage.getItem(RELOAD_KEY) ?? 'null') as { path: string; at: number } | null
+    if (last && last.path === fullPath && Date.now() - last.at < 60_000) return false
+    sessionStorage.setItem(RELOAD_KEY, JSON.stringify({ path: fullPath, at: Date.now() }))
+  } catch {
+    // no sessionStorage: reload anyway
+  }
+  go(fullPath)
+  return true
+}
+
+router.onError((err, to) => {
+  reloadForChunkError(err, to.fullPath)
+})
+
 export default router

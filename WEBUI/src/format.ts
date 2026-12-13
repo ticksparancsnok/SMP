@@ -5,6 +5,7 @@
 // Labels and formatting. Everything here follows the selected UI language, so these
 // are functions (called during render) rather than constant tables.
 import { intlLocale, locale, t, tOr, type Locale, type Params } from './i18n'
+import { serverNow } from './serverClock'
 
 /** Roles, most powerful first. */
 export const ROLES = ['admin', 'unit_manager', 'manager', 'teacher', 'student', 'guest'] as const
@@ -55,6 +56,12 @@ export const groupKindLabel = (kind: string) => tOr(`group_kind.${kind}`, kind)
 
 export const TARGET_TYPES = ['org', 'building', 'room', 'group', 'device', 'user'] as const
 export const targetTypeLabel = (type: string) => tOr(`target.${type}`, type)
+/** The modules' policies apply to computers (room, building), never to whoever is logged in: the server refuses
+ *  group and user targets for these kinds (core/api/policies.py COMPUTER_KINDS; keep them equal). */
+export const COMPUTER_KINDS: readonly string[] = ['dns', 'agentdns', 'classroom', 'tunnel', 'domainjoin']
+/** Does an assignment of this kind to this target type reach any computer? */
+export const targetApplies = (kind: string | undefined, type: string) =>
+  !(kind && COMPUTER_KINDS.includes(kind) && (type === 'group' || type === 'user'))
 
 /** Monday = 0 … Sunday = 6, as in schedule windows. */
 export const DAY_INDEXES = [0, 1, 2, 3, 4, 5, 6] as const
@@ -96,7 +103,7 @@ function rtf(): Intl.RelativeTimeFormat {
 
 export function fmtRelative(iso: string | null | undefined): string {
   if (!iso) return t('time.never')
-  const sec = (new Date(iso).getTime() - Date.now()) / 1000
+  const sec = (new Date(iso).getTime() - serverNow()) / 1000
   const abs = Math.abs(sec)
   if (abs < 60) return rtf().format(Math.round(sec), 'second')
   if (abs < 3600) return rtf().format(Math.round(sec / 60), 'minute')
@@ -104,9 +111,9 @@ export function fmtRelative(iso: string | null | undefined): string {
   return rtf().format(Math.round(sec / 86400), 'day')
 }
 
-/** Online = the agent reported within 90 s (same window as smp/core/dashboard.py). */
+/** Online = the agent reported within 90 s (same window as smp/core/dashboard.py), by the server's clock. */
 export function isOnline(lastSeen: string | null | undefined): boolean {
-  return !!lastSeen && Date.now() - new Date(lastSeen).getTime() < 90 * 1000
+  return !!lastSeen && serverNow() - new Date(lastSeen).getTime() < 90 * 1000
 }
 
 /** ISO string -> value for <input type="datetime-local"> (local time). */

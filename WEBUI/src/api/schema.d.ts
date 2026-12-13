@@ -935,6 +935,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/dns/blocklist/import-batches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Import Batches
+         * @description The imports on the blocklist, newest first: one row per import (its entries share addedBy and addedAt), with
+         *     how many of its entries are still there.
+         */
+        get: operations["list_import_batches_api_v1_dns_blocklist_import_batches_get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Import Batch
+         * @description Remove every entry one import added that is still on the blocklist (hand-added entries are never touched).
+         */
+        delete: operations["delete_import_batch_api_v1_dns_blocklist_import_batches_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/dns/blocklist/{entry_id}": {
         parameters: {
             query?: never;
@@ -1212,8 +1237,8 @@ export interface paths {
         };
         /**
          * List Rejected
-         * @description Machines an admin rejected: they can't ask again (also not with a new key from the
-         *     same MAC) until "allow again" or REJECT_TTL after they last tried.
+         * @description Machines an admin rejected: their key can't ask again until "allow again" or
+         *     REJECT_TTL after it last tried.
          */
         get: operations["list_rejected_api_v1_agent_join_requests_rejected_get"];
         put?: never;
@@ -1257,8 +1282,8 @@ export interface paths {
         put?: never;
         /**
          * Reject
-         * @description No. The machine is remembered (key and MAC), so it doesn't come straight back
-         *     with a new request, also not after an IP change or a reinstall.
+         * @description No. The machine's key is remembered, so it doesn't come straight back with a new
+         *     request, also not after an IP change. (A reinstall makes a new key: a new request.)
          */
         post: operations["reject_api_v1_agent_join_requests__request_id__reject_post"];
         delete?: never;
@@ -1455,7 +1480,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get Frame */
+        /**
+         * Get Frame
+         * @description The latest picture, for someone watching the PC's room now (their watching is audited), taken in the room the
+         *     PC is in now; a full-size one only for a viewer who has the PC enlarged.
+         */
         get: operations["get_frame_api_v1_classroom_devices__device_id__frame_get"];
         put?: never;
         post?: never;
@@ -1497,7 +1526,8 @@ export interface paths {
          *     logo and block keyboard and mouse until unlocked. Locking a locked one again changes
          *     its message. Stays until someone unlocks it (also across server restarts), while
          *     the computer is in this room. Computers with a staff member logged in are skipped
-         *     (counted in `skipped`, and in the audit entry): their lock isn't stored either.
+         *     (counted in `skipped`, and in the audit entry): their lock isn't stored either. So are computers whose agent
+         *     can't lock (`unsupported`): it would ignore the lock.
          */
         post: operations["lock_screens_api_v1_classroom_rooms__room_id__lock_post"];
         delete?: never;
@@ -2094,12 +2124,20 @@ export interface components {
              */
             room_count: number;
         };
-        /** BuildingUpdate */
+        /**
+         * BuildingUpdate
+         * @description Only what is sent changes.
+         */
         BuildingUpdate: {
             /** Name */
             name?: string | null;
             /** Description */
             description?: string | null;
+        };
+        /** DeletedOut */
+        DeletedOut: {
+            /** Deleted */
+            deleted: number;
         };
         /** DeviceCreate */
         DeviceCreate: {
@@ -2278,7 +2316,10 @@ export interface components {
              */
             state: string;
         };
-        /** DeviceUpdate */
+        /**
+         * DeviceUpdate
+         * @description Only what is sent changes. null is accepted only where a device can have nothing (mac, room_id).
+         */
         DeviceUpdate: {
             /** Display Name */
             display_name?: string | null;
@@ -2555,7 +2596,10 @@ export interface components {
             /** Kind */
             kind: string;
         };
-        /** GroupUpdate */
+        /**
+         * GroupUpdate
+         * @description Only what is sent changes; null only for building_ids (= unchanged).
+         */
         GroupUpdate: {
             /** Name */
             name?: string | null;
@@ -2583,6 +2627,21 @@ export interface components {
             config_version: string;
             /** Server Time */
             server_time: string;
+        };
+        /**
+         * ImportBatchOut
+         * @description One import on the blocklist: its entries share addedBy and addedAt.
+         */
+        ImportBatchOut: {
+            /** Addedby */
+            addedBy: string;
+            /**
+             * Addedat
+             * Format: date-time
+             */
+            addedAt: string;
+            /** Entries */
+            entries: number;
         };
         /** ImportErrorOut */
         ImportErrorOut: {
@@ -2852,6 +2911,11 @@ export interface components {
              * @default 0
              */
             skipped: number;
+            /**
+             * Unsupported
+             * @default 0
+             */
+            unsupported: number;
         };
         /** LoginIn */
         LoginIn: {
@@ -2986,8 +3050,9 @@ export interface components {
         };
         /**
          * MsiDetection
-         * @description Installed = Windows Installer knows the product code. Without one, the agent
-         *     reads it from the .msi file itself. Only for .msi packages.
+         * @description Installed = Windows Installer knows the product code. Without one, the .msi file's
+         *     own (read by the server at upload, else by the agent from the file), and the one of an
+         *     older file of the package the agent installed. Only for .msi packages.
          */
         MsiDetection: {
             /**
@@ -3123,7 +3188,10 @@ export interface components {
              */
             updated_at: string;
         };
-        /** PolicyUpdate */
+        /**
+         * PolicyUpdate
+         * @description Only what is sent changes; null only for building_id.
+         */
         PolicyUpdate: {
             /** Name */
             name?: string | null;
@@ -3176,7 +3244,10 @@ export interface components {
          * RegistryDetection
          * @description Installed = this key exists under HKEY_LOCAL_MACHINE (the agent looks in the 64-
          *     and the 32-bit view). With `value`: that value exists in it; with `equals` too: its
-         *     data is exactly that (e.g. DisplayVersion = 24.08, so a new version reinstalls).
+         *     data is exactly that; with `at_least` instead: its data is a version at least that one,
+         *     compared number by number (e.g. DisplayVersion at least 24.08: an older version is
+         *     upgraded, and a program that updated itself to a newer one is left alone). An agent from
+         *     before `at_least` existed ignores it and only checks that the value exists.
          */
         RegistryDetection: {
             /**
@@ -3190,6 +3261,8 @@ export interface components {
             value?: string | null;
             /** Equals */
             equals?: string | null;
+            /** At Least */
+            at_least?: string | null;
         };
         /** Reported */
         Reported: {
@@ -3206,6 +3279,8 @@ export interface components {
             unfiltered: boolean;
             /** Config Version */
             config_version?: string | null;
+            /** Browser List Problem */
+            browser_list_problem?: string | null;
             /**
              * Received At
              * Format: date-time
@@ -3329,7 +3404,10 @@ export interface components {
             /** Online */
             online: number;
         };
-        /** RoomUpdate */
+        /**
+         * RoomUpdate
+         * @description Only what is sent changes; null only for building_id.
+         */
         RoomUpdate: {
             /** Name */
             name?: string | null;
@@ -3401,11 +3479,8 @@ export interface components {
         ScheduleIn: {
             /** Name */
             name: string;
-            /**
-             * Timezone
-             * @default Europe/Budapest
-             */
-            timezone: string;
+            /** Timezone */
+            timezone?: string | null;
             /**
              * Windows
              * @default []
@@ -3455,6 +3530,11 @@ export interface components {
              */
             locked: boolean;
             /**
+             * Can Lock
+             * @default false
+             */
+            can_lock: boolean;
+            /**
              * Can Remote
              * @default false
              */
@@ -3466,6 +3546,16 @@ export interface components {
              * @default false
              */
             staff_session: boolean;
+            /**
+             * Lock Not Applied
+             * @default false
+             */
+            lock_not_applied: boolean;
+            /**
+             * Foreign Desktop
+             * @default false
+             */
+            foreign_desktop: boolean;
         };
         /** SoftwareAssignmentIn */
         SoftwareAssignmentIn: {
@@ -3615,7 +3705,7 @@ export interface components {
             /** Publisher */
             publisher: string;
             /** Notes */
-            notes: string;
+            notes: string | null;
             /**
              * Upload Id
              * Format: uuid
@@ -3630,9 +3720,9 @@ export interface components {
             /** Sha256 */
             sha256: string;
             /** Install Args */
-            install_args: string;
+            install_args: string | null;
             /** Uninstall Command */
-            uninstall_command: string;
+            uninstall_command: string | null;
             /** Detection */
             detection: {
                 [key: string]: unknown;
@@ -3645,6 +3735,11 @@ export interface components {
             timeout_s: number;
             /** Removable */
             removable: boolean;
+            /**
+             * File Missing
+             * @default false
+             */
+            file_missing: boolean;
             /**
              * Created At
              * Format: date-time
@@ -3733,6 +3828,8 @@ export interface components {
             sha256: string;
             /** Kind */
             kind: string;
+            /** Product Code */
+            product_code?: string | null;
             /**
              * Created At
              * Format: date-time
@@ -3808,6 +3905,16 @@ export interface components {
              * @enum {string}
              */
             block_page_language: "hu" | "en";
+            /**
+             * Max Entries
+             * @default 500000
+             */
+            max_entries: number;
+            /**
+             * Sync Too Large
+             * @default false
+             */
+            sync_too_large: boolean;
         };
         /**
          * TargetType
@@ -4036,7 +4143,10 @@ export interface components {
              */
             can_edit: boolean;
         };
-        /** UserUpdate */
+        /**
+         * UserUpdate
+         * @description Only what is sent changes; null only clears the e-mail address.
+         */
         UserUpdate: {
             /** Display Name */
             display_name?: string | null;
@@ -4083,6 +4193,11 @@ export interface components {
              */
             locked: boolean;
             /**
+             * Can Lock
+             * @default false
+             */
+            can_lock: boolean;
+            /**
              * Can Remote
              * @default false
              */
@@ -4094,6 +4209,16 @@ export interface components {
              * @default false
              */
             staff_session: boolean;
+            /**
+             * Lock Not Applied
+             * @default false
+             */
+            lock_not_applied: boolean;
+            /**
+             * Foreign Desktop
+             * @default false
+             */
+            foreign_desktop: boolean;
             thumb: components["schemas"]["FrameInfo"] | null;
             detail: components["schemas"]["FrameInfo"] | null;
         };
@@ -6503,6 +6628,60 @@ export interface operations {
             };
         };
     };
+    list_import_batches_api_v1_dns_blocklist_import_batches_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportBatchOut"][];
+                };
+            };
+        };
+    };
+    delete_import_batch_api_v1_dns_blocklist_import_batches_delete: {
+        parameters: {
+            query: {
+                /** @description addedBy of the import (list_import_batches) */
+                added_by: string;
+                /** @description addedAt of the import */
+                added_at: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     delete_entry_api_v1_dns_blocklist__entry_id__delete: {
         parameters: {
             query?: never;
@@ -7903,7 +8082,10 @@ export interface operations {
     };
     tunnel_status_api_v1_tunnel_status_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description only these computers (repeat the parameter); none: every one */
+                device_id?: string[];
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -7917,6 +8099,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeviceTunnel"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -7943,7 +8134,10 @@ export interface operations {
     };
     dns_status_api_v1_agentdns_status_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description only these computers (repeat the parameter); none: every one */
+                device_id?: string[];
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -7957,6 +8151,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeviceDns"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -8003,7 +8206,10 @@ export interface operations {
     };
     join_status_api_v1_domainjoin_status_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description only these computers (repeat the parameter); none: every one */
+                device_id?: string[];
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -8017,6 +8223,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeviceJoin"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -231,6 +231,7 @@
       "schema": {
        "type": "integer",
        "maximum": 1000,
+       "minimum": 1,
        "default": 100,
        "title": "Limit"
       }
@@ -241,6 +242,8 @@
       "required": false,
       "schema": {
        "type": "integer",
+       "maximum": 1000000000,
+       "minimum": 0,
        "default": 0,
        "title": "Offset"
       }
@@ -1808,6 +1811,7 @@
       "schema": {
        "type": "integer",
        "maximum": 2000,
+       "minimum": 1,
        "default": 200,
        "title": "Limit"
       }
@@ -1818,6 +1822,8 @@
       "required": false,
       "schema": {
        "type": "integer",
+       "maximum": 1000000000,
+       "minimum": 0,
        "default": 0,
        "title": "Offset"
       }
@@ -3347,7 +3353,9 @@
       "schema": {
        "anyOf": [
         {
-         "type": "integer"
+         "type": "integer",
+         "maximum": 9223372036854775807,
+         "minimum": 1
         },
         {
          "type": "null"
@@ -3365,6 +3373,7 @@
       "schema": {
        "type": "integer",
        "maximum": 1000,
+       "minimum": 1,
        "default": 100,
        "title": "Limit"
       }
@@ -3669,6 +3678,89 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/EntryOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/dns/blocklist/import-batches": {
+   "get": {
+    "tags": [
+     "dns"
+    ],
+    "summary": "List Import Batches",
+    "description": "The imports on the blocklist, newest first: one row per import (its entries share addedBy and addedAt), with\nhow many of its entries are still there.",
+    "operationId": "list_import_batches_api_v1_dns_blocklist_import_batches_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/ImportBatchOut"
+         },
+         "title": "Response List Import Batches Api V1 Dns Blocklist Import Batches Get"
+        }
+       }
+      }
+     }
+    }
+   },
+   "delete": {
+    "tags": [
+     "dns"
+    ],
+    "summary": "Delete Import Batch",
+    "description": "Remove every entry one import added that is still on the blocklist (hand-added entries are never touched).",
+    "operationId": "delete_import_batch_api_v1_dns_blocklist_import_batches_delete",
+    "parameters": [
+     {
+      "name": "added_by",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 200,
+       "description": "addedBy of the import (list_import_batches)",
+       "title": "Added By"
+      },
+      "description": "addedBy of the import (list_import_batches)"
+     },
+     {
+      "name": "added_at",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "date-time",
+       "description": "addedAt of the import",
+       "title": "Added At"
+      },
+      "description": "addedAt of the import"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DeletedOut"
         }
        }
       }
@@ -4215,7 +4307,7 @@
      "agent"
     ],
     "summary": "List Rejected",
-    "description": "Machines an admin rejected: they can't ask again (also not with a new key from the\nsame MAC) until \"allow again\" or REJECT_TTL after they last tried.",
+    "description": "Machines an admin rejected: their key can't ask again until \"allow again\" or\nREJECT_TTL after it last tried.",
     "operationId": "list_rejected_api_v1_agent_join_requests_rejected_get",
     "responses": {
      "200": {
@@ -4299,7 +4391,7 @@
      "agent"
     ],
     "summary": "Reject",
-    "description": "No. The machine is remembered (key and MAC), so it doesn't come straight back\nwith a new request, also not after an IP change or a reinstall.",
+    "description": "No. The machine's key is remembered, so it doesn't come straight back with a new\nrequest, also not after an IP change. (A reinstall makes a new key: a new request.)",
     "operationId": "reject_api_v1_agent_join_requests__request_id__reject_post",
     "parameters": [
      {
@@ -4751,6 +4843,7 @@
      "classroom"
     ],
     "summary": "Get Frame",
+    "description": "The latest picture, for someone watching the PC's room now (their watching is audited), taken in the room the\nPC is in now; a full-size one only for a viewer who has the PC enlarged.",
     "operationId": "get_frame_api_v1_classroom_devices__device_id__frame_get",
     "parameters": [
      {
@@ -4860,7 +4953,7 @@
      "classroom"
     ],
     "summary": "Lock Screens",
-    "description": "Lock the room's computers (or `device_ids`): they show `message` with the school's\nlogo and block keyboard and mouse until unlocked. Locking a locked one again changes\nits message. Stays until someone unlocks it (also across server restarts), while\nthe computer is in this room. Computers with a staff member logged in are skipped\n(counted in `skipped`, and in the audit entry): their lock isn't stored either.",
+    "description": "Lock the room's computers (or `device_ids`): they show `message` with the school's\nlogo and block keyboard and mouse until unlocked. Locking a locked one again changes\nits message. Stays until someone unlocks it (also across server restarts), while\nthe computer is in this room. Computers with a staff member logged in are skipped\n(counted in `skipped`, and in the audit entry): their lock isn't stored either. So are computers whose agent\ncan't lock (`unsupported`): it would ignore the lock.",
     "operationId": "lock_screens_api_v1_classroom_rooms__room_id__lock_post",
     "parameters": [
      {
@@ -5573,17 +5666,46 @@
     ],
     "summary": "Tunnel Status",
     "operationId": "tunnel_status_api_v1_tunnel_status_get",
+    "parameters": [
+     {
+      "name": "device_id",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "array",
+       "items": {
+        "type": "string",
+        "format": "uuid"
+       },
+       "maxItems": 200,
+       "description": "only these computers (repeat the parameter); none: every one",
+       "default": [],
+       "title": "Device Id"
+      },
+      "description": "only these computers (repeat the parameter); none: every one"
+     }
+    ],
     "responses": {
      "200": {
       "description": "Successful Response",
       "content": {
        "application/json": {
         "schema": {
+         "type": "array",
          "items": {
           "$ref": "#/components/schemas/DeviceTunnel"
          },
-         "type": "array",
          "title": "Response Tunnel Status Api V1 Tunnel Status Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
         }
        }
       }
@@ -5619,17 +5741,46 @@
     ],
     "summary": "Dns Status",
     "operationId": "dns_status_api_v1_agentdns_status_get",
+    "parameters": [
+     {
+      "name": "device_id",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "array",
+       "items": {
+        "type": "string",
+        "format": "uuid"
+       },
+       "maxItems": 200,
+       "description": "only these computers (repeat the parameter); none: every one",
+       "default": [],
+       "title": "Device Id"
+      },
+      "description": "only these computers (repeat the parameter); none: every one"
+     }
+    ],
     "responses": {
      "200": {
       "description": "Successful Response",
       "content": {
        "application/json": {
         "schema": {
+         "type": "array",
          "items": {
           "$ref": "#/components/schemas/DeviceDns"
          },
-         "type": "array",
          "title": "Response Dns Status Api V1 Agentdns Status Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
         }
        }
       }
@@ -5687,17 +5838,46 @@
     ],
     "summary": "Join Status",
     "operationId": "join_status_api_v1_domainjoin_status_get",
+    "parameters": [
+     {
+      "name": "device_id",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "array",
+       "items": {
+        "type": "string",
+        "format": "uuid"
+       },
+       "maxItems": 200,
+       "description": "only these computers (repeat the parameter); none: every one",
+       "default": [],
+       "title": "Device Id"
+      },
+      "description": "only these computers (repeat the parameter); none: every one"
+     }
+    ],
     "responses": {
      "200": {
       "description": "Successful Response",
       "content": {
        "application/json": {
         "schema": {
+         "type": "array",
          "items": {
           "$ref": "#/components/schemas/DeviceJoin"
          },
-         "type": "array",
          "title": "Response Join Status Api V1 Domainjoin Status Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
         }
        }
       }
@@ -6048,6 +6228,7 @@
      },
      "label": {
       "type": "string",
+      "maxLength": 100,
       "title": "Label",
       "default": ""
      }
@@ -6325,6 +6506,7 @@
      },
      "description": {
       "type": "string",
+      "maxLength": 10000,
       "title": "Description",
       "default": ""
      }
@@ -6382,7 +6564,8 @@
      "description": {
       "anyOf": [
        {
-        "type": "string"
+        "type": "string",
+        "maxLength": 10000
        },
        {
         "type": "null"
@@ -6392,7 +6575,21 @@
      }
     },
     "type": "object",
-    "title": "BuildingUpdate"
+    "title": "BuildingUpdate",
+    "description": "Only what is sent changes."
+   },
+   "DeletedOut": {
+    "properties": {
+     "deleted": {
+      "type": "integer",
+      "title": "Deleted"
+     }
+    },
+    "type": "object",
+    "required": [
+     "deleted"
+    ],
+    "title": "DeletedOut"
    },
    "DeviceCreate": {
     "properties": {
@@ -6404,6 +6601,7 @@
      },
      "display_name": {
       "type": "string",
+      "maxLength": 255,
       "title": "Display Name",
       "default": ""
      },
@@ -6432,6 +6630,7 @@
      },
      "notes": {
       "type": "string",
+      "maxLength": 10000,
       "title": "Notes",
       "default": ""
      }
@@ -6923,7 +7122,8 @@
      "display_name": {
       "anyOf": [
        {
-        "type": "string"
+        "type": "string",
+        "maxLength": 255
        },
        {
         "type": "null"
@@ -6972,7 +7172,8 @@
      "notes": {
       "anyOf": [
        {
-        "type": "string"
+        "type": "string",
+        "maxLength": 10000
        },
        {
         "type": "null"
@@ -6992,7 +7193,8 @@
      }
     },
     "type": "object",
-    "title": "DeviceUpdate"
+    "title": "DeviceUpdate",
+    "description": "Only what is sent changes. null is accepted only where a device can have nothing (mac, room_id)."
    },
    "DirectoryWarning": {
     "properties": {
@@ -7536,6 +7738,7 @@
      },
      "description": {
       "type": "string",
+      "maxLength": 10000,
       "title": "Description",
       "default": ""
      },
@@ -7678,7 +7881,8 @@
      "description": {
       "anyOf": [
        {
-        "type": "string"
+        "type": "string",
+        "maxLength": 10000
        },
        {
         "type": "null"
@@ -7703,7 +7907,8 @@
      }
     },
     "type": "object",
-    "title": "GroupUpdate"
+    "title": "GroupUpdate",
+    "description": "Only what is sent changes; null only for building_ids (= unchanged)."
    },
    "HTTPValidationError": {
     "properties": {
@@ -7746,6 +7951,31 @@
      "server_time"
     ],
     "title": "HeartbeatOut"
+   },
+   "ImportBatchOut": {
+    "properties": {
+     "addedBy": {
+      "type": "string",
+      "title": "Addedby"
+     },
+     "addedAt": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Addedat"
+     },
+     "entries": {
+      "type": "integer",
+      "title": "Entries"
+     }
+    },
+    "type": "object",
+    "required": [
+     "addedBy",
+     "addedAt",
+     "entries"
+    ],
+    "title": "ImportBatchOut",
+    "description": "One import on the blocklist: its entries share addedBy and addedAt."
    },
    "ImportErrorOut": {
     "properties": {
@@ -8469,6 +8699,11 @@
       "type": "integer",
       "title": "Skipped",
       "default": 0
+     },
+     "unsupported": {
+      "type": "integer",
+      "title": "Unsupported",
+      "default": 0
      }
     },
     "type": "object",
@@ -8741,7 +8976,7 @@
      "type"
     ],
     "title": "MsiDetection",
-    "description": "Installed = Windows Installer knows the product code. Without one, the agent\nreads it from the .msi file itself. Only for .msi packages."
+    "description": "Installed = Windows Installer knows the product code. Without one, the .msi file's\nown (read by the server at upload, else by the agent from the file), and the one of an\nolder file of the package the agent installed. Only for .msi packages."
    },
    "NotManagedUserOut": {
     "properties": {
@@ -8991,6 +9226,7 @@
     "properties": {
      "kind": {
       "type": "string",
+      "maxLength": 64,
       "title": "Kind"
      },
      "name": {
@@ -9001,6 +9237,7 @@
      },
      "description": {
       "type": "string",
+      "maxLength": 10000,
       "title": "Description",
       "default": ""
      },
@@ -9102,7 +9339,8 @@
      "description": {
       "anyOf": [
        {
-        "type": "string"
+        "type": "string",
+        "maxLength": 10000
        },
        {
         "type": "null"
@@ -9136,7 +9374,8 @@
      }
     },
     "type": "object",
-    "title": "PolicyUpdate"
+    "title": "PolicyUpdate",
+    "description": "Only what is sent changes; null only for building_id."
    },
    "PreferencesOut": {
     "properties": {
@@ -9271,6 +9510,18 @@
        }
       ],
       "title": "Equals"
+     },
+     "at_least": {
+      "anyOf": [
+       {
+        "type": "string",
+        "maxLength": 255
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "At Least"
      }
     },
     "type": "object",
@@ -9279,7 +9530,7 @@
      "key"
     ],
     "title": "RegistryDetection",
-    "description": "Installed = this key exists under HKEY_LOCAL_MACHINE (the agent looks in the 64-\nand the 32-bit view). With `value`: that value exists in it; with `equals` too: its\ndata is exactly that (e.g. DisplayVersion = 24.08, so a new version reinstalls)."
+    "description": "Installed = this key exists under HKEY_LOCAL_MACHINE (the agent looks in the 64-\nand the 32-bit view). With `value`: that value exists in it; with `equals` too: its\ndata is exactly that; with `at_least` instead: its data is a version at least that one,\ncompared number by number (e.g. DisplayVersion at least 24.08: an older version is\nupgraded, and a program that updated itself to a newer one is left alone). An agent from\nbefore `at_least` existed ignores it and only checks that the value exists."
    },
    "Reported": {
     "properties": {
@@ -9329,6 +9580,18 @@
        }
       ],
       "title": "Config Version"
+     },
+     "browser_list_problem": {
+      "anyOf": [
+       {
+        "type": "string",
+        "maxLength": 500
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Browser List Problem"
      },
      "received_at": {
       "type": "string",
@@ -9546,6 +9809,7 @@
      },
      "description": {
       "type": "string",
+      "maxLength": 10000,
       "title": "Description",
       "default": ""
      },
@@ -9554,6 +9818,7 @@
        "type": "string"
       },
       "type": "array",
+      "maxItems": 256,
       "title": "Subnets",
       "default": []
      }
@@ -9678,7 +9943,8 @@
      "description": {
       "anyOf": [
        {
-        "type": "string"
+        "type": "string",
+        "maxLength": 10000
        },
        {
         "type": "null"
@@ -9692,7 +9958,8 @@
         "items": {
          "type": "string"
         },
-        "type": "array"
+        "type": "array",
+        "maxItems": 256
        },
        {
         "type": "null"
@@ -9702,7 +9969,8 @@
      }
     },
     "type": "object",
-    "title": "RoomUpdate"
+    "title": "RoomUpdate",
+    "description": "Only what is sent changes; null only for building_id."
    },
    "RoomView": {
     "properties": {
@@ -9858,9 +10126,15 @@
       "title": "Name"
      },
      "timezone": {
-      "type": "string",
-      "title": "Timezone",
-      "default": "Europe/Budapest"
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Timezone"
      },
      "windows": {
       "items": {
@@ -9868,6 +10142,7 @@
        "type": "object"
       },
       "type": "array",
+      "maxItems": 200,
       "title": "Windows",
       "default": []
      },
@@ -9971,6 +10246,11 @@
       "title": "Locked",
       "default": false
      },
+     "can_lock": {
+      "type": "boolean",
+      "title": "Can Lock",
+      "default": false
+     },
      "can_remote": {
       "type": "boolean",
       "title": "Can Remote",
@@ -9990,6 +10270,16 @@
      "staff_session": {
       "type": "boolean",
       "title": "Staff Session",
+      "default": false
+     },
+     "lock_not_applied": {
+      "type": "boolean",
+      "title": "Lock Not Applied",
+      "default": false
+     },
+     "foreign_desktop": {
+      "type": "boolean",
+      "title": "Foreign Desktop",
       "default": false
      }
     },
@@ -10355,7 +10645,14 @@
       "title": "Publisher"
      },
      "notes": {
-      "type": "string",
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
       "title": "Notes"
      },
      "upload_id": {
@@ -10380,11 +10677,25 @@
       "title": "Sha256"
      },
      "install_args": {
-      "type": "string",
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
       "title": "Install Args"
      },
      "uninstall_command": {
-      "type": "string",
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
       "title": "Uninstall Command"
      },
      "detection": {
@@ -10410,6 +10721,11 @@
      "removable": {
       "type": "boolean",
       "title": "Removable"
+     },
+     "file_missing": {
+      "type": "boolean",
+      "title": "File Missing",
+      "default": false
      },
      "created_at": {
       "type": "string",
@@ -10724,6 +11040,17 @@
       "type": "string",
       "title": "Kind"
      },
+     "product_code": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Product Code"
+     },
      "created_at": {
       "type": "string",
       "format": "date-time",
@@ -10916,6 +11243,16 @@
       ],
       "title": "Block Page Language",
       "default": "hu"
+     },
+     "max_entries": {
+      "type": "integer",
+      "title": "Max Entries",
+      "default": 500000
+     },
+     "sync_too_large": {
+      "type": "boolean",
+      "title": "Sync Too Large",
+      "default": false
      }
     },
     "type": "object",
@@ -11046,6 +11383,7 @@
        "type": "string"
       },
       "type": "array",
+      "maxItems": 1000,
       "title": "Permissions"
      },
      "expires_at": {
@@ -11230,6 +11568,7 @@
      },
      "display_name": {
       "type": "string",
+      "maxLength": 200,
       "title": "Display Name",
       "default": ""
      },
@@ -11589,7 +11928,8 @@
      "display_name": {
       "anyOf": [
        {
-        "type": "string"
+        "type": "string",
+        "maxLength": 200
        },
        {
         "type": "null"
@@ -11622,7 +11962,8 @@
      }
     },
     "type": "object",
-    "title": "UserUpdate"
+    "title": "UserUpdate",
+    "description": "Only what is sent changes; null only clears the e-mail address."
    },
    "ValidationError": {
     "properties": {
@@ -11699,6 +12040,11 @@
       "title": "Locked",
       "default": false
      },
+     "can_lock": {
+      "type": "boolean",
+      "title": "Can Lock",
+      "default": false
+     },
      "can_remote": {
       "type": "boolean",
       "title": "Can Remote",
@@ -11718,6 +12064,16 @@
      "staff_session": {
       "type": "boolean",
       "title": "Staff Session",
+      "default": false
+     },
+     "lock_not_applied": {
+      "type": "boolean",
+      "title": "Lock Not Applied",
+      "default": false
+     },
+     "foreign_desktop": {
+      "type": "boolean",
+      "title": "Foreign Desktop",
       "default": false
      },
      "thumb": {

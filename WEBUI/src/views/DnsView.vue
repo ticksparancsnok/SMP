@@ -21,6 +21,7 @@ import type {
 import LangSwitch from '../components/LangSwitch.vue'
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
+import { fmtDate } from '../format'
 import { t, tOr, type Params } from '../i18n'
 import { DNS_PAGE_SIZES, usePage, usePageSize } from '../paging'
 import { can } from '../session'
@@ -31,8 +32,13 @@ const status = ref<DnsStatus | null>(null)
 const error = ref('')
 const canWrite = can('dns.blocklist.write')
 
-/** The change was saved but the sinkhole could not be told: the lists did change. */
-const savedAnyway = (e: unknown) => e instanceof ApiError && e.code === 'dns.sync_failed'
+/** The change was saved but the sinkhole could not be told (or refused the lists as too big): the lists did change. */
+const savedAnyway = (e: unknown) =>
+  e instanceof ApiError && (e.code === 'dns.sync_failed' || e.code === 'dns.sync_too_large')
+
+// Newer fields of GET /dns/status (the most entries the blocklist may have; the sinkhole refused the lists as too big).
+type StatusLimits = { max_entries?: number; sync_too_large?: boolean }
+const limits = computed<StatusLimits>(() => (status.value ?? {}) as StatusLimits)
 
 // ---------------------------------------------------------------- blocklist (paged on the server)
 // It can hold 100k+ imported domains: only one page is ever downloaded and rendered.
@@ -165,36 +171,45 @@ const importStep = computed(() => {
   return { step: PHASES.indexOf(phase) + 1, phase, fraction, count }
 })
 
+// One request at a time: the next one is planned only when the answer is in (a slow server never gets a pile of
+// overlapping requests), and an answer that comes after the polling was stopped or restarted is ignored.
+let pollRun = 0
+
 function stopPolling() {
-  window.clearInterval(poller)
+  pollRun++
+  window.clearTimeout(poller)
   poller = undefined
 }
 
 function poll() {
   stopPolling()
-  poller = window.setInterval(async () => {
+  const run = pollRun
+  const tick = async () => {
+    poller = undefined
     const job = importJob.value
-    if (!job) return stopPolling()
+    if (!job) return
+    let now: DnsImportJob
     try {
-      importJob.value = await api.get<DnsImportJob>(`/dns/blocklist/imports/${job.id}`)
+      now = await api.get<DnsImportJob>(`/dns/blocklist/imports/${job.id}`)
     } catch (e) {
-      importError.value = errorText(e)
-      return stopPolling()
+      if (run === pollRun) importError.value = errorText(e)
+      return
     }
-    const now = importJob.value
+    if (run !== pollRun) return
+    importJob.value = now
     if (now.state === 'ready') {
-      stopPolling()
       previewKind.value = 'new'
       await loadPreview()
     } else if (now.state === 'done') {
-      stopPolling()
       count('entries', now.added ?? 0)
       await loadBlocklist()
     } else if (now.state === 'failed') {
-      stopPolling()
       importError.value = now.error ? tOr(`code.${now.error.code}`, now.error.detail, (now.error.params ?? {}) as Params) : ''
+    } else {
+      poller = window.setTimeout(tick, 400)
     }
-  }, 400)
+  }
+  poller = window.setTimeout(tick, 400)
 }
 
 async function loadPreview() {
@@ -358,6 +373,47 @@ async function removeAllow(entry: DnsAllowEntry) {
   await loadBlocklist()
 }
 
+// ---------------------------------------------------------------- imports on the list
+// Every import's entries share "added by" and "added at": GET /dns/blocklist/import-batches lists them, and one
+// DELETE removes what an import added (the way back from a list that grew too big).
+interface ImportBatch {
+  addedBy: string
+  addedAt: string
+  entries: number
+}
+const batchesOpen = ref(false)
+const batches = ref<ImportBatch[] | null>(null)
+const batchesError = ref('')
+const removingBatch = ref(false)
+
+async function openBatches() {
+  batchesOpen.value = true
+  batches.value = null
+  batchesError.value = ''
+  try {
+    batches.value = await api.get<ImportBatch[]>('/dns/blocklist/import-batches')
+  } catch (e) {
+    batchesError.value = errorText(e)
+  }
+}
+
+async function removeBatch(batch: ImportBatch) {
+  if (!confirm(t('dns.batch_confirm_delete', { count: batch.entries, when: fmtDate(batch.addedAt) }))) return
+  removingBatch.value = true
+  batchesError.value = ''
+  try {
+    await api.del(`/dns/blocklist/import-batches?${new URLSearchParams({ added_by: batch.addedBy, added_at: batch.addedAt })}`)
+  } catch (e) {
+    batchesError.value = errorText(e)
+    if (!savedAnyway(e)) return
+  } finally {
+    removingBatch.value = false
+  }
+  batches.value = (batches.value ?? []).filter((b) => b !== batch)
+  count('entries', -batch.entries)
+  await loadBlocklist()
+  loadStatus() // whether the sinkhole takes the smaller lists
+}
 
 onMounted(() => {
   loadBlocklist()
@@ -378,7 +434,9 @@ onMounted(() => {
     <strong>{{ t('dns.sinkhole') }}</strong>
     {{ status.sync_configured ? t('dns.reachable') : t('dns.unreachable') }}
     <span class="muted">
-      · {{ t('dns.entries', { count: status.entries }) }} · {{ t('dns.allow_entries', { count: status.allowlist_entries ?? 0 }) }}
+      · {{ t('dns.entries', { count: status.entries }) }}<template v-if="limits.max_entries">
+        {{ t('dns.entries_limit', { max: limits.max_entries.toLocaleString() }) }}</template>
+      · {{ t('dns.allow_entries', { count: status.allowlist_entries ?? 0 }) }}
       · {{ status.sinkhole_url }}
     </span>
     <div class="block-page-lang">
@@ -394,6 +452,8 @@ onMounted(() => {
       </span>
     </div>
   </div>
+
+  <div v-if="limits.sync_too_large" class="alert err">{{ t('dns.sync_too_large') }}</div>
 
   <nav class="tabs">
     <a href="#" :class="{ active: tab === 'blocklist' }" @click.prevent="tab = 'blocklist'">{{ t('dns.tab.blocklist') }}</a>
@@ -411,6 +471,7 @@ onMounted(() => {
         style="max-width: 260px"
       />
       <span class="grow"></span>
+      <button v-if="canWrite" class="ghost" @click="openBatches">{{ t('dns.batches') }}</button>
       <button v-if="canWrite" class="ghost" @click="openImport">{{ t('dns.hosts_import') }}</button>
       <button v-if="canWrite" @click="openCreate">{{ t('dns.manual_block') }}</button>
     </div>
@@ -552,6 +613,40 @@ onMounted(() => {
         <button>{{ t('dns.add') }}</button>
       </div>
     </form>
+  </Modal>
+
+  <Modal v-if="batchesOpen" :title="t('dns.batches_title')" @close="batchesOpen = false">
+    <div class="stack">
+      <p class="muted small">{{ t('dns.batches_intro') }}</p>
+      <div v-if="batchesError" class="alert err">{{ batchesError }}</div>
+      <p v-if="batches === null && !batchesError" class="muted">{{ t('common.loading') }}</p>
+      <p v-else-if="batches && !batches.length" class="muted">{{ t('dns.batches_empty') }}</p>
+      <div v-else-if="batches" class="table-wrap">
+        <table class="stack">
+          <thead>
+            <tr>
+              <th>{{ t('dns.added_by') }}</th>
+              <th>{{ t('dns.batch_added_at') }}</th>
+              <th>{{ t('dns.batch_entries') }}</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="batch in batches" :key="batch.addedBy + batch.addedAt">
+              <td :data-label="t('dns.added_by')">{{ batch.addedBy }}</td>
+              <td :data-label="t('dns.batch_added_at')" class="nowrap">{{ fmtDate(batch.addedAt) }}</td>
+              <td :data-label="t('dns.batch_entries')">{{ batch.entries.toLocaleString() }}</td>
+              <td class="actions">
+                <button class="danger small" :disabled="removingBatch" @click="removeBatch(batch)">{{ t('common.delete') }}</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="ghost" @click="batchesOpen = false">{{ t('common.close') }}</button>
+      </div>
+    </div>
   </Modal>
 
   <Modal v-if="importOpen" :title="t('dns.import_title')" @close="closeImport">
