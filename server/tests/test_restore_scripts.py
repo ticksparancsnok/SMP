@@ -169,7 +169,7 @@ def test_an_upgrade_that_waited_for_a_backup_reads_the_version_after_the_wait(tm
 
 # ---- upgrade.sh: going back after a failed upgrade
 
-def upgrade_backup(smp: Path, containers: str, units: tuple[str, ...] = ()) -> Path:
+def upgrade_backup(smp: Path, containers: str) -> Path:
     d = smp / "backups" / "20260101-030000-from-1.0.0"
     d.mkdir(parents=True)
     for n in ("added", "changed", "removed"):
@@ -178,8 +178,6 @@ def upgrade_backup(smp: Path, containers: str, units: tuple[str, ...] = ()) -> P
     (d / "db-revision").write_text("0042\n")  # the database's now: no migration ran, it is kept
     (d / "dc-containers").write_text(containers)
     dc_backup_file(d / "domain.smpbackup")
-    for slug in units:
-        dc_backup_file(d / f"domain-{slug}.smpbackup")
     return d
 
 
@@ -220,20 +218,6 @@ def test_a_domain_controller_the_restore_would_refuse_is_left_alone(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     assert "knows 2 domain controllers" in r.stderr and "It is left as it is" in r.stdout
     assert "compose stop samba-dc" not in calls(tmp_path)
-
-
-def test_only_the_units_whose_container_was_replaced_go_back(tmp_path):
-    smp, env = folder(tmp_path, "server\nsamba-dc\nsamba-dc-a\nsamba-dc-b\n")
-    fake = tmp_path / "fake"
-    for svc, cid in (("samba-dc", "c0"), ("samba-dc-a", "a0"), ("samba-dc-b", "b1")):
-        (fake / f"cid-{svc}").write_text(cid + "\n")
-    r = auto_rollback(smp, env, upgrade_backup(smp, "samba-dc c0\nsamba-dc-a a0\nsamba-dc-b b0\n", ("a", "b")))
-    assert r.returncode == 0, r.stdout + r.stderr
-    log = calls(tmp_path)
-    assert "compose stop samba-dc-b" in log and any(c.endswith("/smp/dc-restore samba-dc-b") for c in log)
-    assert "compose stop samba-dc-a" not in log and not [c for c in log if "dc-restore samba-dc-a" in c]
-    assert "compose stop samba-dc" not in log
-    assert "units:     kept as they are (the upgrade hadn't replaced their containers): samba-dc-a" in r.stdout
 
 
 def test_a_manual_rollback_still_restores_the_domain_controller(tmp_path):
@@ -481,7 +465,7 @@ def test_with_yes_the_downloads_scripts_run_without_a_question(tmp_path):
     assert ran(tmp_path) == ["ran-release.sh"]
 
 
-# ---- tools/backup.sh --restore: versions, the certificate, the units
+# ---- tools/backup.sh --restore: versions, the certificate
 
 def test_restore_takes_an_older_versions_backup(tmp_path):
     smp, env = folder(tmp_path, "server\n")
@@ -551,39 +535,6 @@ def test_restore_puts_the_certificate_back_and_keeps_the_replaced_one(tmp_path):
         kept = tar.extractfile("certs/fullchain.pem")
         assert kept is not None and kept.read() == b"made by the rebuilt server\n"
     assert "compose stop nginx" in calls(tmp_path) and "install.sh --local" in r.stdout  # nginx starts again with it
-
-
-def test_restore_puts_the_units_compose_file_back_and_restores_their_domains(tmp_path):
-    smp, env = folder(tmp_path, "server\nsamba-dc\nsamba-dc-a\n")
-    with (smp / ".env").open("a") as f:
-        f.write("COMPOSE_FILE=docker-compose.yml:docker-compose.units.yml\n")
-    d = scheduled_backup(smp)
-    dc_backup_file(d / "domain-a.smpbackup")
-    (d / "docker-compose.units.yml").write_text("services: {}\n")
-    r = restore(smp, env, d, "yes")
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert (smp / "docker-compose.units.yml").read_text() == "services: {}\n"
-    assert any(c.endswith("/smp/dc-restore samba-dc-a") for c in calls(tmp_path))
-
-
-def test_restore_stops_when_a_units_domain_would_not_go_back(tmp_path):
-    smp, env = folder(tmp_path)
-    d = scheduled_backup(smp)
-    dc_backup_file(d / "domain-a.smpbackup")
-    (d / "docker-compose.units.yml").write_text("services: {}\n")
-    r = restore(smp, env, d, "yes")
-    assert r.returncode == 1 and "nothing was changed" in r.stderr
-    assert "samba-dc-a" in r.stdout and "add docker-compose.units.yml to COMPOSE_FILE" in r.stdout
-    assert not [c for c in calls(tmp_path) if c.startswith("compose stop")]
-
-
-def test_a_units_domain_without_its_domain_controller_counts_as_not_restored(tmp_path):
-    smp, env = folder(tmp_path)
-    d = scheduled_backup(smp)
-    dc_backup_file(d / "domain-a.smpbackup")
-    r = subprocess.run(["bash", "-c", f'source tools/db-backup.sh; smp_dc_units_restore "{d}"'], cwd=smp, env=env,
-                       capture_output=True, text=True, timeout=30)
-    assert r.returncode == 1 and "domain-a.smpbackup was NOT restored" in r.stderr
 
 
 # ---- tools/backup.sh: the copy off the server
@@ -874,9 +825,9 @@ def test_monitor_reads_the_last_runs_outcome(tmp_path):
     last.write_text("at=x\nresult=ok\nremote=failed\nskipped=\nlast_ok_at=x\nmessage=the copy to b2:x failed\n")
     ok, out = monitor(smp, env, f'check_backup "{smp}" 30')
     assert not ok and "NOT copied off the server: the copy to b2:x failed" in out
-    last.write_text("at=x\nresult=failed\nremote=off\nskipped=samba-dc-a\nlast_ok_at=x\nmessage=\n")
+    last.write_text("at=x\nresult=failed\nremote=off\nskipped=samba-dc\nlast_ok_at=x\nmessage=\n")
     ok, out = monitor(smp, env, f'check_backup "{smp}" 30')
-    assert not ok and "left out what wasn't running: samba-dc-a" in out
+    assert not ok and "left out what wasn't running: samba-dc" in out
 
 
 def test_monitor_names_a_service_whose_container_is_gone(tmp_path):

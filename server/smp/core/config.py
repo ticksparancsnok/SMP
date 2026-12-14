@@ -41,9 +41,8 @@ class Settings(BaseSettings):
     database_password_file: str = ""
     db_echo: bool = False
 
-    # Slug of the school the CLI works on when --org-slug is not given (and only while it is the
-    # sole one: with several units the CLI insists on --org-slug). Requests never use it: the
-    # Host picks the unit (smp/core/orgs.py).
+    # Slug of the school the CLI works on when --org-slug is not given and there is no organization
+    # yet (smp bootstrap). Requests never use it (smp/core/orgs.py).
     default_org: str = "default"
 
     session_ttl_hours: int = 12
@@ -90,8 +89,7 @@ class Settings(BaseSettings):
     # Largest installer that can be uploaded (bytes). nginx lets bigger bodies through
     # to this server for that one endpoint, so this is the limit that counts.
     software_max_upload_bytes: int = 8 * 1024**3
-    # The most the installers of one school (unit) may use together (bytes); 0 = no limit. For a host shared by
-    # several schools: one school's uploads can't fill the disk for the others.
+    # The most the school's installers may use together (bytes); 0 = no limit.
     software_unit_quota_bytes: int = 0
     # Cloud folders (files module): where users' files are kept (a volume in the Docker stack). Unset =
     # uploads are refused (503). The size limits are the module's settings. See smp/modules/files/storage.py.
@@ -178,9 +176,6 @@ class Settings(BaseSettings):
     sinkhole_ip: str = ""
     dns_port: int = 53
     dns_upstream: str = "dns-sinkhole:1053"
-    # Several schools (units) on one stack: where each school's own sinkhole token is mounted
-    # (<dir>/<slug>/dns-sync-token, read only; `smp unit compose` mounts it). SMP_DNS_UNITS_DIR.
-    dns_units_dir: str = "/units"
     # The Windows domain (Samba AD DC, compose profile "domain"; docs/domain-controller.md):
     # its DNS name and the one address PCs reach the DC at. Both set = agents send the AD
     # zone to the DC, and tunnel PCs may reach it. install.sh writes them.
@@ -188,12 +183,11 @@ class Settings(BaseSettings):
     dc_ip: str = ""
     # The replica domain controllers (on the school LAN, docs/domain-controller.md "Second domain controller"
     # section B), comma separated: published to the PCs after dc_ip, in this order (agentdns sends at most 4 DCs in
-    # all, the agent's limit). Single-unit installs only; a unit with its own dc_ip column has the one DC. Empty = none.
+    # all, the agent's limit). Empty = none.
     dc2_ip: str = ""
     # An external domain controller (a Windows AD DC, or another AD-compatible one) instead of the Samba DC. "" or
     # "samba": SMP's own DC (compose profile "domain"). "external": SMP only READS that AD (users and roles come from
-    # it) and never writes to it: no OU/user/group/computer push, no passwords, no domain join. Single-unit installs
-    # only (shortcut: one external DC per install, a per-unit DC when a school with several units needs it).
+    # it) and never writes to it: no OU/user/group/computer push, no passwords, no domain join.
     # SMP_AD_DOMAIN and SMP_DC_IP keep their meaning.
     dc_mode: str = ""
     # ldaps://host[:636], or ldap://host[:389] (StartTLS is then mandatory). Plain LDAP is refused.

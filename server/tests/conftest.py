@@ -31,7 +31,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from pydantic import BaseModel
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 TEST_DB_URL = os.environ.get("SMP_TEST_DATABASE_URL", "postgresql+asyncpg://smp:smp@127.0.0.1:5432/smp_test")
@@ -50,6 +50,7 @@ from smp.core.config import get_settings  # noqa: E402
 from smp.core.events import Event, InProcessEventBus  # noqa: E402
 from smp.core.models import Organization, Role, RoleAssignment, User  # noqa: E402
 from smp.core.module import EventSubject, Module, ModuleRegistry  # noqa: E402
+from smp.core.orgs import the_org  # noqa: E402
 from smp.core.security import hash_password  # noqa: E402
 from smp.main import create_app  # noqa: E402
 from smp.modules import all_modules  # noqa: E402
@@ -236,7 +237,8 @@ async def make_building(name: str, rooms: Sequence[str] = ()) -> tuple[str, list
     from smp.core.models import Building, Room
 
     async with db.sessionmaker()() as s:
-        org = (await s.execute(select(Organization))).scalar_one()
+        org = await the_org(s)
+        assert org is not None
         b = Building(org_id=org.id, name=name)
         s.add(b)
         await s.flush()
@@ -252,7 +254,8 @@ async def login_scoped(app, username: str, roles: list[dict]):
     building-scoped ones the users API may not hand out to the caller ({"role":
     "manager", "building_id": ...}), and yield a logged-in client for them."""
     async with db.sessionmaker()() as s:
-        org = (await s.execute(select(Organization))).scalar_one()
+        org = await the_org(s)
+        assert org is not None
         s.add(
             User(
                 org_id=org.id,

@@ -6,12 +6,12 @@
 
 import httpx
 import pytest
-from sqlalchemy import Table, select
+from sqlalchemy import select
 
 from smp.core import db
-from smp.core.models import ApiToken, AuditLog, Organization, Role, RoleAssignment, User
+from smp.core.models import ApiToken, AuditLog, Organization
 from smp.core.orgs import module_on
-from smp.core.security import hash_password, new_token
+from smp.core.security import new_token
 from tests.conftest import login_scoped, make_building
 from tests.test_agent import FakeAgent, approve
 
@@ -138,34 +138,19 @@ async def test_always_open_path_stays_reachable(app, org, admin, anon):
 
 async def test_unit_manager_toggles_only_their_unit_and_manager_cannot(app, org, admin):
     building, _ = await make_building("Main")
-    async with login_scoped(app, "mgr", [{"role": "manager", "building_id": building}]) as mgr:  # before a second unit makes "test" unknown
+    async with login_scoped(app, "mgr", [{"role": "manager", "building_id": building}]) as mgr:
         assert (await mgr.get(FEATURES)).status_code == 403
         assert (await toggle(mgr, "dns", False)).status_code == 403
 
-    async with db.sessionmaker()() as s:
-        b = Organization(slug="b", name="School B", hostname="b.smp.tools")
+    async with db.sessionmaker()() as s:  # a leftover second organization row: its switches stay as they are
+        b = Organization(slug="b", name="School B")
         s.add(b)
-        await s.flush()
-        for o in (org.id, b.id):
-            s.add(User(org_id=o, username="umgr", password_hash=hash_password("pw-umgr-123456"),
-                       roles=[RoleAssignment(org_id=o, role=Role.UNIT_MANAGER)]))
-        table = Organization.__table__
-        assert isinstance(table, Table)
-        await s.execute(table.update().where(Organization.id == org.id).values(hostname="a.smp.tools"))
         await s.commit()
         b_id = b.id
 
-    def at(host: str) -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("10.1.1.1", 40000)), base_url=f"http://{host}")
-
-    async with at("a.smp.tools") as a, at("b.smp.tools") as bc:
-        for c in (a, bc):
-            r = await c.post("/api/v1/auth/login", json={"username": "umgr", "password": "pw-umgr-123456"})
-            assert r.status_code == 200, r.text
+    async with login_scoped(app, "umgr", [{"role": "unit_manager"}]) as a:
         assert (await toggle(a, "software", False)).status_code == 200
-        assert [f["enabled"] for f in (await bc.get(FEATURES)).json() if f["feature"] == "software"] == [True]
         assert [f["enabled"] for f in (await a.get(FEATURES)).json() if f["feature"] == "software"] == [False]
-        assert (await bc.get("/api/v1/software/packages")).status_code != 404
         assert (await a.get("/api/v1/software/packages")).status_code == 404
     assert await disabled(org.id) == ["software"] and await disabled(b_id) == []
     async with db.sessionmaker()() as s:

@@ -35,7 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core import db
 from smp.core.models import AuditLog, ModuleSetting, Organization
-from smp.core.orgs import iter_orgs, unit_of
+from smp.core.orgs import the_org, unit_of
 from smp.modules.agent import AgentSettings
 
 log = logging.getLogger(__name__)
@@ -102,7 +102,7 @@ async def purged_sids(s: AsyncSession, org_id: uuid.UUID) -> list[str]:
 
 
 async def sync_org(org: Organization) -> None:
-    """Write one unit's files. Never raises: a failure is logged and the next pass retries."""
+    """Write the school's files. Never raises: a failure is logged and the next pass retries."""
     try:
         async with db.sessionmaker()() as s:
             row = await s.get(ModuleSetting, (org.id, "agent"))
@@ -115,8 +115,8 @@ async def sync_org(org: Organization) -> None:
 
 async def sync_all() -> None:
     async with db.sessionmaker()() as s:
-        orgs = await iter_orgs(s)
-    for org in orgs:
+        org = await the_org(s)
+    if org is not None:
         await sync_org(org)
 
 

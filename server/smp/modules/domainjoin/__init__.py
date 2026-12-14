@@ -300,7 +300,7 @@ class DomainJoinModule(Module):
         domain = info.domain if info else unit_of(org).ad_domain or row.reported_domain
         if not domain:
             return None
-        netbios = ext_netbios(org) or (info.netbios if info else org.ad_netbios) or domain.split(".")[0].upper()
+        netbios = ext_netbios(org) or (info.netbios if info else None) or domain.split(".")[0].upper()
         nightly = policy.nightly_reboot if (policy := await domainjoin_policy(db, device)) else DomainJoinPolicy().nightly_reboot
         section: dict[str, Any] = {
             "enabled": True, "domain": domain, "netbios": netbios, "state": row.state, "blob": False, "leave": True,

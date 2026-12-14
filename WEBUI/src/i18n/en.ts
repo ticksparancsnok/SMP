@@ -181,7 +181,6 @@ const en = {
   'code.permission.missing': 'You do not have permission for this action. ({permission})',
   'code.otp.secret_key_missing': 'The server is not configured for one-time passwords (SMP_SECRET_KEY is missing).',
   'code.db.unavailable': 'The database is not available right now. Try again in a minute.',
-  'code.core.unknown_unit': "This address isn't set up for any school on this server.",
   'code.auth.not_authenticated': 'You are not signed in.',
   'code.auth.password_change_required': 'You need to change your password first.',
   'code.auth.invalid_credentials': 'Wrong username or password.',
@@ -276,8 +275,6 @@ const en = {
   'code.dns.blocklist_full': 'The blocklist can hold at most {max} entries and has {entries}. Remove an import you no longer need first (Imports).',
   'code.dns.sync_too_large': 'The change was saved, but the lists are too big for the DNS filter, which keeps filtering with an older version of them. Remove imports you no longer need (Imports).',
   'code.agentdns.timed_with_domain_join': 'Agent DNS assignments can\'t have a schedule or an end date while computers join the domain: whenever such an assignment stops applying, the computers lose the domain\'s names and domain users can\'t log on. Assign Agent DNS without a schedule and an end date.',
-  'code.agentdns.upstream_not_own': 'With several schools on this server, the DNS over HTTPS upstream can only be this school\'s own sinkhole. Leave it empty.',
-  'code.agentdns.unfiltered_upstream_internal': 'With several schools on this server, the unfiltered DNS server must be the address of a resolver outside SMP (not a name, and not an address of SMP\'s own containers).',
   'code.docs.admin_only': 'The API documentation is for administrators only.',
   'code.agent.key_in_use': 'This agent key already belongs to a device.',
   'code.agent.device_online':
@@ -302,8 +299,6 @@ const en = {
   'code.tunnel.busy': 'Could not give out a tunnel address just now. Try again in a moment.',
   'code.tunnel.bad_key': 'The tunnel key is not valid: it must be a 32-byte WireGuard key.',
   'code.tunnel.bad_request': 'The tunnel request is invalid.',
-  'code.tunnel.subnet_required': 'Several schools share this server, so each needs a tunnel network of its own: enter one.',
-  'code.tunnel.subnet_overlap': 'The tunnel network {subnet} overlaps the one of another school. Choose another.',
   'code.tunnel.subnet_unusable': 'The tunnel network {subnet} can\'t be used: it must lie in 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10.',
   'code.tunnel.subnet_reserved': 'The tunnel network {subnet} overlaps {other}, a network of SMP\'s own containers. Choose another (for example 10.77.0.0/16).',
   'code.domainjoin.not_enabled': 'Joining the domain is not switched on for this computer (assign a Domain join policy under Policies).',
@@ -1109,7 +1104,6 @@ const en = {
   'settings.tunnel.public_port.help': 'UDP port on the public route. Empty = automatic: the UDP port the frp route forwards, otherwise the same as the port above. A value here overrides it.',
   'settings.tunnel.auto': 'Automatic: {value} ({source})',
   'settings.tunnel.auto_source.env': 'from .env',
-  'settings.tunnel.auto_source.unit': "this school's public host name",
   'settings.tunnel.auto_source.gateway': 'from the gateway',
   'settings.tunnel.auto_source.port': 'the same as the port above',
   'settings.tunnel.auto_source.default': 'the default',
@@ -1142,14 +1136,8 @@ const en = {
     'A public gateway host name is set, but the frp route forwards no UDP port to the gateway, so computers outside the school cannot connect. Set SMP_WG_PUBLIC_UDP_PORT in .env (the VPS must allow the port in frps) and run "docker compose up -d".',
   'settings.tunnel.warning.public_port_mismatch':
     'The frp route forwards public UDP port {public_udp}, but the public port computers are told (the public port below, or else the gateway port) is different, so computers outside the school will not reach it. Clear the public port below (automatic) or set it to {public_udp}.',
-  'settings.tunnel.problem.no_subnet':
-    'Several schools share this server and this school has no tunnel network of its own yet, so it has no tunnel. Enter one below and save.',
   'settings.tunnel.problem.no_endpoint':
     'Neither the gateway address on the school network nor the public gateway host name is known (not set below, and not available from .env), so no computer gets a tunnel. Enter at least one below and save, or set SMP_SINKHOLE_IP in .env.',
-  'settings.tunnel.problem.subnet_overlap':
-    "This school's tunnel network overlaps another school's. Until one of them is changed, the gateway's list of computers is not updated for any school.",
-  'settings.tunnel.problem.unit_id':
-    "This school's short name can't be used as a gateway unit name (lower-case letters, digits and hyphens, at most 32 characters), so it has no tunnel.",
   'settings.tunnel.problem.subnet_reserved':
     "This school's tunnel network overlaps a network of SMP's own containers, so the gateway can't use it and this school has no tunnel. Choose another below and save.",
   'settings.directory.local_admins_are_staff': 'Local administrators count as staff',

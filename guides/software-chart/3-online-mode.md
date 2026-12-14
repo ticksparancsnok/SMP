@@ -9,8 +9,8 @@ Read the [component overview](README.md) first if a name below is new. The other
 
 ## When to choose online mode
 
-- SMP runs **away from the school**: for example, the maintainers host SMP for several
-  schools on their own machine.
+- SMP runs **away from the school**: for example, the maintainers host SMP for a
+  school on their own machine (one stack per school).
 - The PCs are **mostly off-site** (home, other buildings), so a school network is not
   the place they usually are.
 - You do not want SMP to depend on anything at the school: no server room, no router
@@ -72,7 +72,7 @@ the installer's "Public route" question (`SMP_PUBLIC_ROUTE=direct`):
 
 Steps 1 to 3 above then collapse into one: the client connects straight to nginx. The
 rest of this page is unchanged, except that wherever it says "the VPS", read "the host's
-internet connection". The several-schools setups below describe the frp route, where
+internet connection". The several-schools setup below describes the frp route, where
 many stacks share one VPS.
 
 ## Setting it up (the short version)
@@ -209,13 +209,12 @@ replace the files before they expire.
 
 ### Backups
 
-A timer runs `tools/backup.sh`. It saves the database and the domain controller (and every
-unit's domain controller), encrypted with the key in `.env`, into `backups/scheduled/`.
+A timer runs `tools/backup.sh`. It saves the database and the domain controller, encrypted with the key in `.env`, into `backups/scheduled/`.
 The copies **stay on the SMP host**. Copying them somewhere else is up to you.
 
 ## Several schools
 
-There are two ways to host several schools. The first is the default for hosting.
+To host several schools, run one stack per school.
 
 ### One stack per school
 
@@ -237,35 +236,7 @@ the host's kernel and Docker. Plan for these limits:
 - All schools share the VPS's bandwidth.
 - A container breakout would reach every school on that host.
 
-### Several units on one stack
-
-![Online mode with several units on one stack: a shared server, database, gateway and frpc, and one DNS sinkhole plus domain controller per unit](../images/online-several-units.svg)
-
-Here one stack serves several schools ("units"). It is chosen at install time: in online
-mode, `install.sh` asks "Is this install the base of several schools?". It needs Let's
-Encrypt through Cloudflare, because it uses one **wildcard certificate** (for example
-`*.smp.tools`).
-
-- **Shared:** one server, one database (every row says which unit it belongs to), one
-  nginx, one gateway with one UDP port, one `frpc`. One DNS record (`*.smp.tools` pointing
-  at the VPS, "DNS only") covers every unit; the VPS needs nothing per unit.
-- **Per unit:** its own `dns-sinkhole-<name>`, its own `samba-dc-<name>` (if it has a
-  domain), each on its own Docker network, plus its own tunnel subnet and software folder.
-- **Which unit a request belongs to** comes from the hostname. An unknown hostname gets a
-  404, never a default unit. A login or token from one unit does not work on another's
-  name, and a PC talks only on its own unit's name.
-- **Separation in the tunnel.** The gateway keeps a separate list of PCs per unit and drops
-  traffic from one unit's PCs to every other unit's addresses.
-- **Administration is on the command line, by the operator.** There is no web role above a
-  unit's administrator:
-
-  1. Add the unit: `docker compose exec server smp unit add --slug b --name "School B" --hostname b.smp.tools --ad-domain ad.b.smp.tools --netbios BSCHOOL --tunnel-subnet 10.77.1.0/24`
-  2. Create its first administrator: `docker compose exec server smp bootstrap --org-slug b --org-name "School B" --otp`
-  3. Run `tools/units.sh` to create its secrets and containers.
-
-Limits: units work through the tunnel and DNS over HTTPS only (no school LAN), the block
-page cannot be shown (blocked names answer 0.0.0.0), and a second domain controller is not
-for hosted units.
+A provider hosting many schools: that is the territory of the sibling project.
 
 ## When something is down
 
@@ -301,5 +272,5 @@ More: [security.md](../../docs/security.md).
 - [hosting.md](../../docs/hosting.md): running several schools
 - [tunnel-gateway.md](../../docs/tunnel-gateway.md): the WireGuard tunnel
 - [domain-controller.md](../../docs/domain-controller.md): the Windows domain
-- [architecture.md](../../docs/architecture.md): "Several units on one install"
+- [architecture.md](../../docs/architecture.md): how the server is built
 - [security.md](../../docs/security.md)

@@ -10,9 +10,9 @@ open the detailed docs in [`docs/`](../../docs).
   - [2. Hybrid mode](2-hybrid-mode.md): the school network first, the internet as the fallback.
   - [3. Online mode](3-online-mode.md): everything goes through the internet.
 
-Each mode page covers a **single unit** (one school) and **several units** (several
-schools, or one school with several sites). A *unit* is one school in SMP: its own
-users, rooms, devices, rules and Windows domain.
+Each mode page covers **one school** and **several schools** (one stack each, or one
+school with several sites). A school in SMP has its own users, rooms, devices, rules
+and Windows domain.
 
 ![SMP components: what runs on the PCs, on the SMP server, on the VPS and on the internet](../images/components-map.svg)
 
@@ -46,7 +46,6 @@ only when a feature needs them (Docker Compose calls these *profiles*).
 | **acme** | **Third-party** (lego) | when you choose Let's Encrypt | Gets and renews a trusted HTTPS certificate from Let's Encrypt, proving the name through Cloudflare DNS. |
 | **wg** | SMP scripts around **third-party kernel WireGuard** | with the tunnel | The tunnel gateway. It ends each PC's encrypted tunnel and lets the PC reach only what the server allows (the domain controller and DNS). |
 | **samba-dc** | **Third-party** (Samba AD, chrony), SMP's setup scripts | with the Windows domain | The school's Windows domain controller: domain logons, Group Policy, time for the PCs. SMP fills it with users, groups and computers; nobody edits it by hand. |
-| dns-sinkhole-*school*, samba-dc-*school* | as above | several units on one stack | One DNS sinkhole and one domain controller per extra school. The rest stays shared. |
 
 ### Outside the SMP server
 
@@ -64,7 +63,7 @@ only when a feature needs them (Docker Compose calls these *profiles*).
 | `install.sh` | Downloads SMP, asks the setup questions, writes `.env`, builds and starts the containers, and creates the first administrator. |
 | `upgrade.sh` | Updates SMP after a backup, and rolls back by itself if the new version fails. |
 | `tools/backup.sh` | The scheduled, encrypted backups (database and domain controller). |
-| `tools/units.sh` | Adds the containers for each extra school when one stack serves several units. |
+| `tools/new-school.sh` | Hosting only: makes one more complete stack for another school on the host. |
 
 ## The server's modules
 

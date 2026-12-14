@@ -71,14 +71,13 @@ declare -A ANS_KEYS=(
     [EXT_STUDENTS]=SMP_EXT_DC_STUDENT_GROUP [EXT_STAFF]=SMP_EXT_DC_STAFF_GROUP [EXT_JOIN_OU]=SMP_EXT_DC_COMPUTERS_OU
     [BK_INTERVAL]=SMP_BACKUP_INTERVAL [BK_KEEP]=SMP_BACKUP_KEEP_DAYS
     [extra]=SMP_EXTRA_SERVER_NAMES [sinkhole]=SMP_SINKHOLE_IP [school]=SMP_SCHOOL_NAME [admin]=SMP_ADMIN_USERNAME
-    [UNITS_BASE]=SMP_UNITS_BASE
     [RD_NAME]=SMP_DC_NAME [RD_PRIMARY]=SMP_DC_PRIMARY_IP [RD_PRIMARY_HOST]=SMP_DC_PRIMARY_HOST [RD_HOST]=SMP_DC_HOST_ADDR
     [RD_PASS]=SMP_AD_ADMIN_PASSWORD
 )
 ANS_OPTIONAL=" ca_path ACC_FRP_TLS_NAME EXT_CA EXT_STUDENTS EXT_STAFF "  # questions an empty answer is fine for: no key = empty
 # Not questions: settings of the stack that are written into .env as they are (checked when loaded)
 ANS_SETTINGS=(SMP_DOCKER_SUBNET SMP_HTTP_PORT SMP_HTTPS_PORT SMP_DNS_PORT SMP_WG_PORT SMP_WG_SUBNET SMP_WG_PUBLIC_UDP_PORT SMP_PUBLIC_PORT SMP_DB_PORT SMP_BIND_ADDR SMP_ACME_STAGING)
-ANS_YESNO=(SMP_FRP_TLS_VERIFY SMP_UNITS SMP_DOMAIN_JOIN SMP_EXT_DC_JOIN)  # the yes/no questions that have a key (the domain controller's is SMP_DC_MODE / SMP_AD_DOMAIN)
+ANS_YESNO=(SMP_FRP_TLS_VERIFY SMP_DOMAIN_JOIN SMP_EXT_DC_JOIN)  # the yes/no questions that have a key (the domain controller's is SMP_DC_MODE / SMP_AD_DOMAIN)
 
 ans_ask() {  # ans_ask VAR "question" [default] [secret]: the same contract as ask
     local key=${ANS_KEYS[$1]:-} v
@@ -337,40 +336,6 @@ access_save() {
     [ -z "$profiles" ] || env_set COMPOSE_PROFILES "$profiles"
 }
 
-# ------------------------------------------------------------------ several schools on one stack
-# Asked once, on a FRESH .env of an online install only (default no): this install is the base of several schools,
-# each at <name>.<base domain>. It writes the wildcard names; tools/units.sh adds docker-compose.units.yml to
-# COMPOSE_FILE when the first extra unit is added, not this installer.
-# units_ask: the question, answer in UNITS_BASE (empty = no; nothing is written yet). Needs ACC_* from access_ask.
-units_ask() {
-    UNITS_BASE=""
-    [ "${ACC_MODE:-local}" = online ] || return 0
-    say ""
-    say "This install can be the base of several schools (units on one stack), each at <name>.<base domain>."
-    warn "Multi-unit (several schools on one instance) is still being tested and is not stable yet. Use a single-unit install for production."
-    yesno "Is this install the base of several schools?" n SMP_UNITS || return 0
-    # a wildcard certificate can only be made with the DNS challenge
-    [ "$ACC_CERT_MODE" = letsencrypt-cloudflare ] \
-        || die "several schools need a wildcard certificate, and only Let's Encrypt through Cloudflare (the DNS challenge) can make one: choose letsencrypt for the certificate, or answer no here"
-    while :; do
-        ask UNITS_BASE "Base domain of the schools, e.g. smp.tools (each school is <name>.smp.tools)"
-        UNITS_BASE=$(trim "${UNITS_BASE,,}")
-        if ! is_public_name "$UNITS_BASE"; then warn "not a valid domain name: $UNITS_BASE (e.g. smp.tools)"; continue; fi
-        # the public hostname must be on the certificate: the base itself, or one label under it (what *.base covers)
-        if [ "$ACC_HOST" = "$UNITS_BASE" ] || { [[ $ACC_HOST == *."$UNITS_BASE" ]] && [[ ${ACC_HOST%."$UNITS_BASE"} != *.* ]]; }; then break; fi
-        warn "the public hostname $ACC_HOST is not $UNITS_BASE or <name>.$UNITS_BASE: the wildcard certificate would not cover it"
-    done
-}
-
-# units_save: writes the answer of units_ask into .env (after access_save); SMP_SERVER_NAMES gets the same names below
-units_save() {
-    [ -n "${UNITS_BASE:-}" ] || return 0
-    env_nl
-    env_set SMP_CERT_NAMES "*.$UNITS_BASE,$UNITS_BASE"
-    env_set SMP_FRP_DOMAINS "*.$UNITS_BASE,$UNITS_BASE"
-    env_set SMP_WG_DNS_UPSTREAM ""  # one sinkhole per unit: tools/units.sh sets them up; the default one would serve all
-}
-
 # ------------------------------------------------------------------ Windows domain controller
 # An optional Samba AD domain controller (compose service samba-dc, profile "domain"). Asked once,
 # on a FRESH .env only, like the access mode; an existing .env's DC keys are never asked or changed.
@@ -595,11 +560,11 @@ ext_dc_ask_ip() {
 }
 
 # dc_ask: the questions, answers in DC_* (nothing is written yet). Needs ACC_MODE / ACC_HOST from access_ask.
-# DC_MODE: samba (SMP's own DC, DC_ON=yes), external (a DC the school has, DC_EXT=yes, only for local / hybrid, not several schools) or none.
+# DC_MODE: samba (SMP's own DC, DC_ON=yes), external (a DC the school has, DC_EXT=yes, only for local / hybrid) or none.
 dc_ask() {
     DC_ON=no DC_EXT=no DC_MODE=none DC_DOMAIN="" DC_NETBIOS="" DC_IP="" DC_LAN=off DC_ALLOW=""
     local def="" subnet d ext_ok=yes
-    [ "${ACC_MODE:-local}" != online ] && [ -z "${UNITS_BASE:-}" ] || ext_ok=no
+    [ "${ACC_MODE:-local}" != online ] || ext_ok=no
     say ""
     say "SMP can run a Windows domain controller (Samba AD) for the school's PCs: domain accounts and logon."
     if [ -n "$ANSWERS" ] && [[ ! -v ANS[SMP_DC_MODE] ]]; then  # --answers without SMP_DC_MODE: the DC is wanted when SMP_AD_DOMAIN is given
@@ -613,7 +578,7 @@ dc_ask() {
             case ${DC_MODE,,} in
                 1 | samba | y | yes) DC_MODE=samba ;;
                 2 | external)
-                    if [ $ext_ok = no ]; then warn "an external domain controller is for the school-network-only and hybrid access modes (not online, not several schools)"; continue; fi
+                    if [ $ext_ok = no ]; then warn "an external domain controller is for the school-network-only and hybrid access modes (not online)"; continue; fi
                     DC_MODE=external ;;
                 3 | none | n | no | "") DC_MODE=none ;;
                 *) warn "type 1, 2 or 3"; continue ;;
@@ -651,25 +616,19 @@ dc_ask() {
         warn "not valid: $DC_NETBIOS (1-15 characters A-Z 0-9 -, not only digits)"
     done
 
-    if [ -n "${UNITS_BASE:-}" ]; then  # the base of several schools is online-only: the DC is reached through the tunnel
-        case ${ANS[SMP_DC_LAN_ACCESS]:-off} in off) ;; *) die "--answers: SMP_DC_LAN_ACCESS must be off with SMP_UNITS=yes (several schools are online-only)" ;; esac
-        DC_LAN=off
-        say "Several schools: the DC is reached only through the tunnel (no LAN access)."
-    else
-        say ""
-        say "Who on the school network may reach the DC? (PCs outside it always use the tunnel.)"
-        say "  off        only through the tunnel; nothing on the LAN can reach it (the default with a public route)"
-        say "  allowlist  also the addresses you list (printers, Linux machines, admin tests), never a student or guest network"
-        say "  on         everything on the school network (the default for a school-network-only install: the LAN must be trusted)"
-        def=off
-        [ "$ACC_MODE" != local ] || def=on
-        while :; do
-            ask DC_LAN "LAN access to the DC (off, allowlist or on)" "$def"
-            DC_LAN=${DC_LAN,,}
-            case $DC_LAN in off | allowlist | on) break ;; esac
-            warn "type off, allowlist or on"
-        done
-    fi
+    say ""
+    say "Who on the school network may reach the DC? (PCs outside it always use the tunnel.)"
+    say "  off        only through the tunnel; nothing on the LAN can reach it (the default with a public route)"
+    say "  allowlist  also the addresses you list (printers, Linux machines, admin tests), never a student or guest network"
+    say "  on         everything on the school network (the default for a school-network-only install: the LAN must be trusted)"
+    def=off
+    [ "$ACC_MODE" != local ] || def=on
+    while :; do
+        ask DC_LAN "LAN access to the DC (off, allowlist or on)" "$def"
+        DC_LAN=${DC_LAN,,}
+        case $DC_LAN in off | allowlist | on) break ;; esac
+        warn "type off, allowlist or on"
+    done
     if [ "$DC_LAN" = allowlist ]; then
         while :; do
             ask DC_ALLOW "Addresses allowed to reach the DC (IPv4 addresses or CIDR ranges, comma separated)"
@@ -973,7 +932,7 @@ pc_server() {
 url_port() {
     local https_port bind_addr; https_port=$(env_get SMP_HTTPS_PORT); https_port=${https_port:-443}; bind_addr=$(env_get SMP_BIND_ADDR)
     if [ "$(env_get SMP_ACCESS_MODE)" != local ] && [ "$1" = "$(env_get SMP_PUBLIC_HOSTNAME)" ]; then public_port_suffix; return 0; fi
-    case $1 in *'*'*) return 1 ;; esac  # a wildcard (several schools) is no address
+    case $1 in *'*'*) return 1 ;; esac  # a wildcard (SMP_CERT_NAMES) is no address
     case $bind_addr in 127.*) case $1 in localhost|127.0.0.1) ;; *) return 1 ;; esac ;; esac
     [ "$https_port" = 443 ] || printf ':%s' "$https_port"
 }
@@ -1240,7 +1199,6 @@ without the check: ./install.sh --local.
   SMP_EXT_DC_TLS_NAME*  SMP_EXT_DC_CA_FILE (empty: the system CAs)  SMP_EXT_DC_BIND_USER*  SMP_EXT_DC_BIND_PASSWORD*
   SMP_EXT_DC_STUDENT_GROUP  SMP_EXT_DC_STAFF_GROUP (the AD groups that are students / staff; sAMAccountName or DN; empty: map them in Settings later)
   SMP_EXT_DC_JOIN (no)  SMP_EXT_DC_COMPUTERS_OU*  (yes: SMP joins PCs to that domain; the OU's full DN, e.g. OU=SMP Computers,DC=school,DC=lan; * when yes)
-  SMP_UNITS (no: the base of several schools, online with letsencrypt only; still being tested, not stable yet)  SMP_UNITS_BASE*  (e.g. smp.tools)
   with --replica-dc: SMP_AD_DOMAIN*  SMP_AD_NETBIOS  SMP_DC_HOST_ADDR (this host's main address)  SMP_DC_IP*  SMP_DC_NAME (dc2)
   SMP_DC_PRIMARY_IP*  SMP_DC_PRIMARY_HOST*  SMP_AD_ADMIN_PASSWORD*  SMP_DC_LAN_ACCESS (on)  SMP_DC_LAN_ALLOW  SMP_DOCKER_SUBNET
   SMP_BACKUP_INTERVAL (daily)  SMP_BACKUP_KEEP_DAYS (14)  SMP_EXTRA_SERVER_NAMES  SMP_SINKHOLE_IP
@@ -1451,7 +1409,6 @@ if [ ! -f .env ]; then
     fi
     # Asked before .env exists: if this is interrupted, the next run asks again.
     access_ask
-    units_ask
     dc_ask
     backup_ask
     cp .env.example .env
@@ -1462,7 +1419,6 @@ if [ ! -f .env ]; then
     env_set SMP_BACKUP_KEY "$(secret)"
     env_set SMP_DNS_SINKHOLE_URL "http://dns-sinkhole:8080"
     access_save
-    units_save
     dc_save
     backup_save
     answers_save
@@ -1531,8 +1487,6 @@ if [ -z "$names" ]; then
     if [ "$(env_get SMP_ACCESS_MODE)" != local ] && [ -n "$public_host" ]; then
         names=$(add_name "$names" "$public_host")
     fi
-    # several schools: any <name>.<base domain>, and the base itself (a wildcard does not cover it)
-    if [ -n "${UNITS_BASE:-}" ]; then names=$(add_name "$(add_name "$names" "*.$UNITS_BASE")" "$UNITS_BASE"); fi
     say "SMP will answer to: ${names//,/, }"
     say "Requests for any other name are treated as blocked sites (they get the block page)."
     while :; do
@@ -1620,7 +1574,6 @@ if [ -f tools/preflight.sh ]; then
 fi
 # The address PCs use for the server, compiled into the Windows agent (a build argument of the server image: `install` without
 # --server uses it, the install window shows it). Written on every run, so a change of access mode changes the next build.
-# shortcut: several schools (units) share the base install's agent build, so they get this address; their PCs pass --server.
 env_set SMP_AGENT_SERVER "$(pc_server "$(first_lan_name)")"
 step "Building the containers (the first build compiles the Windows agent too: allow 5-10 minutes, more on a small machine)"
 # The server image (the Windows agent, Rust) first, then the rest: one large compile at a time, so a
@@ -1837,14 +1790,6 @@ if [ "$access_mode" = hybrid ] || [ "$access_mode" = online ]; then
     else
         say "             the certificate for $public_host: put a trusted one (not self-signed) into nginx/certs/"
     fi
-fi
-if [[ $(env_get SMP_CERT_NAMES) == '*.'* ]]; then
-    say ""
-    say "Schools:     this install is the base of $(env_get SMP_CERT_NAMES) (several schools on one stack)"
-    say "             Multi-unit is still being tested and is not stable yet: use a single-unit install for production."
-    say "             add one with: docker compose exec server smp unit add ...   (--help lists its options)"
-    say "             then run tools/units.sh: it sets the unit up and adds docker-compose.units.yml to COMPOSE_FILE"
-    say "             with the first extra unit (this installer does not)"
 fi
 if [ $dc_on = yes ]; then
     dc_ip=$(env_get SMP_DC_IP)

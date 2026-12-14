@@ -138,6 +138,7 @@ Audit actions written by the module (all actor "system", name "directory"): `dir
 - Every write goes through one adapter (`ldapdir.LdapDir`), which refuses a DN that is not **strictly below** `OU=SMP` (compared RDN by RDN, so an escaped comma cannot fool it) before it sends anything, including the target of a move, with a `WriteRefused` that ends the run as `directory.internal`.
 - The sync account has rights on `OU=SMP` only, so the DC itself refuses the rest.
 - A user whose account could not be synced this time (a name clash) is neither deleted nor removed from groups.
+- A password set by SMP (reset, change, guest, adoption) is written while the sync lock is held, and only to the account whose `objectGUID` the mapping holds for that user; when the remembered DN now names another object, the account is found again first.
 - **Logon checks of domain users** (the portal login) bind as the user with a 10-second timeout, on a few threads of their own (`LOGON_THREADS`), so a DC that hangs cannot hold the server's other work. When 16 checks already wait, the next ones are answered "the domain controller cannot be reached" (503) at once; after 3 checks in a row that could not reach the DC, logons of that domain are refused that way for 30 seconds at a time, until the DC answers again.
 - A **locked** domain account is answered like a wrong password (401 `auth.invalid_credentials`; the server log says it was locked), so the answer does not tell that the name is an account. SMP's own per-account login limit applies as for every login, and is kept tighter than the domain's lockout (`docs/security.md`, "Login throttling").
 - While the DC **can't be reached**, every failed login of the unit answers 503 `auth.directory_unavailable`, not only those of domain accounts: a login that failed without asking the DC (no such name, a local account, a disabled user) asks it with a bind as an account that cannot exist and a random password. These failures count towards SMP's per-account limit like any other.
@@ -158,23 +159,9 @@ Audit actions written by the module (all actor "system", name "directory"): `dir
 | A joined PC's account is not in its room's OU | The account is not below `OU=SMP` (a PC joined by hand lands in `CN=Computers`): the sync never adopts those. Re-join it through SMP, or move it into the room OU by hand once; it is adopted by name and kept there. |
 | An object you made by hand under `OU=SMP` | Listed as unmanaged and left alone; but it will be taken over if it has the logon name SMP wants for a user or group. Put hand-made things outside `OU=SMP`. |
 
-## Several units
-
-> **Multi-unit (several schools on one instance) is still being tested and is not stable yet.** Use a single-unit install for production.
-
-An install that hosts several schools (units, `docs/hosting.md "Several schools on one stack"`) has one domain and one DC per unit, and the sync works per unit:
-
-- A unit with its own `ad_domain` column reads what its DC publishes in `<SMP_AD_SHARE_DIR>-<slug>` (so `/dc-share-<slug>`: `info.json`, `ca.pem`, `sync-password`); the DC's `info.json` must name that domain. A unit without the column uses `SMP_AD_DOMAIN` and `/dc-share` itself, exactly as a single-school install.
-- A run, a password reset or change, and a logon check only ever read the folder and open the connection of the unit of the user concerned, and the user principal name is `username@<that unit's domain>`. Nothing is shared between units: the sync account, the CA and the password are read from the unit's own folder on every connection.
-- The timer works through all units that have a domain, side by side. A unit's DC being down is that unit's `error` status (and audit entry) only; the others sync as usual. Each unit has its own status and its own schedule, and `GET /status` answers for the unit of the caller.
-- A unit that has no domain (no `ad_domain`, and no `SMP_AD_DOMAIN` for the install) shows `not_configured` and is skipped.
-- **Each unit needs a domain of its own.** `smp unit add` refuses a new unit whose domain is already another unit's. On an install where two units already share one, the sync never takes over an account or group the other unit has mapped (the error names the other unit) and warns on every run about the objects both units already manage; those stay as they are until one unit moves to its own domain.
-- A password set by SMP (reset, change, guest, adoption) is written while the unit's sync lock is held, and only to the account whose `objectGUID` the mapping holds for that user; when the remembered DN now names another object, the account is found again first.
-
 ## Limits
 
-- One school (unit) per run; the timer works through every unit that has a domain (see "Several units"), the API acts on the unit of whoever calls it.
-- One DC per unit; a user's OU is one of Staff/Students/Disabled; no per-user or per-group exceptions.
+- One school and one DC per run; a user's OU is one of Staff/Students/Disabled; no per-user or per-group exceptions.
 - Passwords are not synced by this module (Phase 8); new accounts cannot be used until a password is set. It only reads `pwdLastSet`, to notice a one-time password changed at a PC.
 - Computer accounts are only kept in place (location, disabled flag, description of a removed or retired device), never made or changed otherwise; group policy and DNS of the domain are not touched here.
 - A computer account made by the join for a device that is deleted before the first sync adopted it is not known to the mapping: it stays where it is (and keeps its room OU alive, `kept_ous`) until someone removes it.

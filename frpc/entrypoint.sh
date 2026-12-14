@@ -12,7 +12,7 @@
 # with a PROXY protocol v2 header so nginx still sees the real client address.
 # No admin/dashboard port is configured (frpc's webServer stays off).
 #
-# Several units on one stack (hosted, `*.smp.tools`): SMP_FRP_DOMAINS lists every name this
+# Extra or wildcard names (e.g. `*.smp.tools`): SMP_FRP_DOMAINS lists every name this
 # route carries (comma or space separated), a wildcard `*.base.tld` included; frps routes a
 # wildcard to this client and an exact name another school registered still wins over it.
 # Empty (the default): just SMP_PUBLIC_HOSTNAME, as before. The UDP proxy stays one.

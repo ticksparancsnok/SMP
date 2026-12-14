@@ -101,7 +101,7 @@ async def test_unknown_names_stay_locked_after_a_restart_like_real_ones(app, adm
 # --------------------------------------------------------------------------- the same work for every failure
 
 
-@pytest.mark.parametrize("case", ["unknown", "disabled", "no password", "another school"])
+@pytest.mark.parametrize("case", ["unknown", "disabled", "no password"])
 async def test_every_failed_login_hashes_once_through_the_slots(app, admin, monkeypatch, case):
     from smp.core.api import auth
 
@@ -118,10 +118,9 @@ async def test_every_failed_login_hashes_once_through_the_slots(app, admin, monk
         return await real(password_hash, password)
 
     monkeypatch.setattr(auth, "verify_password_async", counted)
-    name, extra = {"unknown": ("ghost", {}), "disabled": ("off.user", {}), "no password": ("no.pw", {}),
-                   "another school": ("admin", {"org": "nope"})}[case]
+    name = {"unknown": "ghost", "disabled": "off.user", "no password": "no.pw"}[case]
     async with make_client(app) as c:
-        assert (await login(c, name, "Off-Pass-123" if case == "disabled" else ADMIN_PW, **extra)).status_code == 401
+        assert (await login(c, name, "Off-Pass-123" if case == "disabled" else ADMIN_PW)).status_code == 401
     if case == "no password":  # the local provider checks the missing hash itself, through the same slots
         assert calls == [] or calls == [None]
     else:
@@ -141,13 +140,10 @@ async def test_the_database_refuses_an_empty_hash(org):
             await s.commit()
 
 
-async def test_a_wrong_school_in_the_request_is_audited_and_counted(app, admin):
+async def test_a_school_named_in_the_request_is_ignored(app, admin):
+    # one school per stack: an old client may still send `org`; it changes nothing
     async with client_from(app, "10.7.7.7") as c:
-        for _ in range(5):
-            assert (await login(c, "admin", ADMIN_PW, org="nope")).status_code == 401
-        assert (await login(c, "admin", ADMIN_PW)).status_code == 429
-    rows = [e for e in await failed_logins(admin) if e["details"].get("reason") == "the request names another school"]
-    assert len(rows) == 5 and {e["actor_name"] for e in rows} == {"admin"}
+        assert (await login(c, "admin", ADMIN_PW, org="nope")).status_code == 200
 
 
 # --------------------------------------------------------------------------- the cookie

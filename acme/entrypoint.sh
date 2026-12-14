@@ -24,7 +24,7 @@
 #    challenge, and reports success or failure, but NEVER installs it: a staging certificate
 #    is untrusted, and PCs that are already enrolled would refuse the server (they pin the
 #    certificate they saw and trust OS-trusted ones, nothing else). Set it to 0 for the real one.
-#  - Several units on one stack (hosted, `*.smp.tools`): SMP_CERT_NAMES lists the names the
+#  - Extra or wildcard names (e.g. `*.smp.tools`): SMP_CERT_NAMES lists the names the
 #    certificate covers, comma or space separated, e.g. `*.smp.tools,smp.tools`. A wildcard
 #    (`*.base.tld`, one label deep; it does not cover `base.tld` itself) works because this
 #    service only uses the DNS-01 challenge. Empty (the default): just SMP_PUBLIC_HOSTNAME,

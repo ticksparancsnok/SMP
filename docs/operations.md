@@ -1,7 +1,7 @@
 # Operating SMP
 
 The reference for running an SMP server: installing, updating, backups, access modes, certificates,
-several units, DNS, agents and software. For a step-by-step first install, read the
+DNS, agents and software. For a step-by-step first install, read the
 [startup guide](../guides/startup-guide.md); for how the parts fit together, the
 [software chart](../guides/software-chart/README.md).
 
@@ -114,8 +114,8 @@ with expired sign-in sessions. Export the log first if older entries must be kep
 error on odd input (a NUL character, a value too long for its field, a page or date out of range) now get a 422 with
 `input.invalid`; a PATCH that sends `null` for a field that can't be empty is refused instead of failing. A schedule made
 without a time zone gets the unit's own (it used to be a fixed one). An install that was upgraded from a release before
-buildings or units existed keeps what those upgrades did; a new upgrade from such a release now names one building for
-room texts that differ only in case, leaves a unit's public host name empty (set it with `smp unit set-hostname`),
+buildings existed keeps what those upgrades did; a new upgrade from such a release now names one building for
+room texts that differ only in case, leaves the school's public host name empty,
 keeps a site-blocking policy of the old `dns` kind as a disabled DNS policy with its domains (shown in the audit log as
 an "upgrade" entry), and leaves staff unfiltered DNS off unless every agent-DNS policy in use had it on for the whole school
 (an "upgrade" audit entry says why).
@@ -168,14 +168,11 @@ When a domain controller isn't running, the database's backup is still made and 
 fails and names the domain controllers left out (the home page card, `tools/monitor.sh` and the
 journal show it). The outcome of the last run is also in `backups/scheduled/.last-run`.
 `tools/backup.sh --list` shows them; `tools/backup.sh --restore backups/scheduled/<date-time>`
-puts one back (the database, and the domain controller when the backup has it, each extra school's in its own `domain-<slug>.smpbackup`; everything done
+puts one back (the database, and the domain controller when the backup has it; everything done
 since is lost, the replaced database is kept as `smp_before_restore`). If the domain controller
 can't go back to the backup (with a second domain controller it never does), this is found before
 anything is stopped, and it asks whether to restore only the database (with `--yes` it stops,
-nothing changed). The same for an extra school's domain this stack has no domain controller for:
-a backup of several schools also keeps `docker-compose.units.yml`, and a restore puts it back when
-`.env` names it in `COMPOSE_FILE` but it is missing (a rebuilt server). Each backup also holds
-`nginx/certs/` (`certificate.smpbackup`, encrypted like the rest): the HTTPS certificate the PC
+nothing changed). Each backup also holds `nginx/certs/` (`certificate.smpbackup`, encrypted like the rest): the HTTPS certificate the PC
 agents trust, its key and the hidden `.self-signed-names`. A restore puts it back (the one it
 replaces is kept as `backups/certificate-before-restore.smpbackup`), so the PCs accept a rebuilt
 server; nginx keeps a self-signed certificate as long as the names in it are `SMP_SERVER_NAMES`.
@@ -209,7 +206,7 @@ backups also stay on this server; to keep a copy off it too, set up a remote (be
 
 **Backup status on the home page.** After every scheduled run, and when `./install.sh` (or
 `tools/backup.sh --install-timer`) sets the schedule, `tools/backup.sh` tells the server how it went (`smp backup report`, a
-one-off server container, audited in every unit as `core.backup.report` with the interval and outcome, not the message); administrators see a **Backups** card on the home page: when the last good backup was made, whether
+one-off server container, audited as `core.backup.report` with the interval and outcome, not the message); administrators see a **Backups** card on the home page: when the last good backup was made, whether
 the last run failed (with the reason), whether the copy off the server worked, and a warning when the last good backup is older
 than twice the interval (the timer stopped or runs keep failing) or none was ever recorded. With `SMP_BACKUP_INTERVAL=off` the
 card only says the schedule is off (and when the last backup was). Reporting is best effort: if the database is down the run still keeps its exit code, and
@@ -243,8 +240,7 @@ browser. On a computer that has one, with the same rclone version as in `tools/b
 (or "Use auto config?"), then paste the token when asked.
 
 Only the encrypted `*.smpbackup` files go out, plus `installed-version`, `db-revision` and `db-cluster` (the SMP
-version, the database revision and the database server's identity, one line each, no secrets) and
-`docker-compose.units.yml` (several schools: their containers, no secrets); only those are ever deleted on the remote. The copy comes after the local
+version, the database revision and the database server's identity, one line each, no secrets); only those are ever deleted on the remote. The copy comes after the local
 backup is finished. If it fails (no network, a full or wrong remote) the local backup is untouched, the run
 exits with an error (so `systemctl status` / the journal show it: `copy to ... failed`), and the next run copies
 what is missing. The backup is useless without `SMP_BACKUP_KEY`: that key must **not** only live on this server.
@@ -318,19 +314,9 @@ The public name needs a certificate that browsers and the PCs already trust (a s
 - `manual` (default): `fullchain.pem` and `privkey.pem` in `nginx/certs/`, as above, and you renew them.
 - `letsencrypt-cloudflare`: the compose profile `acme` gets a Let's Encrypt certificate by DNS validation through Cloudflare (the domain's DNS must be at Cloudflare) and writes it to `nginx/certs/fullchain.pem` and `privkey.pem`; its working files stay in `nginx/certs/` too. It needs `SMP_ACME_EMAIL` and `CLOUDFLARE_API_TOKEN`, a token that may edit DNS records of that one zone and nothing else (`.env`, mode 600). Certificates last 90 days; the `acme` container renews them before they expire, and with `SMP_CERT_RELOAD=1` (set by the installer) nginx notices the new file within a minute and reloads without a restart. `SMP_ACME_STAGING=1` is a dry run against Let's Encrypt's test service: it checks the token and the DNS challenge, but never installs the (untrusted) test certificate; set it to `0` for the real one.
 
-## Several units on one stack
+## Extra host names
 
-> **Multi-unit (several schools on one instance) is still being tested and is not stable yet.** Use a single-unit install for production.
-
-**Several units on one stack** (hosted setups, e.g. `a.smp.tools` and `b.smp.tools` on one server): the server picks the unit from the host name of the request, and nginx, `frpc` and the certificate only have to accept every unit's name. Give the names with one wildcard: `SMP_SERVER_NAMES` includes `*.smp.tools,smp.tools` (the wildcard does not cover the bare name); `SMP_FRP_DOMAINS=*.smp.tools,smp.tools` (the names `frpc` registers at the VPS; empty = `SMP_PUBLIC_HOSTNAME` only); `SMP_CERT_NAMES=*.smp.tools,smp.tools` (the names on the Let's Encrypt certificate; a wildcard needs `letsencrypt-cloudflare`, DNS validation, or your own wildcard certificate; empty = `SMP_PUBLIC_HOSTNAME` only). `SMP_PUBLIC_HOSTNAME` stays one unit's name, DNS needs a `*.smp.tools` record at the VPS (`docs/frps-vps.md`), and there is still one WireGuard UDP port for all units. Such a stack serves its PCs through the tunnel and DNS over HTTPS only: blocked names answer `0.0.0.0` off the LAN, so the block page works on the LAN only. Single-name installs are unchanged. `./install.sh` sets the names up when you answer that the install is the base of several schools (online mode). Add a school with `docker compose exec server smp unit add ...`, then run `tools/units.sh`: it gives each extra school its own DNS sinkhole and, when it has a domain, its own domain controller (`docker-compose.units.yml`). See [docs/hosting.md](hosting.md), "Several schools on one stack".
-
-**Removing a school** (one that leaves the stack): `docker compose exec server smp unit remove --slug <slug>
---confirm <slug>` erases it from the database (its users, devices, policies, settings and its audit log) and its
-uploaded installers, and prints what is left to do outside the database: stop and remove its containers, run
-`tools/units.sh`, restart the server, remove its volumes and `secrets/units/<slug>/`. Any school can be removed
-except the install's own one (the one `.env` describes) and the only one; the other schools keep their docker
-networks (each has a number of its own; the next school added takes the free one). Backups made before keep its
-data until they are pruned.
+One school can answer on more names than `SMP_PUBLIC_HOSTNAME`, e.g. a wildcard plus the bare name (`*.iskola.hu,iskola.hu`; a wildcard does not cover the bare name): `SMP_SERVER_NAMES` (nginx), `SMP_FRP_DOMAINS` (the names `frpc` registers at the VPS; empty = `SMP_PUBLIC_HOSTNAME` only) and `SMP_CERT_NAMES` (the names on the Let's Encrypt certificate; a wildcard needs `letsencrypt-cloudflare`, DNS validation, or your own wildcard certificate; empty = `SMP_PUBLIC_HOSTNAME` only). DNS needs a record for each name at the VPS ([frps-vps.md](frps-vps.md)). There is still one school, one WireGuard UDP port and one server per stack; for several schools run one stack each ([hosting.md](hosting.md)).
 
 ## Second domain controller
 
@@ -387,26 +373,26 @@ access on `SMP_DC_IP`) is never retried. `./install.sh` therefore writes
 host doesn't have yet works. Without root it warns and prints the command:
 `echo 'net.ipv4.ip_nonlocal_bind = 1' > /etc/sysctl.d/90-smp.conf && sysctl -p /etc/sysctl.d/90-smp.conf`.
 
-DNS filtering is a per-unit feature on the **Modules** page (or `smp modules --disable dns`: see below).
+DNS filtering is a per-school feature on the **Modules** page (or `smp modules --disable dns`: see below).
 It can't be switched off while Domain is on and available, and Domain can't be switched on
 while it is off: only the agent's resolver knows the AD domain, and without it the PCs use the
 LAN's DNS and domain logons fail ([docs/architecture.md](architecture.md), "Per-unit feature switches").
 
-`smp modules [--unit SLUG]` lists each unit's features; `--enable FEATURE` / `--disable FEATURE` switches one
+`smp modules` lists the school's features; `--enable FEATURE` / `--disable FEATURE` switches one
 (`--yes` skips the question below). It runs the same checks as the Modules page: a feature that needs one
 that is off, or is needed by one that is on, a Domain switch without a usable domain controller, or DNS on
-while the unit's sinkhole doesn't answer is refused with the reason, and nothing is changed. Switching Domain
+while the school's sinkhole doesn't answer is refused with the reason, and nothing is changed. Switching Domain
 prints how many PCs it will move (`will_join`, `will_leave`, `too_old`) and asks `[y/N]` first (no terminal
 counts as no; `--yes` answers yes). The CLI runs in its own process, so the running server doesn't hear the
-switch at once: it reads every unit's switches every 5 seconds and then announces each change like the web
+switch at once: it reads the switches every 5 seconds and then announces each change like the web
 page does (agents and modules react within a few seconds; DNS lists are pushed by the command itself).
 
-`smp policies-seed [--unit SLUG] [--domain-join] [--tunnel]` makes the whole-school policies `install.sh` offers at the
+`smp policies-seed [--domain-join] [--tunnel]` makes the whole-school policies `install.sh` offers at the
 first-time setup: `--domain-join` an Agent DNS and a Domain join policy, `--tunnel` a Tunnel policy (all enabled, assigned to
-the whole school at priority 0, audited as the CLI). Per kind it does nothing when the unit already has a policy of that
+the whole school at priority 0, audited as the CLI). Per kind it does nothing when the school already has a policy of that
 kind, so it can be run again safely. `smp tunnel-seed` is still accepted but does nothing: the device tunnel's endpoints
 and ports come from `.env` (Settings → Device tunnel only overrides them). The school name under Settings → Core renames
-the unit: it is what the portal and `smp status` show (audited as `core.unit.rename`).
+the school: it is what the portal and `smp status` show (audited as `core.unit.rename`).
 
 ## Computers (agent)
 

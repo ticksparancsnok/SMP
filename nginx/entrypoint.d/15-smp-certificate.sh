@@ -12,7 +12,7 @@
 #    a warning says how to replace it: delete fullchain.pem and privkey.pem in nginx/certs/ and
 #    restart nginx (then run `smp-agent.exe install` again on every PC). The certificate itself
 #    is compared, not only the hidden .self-signed-names file next to it. A wildcard name
-#    (*.example.org, several units on one stack) goes into the certificate as it is; it does
+#    (*.example.org) goes into the certificate as it is; it does
 #    not cover example.org itself, so list that name too if it is used.
 #  - A name of only digits and dots must be an IPv4 address (192.168.1.300 or 10.1.1 is left
 #    out with a warning, not handed to openssl).

@@ -285,13 +285,13 @@ The `tools/backup.sh` timer works exactly as in local mode (database and domain
 controller, encrypted). The VPS holds no SMP data. Keep your own note of its
 `frps.toml` and token so a lost VPS can be rebuilt.
 
-## Several units
+## Several sites or schools
 
-*A unit is one school in SMP.* In hybrid mode, "several units" means one of two setups.
+In hybrid mode, "several" means one of two setups.
 
 ### One school with several sites
 
-Keep **one unit** and use **Buildings**: managers are limited to their own building. A
+Keep **one install** and use **Buildings**: managers are limited to their own building. A
 site with no network link to the server simply uses the public route, because its PCs
 cannot reach the LAN address.
 
@@ -317,10 +317,7 @@ school's name while that school is offline. It could not read the traffic, but i
 break that school's public route. Share a VPS only between schools run by the same
 people.
 
-**Why not several units on one stack?** SMP can serve several schools from a single stack,
-but `install.sh` offers that only in **online** mode, and those stacks have no school
-network. Hybrid's "LAN first" route needs SMP running at the school itself. If you want
-that hosted design, see [3. Online mode](3-online-mode.md).
+A provider hosting many schools: that is the territory of the sibling project.
 
 ## When something is down
 

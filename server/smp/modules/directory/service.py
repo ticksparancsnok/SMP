@@ -17,10 +17,8 @@ A run (`run`) loads a snapshot of SMP, reads the directory over LDAPS in a threa
   people    POST /api/v1/directory/sync and `smp directory-sync`
 
 Runs are serialised per school (an asyncio lock in a process, a Postgres advisory lock between the
-server and the CLI). Each school (unit, core/orgs.py) has its own domain and DC: the timer works through every unit
-that has a domain, side by side, and one unit's DC being down does not hold the others up; a run only ever
-reads the folder and opens the connection of its own unit. Nothing here raises into an event handler or the timer: a failure is logged,
-shown in the status, audited once (not once per retry), and tried again.
+server and the CLI). The school's domain and DC come from core/orgs.py `unit_of`: the timer runs while a domain is set.
+Nothing here raises into an event handler or the timer: a failure is logged, shown in the status, audited once (not once per retry), and tried again.
 
 Phase 8 (passwords through the directory) uses `ensure_user` / `ensure_users`: make sure the account
 exists now, and learn its DN. Phase 9 (the domain join) uses `computer_ou_dn`: make sure the OU a device's computer
@@ -49,7 +47,7 @@ from smp.core.events import Event
 from smp.core.identity import LDAP_SOURCE
 from smp.core.models import AuditLog, Device, ModuleSetting, Organization, Room, User
 from smp.core.module import ModuleRegistry
-from smp.core.orgs import Unit, iter_orgs, unit_of
+from smp.core.orgs import Unit, the_org, unit_of
 from smp.core.otp import clear_otp
 from smp.core.roles import ROLE_DEFS
 from smp.modules.directory import STAFF_PERMISSION, DirectorySettings
@@ -160,12 +158,6 @@ async def load_settings(s: AsyncSession, org_id: uuid.UUID) -> DirectorySettings
     return DirectorySettings.model_validate(row.data if row else {})
 
 
-async def domain_units() -> list[tuple[uuid.UUID, Unit]]:
-    """Every unit that has an AD domain (its own, or the install-wide SMP_AD_DOMAIN), oldest first: what the timer works through."""
-    async with db.sessionmaker()() as s:
-        return [(o.id, u) for o in await iter_orgs(s) if (u := unit_of(o)).ad_domain.strip()]
-
-
 async def _unit_or_none(org_id: uuid.UUID) -> Unit | None:
     try:
         return await unit_of_org_id(org_id)
@@ -189,23 +181,9 @@ async def directory_lock(org_id: uuid.UUID) -> AsyncIterator[None]:
                 await s.invalidate()  # a broken connection drops its locks
 
 
-async def mapped_elsewhere(s: AsyncSession, org_id: uuid.UUID, unit: Unit) -> dict[str, str]:
-    """The accounts and groups (objectGUID -> unit slug) that another unit in the same domain has mapped. Each unit needs a
-    domain of its own (`smp unit add` refuses a second one in a domain), but two units made before that may share one: the
-    sync of one never takes over what the other has (sync.py)."""
-    domain = unit.ad_domain.strip().lower().rstrip(".")
-    others = {o.id: o.slug for o in await iter_orgs(s)
-              if o.id != org_id and domain and unit_of(o).ad_domain.strip().lower().rstrip(".") == domain}
-    if not others:
-        return {}
-    rows = await s.execute(select(DirectoryObject.object_guid, DirectoryObject.org_id).where(
-        DirectoryObject.org_id.in_(list(others)), DirectoryObject.kind != KIND_OU))
-    return {guid: others[oid] for guid, oid in rows}
-
-
 def _work(info: DirInfo, snap: Snapshot, mapping: dict[tuple[str, str], MapEntry], staff_roles: frozenset[str],
           retention_days: int, only_users: set[str] | None, now: datetime, only_ous: set[str] | None = None,
-          unit: Unit | None = None, elsewhere: dict[str, str] | None = None) -> Outcome:
+          unit: Unit | None = None) -> Outcome:
     """The blocking part, in a thread: read the directory of `unit`'s DC (None: the install-wide one), compute the desired
     state, reconcile."""
     try:
@@ -220,7 +198,7 @@ def _work(info: DirInfo, snap: Snapshot, mapping: dict[tuple[str, str], MapEntry
             )
             desired = build(snap, ctx)
             return Reconciler(ld, desired, tree, foreign, mapping, now=now, retention_days=retention_days,
-                              domain=info.domain, only_users=only_users, only_ous=only_ous, elsewhere=elsewhere).run()
+                              domain=info.domain, only_users=only_users, only_ous=only_ous).run()
     except LdapOpError as e:  # a refused search: the account cannot read OU=SMP, or the OU is missing
         raise DirectoryError("directory.unavailable", f"the directory refused to be read: {e}") from e
 
@@ -296,15 +274,11 @@ class DirectoryService:
             await asyncio.sleep(TICK_S)
 
     async def tick(self, bus: Any = None) -> None:
-        """Run the sync of every unit for which it is due (never run, the interval is over, or the retry time has come).
-        The units run side by side, each with its own DC and its own status: one that fails or hangs holds no other up."""
-        units = await domain_units()
-        results = await asyncio.gather(*(self._tick_unit(org_id, unit, bus) for org_id, unit in units), return_exceptions=True)
-        for (org_id, _), r in zip(units, results, strict=True):
-            if isinstance(r, asyncio.CancelledError):
-                raise r
-            if isinstance(r, BaseException):
-                log.error("directory: the periodic sync of unit %s failed", org_id, exc_info=r)
+        """Run the sync if it is due (never run, the interval is over, or the retry time has come) and the school has an AD domain."""
+        async with db.sessionmaker()() as s:
+            org = await the_org(s)
+        if org is not None and (unit := unit_of(org)).ad_domain.strip():
+            await self._tick_unit(org.id, unit, bus)
 
     async def _tick_unit(self, org_id: uuid.UUID, unit: Unit, bus: Any = None) -> None:
         if readiness(unit).info is None:
@@ -494,11 +468,10 @@ class DirectoryService:
                                            joins=await _domainjoin_on(registry, s, org_id))
                 # Before the directory is read (see _clear_activated for why that order matters).
                 pending = await _pending_passwords(s, org_id) if only_users is None else {}
-                elsewhere = await mapped_elsewhere(s, org_id, unit)
             only = {str(u) for u in only_users} if only_users is not None else None
             sids_before = await _agent_sids(org_id)
             outcome = await asyncio.to_thread(_work, info, snap, mapping, _staff_roles(registry, snap),
-                                              settings.deleted_retention_days, only, now, only_ous, unit, elsewhere)
+                                              settings.deleted_retention_days, only, now, only_ous, unit)
             failure = outcome.fatal
             await self._persist(org_id, outcome, mapping, reason, only_users is not None, st)
             sids_after = await _agent_sids(org_id)

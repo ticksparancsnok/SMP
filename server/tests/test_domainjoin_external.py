@@ -146,7 +146,8 @@ async def test_status_shows_external_dc_only_without_join(app, admin, monkeypatc
     ext_env(monkeypatch, join=False)
     assert (await status_of(admin))[device_id]["state"] == "external_dc"
     ext_env(monkeypatch, join=True)
-    assert (await status_of(admin))[device_id]["state"] == "requested"
+    # the service may already be at work on it: either way it is no longer the external-DC state
+    assert (await status_of(admin))[device_id]["state"] in ("requested", "provisioning")
 
 
 # --------------------------------------------------------------------------- provisioning

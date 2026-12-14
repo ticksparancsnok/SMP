@@ -225,18 +225,6 @@ Also: SSH with keys only (`PasswordAuthentication no`), automatic security updat
 
 `auth.token` is **one value for the whole `frps`**. Every school that holds it could register another school's hostname while that school is offline (it still could not read the traffic or present a valid certificate, but it could break the route). While a school is not connected, any other holder of the token can register its hostname and UDP port (tested; see "Known limits" in [hosting.md](hosting.md), which also lists mitigations). Per-school tokens would need a server plugin (`httpPlugins` in `frps_full_example.toml`; details **unverified**) or one `frps` per school. Share one VPS only between deployments run by the same people, and give each school its own hostname.
 
-## Several units on one stack (a wildcard name)
-
-> **Multi-unit (several schools on one instance) is still being tested and is not stable yet.** Use a single-unit install for production.
-
-One SMP stack can serve several units (schools), each under its own name (`a.smp.tools`, `b.smp.tools`); the server picks the unit from the name in the request. On the VPS this changes only DNS; **`frps` needs nothing per unit**:
-
-- DNS: `*.smp.tools  A  <VPS public IPv4>`, **DNS only** (not proxied), plus `smp.tools` itself if it is used (a wildcard record does not cover the bare name). A wildcard record also answers deeper names such as `ad.a.smp.tools`; nobody serves a certificate for those, so they simply fail.
-- `frps`: the same `vhostHTTPSPort = 443` as before; the stack's `frpc` registers `customDomains = ["*.smp.tools", "smp.tools"]` (set `SMP_FRP_DOMAINS=*.smp.tools,smp.tools`; `SMP_PUBLIC_HOSTNAME` stays one unit's name). Do not set `subDomainHost` (it is for frp's other mechanism, `subdomain`, which SMP does not use). Adding or removing a unit needs no change on the VPS and no `frpc` restart.
-- The wildcard and exact names can live side by side: an exact name another client registered (e.g. `school.smp.tools` of a separate stack) wins over the wildcard, and a name nobody registered gets its connection closed (both tested with v0.72.0: wildcard, bare name and deeper names reached the wildcard client; an exact registration by a second client took its name). Two clients registering the same wildcard are refused like any other name conflict (the same `router config conflict` as for an exact name; not tested separately).
-- The certificate must be a wildcard one (`*.smp.tools` plus `smp.tools`), obtained by DNS validation: `SMP_CERT_NAMES=*.smp.tools,smp.tools` with `SMP_CERT_MODE=letsencrypt-cloudflare`, or your own in `nginx/certs/`. One WireGuard UDP port serves all units of the stack (`SMP_WG_PUBLIC_UDP_PORT`, one `allowPorts` entry).
-- Such a stack is for the tunnel and DNS over HTTPS only: blocked names answer `0.0.0.0` off the school's LAN, so the block page (served by nginx for names it does not know) is reachable on the LAN only.
-
 ## Later phases (not needed now)
 
 Phase 4 of the domain/tunnel plan (the device tunnel, WireGuard; see `docs/tunnel-gateway.md`) needs one public **UDP** port per school, and only for PCs outside the school's network. It is optional: leave it out and the tunnel works inside the school only. To offer it:

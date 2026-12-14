@@ -16,9 +16,8 @@ from smp.core import db
 from smp.core.config import get_settings
 from smp.core.models import ModuleSetting, Organization
 from smp.core.orgs import Unit
-from smp.modules.tunnel import TunnelSettings, resolve, resolved_values, wg
+from smp.modules.tunnel import TunnelSettings, resolve, wg
 from tests.test_tunnel import SETTINGS, gateway_status, pc, svc, switch, tunnel_section, tunnel_section_of
-from tests.test_tunnel_multiunit import add_unit
 from tests.test_tunnel_problems import FRP, gw
 
 LAN_IP = "192.168.7.20"
@@ -34,13 +33,6 @@ def gateway_dir(tmp_path, monkeypatch, app):
     wg.forget_status()
     svc(app).reset()
     return d
-
-
-async def no_own_hostname() -> None:
-    async with db.sessionmaker()() as s:
-        for org in (await s.execute(select(Organization))).scalars():
-            org.hostname = None
-        await s.commit()
 
 
 def unit(hostname: str = "smp.school.hu") -> Unit:
@@ -78,12 +70,10 @@ def test_the_public_endpoint_needs_a_public_route(monkeypatch, mode, public):
     assert resolve(TunnelSettings(endpoint_public="Other.Example.org"), unit(), wg.GatewayStatus()).public == "other.example.org"
 
 
-def test_the_public_endpoint_is_the_units_own_name(monkeypatch):
+def test_the_public_endpoint_is_the_public_host_name(monkeypatch):
     monkeypatch.setenv("SMP_ACCESS_MODE", "hybrid")
-    monkeypatch.setattr(get_settings(), "public_hostname", "base.smp.tools")
-    assert resolve(TunnelSettings(), unit("base.smp.tools"), wg.GatewayStatus()).auto_public_source == "env"
-    own = resolve(TunnelSettings(), unit("b.smp.tools"), wg.GatewayStatus())
-    assert own.public == "b.smp.tools" and own.auto_public_source == "unit"  # not the base's name
+    v = resolve(TunnelSettings(), unit("base.smp.tools"), wg.GatewayStatus())
+    assert v.public == "base.smp.tools" and v.auto_public_source == "env"
     assert resolve(TunnelSettings(), unit(""), wg.GatewayStatus()).public == ""  # no name known: no public route
 
 
@@ -127,7 +117,6 @@ async def test_agent_config_follows_env_and_gateway_and_keeps_its_shape(app, adm
     monkeypatch.setattr(get_settings(), "sinkhole_ip", LAN_IP)
     monkeypatch.setenv("SMP_ACCESS_MODE", "hybrid")
     monkeypatch.setattr(get_settings(), "public_hostname", "smp.school.hu")
-    await no_own_hostname()  # the first unit has no public name of its own: .env's
     r = await admin.put(SETTINGS, json={})  # nothing set: everything automatic
     assert r.status_code == 200 and r.json()["port"] is None
     await switch(admin, "org")
@@ -159,19 +148,6 @@ async def test_no_tunnel_section_without_any_endpoint(app, admin, gateway_dir, m
     assert (await tunnel_section_of(app, agent))["endpoints"] == [{"kind": "lan", "host": LAN_IP, "port": 51820}]
 
 
-async def test_two_units_each_get_their_own_public_name(monkeypatch):
-    monkeypatch.setenv("SMP_ACCESS_MODE", "online")
-    monkeypatch.setattr(get_settings(), "public_hostname", "smp.tools")
-    org_b, _ = await add_unit("bee", subnet="10.78.0.0/24")
-    async with db.sessionmaker()() as s:
-        base = (await s.execute(select(Organization).where(Organization.slug != "bee"))).scalars().first()
-        assert base is not None
-        base.hostname = None
-        await s.commit()
-        assert (await resolved_values(s, org_b)).public == "bee.smp.tools"
-        assert (await resolved_values(s, base.id)).public == "smp.tools"
-
-
 # --------------------------------------------------------------------------- the API and the warnings
 
 
@@ -179,7 +155,6 @@ async def test_the_gateway_endpoint_reports_the_automatic_values(admin, gateway_
     monkeypatch.setattr(get_settings(), "sinkhole_ip", LAN_IP)
     monkeypatch.setenv("SMP_ACCESS_MODE", "hybrid")
     monkeypatch.setattr(get_settings(), "public_hostname", "smp.school.hu")
-    await no_own_hostname()
     gateway_status(gateway_dir, ports={"lan": 41820, "public_udp": 41821, "route": "frp"})
     auto = (await gw(admin))["auto"]
     assert auto["endpoint_lan"] == {"value": LAN_IP, "source": "env"}
@@ -194,7 +169,6 @@ async def test_automatic_values_never_warn_and_overrides_that_differ_do(admin, g
     monkeypatch.setattr(get_settings(), "sinkhole_ip", LAN_IP)
     monkeypatch.setenv("SMP_ACCESS_MODE", "hybrid")
     monkeypatch.setattr(get_settings(), "public_hostname", "smp.school.hu")
-    await no_own_hostname()
     gateway_status(gateway_dir, ports={"lan": 41820, "public_udp": 41821, "route": "frp"})
     await admin.put(SETTINGS, json={})
     body = await gw(admin)
@@ -206,7 +180,6 @@ async def test_automatic_values_never_warn_and_overrides_that_differ_do(admin, g
 async def test_a_public_name_from_env_with_no_frp_udp_port_warns(admin, gateway_dir, monkeypatch):
     monkeypatch.setenv("SMP_ACCESS_MODE", "online")
     monkeypatch.setattr(get_settings(), "public_hostname", "smp.school.hu")
-    await no_own_hostname()
     gateway_status(gateway_dir, ports={"lan": 51820, "public_udp": None, "route": "frp"})
     await admin.put(SETTINGS, json={})
     assert (await gw(admin))["warnings"] == ["no_public_udp"]

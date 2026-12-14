@@ -132,7 +132,6 @@ services:
       SMP_FORWARDED_ALLOW_IPS: ${SMP_NGINX_IP:-${SMP_DOCKER_SUBNET:-172.31.255.0/24}}
       # The docker networks no tunnel subnet may overlap (the tunnel settings refuse such a subnet).
       SMP_DOCKER_SUBNET: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}
-      SMP_UNIT_NETWORK_BASE: ${SMP_UNIT_NETWORK_BASE:-172.30.0.0/16}
       # Encrypts one-time passwords at rest. Required; see .env.example. It reaches the server
       # as a file (the smp_secret_key secret below), not as an environment variable, so it isn't
       # in `docker inspect` or in the environment of every process in the container.
@@ -156,7 +155,7 @@ services:
       SMP_SOFTWARE_MAX_UPLOAD_BYTES: ${SMP_SOFTWARE_MAX_UPLOAD_BYTES:-8589934592}
       SMP_SOFTWARE_UNIT_QUOTA_BYTES: ${SMP_SOFTWARE_UNIT_QUOTA_BYTES:-0}
       # My files (cloud folders): the users' own files, also on their own volume. Their limits
-      # (per file, per user, per unit) are in Settings -> My files.
+      # (per file, per user, per school) are in Settings -> My files.
       SMP_FILES_DIR: /app/data/files
       # Device tunnel (compose profile "tunnel"): the server hands the `wg` gateway its peer
       # list through this shared volume (peers.json) and reads its status (status.json).
@@ -285,7 +284,7 @@ services:
       SMP_FRP_CA_B64: ${SMP_FRP_CA_B64:-}
       SMP_FRP_TLS_SERVER_NAME: ${SMP_FRP_TLS_SERVER_NAME:-}
       SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
-      SMP_FRP_DOMAINS: ${SMP_FRP_DOMAINS:-}  # several units: e.g. *.smp.tools,smp.tools (empty = SMP_PUBLIC_HOSTNAME)
+      SMP_FRP_DOMAINS: ${SMP_FRP_DOMAINS:-}  # extra or wildcard names, e.g. *.smp.tools,smp.tools (empty = SMP_PUBLIC_HOSTNAME)
       SMP_PROXY_PORT: ${SMP_PROXY_PORT:-8443}
       # Empty: only the HTTPS route. A port: also forward that UDP port of the VPS to the
       # `wg` gateway (profile "tunnel"), so PCs outside the school can reach the tunnel.
@@ -335,7 +334,7 @@ services:
     environment:
       SMP_CERT_MODE: ${SMP_CERT_MODE:-manual}
       SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
-      SMP_CERT_NAMES: ${SMP_CERT_NAMES:-}  # several units: e.g. *.smp.tools,smp.tools (empty = SMP_PUBLIC_HOSTNAME)
+      SMP_CERT_NAMES: ${SMP_CERT_NAMES:-}  # extra or wildcard names, e.g. *.smp.tools,smp.tools (empty = SMP_PUBLIC_HOSTNAME)
       SMP_ACME_EMAIL: ${SMP_ACME_EMAIL:-}
       SMP_ACME_STAGING: ${SMP_ACME_STAGING:-0}
       # lego reads the Cloudflare API token (CLOUDFLARE_API_TOKEN in .env) from this file: a secret, so it isn't

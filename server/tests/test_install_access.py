@@ -427,14 +427,6 @@ def test_no_dc_writes_no_secret(fresh: Path) -> None:
     assert r.returncode == 0 and not (fresh / "secrets").exists()
 
 
-def test_several_schools_never_asks_dc_lan_access(fresh: Path) -> None:
-    # yes to the DC, Enter for the domain and NetBIOS defaults; a LAN-access question would eat a missing answer and die
-    r = run(fresh, 'ACC_MODE=online ACC_HOST=s.example.org UNITS_BASE=example.org\ndc_ask && echo "LAN=$DC_LAN IP=$DC_IP"', ["y", "", ""])
-    assert r.returncode == 0, r.stderr
-    assert "Who on the school network" not in r.stdout
-    assert "LAN=off IP=10.77." in r.stdout
-
-
 def test_single_school_online_still_asks_dc_lan_access(fresh: Path) -> None:
     r = run(fresh, 'ACC_MODE=online ACC_HOST=s.example.org\ndc_ask && echo "LAN=$DC_LAN"', ["y", "", "", ""])
     assert r.returncode == 0, r.stderr
@@ -451,11 +443,10 @@ def ext_answers(ca: str = "", password: str = "s3cret pw") -> list[str]:
 
 
 def test_external_dc_is_offered_only_for_local_and_hybrid(fresh: Path) -> None:
-    for mode, extra in (("online", ""), ("hybrid", "UNITS_BASE=iskola.hu")):
-        r = run(fresh, EXT_FLOW.format(mode=mode, extra=extra), ["2", "3"])  # 2 is refused and asked again, 3 = no DC
-        assert r.returncode == 0, r.stderr
-        assert "an external domain controller is for" in r.stdout and "EXT=no ON=no" in r.stdout
-        assert "EXTERNAL" not in r.stdout
+    r = run(fresh, EXT_FLOW.format(mode="online", extra=""), ["2", "3"])  # 2 is refused and asked again, 3 = no DC
+    assert r.returncode == 0, r.stderr
+    assert "an external domain controller is for" in r.stdout and "EXT=no ON=no" in r.stdout
+    assert "EXTERNAL" not in r.stdout
     r = run(fresh, EXT_FLOW.format(mode="hybrid", extra=""), ["3"])
     assert "EXTERNAL domain controller" in r.stdout
 

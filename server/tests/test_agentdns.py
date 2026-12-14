@@ -19,11 +19,11 @@ from sqlalchemy import select, update
 
 from smp.core import db
 from smp.core.config import get_settings
-from smp.core.models import Device
+from smp.core.models import Device, Organization
 from smp.modules.agent import AgentModule
 from smp.modules.agent.api import agent_config
 from smp.modules.agent.crypto import MAX_SKEW_SECONDS
-from smp.modules.agentdns import DOH_PATH
+from smp.modules.agentdns import DOH_PATH, ad_rule
 from smp.modules.dns.browser import browser_blocklist
 from smp.modules.dns.imports import IMPORTED_BY
 from smp.modules.dns.models import DnsBlocklistEntry
@@ -116,9 +116,7 @@ def fresh_proxy(app, monkeypatch):
     """The proxy remembers devices and tunables between tests (the app lives for the whole run)."""
     proxy = app.state.registry.get("agentdns").proxy
     proxy._devices.clear()
-    proxy._unit_devices.clear()
     proxy._unknown.clear()
-    proxy._inflight.clear()
     proxy._addresses.clear()
     proxy.ttl, proxy.negative_ttl, proxy.max_entries = 60.0, 10.0, 8192
     proxy.udp_timeout, proxy.tcp_timeout, proxy.retries, proxy.max_inflight = 3.0, 3.0, 1, 256
@@ -780,3 +778,52 @@ async def test_status_for_the_computers_asked_for(app, admin):
     assert (await asked(admin, d3))[d3]["enabled"] is True
     assert (await admin.post(f"/api/v1/devices/{d3}/retire", params={"force": "true"})).status_code == 200
     assert (await asked(admin, d3))[d3]["enabled"] is False
+
+
+# --------------------------------------------------------------------------- the AD rule (SMP_AD_DOMAIN, SMP_DC_IP, SMP_DC2_IP)
+
+
+def school() -> Organization:
+    return Organization(id=uuid.uuid4(), slug="b", name="B")
+
+
+def test_the_rule_lists_both_dcs_of_the_school(monkeypatch):
+    s = get_settings()
+    monkeypatch.setattr(s, "ad_domain", "AD.School.hu.")
+    monkeypatch.setattr(s, "dc_ip", "10.77.0.2")
+    monkeypatch.setattr(s, "dc2_ip", "")
+    assert ad_rule(school()) == {"zone": "ad.school.hu", "servers": ["10.77.0.2"]}
+    monkeypatch.setattr(s, "dc2_ip", "192.168.1.9")
+    assert ad_rule(school()) == {"zone": "ad.school.hu", "servers": ["10.77.0.2", "192.168.1.9"]}
+    assert ad_rule(school(), tunnel=True) == {"zone": "ad.school.hu", "servers": ["10.77.0.2"]}  # the tunnel's DC only
+    monkeypatch.setattr(s, "dc2_ip", "10.77.0.2")  # the same twice: once
+    rule = ad_rule(school())
+    assert rule is not None and rule["servers"] == ["10.77.0.2"]
+    monkeypatch.setattr(s, "dc2_ip", "not an ip")  # a bad one is dropped, the good one stays
+    rule = ad_rule(school())
+    assert rule is not None and rule["servers"] == ["10.77.0.2"]
+    monkeypatch.setattr(s, "dc_ip", "")  # only the second: still a rule
+    monkeypatch.setattr(s, "dc2_ip", "192.168.1.9")
+    rule = ad_rule(school())
+    assert rule is not None and rule["servers"] == ["192.168.1.9"]
+
+
+def test_several_replicas_are_listed_in_order_up_to_the_agents_limit(monkeypatch):
+    s = get_settings()
+    monkeypatch.setattr(s, "ad_domain", "ad.school.hu")
+    monkeypatch.setattr(s, "dc_ip", "10.77.0.2")
+    monkeypatch.setattr(s, "dc2_ip", " 192.168.1.9, 192.168.1.10,,")  # spaces and stray commas are fine
+    assert ad_rule(school())["servers"] == ["10.77.0.2", "192.168.1.9", "192.168.1.10"]  # type: ignore[index]
+    assert ad_rule(school(), tunnel=True)["servers"] == ["10.77.0.2"]  # type: ignore[index]
+    monkeypatch.setattr(s, "dc2_ip", "192.168.1.9,192.168.1.10,192.168.1.11,192.168.1.12")
+    assert ad_rule(school())["servers"] == ["10.77.0.2", "192.168.1.9", "192.168.1.10", "192.168.1.11"]  # type: ignore[index]
+
+
+def test_no_usable_domain_or_dc_means_no_rule(monkeypatch):
+    s = get_settings()
+    monkeypatch.setattr(s, "dc2_ip", "")
+    for domain, ip in (("", "10.77.0.2"), ("ad.school.hu", ""), ("local", "10.77.0.2"), ("a..b", "10.77.0.2"),
+                       ("ad.school.hu", "127.0.0.1"), ("ad.school.hu", "dc")):
+        monkeypatch.setattr(s, "ad_domain", domain)
+        monkeypatch.setattr(s, "dc_ip", ip)
+        assert ad_rule(school()) is None, (domain, ip)

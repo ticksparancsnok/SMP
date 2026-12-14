@@ -12,12 +12,11 @@ import subprocess
 import sys
 
 import httpx
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.engine import make_url
 
 from smp.core import db
-from smp.core.models import Organization
-from tests.conftest import TEST_DB_URL
+from tests.conftest import TEST_DB_URL, _empty_tables
 
 
 def smp(*args: str, **env: str) -> subprocess.CompletedProcess:
@@ -57,6 +56,7 @@ def test_preflight_reports_a_broken_external_dc(org):
 
 
 async def test_bootstrap_with_otp_then_status(app, org):
+    await _empty_tables()  # the school this test makes is the only one
     before = smp("status", "--org-slug", "cli-school")
     assert before.returncode == 0 and kv(before.stdout)["bootstrapped"] == "no"
 
@@ -74,14 +74,8 @@ async def test_bootstrap_with_otp_then_status(app, org):
     again = smp("bootstrap", "--otp", "--machine", "--org-slug", "cli-school", "--org-name", "X", "--admin-username", "igazgato")
     assert again.returncode == 3 and "already exists" in again.stderr
 
-    # Two schools now (the `org` fixture's and this one): a request is for the school whose host
-    # name it carries, so give this one a host name and log in on it.
-    async with db.sessionmaker()() as s:
-        await s.execute(update(Organization).where(Organization.slug == "cli-school").values(hostname="cli-school.test"))
-        await s.commit()
-
     # the one-time password works once, and forces a password change
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://cli-school.test") as c:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
         resp = await c.post("/api/v1/auth/login", json={"org": "cli-school", "username": "igazgato", "password": out["SMP_ADMIN_OTP"]})
         assert resp.status_code == 200 and resp.json()["must_change_password"] is True
         assert resp.json()["org_name"] == "Teszt Gimnázium és Kollégium"

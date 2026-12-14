@@ -247,7 +247,6 @@ Later runs keep what is in `.env`. Answers marked **must answer** have no defaul
 | Verify the frps certificate? | frp only: `n` for now. Switch it on once frps has its own certificate ([docs/frps-vps.md](../docs/frps-vps.md), section 3). |
 | Certificate | hybrid/online: `letsencrypt` (automatic, needs Cloudflare) or `manual` (you put the files in `nginx/certs/`). The public name needs a certificate browsers already trust; self-signed won't work there. |
 | E-mail for Let's Encrypt, Cloudflare API token | with `letsencrypt`, **must answer**: expiry notices go to the e-mail; the token is the one from section 2.3. |
-| Is this install the base of several schools? | online only: `n`, unless you host several schools on this one server (section 4.7). |
 
 **The Windows domain (optional)**
 
@@ -296,7 +295,7 @@ SMP never changes that domain: its users come from the AD groups you choose in
 
 | Question | What to answer |
 |---|---|
-| School name | **Must answer.** Shown in the portal. This creates your first *unit*. You can change it later under **Settings → Core**. |
+| School name | **Must answer.** Shown in the portal. This creates your school. You can change it later under **Settings → Core**. |
 | Administrator username | Default `admin`. Letters, digits and `. _ @ -` only. |
 | Join the PCs to the domain automatically? | Only asked when SMP runs its own domain controller. Default **yes**: the installer creates the **Agent DNS** and **Domain join** policies for the whole school once the domain controller is healthy (and a **Tunnel** policy too, when the domain controller has no LAN access). Answer `n` to create them yourself later (section 4.5). |
 
@@ -631,54 +630,16 @@ Through **frp**, to offer it:
 Details and the server's requirements are in
 [docs/tunnel-gateway.md](../docs/tunnel-gateway.md).
 
-### 4.7 More than one unit (optional)
+### 4.7 More than one school or site (optional)
 
-A *unit* is one school in SMP: its own users, computers, rules and domain. Before
-adding units, check that you really need one:
+One SMP install serves **one school**. Pick your situation:
 
 | Your situation | What to do |
 |---|---|
-| One school with several buildings or sites | **Stay with one unit** and use **Buildings** (section 4.2). Managers can be limited to their building. |
+| One school with several buildings or sites | **Stay with one install** and use **Buildings** (section 4.2). Managers can be limited to their building. |
 | Several schools, each with SMP at the school | **One SMP install per school**, set up with this guide. In hybrid mode they can share one VPS: each school gets its own public hostname and its own UDP port. |
-| You host many schools, each fully separate | Use `tools/new-school.sh`, which creates one complete SMP stack per school. Several stacks can share one host and one VPS. See [docs/hosting.md](../docs/hosting.md). |
-| You host several schools **on one server** | **Several units on one stack**, described below. Online mode only. |
-
-**Several units on one stack** shares one server, database, web front and tunnel
-gateway between schools. Each school gets its own name under a common domain
-(`a.smp.tools`, `b.smp.tools`), its own DNS filter and its own domain controller.
-Limits to accept first:
-
-- **Online mode only, no school network.** PCs reach it through the tunnel and DNS
-  over HTTPS. The block page works only on a LAN.
-- **A wildcard certificate**, which only the Let's Encrypt + Cloudflare option can
-  produce.
-- **Units are added on the command line** by whoever runs the server. There is no web
-  page for it, and no role above a unit's admin.
-
-To set it up:
-
-1. At install, choose `online`, `letsencrypt`, and answer **yes** to "Is this install
-   the base of several schools?". Give the base domain, e.g. `smp.tools`.
-2. At your DNS provider, add `*.smp.tools  A  <VPS IP>` (DNS only), plus `smp.tools`
-   itself if you use it.
-3. Once, before the first extra school, give the first school its own host name (with
-   several schools each one answers only on its own name; `smp unit list` shows its slug):
-   `docker compose exec server smp unit set-hostname --slug <first> --hostname a.smp.tools`.
-   Then for each extra school, in the install folder (every school needs a domain of its own):
-   ```sh
-   # the school: its name, host name, domain and tunnel network (one /24 each, never overlapping)
-   docker compose exec server smp unit add --slug b --name "School B" --hostname b.smp.tools \
-       --ad-domain ad.b.smp.tools --netbios BSCHOOL --tunnel-subnet 10.77.1.0/24
-   # its first administrator (prints a one-time password)
-   docker compose exec server smp bootstrap --org-slug b --org-name "School B" --otp
-   # its own DNS filter and domain controller
-   tools/units.sh
-   ```
-4. The school's admin signs in at `https://b.smp.tools` and continues from section 4.1.
-
-`docker compose exec server smp unit list` shows every unit. Back up
-`secrets/units/` together with `.env`. The full procedure is in
-[docs/hosting.md](../docs/hosting.md), section 8.
+| You host several schools yourself | Use `tools/new-school.sh`, which creates one complete SMP stack per school. Several stacks can share one host and one VPS. See [docs/hosting.md](../docs/hosting.md). |
+| You are a provider hosting many schools | That is the territory of the sibling project. |
 
 ---
 

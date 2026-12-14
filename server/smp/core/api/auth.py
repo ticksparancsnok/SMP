@@ -48,7 +48,7 @@ from smp.core.models import (
     Room,
     User,
 )
-from smp.core.orgs import iter_orgs, match_org, unknown_unit
+from smp.core.orgs import the_org
 from smp.core.otp import clear_otp
 from smp.core.passwords import password_problem
 from smp.core.security import (
@@ -68,8 +68,7 @@ log = logging.getLogger(__name__)
 class LoginIn(BaseModel):  # ruff: ignore[undocumented-public-class]
     username: str = Field(min_length=1, max_length=128)
     password: str = Field(min_length=1, max_length=1024)
-    # Kept for compatibility, and no longer how the school is chosen: that is the Host of the
-    # request (smp/core/orgs.py). If given, it must be the slug of that school.
+    # Accepted and ignored: there is one school per stack (old scripts may still send its slug).
     org: str | None = None
 
 
@@ -231,10 +230,8 @@ async def login(body: LoginIn, request: Request, response: Response, db: Annotat
     bad = AppError(status.HTTP_401_UNAUTHORIZED, "auth.invalid_credentials", "invalid username or password")  # ruff: ignore[line-too-long]
     ip = client_ip(request) or "unknown"
 
-    # The school is the one this host name belongs to (several schools can share a server).
-    # Cheap, and before the throttle because the account counters are per school.
-    orgs = await iter_orgs(db)
-    org = match_org(orgs, request.headers.get("host"))
+    # The one school. Cheap, and before the throttle because the account counters are per school.
+    org = await the_org(db)
 
     # Checked before any hashing, and identical for existing and unknown  # ruff: ignore[line-too-long]
     # usernames, so it's no enumeration oracle. A locked account refuses even the  # ruff: ignore[line-too-long]
@@ -245,8 +242,6 @@ async def login(body: LoginIn, request: Request, response: Response, db: Annotat
     throttle.record_attempt(ip)
 
     if org is None:
-        if orgs:  # several schools and none is this host's (the host name says nothing about any account)
-            raise unknown_unit()
         await asyncio.sleep(deadline - time.perf_counter())
         raise bad
     # Counted against the account until its outcome is recorded: parallel attempts are no extra guesses.
@@ -272,11 +267,8 @@ async def _check_login(  # ruff: ignore[too-many-arguments, too-many-positional-
     ok, reason = False, "unknown or disabled user"
     refused: AppError | None = None  # a provider that can say more than "wrong": a locked or unreachable domain account
     provider = request.app.state.identity_providers.get(user.auth_source) if user is not None else None
-    other_school = bool(body.org) and body.org != org.slug  # a client that still names the school must name this host's
-    if other_school:
-        reason = "the request names another school"
     asked_dc = False  # the domain controller was asked (a domain user's check): it answered, or `refused` says it didn't
-    if (user is not None) and (not user.disabled) and (provider is not None) and not other_school:
+    if (user is not None) and (not user.disabled) and (provider is not None):
         asked_dc = user.auth_source == LDAP_SOURCE
         checked_hash = user.password_hash
         try:

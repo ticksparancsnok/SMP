@@ -25,9 +25,7 @@ its PC never left the domain (disabled where it is, enabled again when the devic
 
 Objects are found by objectGUID (the mapping). An object that is not mapped yet is adopted when it is
 where we would create it: an OU by its DN, a user or group (below OU=SMP only) by sAMAccountName. That is
-how a lost or restored database recovers. Only mapped objects are ever deleted. An account or group that another unit
-has mapped (two units in one domain, which `smp unit add` no longer allows) is never adopted: that is an error of the
-user or group instead, and the objects both units manage already are named in the warnings.
+how a lost or restored database recovers. Only mapped objects are ever deleted.
 """
 
 from __future__ import annotations
@@ -172,14 +170,10 @@ class Reconciler:
     def __init__(
         self, ld: LdapDir, desired: Desired, tree: Tree, foreign: Foreign | None, mapping: dict[tuple[str, str], MapEntry],
         *, now: datetime, retention_days: int, domain: str, only_users: set[str] | None = None,
-        only_ous: set[str] | None = None, elsewhere: dict[str, str] | None = None,
+        only_ous: set[str] | None = None,
     ) -> None:
         self.ld, self.desired, self.tree, self.foreign = ld, desired, tree, foreign
         self.mapping = mapping
-        # objectGUID -> slug of the other unit (in the same domain) that has the object mapped: never adopted here
-        self.elsewhere = elsewhere or {}
-        self.refused: dict[tuple[str, str], str] = {}  # (kind, key) -> the unit whose object was not adopted for it
-        self.shared: dict[str, list[str]] = {}  # other unit -> names of objects this unit has mapped too (from before)
         self.now, self.retention_days, self.domain = now, retention_days, domain
         self.only_users = only_users  # a single-user sync: only the fixed OUs and these users
         self.need_ous = self._with_parents(only_ous or set())  # ... and these building/room OUs (with their parents)
@@ -241,15 +235,10 @@ class Reconciler:
         obj = self.tree.objs.get(m.guid) if m and not m.drop else None
         if obj is not None and obj.kind != want:
             obj = None
-        if obj is not None and want != "ou" and (other := self.elsewhere.get(obj.guid)) is not None:
-            self.shared.setdefault(other, []).append(obj.one("sAMAccountName") or obj.dn)  # mapped by both: left as it was
         if obj is None:
             cand = adopt()
             if cand is not None and cand.kind == want and self.owner.get(cand.guid, key) == key:
-                if want != "ou" and (other := self.elsewhere.get(cand.guid)) is not None:
-                    self.refused[key] = other  # another unit's account or group of the same name: never taken over
-                else:
-                    obj = cand  # not made by us (or its mapping was lost), but exactly where we would put it
+                obj = cand  # not made by us (or its mapping was lost), but exactly where we would put it
         if obj is not None:
             self.owner[obj.guid] = key
             self.obj[key] = obj
@@ -414,10 +403,6 @@ class Reconciler:
             return
         key = (KIND_USER, d.key)
         obj = self._find(key, "user", lambda: self.tree.by_sam.get(d.sam.lower()))
-        if obj is None and (other := self.refused.get(key)) is not None:
-            self._err(f"user {d.username!r}: the logon name {d.sam} is an account of unit {other!r} (the two units share "
-                      "the domain); not taken over", d.key, d.building_ids)
-            return
         if obj is None:
             obj = self._create_user(d, f"CN={escape(d.name)},{parent_obj.dn}")
         else:
@@ -549,10 +534,6 @@ class Reconciler:
             return None if self._holder(cand) not in (None, d.key) else cand
 
         obj = self._find(key, "computer", by_name)
-        if obj is None and (other := self.refused.get(key)) is not None:
-            self._err(f"computer {d.name or d.key!r}: {d.sam} is a computer account of unit {other!r} (the two units share the "
-                      "domain); not taken over")
-            return
         if obj is None:
             if m is not None and not m.drop and m.state == STATE_ACTIVE:
                 m.drop = True  # it is gone from the directory (hand-deleted): forget it; adopted again if it comes back
@@ -601,9 +582,6 @@ class Reconciler:
             return
         key = (g.kind, g.key)
         obj = self._find(key, "group", lambda: self.tree.by_sam.get(g.sam.lower()))
-        if obj is None and (other := self.refused.get(key)) is not None:
-            self._err(f"group {g.name!r}: {g.sam} is a group of unit {other!r} (the two units share the domain); not taken over")
-            return
         if obj is None:
             attrs = {"sAMAccountName": g.sam, "description": g.description, "groupType": GROUP_TYPE_GLOBAL_SECURITY}
             obj = self._add_safely("group", "CN", g.name, parent_obj.dn, ["top", "group"], attrs, g.key, f"group {g.name!r}")
@@ -847,7 +825,3 @@ class Reconciler:
         }
         self.out.writes = self.ld.writes
         self.out.warnings = [*self.desired.warnings, *self.out.warnings]
-        for other, names in sorted(self.shared.items()):
-            self.out.warnings.append(
-                f"{len(names)} accounts and groups are managed by unit {other!r} too, as the two units share the domain "
-                f"{self.domain} (each unit needs a domain of its own); for example: {', '.join(sorted(names)[:10])}")

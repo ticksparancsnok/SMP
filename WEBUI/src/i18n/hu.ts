@@ -176,7 +176,6 @@ const hu: Dictionary = {
   'code.permission.missing': 'Nincs jogosultságod ehhez a művelethez. ({permission})',
   'code.otp.secret_key_missing': 'A szerver nincs beállítva egyszeri jelszavakhoz (hiányzik az SMP_SECRET_KEY).',
   'code.db.unavailable': 'Az adatbázis most nem érhető el. Próbáld újra egy perc múlva.',
-  'code.core.unknown_unit': 'Ez a cím nem tartozik egyetlen, ezen a szerveren üzemelő iskolához sem.',
   'code.auth.not_authenticated': 'Nincs bejelentkezve.',
   'code.auth.password_change_required': 'Előbb meg kell változtatnod a jelszavadat.',
   'code.auth.invalid_credentials': 'Hibás felhasználónév vagy jelszó.',
@@ -269,8 +268,6 @@ const hu: Dictionary = {
   'code.dns.blocklist_full': 'A blokklistán legfeljebb {max} bejegyzés lehet, és most {entries} van rajta. Előbb törölj egy már nem szükséges importot (Importok).',
   'code.dns.sync_too_large': 'A változás mentve, de a listák túl nagyok a DNS-szűrőnek, ezért az a listák egy régebbi változatával szűr tovább. Törölj már nem szükséges importokat (Importok).',
   'code.agentdns.timed_with_domain_join': 'Amíg számítógépek lépnek a tartományba, az Ügynök DNS-hozzárendelésnek nem lehet ütemezése vagy záró időpontja: amikor egy ilyen hozzárendelés nem érvényes, a gépek nem érik el a tartomány neveit, és a tartományi felhasználók nem tudnak bejelentkezni. Rendeld hozzá az Ügynök DNS-t ütemezés és záró időpont nélkül.',
-  'code.agentdns.upstream_not_own': 'Ha több iskola van ezen a szerveren, a DNS over HTTPS továbbítási célja csak az iskola saját szűrője (sinkhole) lehet. Hagyd üresen.',
-  'code.agentdns.unfiltered_upstream_internal': 'Ha több iskola van ezen a szerveren, a szűretlen DNS-kiszolgáló csak egy SMP-n kívüli feloldó címe lehet (nem név, és nem az SMP saját konténereinek címe).',
   'code.docs.admin_only': 'Az API dokumentáció csak adminisztrátoroknak érhető el.',
   'code.agent.key_in_use': 'Ez az ügynökkulcs már egy géphez tartozik.',
   'code.agent.device_online':
@@ -295,8 +292,6 @@ const hu: Dictionary = {
   'code.tunnel.busy': 'Most nem sikerült alagútcímet kiosztani. Próbáld újra egy pillanat múlva.',
   'code.tunnel.bad_key': 'Az alagútkulcs érvénytelen: egy 32 bájtos WireGuard-kulcsnak kell lennie.',
   'code.tunnel.bad_request': 'Az alagútkérés érvénytelen.',
-  'code.tunnel.subnet_required': 'Ezen a szerveren több iskola osztozik, ezért mindegyiknek saját alagúthálózat kell: add meg az iskoláét.',
-  'code.tunnel.subnet_overlap': 'A(z) {subnet} alagúthálózat átfedésben van egy másik iskola hálózatával. Válassz másikat.',
   'code.tunnel.subnet_unusable': 'A(z) {subnet} alagúthálózat nem használható: a 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 vagy 100.64.0.0/10 tartományba kell esnie.',
   'code.tunnel.subnet_reserved': 'A(z) {subnet} alagúthálózat átfedésben van a(z) {other} hálózattal, amelyet az SMP saját konténerei használnak. Válassz másikat (például 10.77.0.0/16).',
   'code.domainjoin.not_enabled': 'Ennél a számítógépnél nincs bekapcsolva a tartományba léptetés (rendelj hozzá „Tartományba léptetés” szabályt a Szabályok oldalon).',
@@ -1100,7 +1095,6 @@ const hu: Dictionary = {
   'settings.tunnel.public_port.help': 'UDP-port a nyilvános útvonalon. Üresen = automatikus: az frp útvonal által továbbított UDP-port, különben ugyanaz, mint a fenti port. Az itt megadott érték felülírja.',
   'settings.tunnel.auto': 'Automatikus: {value} ({source})',
   'settings.tunnel.auto_source.env': 'a .env fájlból',
-  'settings.tunnel.auto_source.unit': 'az iskola nyilvános gazdaneve',
   'settings.tunnel.auto_source.gateway': 'az átjárótól',
   'settings.tunnel.auto_source.port': 'ugyanaz, mint a fenti port',
   'settings.tunnel.auto_source.default': 'az alapértelmezett',
@@ -1133,14 +1127,8 @@ const hu: Dictionary = {
     'Meg van adva az átjáró nyilvános gazdaneve, de az frp útvonal nem továbbít UDP-portot az átjáróhoz, ezért az iskolán kívüli gépek nem tudnak csatlakozni. Állítsd be a SMP_WG_PUBLIC_UDP_PORT értékét a .env fájlban (a VPS-en az frps-nek engedélyeznie kell a portot), és futtasd: „docker compose up -d”.',
   'settings.tunnel.warning.public_port_mismatch':
     'Az frp útvonal a(z) {public_udp} nyilvános UDP-portot továbbítja, de a gépeknek megadott nyilvános port (az alábbi nyilvános port, ennek hiányában az átjáró portja) más, ezért az iskolán kívüli gépek nem érik el. Töröld az alábbi nyilvános portot (automatikus) vagy állítsd {public_udp}-ra.',
-  'settings.tunnel.problem.no_subnet':
-    'Ezen a szerveren több iskola osztozik, és ennek az iskolának még nincs saját alagúthálózata, ezért nincs alagútja. Add meg lent, és mentsd el.',
   'settings.tunnel.problem.no_endpoint':
     'Sem az átjáró iskolai hálózati címe, sem a nyilvános gazdaneve nem ismert (lent nincs megadva, és a .env fájlból sem érhető el), ezért egyik gép sem kap alagutat. Adj meg lent legalább egyet, és mentsd el, vagy állítsd be a SMP_SINKHOLE_IP értékét a .env fájlban.',
-  'settings.tunnel.problem.subnet_overlap':
-    'Ennek az iskolának az alagúthálózata átfedésben van egy másik iskoláéval. Amíg valamelyiket nem módosítod, az átjáró géplistája egyik iskolánál sem frissül.',
-  'settings.tunnel.problem.unit_id':
-    'Az iskola rövid neve nem használható átjáró-egységnévnek (kisbetűk, számjegyek és kötőjel, legfeljebb 32 karakter), ezért nincs alagútja.',
   'settings.tunnel.problem.subnet_reserved':
     'Az iskola alagúthálózata átfedésben van egy hálózattal, amelyet az SMP saját konténerei használnak, ezért az átjáró nem tudja használni, és az iskolának nincs alagútja. Válassz alább másikat, és mentsd.',
   'settings.directory.local_admins_are_staff': 'A helyi rendszergazdák munkatársnak számítanak',

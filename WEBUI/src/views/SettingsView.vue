@@ -50,9 +50,6 @@ onMounted(async () => {
   // The gateway's status is for those who read the settings (core.settings.read): nobody else sees the tunnel form.
   if (hasModule('tunnel') && can('core.settings.read')) {
     await loadGateway()
-    // Several units and none of its own: the form would show the default network, which another unit may
-    // take. Leave the field empty so the admin has to choose one.
-    if (gateway.value?.problem === 'no_subnet' && values.tunnel) values.tunnel.subnet = ''
   }
 })
 
@@ -61,12 +58,6 @@ const gateway = ref<TunnelGateway | null>(null)
 const loadGateway = async () => {
   gateway.value = await api.get<TunnelGateway>('/tunnel/gateway').catch(() => null)
 }
-// The subnet problems exist only in an install with several units: there each unit must name its tunnel network.
-// "no_endpoint" is about the endpoints (either one will do) and "no_gateway" about the install, so they mark nothing as required.
-const tunnelRequired = computed(() => {
-  const problem = gateway.value?.problem
-  return problem && problem !== 'no_endpoint' && problem !== 'no_gateway' ? ['subnet'] : []
-})
 // The gateway's real ports as the text of a warning or the status line shows them.
 const gatewayPorts = computed(() => ({
   lan: gateway.value?.ports?.lan ?? '?',
@@ -186,7 +177,7 @@ async function revoke(token: Token) {
       <template v-if="m.name === 'tunnel' && gateway">
         <div v-for="w in gateway.warnings" :key="w" class="alert warn">{{ tOr(`settings.tunnel.warning.${w}`, w, gatewayPorts) }}</div>
       </template>
-      <SchemaForm v-if="values[m.name]" v-model="values[m.name]!" :schema="formSchema(m)" :disabled="!canWrite(m)" :i18n-prefix="`settings.${m.name}`" :required="m.name === 'tunnel' ? tunnelRequired : []" :hints="m.name === 'tunnel' ? tunnelHints : m.name === 'directory' ? directoryHints : undefined" />
+      <SchemaForm v-if="values[m.name]" v-model="values[m.name]!" :schema="formSchema(m)" :disabled="!canWrite(m)" :i18n-prefix="`settings.${m.name}`" :hints="m.name === 'tunnel' ? tunnelHints : m.name === 'directory' ? directoryHints : undefined" />
       <div v-if="m.name === 'agent' && dcNotApplied" class="alert warn">{{ t('settings.agent.dc_not_applied') }}</div>
       <div v-if="hasBlockLang(m) && values[m.name]" class="field">
         <span class="muted small">{{ t('settings.dns.block_page_language') }}</span>

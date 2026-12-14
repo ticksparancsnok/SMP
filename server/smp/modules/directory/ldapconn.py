@@ -12,11 +12,9 @@ docker-compose.yml mounts it read-only in the server):
     sync-password    the password of the `smp-sync` account; it can rotate, so it is read again
                      when a bind is refused
 
-With several units (schools) each unit has its own DC and its own folder: <SMP_AD_SHARE_DIR>/<slug>
-(core/orgs.py `unit_of`). The functions below take the `Unit` whose DC is meant (readiness, require_ready,
-service_connection, user_bind); `None` is the install-wide settings (SMP_AD_DOMAIN, SMP_AD_SHARE_DIR), for a
-caller that has no unit and for the tests. Nothing here remembers anything per DC: every call reads the unit's
-files anew.
+The functions below take the school's `Unit` (core/orgs.py `unit_of`: readiness, require_ready, service_connection,
+user_bind); `None` is the install-wide settings (SMP_AD_DOMAIN, SMP_AD_SHARE_DIR), for a caller that has no unit and
+for the tests. Nothing here remembers anything: every call reads the files anew.
 
 The files appear only once the DC has started. Until then the module reports "DC not ready"
 and retries later. The LDAP client (ldapclient.py, python-ldap) is synchronous: everything here is called from a
@@ -134,7 +132,7 @@ def share_dir() -> Path:
 
 
 def _where(unit: Unit | None) -> tuple[Path, str]:
-    """The folder the unit's DC publishes in and the domain the unit is configured for (None: the install-wide settings)."""
+    """The folder the DC publishes in and the domain configured for the school (None: the install-wide settings)."""
     if unit is None:
         return share_dir(), get_settings().ad_domain.strip().lower()
     return unit.share_dir, unit.ad_domain.strip().lower()
@@ -145,7 +143,7 @@ def readiness(unit: Unit | None = None) -> Readiness:
     d, configured = _where(unit)
     if not configured:
         return Readiness("not_configured", detail="SMP_AD_DOMAIN is not set" if unit is None
-                         else "no AD domain is set for this school (SMP_AD_DOMAIN or the unit's ad_domain)")
+                         else "no AD domain is set for this school (SMP_AD_DOMAIN)")
     if get_settings().external_dc:
         return _external_readiness(configured)
     try:

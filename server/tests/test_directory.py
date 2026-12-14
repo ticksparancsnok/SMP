@@ -97,12 +97,11 @@ class Sim:
         self.mapping: dict[tuple[str, str], MapEntry] = {}
         self.now = NOW
         self.retention = 30
-        self.elsewhere: dict[str, str] = {}  # objectGUID -> the other unit (same domain) that has it mapped
 
     def run(self, only: set[uuid.UUID] | None = None) -> Outcome:
         self.dc.clear_writes()
         out = _work(self.dc.info, self.snap, self.mapping, STAFF_ROLES, self.retention,
-                    {str(u) for u in only} if only is not None else None, self.now, elsewhere=self.elsewhere)
+                    {str(u) for u in only} if only is not None else None, self.now)
         self.mapping = {k: m for k, m in self.mapping.items() if not m.drop}
         return out
 
@@ -1487,28 +1486,6 @@ def test_a_working_account_keeps_its_name_when_an_older_user_is_renamed_to_it(dc
     assert dc.has(newer_dn) and sim.entry("user", newer.id).dn == newer_dn
     assert sim.entry("user", older.id).dn.startswith("CN=kiss anna (")
     assert sim.run().total_writes == 0
-
-
-# --------------------------------------------------------------------------- two units in one domain
-
-
-def test_an_account_another_unit_has_mapped_is_never_adopted(dc):
-    sim = Sim(dc, school())
-    sim.clean()
-    theirs = dc.find("anna")[0]  # as if unit B's sync had made it: the same domain, the same OU=SMP
-    their_guid = parse_guid(dc.raw(theirs)["objectGUID"][0])
-    ours = Sim(dc, Snapshot([su("anna", display="Anna Masik")]))
-    ours.elsewhere = {their_guid: "b"}
-    before = dc.entries()[theirs]
-    out = ours.run()
-    assert [e.message for e in out.errors] == [
-        "user 'anna': the logon name anna is an account of unit 'b' (the two units share the domain); not taken over"]
-    assert ("user", str(ours.snap.users[0].id)) not in ours.mapping and dc.entries()[theirs] == before
-    assert not [w for w in dc.writes if norm_dn(w[1]) == norm_dn(theirs)]
-    # an object both units have mapped already (from before) is left as it was, and named in the warnings
-    ours.mapping[("user", str(ours.snap.users[0].id))] = MapEntry("user", str(ours.snap.users[0].id), their_guid, None, "anna", theirs)
-    out = ours.run()
-    assert any("managed by unit 'b' too" in w and "anna" in w for w in out.warnings)
 
 
 # --------------------------------------------------------------------------- a computer account taken over by a replacement

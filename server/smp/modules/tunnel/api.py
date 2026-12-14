@@ -31,7 +31,7 @@ from smp.core.models import Device, DeviceStatus, Policy, PolicyAssignment, Room
 from smp.modules.agent.api import _agent_online, _audit, authenticate_agent
 from smp.modules.tunnel import Resolved, allocator, effective_subnet, load_settings, resolved_values, tunnel_enabled, wg
 from smp.modules.tunnel.models import TunnelPeer
-from smp.modules.tunnel.service import TunnelService, make_plan, unit_problem
+from smp.modules.tunnel.service import TunnelService, make_plan, subnet_problem
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -93,11 +93,10 @@ async def register(request: Request) -> RegisterOut:
         if (device is None or device.org_id != found.org_id or device.status != DeviceStatus.ACTIVE
                 or device.agent_public_key is None or not await tunnel_enabled(s, device)):
             raise AppError(status.HTTP_403_FORBIDDEN, "tunnel.not_enabled", "the tunnel is not enabled for this computer")
-        if (net := await effective_subnet(s, found.org_id)) is None:  # several units, none of its own for this one
-            raise AppError(status.HTTP_403_FORBIDDEN, "tunnel.not_enabled", "this school has no tunnel network")
+        net = await effective_subnet(s, found.org_id)
 
-        # A key is one computer's, in every unit: the gateway serves all units, so a key registered in two would have to
-        # be dropped from both (another unit's computer could cut this one off by reusing its public key).
+        # A key is one computer's: a key registered twice would have to be dropped from both (another computer could
+        # cut this one off by reusing its public key).
         own_key = await s.scalar(select(TunnelPeer.public_key).where(TunnelPeer.device_id == found.id))
         if own_key != key and await s.scalar(
                 select(TunnelPeer.id).where(TunnelPeer.public_key == key, TunnelPeer.device_id != found.id).limit(1)):
@@ -224,7 +223,7 @@ async def tunnel_status(
     if device_id:
         peer_rows = peer_rows.where(TunnelPeer.device_id.in_(device_id))
     peers = {p.device_id: p for p in (await ctx.db.execute(peer_rows)).scalars()}
-    net = await effective_subnet(ctx.db, ctx.org_id)  # None: several units and none of its own: no tunnel
+    net = await effective_subnet(ctx.db, ctx.org_id)
     # Nobody assigned a tunnel policy yet (the usual case): off for all, without a lookup per computer.
     any_policy = await ctx.db.scalar(
         select(PolicyAssignment.id).join(Policy, Policy.id == PolicyAssignment.policy_id)
@@ -236,9 +235,9 @@ async def tunnel_status(
     out: list[DeviceTunnel] = []
     for d in devices:
         peer = peers.get(d.id)
-        registered = net is not None and peer is not None and allocator.in_pool(net, peer.address)
+        registered = peer is not None and allocator.in_pool(net, peer.address)
         # A retired computer has no tunnel: no policy is looked up for it.
-        enabled = net is not None and any_policy and d.status != DeviceStatus.RETIRED and await tunnel_enabled(ctx.db, d)
+        enabled = any_policy and d.status != DeviceStatus.RETIRED and await tunnel_enabled(ctx.db, d)
         out.append(DeviceTunnel(
             device_id=d.id,
             enabled=enabled,
@@ -270,7 +269,7 @@ class AutoValueOut(BaseModel):
     """What a tunnel setting is while it is empty, and where that comes from."""
 
     value: str | int | None  # null: nothing (no LAN address in .env, no public route)
-    # "env" (.env: SMP_SINKHOLE_IP, SMP_PUBLIC_HOSTNAME, SMP_WG_PORT), "unit" (this school's own public host name),
+    # "env" (.env: SMP_SINKHOLE_IP, SMP_PUBLIC_HOSTNAME, SMP_WG_PORT),
     # "gateway" (what the gateway reports), "port" (the same as the port), "default"; null when value is null
     source: str | None
 
@@ -299,10 +298,9 @@ class GatewayOut(BaseModel):
     peers_with_handshake: int  # ... of which have connected at least once
     # Why this school has no working tunnel although it may want one. The first that applies: "no_gateway" (no
     # gateway container running: no status.json, no key in it, or it has not been updated for a minute),
-    # "no_subnet" (several schools share the gateway and this one has no `subnet` of its own in its settings),
-    # "subnet_overlap" (another school's network overlaps it: the gateway's list is not updated for anyone until
-    # one is changed), "unit_id" (its slug can't be a gateway unit id), "no_endpoint" (neither endpoint is set,
-    # so no PC gets a tunnel: neither the settings nor .env give one). null: nothing wrong.
+    # "subnet_reserved" (the tunnel network overlaps a docker network of SMP's own: the gateway would refuse it),
+    # "no_endpoint" (neither endpoint is set, so no PC gets a tunnel: neither the settings nor .env give one).
+    # null: nothing wrong.
     problem: str | None = None
     # Things that are set, but will not work, in no particular order (the tunnel itself is not blocked); they
     # compare the effective values (an empty setting is automatic and never differs from the gateway):
@@ -346,7 +344,7 @@ async def gateway(ctx: Ctx = Depends(require(READ_SETTINGS))) -> GatewayOut:
         peers_total=len(plan.peers),
         peers_with_handshake=sum(1 for p in plan.peers if (stat := gw.peers.get(p.public_key)) and stat.last_handshake > 0),
         problem=(None if running else "no_gateway")
-        or await unit_problem(ctx.db, ctx.org_id) or _endpoint_problem(values),
+        or await subnet_problem(ctx.db, ctx.org_id) or _endpoint_problem(values),
         warnings=_port_warnings(values, ports) if ports is not None else [],
         ports=GatewayPortsOut(lan=ports.lan, public_udp=ports.public_udp, route=ports.route) if ports is not None else None,
         auto=_auto_out(values),

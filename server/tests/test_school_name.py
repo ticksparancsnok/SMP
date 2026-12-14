@@ -4,7 +4,7 @@
 
 """Settings -> Core -> school name renames the unit (Organization.name); reading it shows the unit's real name."""
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 
 from smp.core import db
 from smp.core.models import AuditLog, ModuleSetting, Organization
@@ -66,10 +66,9 @@ async def test_school_name_is_validated(admin):
     assert await _org_name() == "y" * 200
 
 
-async def test_each_unit_renames_only_itself(admin, org):
-    async with db.sessionmaker()() as s:  # several units: a request is for the one whose host name it carries
-        await s.execute(update(Organization).where(Organization.id == org.id).values(hostname="test"))
-        s.add(Organization(slug="other", name="Other School", hostname="other.example"))
+async def test_a_rename_touches_only_the_own_org(admin, org):
+    async with db.sessionmaker()() as s:  # a leftover second organization row stays as it is
+        s.add(Organization(slug="other", name="Other School"))
         await s.commit()
     r = await admin.put("/api/v1/modules/core/settings", json={"school_name": "Renamed"})
     assert r.status_code == 200

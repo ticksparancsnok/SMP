@@ -70,7 +70,6 @@ import asyncio
 import hashlib
 import ipaddress
 import logging
-import os
 import re
 import time
 import uuid
@@ -105,10 +104,6 @@ KIND = "agentdns"
 UNFILTERED = "agentdns.unfiltered"
 SETTINGS_MANAGE = "agentdns.settings.manage"
 DOH_PATH = "/api/v1/agentdns/agent/query"
-# What a unit's own sinkhole (`dns-sinkhole-<slug>`, unit_sinkhole) answers for a blocked name: the unit
-# generator sets that container's SINKHOLE_IP to this. Hosted units have no school-network route and so no
-# block page; 0.0.0.0 fails at once in browsers, and is the address the agent rewrites to anyway.
-UNIT_BLOCK_IP = "0.0.0.0"
 BLOCK_TTL = 10  # seconds: the TTL the sinkhole gives blocked names (schoolfilter.go, blockTTL); the agent caches them as long
 DEFAULT_DNS_PORT = 53
 BROWSER_LIST_TTL = 300  # seconds: safety net for a list change that sent no event; events clear it at once
@@ -316,107 +311,10 @@ class AgentDnsPolicy(BaseModel):
     # Old policy data that still has it is ignored.
 
 
-def unit_sinkhole(slug: str) -> str | None:
-    """host:port of the unit's own sinkhole container (`dns-sinkhole-<slug>`, same DNS port as the
-    environment's), or None while the unit has none: it has one exactly when its token file exists
-    (modules/dns/api.py `_unit_token`, which the DNS sync uses to decide the same)."""
-    from smp.modules.dns.api import _unit_token  # ruff: ignore[import-outside-top-level]
-
-    if _unit_token(slug) is None:
-        return None
-    try:
-        port = parse_host_port(get_settings().dns_upstream)[1]
-    except ValueError:
-        port = 1053
-    return f"dns-sinkhole-{slug}:{port}"
-
-
 async def load_settings(db: AsyncSession, org_id) -> AgentDnsSettings:
-    """The unit's settings as they take effect: a unit with a sinkhole of its own (unit_sinkhole) and no
-    `upstream` of its own gets that one in `upstream`, so every reader (DoH forwarding) follows it. With several
-    units an `upstream` other than the unit's own sinkhole (saved before check_settings refused it) is ignored."""
+    """The school's settings."""
     row = await db.get(ModuleSetting, (org_id, KIND))
-    settings = AgentDnsSettings.model_validate(row.data if row else {})
-    org = await db.get(Organization, org_id)
-    if org is None:
-        return settings
-    if settings.upstream and _several_units(await db.scalar(select(func.count()).select_from(Organization))) \
-            and not _own_upstream(org.slug, settings.upstream):
-        log.warning("agentdns: unit %s: upstream %s is not the unit's own sinkhole; ignored", org.slug, settings.upstream)
-        settings.upstream = ""
-    if not settings.upstream:
-        settings.upstream = unit_sinkhole(org.slug) or ""
-    return settings
-
-
-def _several_units(count: int | None) -> bool:
-    return (count or 0) > 1
-
-
-def _own_upstream(slug: str, upstream: str) -> bool:
-    """Is `upstream` (host:port) the unit's own sinkhole container (`dns-sinkhole-<slug>`, any port)?"""
-    try:
-        host, _ = parse_host_port(upstream)
-    except ValueError:
-        return False
-    return host == f"dns-sinkhole-{slug}"
-
-
-DOCKER_SUBNET = "172.31.255.0/24"  # SMP_DOCKER_SUBNET's default (docker-compose.yml)
-UNIT_NETWORK_BASE = "172.30.0.0/16"  # SMP_UNIT_NETWORK_BASE's default (cli.py, tools/units.sh)
-
-
-def _internal_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
-    """SMP's own docker networks: the main one and the range the units' networks are taken from."""
-    nets = []
-    for name, default in (("SMP_DOCKER_SUBNET", DOCKER_SUBNET), ("SMP_UNIT_NETWORK_BASE", UNIT_NETWORK_BASE)):
-        try:
-            nets.append(ipaddress.ip_network(os.environ.get(name, "").strip() or default, strict=False))
-        except ValueError:
-            nets.append(ipaddress.ip_network(default))
-    return nets
-
-
-async def check_settings(db: AsyncSession, org_id, body: dict[str, Any]) -> None:
-    """The guard for saving the settings (`body`: the stored settings with what was sent on top) when the server has
-    several units: one unit's DNS traffic must not be pointed at another unit's services. `upstream` may only be the
-    unit's own sinkhole; `unfiltered_upstream` must be an address (a name could be another unit's container), and not
-    one in SMP's docker networks or another unit's domain controller. A malformed value is left to the settings
-    model. One unit: no limits (whoever manages its settings runs the whole server's units anyway)."""
-    orgs = await iter_orgs(db)
-    if len(orgs) < 2:
-        return
-    own = next((o for o in orgs if o.id == org_id), None)
-    if own is None:
-        return
-    upstream = body.get("upstream")
-    if isinstance(upstream, str) and upstream.strip():
-        try:
-            parse_host_port(upstream)
-        except ValueError:
-            pass  # the model says what is wrong
-        else:
-            if not _own_upstream(own.slug, upstream):
-                raise AppError(422, "agentdns.upstream_not_own",
-                               f"With several units, the DNS over HTTPS upstream can only be this unit's own sinkhole "
-                               f"(dns-sinkhole-{own.slug}); leave it empty for that.", setting="upstream")
-    unfiltered = body.get("unfiltered_upstream")
-    if isinstance(unfiltered, str) and unfiltered.strip():
-        try:
-            host, _ = parse_dns_target(unfiltered)
-        except ValueError:
-            return  # the model says what is wrong
-        try:
-            ip = ipaddress.ip_address(host)
-        except ValueError:
-            ip = None
-        other_dcs = {o.dc_ip for o in orgs if o.id != org_id and o.dc_ip}
-        if ip is None or ip.is_loopback or ip.is_link_local or ip.is_unspecified \
-                or any(ip in net for net in _internal_networks()) or str(ip) in other_dcs:
-            raise AppError(422, "agentdns.unfiltered_upstream_internal",
-                           "With several units, the unfiltered DNS server must be the address of a resolver outside "
-                           "SMP (not a name, and not an address of SMP's own containers).",
-                           setting="unfiltered_upstream")
+    return AgentDnsSettings.model_validate(row.data if row else {})
 
 
 async def effective_policy(db: AsyncSession, device: Device) -> AgentDnsPolicy | None:
@@ -489,8 +387,7 @@ def lan_route(settings: AgentDnsSettings) -> tuple[str, int] | None:
 
 
 def upstream_of(settings: AgentDnsSettings) -> tuple[str, int]:
-    """Where the DoH endpoint forwards queries: the setting (load_settings: the unit's own sinkhole when
-    it has one), else the environment."""
+    """Where the DoH endpoint forwards queries: the setting, else the environment."""
     return parse_host_port(settings.upstream or get_settings().dns_upstream)
 
 
@@ -506,9 +403,7 @@ async def _tunnel_gateway(db: AsyncSession, device: Device) -> str | None:
         return None
     if not await tunnel_enabled(db, device):
         return None
-    if (net := await effective_subnet(db, device.org_id)) is None:  # several units, none of its own for this one
-        return None
-    return str(allocator.gateway_address(net))
+    return str(allocator.gateway_address(await effective_subnet(db, device.org_id)))
 
 
 async def unfiltered_target(db: AsyncSession, registry, device: Device, settings: AgentDnsSettings) -> tuple[str, int] | None:
@@ -607,9 +502,6 @@ class AgentDnsModule(Module):
     settings_permission = SETTINGS_MANAGE
     settings_model = AgentDnsSettings
     policy_model = AgentDnsPolicy
-
-    async def validate_settings(self, db: AsyncSession, org_id: uuid.UUID, body: dict[str, Any]) -> None:
-        await check_settings(db, org_id, body)
 
     def __init__(self) -> None:
         from smp.modules.agentdns.proxy import DohProxy
@@ -774,8 +666,7 @@ class AgentDnsModule(Module):
             section["tunnel"] = {"host": gateway, "port": DEFAULT_DNS_PORT}
         section["doh"] = {"path": DOH_PATH}
         org = await db.get(Organization, device.org_id)
-        own_sinkhole = org is not None and unit_sinkhole(org.slug) is not None
-        section["block_ip"] = settings.block_ip or (UNIT_BLOCK_IP if own_sinkhole else lan[0] if lan is not None else "")
+        section["block_ip"] = settings.block_ip or (lan[0] if lan is not None else "")
         section["block_ttl"] = BLOCK_TTL
         section["lists_version"] = self.browser_lists.version(device.org_id)  # additive: old agents ignore it
         if org is not None and (rule := ad_rule(org, tunnel=gateway is not None)) is not None:

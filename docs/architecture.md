@@ -47,7 +47,7 @@ Organization (a school / "unit"; every table is scoped to one)
 
 (This is the diagram at the top of `models.py`; keep the two in step.)
 
-- **Organization**: the "unit": a school. Every table has `org_id`, and one install can host several units, one host name each (see "Several units on one install" below). The roles and scopes below are built so that split needs data changes, not new `if` branches.
+- **Organization**: the "unit": a school. Every table has `org_id`, and one install serves one school. The roles and scopes below don't depend on that.
 - **Building**: groups rooms, and is the scope a manager administers. A room is in one building or in none; rooms, devices and join requests with no building are "unit level" (only the unit-wide roles reach them). Migration 0017 turned the old free-text `rooms.building` into buildings (one per distinct trimmed text, whatever its case: "Main" and "main " are one building, named by the most common spelling); the room API keeps a read-only `building` name next to `building_id`.
 - **User**, **Group** (class "10.B", staff, ...), **GroupMember**. A group can belong to several buildings (`group_buildings`); none means school-wide. Two buildings may each have a group of the same name; inside one building a name is one group: two groups clash when their names are the same (whatever the case or accent form) and they share a building, or either of them is school-wide (a school-wide class is there in every building). A group can have several buildings, so this is no database constraint but a rule the groups API and the user import check under one lock per unit (`smp/core/group_names.py`; 409 `groups.name_taken` on create, rename and a change of buildings).
 - **RoleAssignment**: `(user, role, room?, building?)`: at most one of room and building, none = the whole unit. Roles are `admin`, `unit_manager`, `manager`, `teacher`, `student`; which role may sit at which scope is a table (see "Roles and scopes"). A user "belongs" to the buildings of their assignments (a building scope, or the building of a room scope).
@@ -103,7 +103,7 @@ This gives you:
 ### RBAC
 
 #### Roles and scopes (`server/smp/core/roles.py`)
-Roles are a table (`RoleDef`: rank, scopes, inherits, grants), not `if role == ...` in handlers, so a later instance-level role or a new unit role is a row. ("Unit" in the table is the `org` scope in the code.)
+Roles are a table (`RoleDef`: rank, scopes, inherits, grants), not `if role == ...` in handlers, so a new role is a row. ("Unit" in the table is the `org` scope in the code.)
 
 | Role | Rank | Assignable at | Inherits | May grant | Covers |
 |---|---|---|---|---|---|
@@ -191,18 +191,17 @@ name is answered as blocked too (unless the asked name is on the allowlist), and
 A list edit does not wait for a slow sinkhole: the push runs in the background and the request waits for it at most 10 s
 (`SYNC_WAIT_S`); edits made while a push runs are sent together in one more push (`push_soon`).
 
-A failed push (the sinkhole was down) is not forgotten: the server remembers per unit what its sinkhole was last
+A failed push (the sinkhole was down) is not forgotten: the server remembers per school what its sinkhole was last
 sent (`_pushed` in `dns/api.py`) and every 60 s (`resync_all`, started by the dns module) asks each sinkhole for its
 status (`GET /api/blocklist/status`: list sizes, block page language, internet DNS servers). It pushes again when the
-last push failed, when the server has just started (once per unit), or when the sinkhole reports something other than
+last push failed, when the server has just started (once per school), or when the sinkhole reports something other than
 what it was sent (a sinkhole that restarted without its data volume). While nothing is wrong that is one small GET per
-unit; a sinkhole that does not answer is skipped until it does, without building the 15 MB payload. Only the sizes,
+school; a sinkhole that does not answer is skipped until it does, without building the 15 MB payload. Only the sizes,
 language and servers are compared: a change of the same size made behind the server's back (another process) is not
-seen until the next edit or `smp dns-sync`. The units are checked in parallel, so one sinkhole that does not answer does not
-hold up the others.
+seen until the next edit or `smp dns-sync`. 
 
 Extra block lists per place (`dns` policy kind, `DnsListPolicy`: `blocked`, up to 500 domains, each with its subdomains): the sinkhole
-holds one list per unit and cannot tell PCs apart (the tunnel gateway masquerades them), so a building's, room's or device's own list is
+holds one list per school and cannot tell PCs apart (the tunnel gateway masquerades them), so a building's, room's or device's own list is
 applied where the device is known, in the DoH endpoint (`agentdns/api.py` `query`, `proxy.blocked_answer`). A query whose name, or a
 parent of it, is on the device's list is answered there like the sinkhole answers a blocked name (A `0.0.0.0`, AAAA `::`, TTL 10 s,
 every other query type an empty NOERROR; the agent turns the sinkhole's block page address into the same) and never reaches the sinkhole. The winning policy
@@ -284,8 +283,8 @@ Every unit chooses which features it uses on the **Modules** page (menu entry ab
   | `files` | `files` | My files is gone from the portal and the PCs stop syncing (`Documents\SMP` stays as it is); the files stay |
 
   `core`, `agent`, `directory` and `tunnel` are always on (no `feature`). Containers are not stopped: the sinkhole and the DC are core services.
-- **What "off" means: the module looks absent for that unit** (the others are unaffected).
-  - **Routes.** `main.py` mounts the router and the public router of every module with a `feature` behind the dependency `module_gate`, which answers **404 `module.disabled`**. The unit comes from the `Host` header (`resolve_org`), and the gate runs **before authentication**, so agent routes and anonymous callers get the 404 too. A module's `always_open` path suffixes are exempt (domainjoin: `/agent/report` and `/status`, so a PC that is leaving can still report and the Devices page still shows the leave). A host no unit answers on passes the gate and meets the usual `core.unknown_unit`.
+- **What "off" means: the module looks absent for the school.**
+  - **Routes.** `main.py` mounts the router and the public router of every module with a `feature` behind the dependency `module_gate`, which answers **404 `module.disabled`**. The gate runs **before authentication**, so agent routes and anonymous callers get the 404 too. A module's `always_open` path suffixes are exempt (domainjoin: `/agent/report` and `/status`, so a PC that is leaving can still report and the Devices page still shows the leave).
   - **Permissions.** `Principal` drops every permission of an off module (`*` and API tokens included, `can()` and `all_permissions()`); the grants return when the feature does.
   - **Manifest, home page, settings.** `GET /api/v1/modules` and the dashboard leave the module out, so the menu, policy editor, settings cards and token list follow without UI code; `GET/PUT /modules/{name}/settings` answer `module.disabled`.
   - **Policies.** Not listed, create and update are refused with **422 `module.disabled`** (param `module`: the kind), and `effective_policies` skips the kind; the rows are kept. A caller that must ask "what if it were on" (the Domain dry run counting the PCs it would join) passes `even_if_off={kind}` instead of touching `disabled_modules`. A WebSocket route of an off module is refused by the same gate (the HTTP 404 is raised before the handshake, so the socket is never accepted).
@@ -294,7 +293,7 @@ Every unit chooses which features it uses on the **Modules** page (menu entry ab
 - **API.** `GET /api/v1/modules/features` lists `[{feature, modules, enabled, available, reason}]` (only features whose module exists on this server). `PUT /api/v1/modules/features/{name}` with `{"enabled": bool, "dry_run": bool}` runs the checks, writes the list, audits `core.modules.toggle`, publishes **`core.modules.changed`** (`{org_id, feature}`; the agent module wakes agents on it, the dns, classroom and domainjoin modules react) and answers the same entry plus `details`. Checks, in order: unknown feature 404 `module.unknown_feature`; enabling with a missing `requires` 422 `module.requires`; `feature_available` 409 `module.unavailable`; each module's `toggle_check` (refuses, or fills `details`). `dry_run` runs them all and changes nothing, which is how the UI warns before the Domain switch (`details.domain` = `will_join`, `will_leave`, `too_old`). The request is always scoped to the caller's own unit.
 - **Needs.** `domainjoin` requires `agentdns`: only the agent's resolver knows the AD zone, and with DNS off the PCs fall back to the LAN's DNS, where domain logons fail. So DNS can't be switched **off** while Domain is on and available (409 `module.required_by`, params `feature` and `required_by`), and Domain can't be switched **on** while DNS is off (422 `module.requires`). `GET /modules/features` shows both as `required_by` and `requires_missing`; `smp modules --disable dns` refuses the same way; the Modules page greys the DNS switch ("Needed by Domain"). With an external DC, or no DC, Domain is not available, so it doesn't block DNS.
 - **Unavailable.** Domain can't be switched either way without a domain controller, and with an external one (`SMP_DC_MODE=external`) unless joining is set up (`SMP_EXT_DC_JOIN=on`, the opt-in `ext-join` helper and an OU, decision D15 lifted for schools that choose it; see [domainjoin.md](domainjoin.md), "An external domain controller"). Without it SMP doesn't join PCs to an external DC, its admins join them by hand, and the switch is locked both ways. With it, Domain behaves as with SMP's own DC. Built, not yet tested against a real Windows DC. DNS can't be switched **on** while the unit's sinkhole doesn't answer (409 `dns.sinkhole_unreachable`), because PCs set to fail closed would lose DNS.
-- **CLI.** `smp modules [--unit SLUG] [--enable|--disable FEATURE]` lists each unit's features or switches one. It runs the same checks as the web route (`core/features.py: check_toggle`: requires, `feature_available`, `required_by`, `toggle_check`), prints the Domain counts and asks for confirmation unless `--yes`. It writes the same column and audit entry. The CLI is another process and can't publish on the server's bus, so a watcher in the server (`features.watch`, started in the lifespan, every 5 s) compares each unit's feature states with what it last saw and publishes `core.modules.changed` for each difference. The web route records its own switches in the watcher so they are not announced twice, and the first pass after start only records. For DNS the command also pushes the sinkhole sync itself.
+- **CLI.** `smp modules [--enable|--disable FEATURE]` lists the school's features or switches one. It runs the same checks as the web route (`core/features.py: check_toggle`: requires, `feature_available`, `required_by`, `toggle_check`), prints the Domain counts and asks for confirmation unless `--yes`. It writes the same column and audit entry. The CLI is another process and can't publish on the server's bus, so a watcher in the server (`features.watch`, started in the lifespan, every 5 s) compares each unit's feature states with what it last saw and publishes `core.modules.changed` for each difference. The web route records its own switches in the watcher so they are not announced twice, and the first pass after start only records. For DNS the command also pushes the sinkhole sync itself.
 
 ### Retiring and reactivating a device
 Retire used to be a status edit with no side effects. It is now three actions (`core/api/devices.py`, permission `core.devices.write`); `PATCH /devices/{id}` answers 422 `core.device.use_retire_actions` for any change to or from `retired`.
@@ -369,49 +368,19 @@ Approved PCs join the school's Windows domain by themselves: the policy kind `do
 - **Client IPs:** nginx overwrites `X-Forwarded-For` with the real client address; the server trusts it only from nginx's fixed address in SMP's docker network (`SMP_NGINX_IP`, which `install.sh` sets to the network's highest address; without it, from the whole `SMP_DOCKER_SUBNET`), so audit IPs and the login throttle see real clients and nobody can fake theirs.
 - The server (8000) and the block page/sync API (8080) are not published; only nginx (80/443) and DNS (port 53 on the LAN address `SMP_SINKHOLE_IP`; CoreDNS listens on 1053 inside its container) are. The DNS container keeps the last synced lists on the `dnsdata` volume.
 
-## Several units on one install
+## Second domain controller
 
-> **Multi-unit (several schools on one instance) is still being tested and is not stable yet.** Use a single-unit install for production.
-
-Phase 11 (how to run it: [hosting.md](hosting.md), section 8). One server, one database, one gateway serve several schools. This is for **hosted** installs: tunnel and DNS over HTTPS only, no school LAN. One school on one stack stays the default, and a single-unit install behaves as it did before.
-
-**What a unit is.** An `organizations` row. Besides its name and slug it has `hostname` (unique), `ad_domain`, `ad_netbios` and `dc_ip`. All four are optional; an empty one falls back to the install-wide setting (`SMP_PUBLIC_HOSTNAME`, `SMP_AD_DOMAIN`, `SMP_DC_IP`). `unit_of(org)` in `smp/core/orgs.py` turns a row into the facts the modules use, so no module reads `default_org` (`SMP_DEFAULT_ORG`) or the install-wide domain settings by itself.
-
-**How a request picks its unit** (`resolve_org`, `smp/core/orgs.py`). By the `Host` header: the port is stripped, the case ignored.
-- A unit whose `hostname` equals the host wins.
-- No match and **one** unit exists: that unit, on any host name (its LAN address, `localhost`, ...).
-- No match and **several** units exist: `404 core.unknown_unit`. Never a silent default.
-- It is used by login, public routes (`public_ctx`), WebSockets, the agent's join and signed requests, and the agent DNS proxy. A session or API token of unit A is no login on unit B's host name. The background loops (directory sync, domain join, tunnel) go through every unit (`iter_orgs`).
-- The login throttle counts per account **and unit**, so the same username in two units has two counters.
-- A device talks only on its own unit's host name (401 otherwise). `devices.agent_id` is globally unique: a key that is enrolled in another unit gets `rejected` on join, and approving one into a second unit is refused (409 `agent.key_in_use`).
-
-**Per-unit infrastructure** (made by `smp unit compose`, run through `tools/units.sh`; the output is `docker-compose.units.yml`, an override in `COMPOSE_FILE`).
-- Its own **DNS sinkhole** `dns-sinkhole-<slug>` (no Site-blocker change), always.
-  With several units the agentdns settings can't lead to another unit's services: `upstream` must be the unit's own
-  `dns-sinkhole-<slug>` (`422 agentdns.upstream_not_own`; another stored value is ignored and logged), and
-  `unfiltered_upstream` must be an address outside SMP's docker networks and other units' DC addresses
-  (`422 agentdns.unfiltered_upstream_internal`).
-- Its own **domain controller** `samba-dc-<slug>`, when the unit has a domain, a NetBIOS name and a tunnel subnet. The unit the install-wide settings describe (the oldest one with no `ad_domain`) keeps the main file's `samba-dc`.
-- Each unit has a docker network `unit-<slug>` (a /28 of `SMP_UNIT_NETWORK_BASE`, default `172.30.0.0/16`) holding its DC and sinkhole. Which /28 is stored with the unit (`organizations.unit_net_index`, the lowest free number when the unit is made), so removing a unit (`smp unit remove`, any but the install's own and the last) moves no other unit's network. The server joins every unit network, `wg` those of units with a tunnel.
-- The **folders shared with the DC** are per unit: the server mounts `/dc-share-<slug>` (read-only) and `/dc-jobs-<slug>`. They hold the unit's `sync-password`, CA certificate and the join queue (`Unit.share_dir` / `jobs_dir`). A unit with no domain of its own uses `/dc-share` and `/dc-jobs`.
-- Each unit has its own **tunnel subnet** (`--tunnel-subnet`, for example a /24 of `10.77.0.0/16`; the DC is `.2`). Subnets must not overlap.
-- Software installers are kept per unit too (`SMP_SOFTWARE_DIR/<org_id>/`).
-
-**What stays shared.** The database (every row has `org_id`), the server process, nginx, **one `wg0`** with one key and UDP port, and **one `frpc`**. The server writes the gateway's `peers.json` as **v2**: one `units[]` entry per unit (subnet, peers, allow list, DC, DNS upstream); with one unit it is still the v1 file. The gateway keeps one nft peer set per unit and drops traffic from a unit's PCs to every other unit's addresses ([tunnel-gateway.md](tunnel-gateway.md), "Several units on one gateway"). One **wildcard certificate** (`SMP_CERT_NAMES=*.smp.tools,smp.tools`, DNS-01 through Cloudflare) and one **frp** domain list (`SMP_FRP_DOMAINS`) cover every unit's host name.
-
-**What is CLI-only.** Unit administration is the instance operator's job (D-M8): `smp unit add|set-hostname|list|compose`, `smp bootstrap --org-slug`, and `tools/units.sh`. There is no web role above a unit's `admin`, and no API to create a unit. With several units the CLI commands that act on one unit need `--org-slug`.
-
-**The second domain controller** ([domain-controller.md](domain-controller.md), "Second domain controller"). A replica of a unit's domain on **another host of the school LAN**, started from `docker-compose.dc-replica.yml` (same image, `SMP_DC_ROLE=replica`).
+The full setup is in [domain-controller.md](domain-controller.md), "Second domain controller". A replica of the school's domain on **another host of the school LAN**, started from `docker-compose.dc-replica.yml` (same image, `SMP_DC_ROLE=replica`).
 - DC1 keeps all FSMO roles and **all SMP writes** (directory sync, joins, passwords, Group Policy); SYSVOL is pulled from it every 60 s.
 - The server publishes DC1 and the replicas (`SMP_DC2_IP`, a comma list; at most 4 DCs in all) to the agents' domain-DNS rule (`agentdns.ad_rule`), except to PCs with the tunnel on: they get DC1 only, as the tunnel's route and allow list know DC1 only (and off the school LAN they must not ask DC2's LAN address on a foreign network). So **only LAN PCs gain from DC2**.
-- It is for a single-unit install on the school LAN; a unit with its own `dc_ip` has one DC. It does not help online PCs: the gateway lives with DC1.
+- The **Domain controllers** page (Dashboard card) shows every DC the domain has and replication with each partner.
+- It is for the school LAN. It does not help online PCs: the gateway lives with DC1.
 
 ## Not done yet (intentionally)
 
 - Agent: key in the TPM, automatic DNS setting on install; an MSI/installer around `smp-agent install`; software packages that are more than one file (a folder with setup.exe), MSIX/AppX, per-user (HKCU) installs
 - Monitoring with several server processes (viewer/frame state is per process)
-- An instance-level role above `admin` for several units (unit administration is CLI-only, see "Several units on one install"; the role table is prepared for such a role)
-- A second domain controller for tunnel PCs and for hosted units (the replica serves the school LAN only)
+- A second domain controller for tunnel PCs and for hosted schools (the replica serves the school LAN only)
 - Per-org overrides of role → permission mappings (defaults come from manifests)
 - Roles granted via groups (e.g. everyone in "Staff" is a teacher). Planned with directory sync.
 - OIDC login, MFA

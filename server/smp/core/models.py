@@ -57,24 +57,12 @@ JSONType = JSON().with_variant(JSONB(), "postgresql")
 
 class Organization(UUIDPk, Timestamps, Base):
     __tablename__ = "organizations"
-    __table_args__ = (CheckConstraint("hostname IS NULL OR hostname = lower(hostname)", name="hostname_lower"),)
 
     slug: Mapped[str] = mapped_column(String(64), unique=True)
     name: Mapped[str] = mapped_column(String(200))
     timezone: Mapped[str] = mapped_column(String(64), default="Europe/Budapest")
-    # Several units (schools) can share one stack, one host name each (a.smp.tools): the Host
-    # of a request picks the unit (smp/core/orgs.py). Lower case, no port. None: a single-unit
-    # install, which answers on any host name. The columns below are the unit's own domain
-    # (None = the install-wide SMP_AD_DOMAIN / SMP_DC_IP settings, see orgs.unit_of).
-    hostname: Mapped[str | None] = mapped_column(String(255), unique=True)
-    ad_domain: Mapped[str | None] = mapped_column(String(255))
-    ad_netbios: Mapped[str | None] = mapped_column(String(15))
-    dc_ip: Mapped[str | None] = mapped_column(String(45))
     # Modules this unit switched off (names, e.g. ["dns", "agentdns"]); empty = all on. See orgs.module_on.
     disabled_modules: Mapped[list[str]] = mapped_column(JSONType, default=list, server_default=text("'[]'"))
-    # Which /28 of SMP_UNIT_NETWORK_BASE is the unit's docker network `unit-<slug>` (cli.py plan_units): fixed when the
-    # unit is made, so removing another unit moves no network. None until orgs.assign_unit_net_indexes gives it one.
-    unit_net_index: Mapped[int | None] = mapped_column(Integer, unique=True)
 
 
 # --------------------------------------------------------------------------- people
