@@ -12,6 +12,7 @@ need the heartbeat itself to flip the flag replace decide() by a stub, as step 2
 
 import uuid
 
+import pytest
 from sqlalchemy import select, update
 
 from smp.core import db
@@ -311,6 +312,20 @@ async def test_running_remote_session_ends_when_the_pc_turns_staff(app, admin, m
 # --------------------------------------------------------------------------- step 2: the domain SID decides
 
 DOM = "S-1-5-21-111-222-333"
+
+
+@pytest.fixture(autouse=True)
+def _no_cloud_folders():
+    """The files module looks up the logged-on SID too, for the PC's cloud folder (test_files.py covers that); the
+    tests here count the lookups of the staff check only. Its own MonkeyPatch: some tests here undo theirs."""
+    from smp.modules.files import FilesModule
+
+    async def none(self, db_, device):
+        return None
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(FilesModule, "agent_config", none)
+        yield
 
 
 class FakeDirectory:

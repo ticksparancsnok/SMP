@@ -88,6 +88,8 @@ from smp.modules.dns import models  # noqa: E402,F401  (so Alembic sees the tabl
 | org-wide | `org_wide=True`: inherently school-wide data (blocklists, own short links) | everywhere | everywhere |
 | building-level | neither flag: administrating people, rooms, policies | in the room's building (everywhere for a room in no building) | **only in that building** |
 
+`self_only=True` (with `org_wide`) marks a permission that reaches only the holder's own data (`files.own`: their own cloud folder). A token may then give and manage a role that holds it without holding it itself. Use it only where no request can name anyone else's data.
+
 Building-level is the safe default: a manager of one building must not get a school-wide power because a permission was left unclassified. The price is that `require("perm")` (org-wide) denies them, so a handler for a building-level permission uses `any_room=True` and scopes its data (section 4). Flag `org_wide` only when the data really is the whole school's.
 
 **Default roles.** List the *lowest* role that should have the permission; roles inherit (`smp/core/roles.py`): `manager` gets everything `teacher` has, `unit_manager` everything `manager` has, and `admin` has everything. So `("teacher",)` means teachers, managers and unit managers; `("manager",)` managers and up; `("unit_manager",)` unit managers and admins; no default role means admin only. Don't list `admin` (it always has it) or the roles above the one you mean. `student` gets nothing unless you say so (and think about it first).

@@ -66,6 +66,8 @@ export type DnsStatus = S['SyncStatusOut']
 export type DnsAllowEntry = S['AllowEntryOut']
 export type DnsAllowIn = S['AllowIn']
 export type DnsAllowlist = S['AllowlistOut']
+export type FileEntry = S['FileEntryOut']
+export type FileTree = S['TreeOut']
 
 export interface Page<T> {
   items: T[]

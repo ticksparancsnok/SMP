@@ -174,6 +174,21 @@ refused before anything changes: upgrade to that version first (`./upgrade.sh`, 
 software installers uploaded since the backup are kept for 30 days instead of being removed as
 unused at the next start, and the home page's backup card shows the last run again (not what the
 restored database remembered).
+
+**Users' files (My files) in the backups.** Each scheduled backup also saves the contents of the users'
+files (`SMP_BACKUP_FILES=no` in `.env` leaves them out, to save disk). They go to
+`backups/scheduled/files/`, shared by all the backups: each content is stored there once, encrypted with
+`SMP_BACKUP_KEY` like the rest, under a name that means nothing without the key. A run adds only the
+contents it hasn't stored yet, so after the first run it is quick. Each backup folder gets
+`files-index.smpbackup`: which contents were on the server then. Pruning deletes the contents no remaining
+backup lists. That folder needs about as much disk as the files themselves, plus what was deleted or
+changed within `SMP_BACKUP_KEEP_DAYS`. A restore puts back the files the backup lists and the server lacks.
+It never removes or changes a file on the server. A file made after the backup is not lost either: the
+contents stay on the server for 30 days, and each PC that synced after the backup gives back what it has
+in `Documents\SMP` under the same name. A file that was deleted after the backup comes back too; a file
+changed on two PCs is kept twice, as with any conflict. `./upgrade.sh --rollback` does the same, without
+the backup's files (an upgrade doesn't touch them). Backups made before 1.1.3 B have no files: a restore of
+one says so and leaves the files as they are.
 A backup only opens with the `SMP_BACKUP_KEY` in `.env`: keep `.env` and `secrets/` (the domain
 Administrator's password) safe **away from this server**, or the backups are no use after a disk
 failure; a copy of `nginx/certs/` there too saves the PCs if the backups are lost as well. The
@@ -196,7 +211,9 @@ server's backups stay until you delete them there by hand), and an install's fir
 without `db-cluster`) deletes nothing there. For a remote that must not be deleted from (an
 append-only key, S3 object lock, a bucket with its own lifecycle rules) set
 `SMP_BACKUP_REMOTE_PRUNE=no`: the copies are only added there, old ones go by the remote's own
-rules, and `--remote-test` leaves its small test file. rclone runs from its Docker
+rules, and `--remote-test` leaves its small test file. The users' files go to `files/` there: each
+content once, never sent again, and deleted there (when deleting is on) once no backup on the remote lists
+it. `--remote-fetch` also brings back the contents the fetched backup lists. rclone runs from its Docker
 image (`rclone/rclone`, pinned in `tools/backup.sh`); nothing is installed on the host.
 
 1. `tools/backup.sh --remote-config` runs rclone's own questions (`n` for a new remote, a name, the type, the

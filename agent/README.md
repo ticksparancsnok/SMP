@@ -800,6 +800,51 @@ SMP; admins upload the installers there). Everything runs as SYSTEM, without a w
   and kept twice (`.bak`): a copy a power cut damaged is replaced by the other when read
   (and kept as `.damaged`).
 
+## My files
+
+The logged-on user's cloud folder (**My files** in SMP) appears on the PC as
+`Documents\SMP` and is kept in step both ways: what they save there is in the portal
+from any browser, and what they upload in the portal is here at the next school PC they
+log on to.
+
+- **Who:** only domain users whom SMP knows and who may use My files (everybody except
+  guests). The server sends the config section `files` only for the user the PC reports
+  as logged on; local accounts, guests and a PC nobody is logged on to get none, and
+  nothing syncs. When the user logs off or another logs on, the sync stops; every request
+  names the user, and the server refuses it once that user is no longer at the PC.
+- **Where:** the user's own Documents folder, found through their logon (so a redirected
+  or OneDrive Documents works), and inside it only `SMP`. All file work runs
+  **as that user** (impersonation): Windows checks their rights, and the files are theirs.
+  A missing `SMP` folder is made again and filled from the server, never taken as
+  "everything was deleted".
+- **When:** at once when something changes in the portal (the change wakes the PC like
+  any config change), and a scan of the folder every 30 s. A pass compares three things:
+  the last synced state (`files-<SID>.json` in the agent's folder, one per user), the
+  folder now and the server now. Changed on one side only: copied to the other. Deleted on
+  one side and unchanged on the other: deleted there too. **Changed on both:** the server's
+  version is kept under the name, the PC's is renamed to `name (conflict <PC> <date>).ext`
+  and uploaded too, so nothing is lost.
+- **How files arrive:** downloaded into `Documents\SMP\.smp-sync` (the work folder,
+  never synced), checked that the file wasn't changed meanwhile, then renamed into place.
+  A file open in a program is tried again next pass. Downloaded files are marked as coming
+  from the Internet (`Zone.Identifier`), so Windows asks before it runs a program from
+  there.
+- **Skipped:** links and junctions (never followed), hidden and system files, files over
+  the size limit (25 MB by default, Settings → My files) and names SMP can't store
+  (Windows' rules: reserved names like `CON`, trailing dots or spaces, more than 8 folders
+  deep...). More than 2,000 files pauses the sync.
+- **Notices:** a balloon from the tray icon, in Hungarian or English by the Windows
+  language, once per thing: a conflict copy was made, a file is too big or its name can't
+  be used, the cloud folder is full, too many files.
+- **After a restore of SMP's database:** the server forgets what was saved after the
+  backup. A PC that synced after the backup point notices (the server tells it) and gives
+  back what the server lost: its files are uploaded again under their own names, and where
+  it can't tell which copy is newer (changed in the portal since the restore) it keeps
+  both, the PC's as a conflict copy. Nothing is deleted on either side in that pass, so a
+  file deleted after the backup can come back.
+- Code: `capabilities/files/` (`plan.rs` decides, `sync.rs` runs a pass, `local.rs` is the
+  folder), `platform/win/userfiles.rs` (the user's token, Documents, impersonation).
+
 ## Domain join
 
 When the server turns it on (config section `domainjoin`, Phase 9 of

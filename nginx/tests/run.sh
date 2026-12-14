@@ -263,6 +263,8 @@ expect_eq "...but not one of 7 MB" "$(code 'https://smp.test/api/v1/classroom/fr
 expect_eq "...a user import of 3 MB passes" "$(code 'https://smp.test/api/v1/users/import' --data-binary @/tmp/3m)" 200
 expect_eq "...a DNS list import of 7 MB too" "$(code 'https://smp.test/api/v1/dns/blocklist/imports' --data-binary @/tmp/7m)" 200
 expect_eq "...and a software upload" "$(code 'https://smp.test/api/v1/software/uploads' --data-binary @/tmp/7m)" 200
+expect_eq "...and a user's own file, from the portal" "$(code 'https://smp.test/api/v1/files/content?path=a.bin&base=new' -X PUT --data-binary @/tmp/7m)" 200
+expect_eq "...or from a PC" "$(code 'https://smp.test/api/v1/files/agent/content?path=a.bin&base=new' -X PUT --data-binary @/tmp/7m)" 200
 
 # (the DNS list import, up to 64 MB of public hosts files, may go to a temporary file: a tmpfs in docker-compose.yml)
 spilled=$(docker logs "$nginx" 2>&1 | grep "buffered to a temporary file" | grep -E "classroom|users/import" || true)

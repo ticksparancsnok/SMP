@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
-import { groupLabels, placeLabels, roleScopeName, roomLabels, targetApplies } from './format'
+import { afterEach, describe, expect, it } from 'vitest'
+import { locale } from './i18n'
+import { fmtBytes, groupLabels, placeLabels, roleScopeName, roomLabels, targetApplies } from './format'
 
 describe('targetApplies', () => {
   it('computer policies reach rooms, devices and the whole school only', () => {
@@ -58,5 +59,22 @@ describe('room and class labels', () => {
     expect(roleScopeName({ room_id: 'r3' }, [], rooms)).toBe('Gym')
     expect(roleScopeName({ room_id: 'gone' }, [], rooms)).toBe('')
     expect(roleScopeName({ building_id: 'b' }, [{ id: 'b', name: 'Main' }], rooms)).toBe('Main')
+  })
+})
+
+describe('fmtBytes', () => {
+  afterEach(() => {
+    locale.value = 'hu'
+  })
+
+  it('writes sizes in the UI language', () => {
+    locale.value = 'en'
+    expect(fmtBytes(0)).toBe('0 B')
+    expect(fmtBytes(512)).toBe('512 B')
+    expect(fmtBytes(1536)).toBe('1.5 KB')
+    expect(fmtBytes(500 * 1024 ** 2)).toBe('500 MB')
+    expect(fmtBytes(25 * 1024 ** 2)).toBe('25 MB')
+    locale.value = 'hu'
+    expect(fmtBytes(1536)).toBe('1,5 KB')
   })
 })

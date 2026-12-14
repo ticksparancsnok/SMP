@@ -26,6 +26,10 @@ PUBLIC = {
 STUDENT_OK = {
     ("GET", "/api/v1/auth/me"), ("POST", "/api/v1/auth/password"), ("PATCH", "/api/v1/auth/preferences"),
     ("GET", "/api/v1/modules"), ("GET", "/api/v1/dashboard"),
+    # their own cloud folder (test_files.py)
+    ("GET", "/api/v1/files/tree"), ("GET", "/api/v1/files/content"), ("PUT", "/api/v1/files/content"),
+    ("DELETE", "/api/v1/files/content"), ("POST", "/api/v1/files/folder"), ("DELETE", "/api/v1/files/folder"),
+    ("POST", "/api/v1/files/move"),
 }
 # Not in the schema (include_in_schema=False) but behind a login: the API docs (admins).
 HIDDEN = {("GET", "/api/openapi.json"), ("GET", "/api/docs")}

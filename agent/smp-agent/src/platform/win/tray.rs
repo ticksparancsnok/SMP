@@ -24,7 +24,7 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFY_ICON_MESSAGE,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFY_ICON_MESSAGE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -50,6 +50,8 @@ const WM_SET_MONITORING: u32 = WM_APP + 1;
 const WM_REMOVE: u32 = WM_APP + 2;
 const WM_READD: u32 = WM_APP + 3;
 const WM_SET_CONTROLLED: u32 = WM_APP + 4;
+/// LPARAM: a `Box<(String, String)>` (title, text) the tray thread takes back.
+const WM_NOTIFY_USER: u32 = WM_APP + 5;
 
 /// Handle to the tray thread's window. Dropping it removes the icon.
 pub struct Tray {
@@ -80,6 +82,17 @@ impl Tray {
     pub fn set_controlled(&self, controlled: bool) {
         // SAFETY: posting to our own window; ignored if it's already gone.
         let _ = unsafe { PostMessageW(Some(self.hwnd()), WM_SET_CONTROLLED, WPARAM(controlled as usize), LPARAM(0)) };
+    }
+
+    /// A balloon (Windows 10/11: a notification) from the icon.
+    pub fn notify(&self, title: &str, text: &str) {
+        let message = Box::into_raw(Box::new((title.to_string(), text.to_string())));
+        // SAFETY: posting to our own window; the tray thread takes the box back (window_proc).
+        let posted = unsafe { PostMessageW(Some(self.hwnd()), WM_NOTIFY_USER, WPARAM(0), LPARAM(message as isize)) };
+        if posted.is_err() {
+            // SAFETY: not posted, so still ours.
+            drop(unsafe { Box::from_raw(message) });
+        }
     }
 
     /// A handle other threads can keep (unlike `Tray`, dropping it does nothing).
@@ -218,6 +231,31 @@ fn show(window: HWND, action: NOTIFY_ICON_MESSAGE) -> bool {
     })
 }
 
+/// `text` into a fixed-size UTF-16 field (cut to fit, always terminated).
+fn copy_into(field: &mut [u16], text: &str) {
+    let text: Vec<u16> = text.encode_utf16().collect();
+    let n = text.len().min(field.len() - 1);
+    field[..n].copy_from_slice(&text[..n]);
+    field[n] = 0;
+}
+
+fn balloon(window: HWND, title: &str, text: &str) {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    copy_into(&mut data.szInfoTitle, title);
+    copy_into(&mut data.szInfo, text);
+    // SAFETY: data is fully initialised and outlives the call.
+    if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+        log::info!("couldn't show the notice (no tray icon?): {text}");
+    }
+}
+
 extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let taskbar_created = STATE.with(|s| s.borrow().as_ref().map(|s| s.taskbar_created).unwrap_or(0));
     match message {
@@ -241,6 +279,12 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
             if !show(window, NIM_MODIFY) {
                 show(window, NIM_ADD);
             }
+            LRESULT(0)
+        }
+        WM_NOTIFY_USER => {
+            // SAFETY: only `Tray::notify` posts this, with a box it gave up.
+            let message = unsafe { Box::from_raw(lparam.0 as *mut (String, String)) };
+            balloon(window, &message.0, &message.1);
             LRESULT(0)
         }
         WM_READD => {

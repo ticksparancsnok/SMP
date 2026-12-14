@@ -152,6 +152,9 @@ services:
       SMP_SOFTWARE_DIR: /app/data/software
       SMP_SOFTWARE_MAX_UPLOAD_BYTES: ${SMP_SOFTWARE_MAX_UPLOAD_BYTES:-8589934592}
       SMP_SOFTWARE_UNIT_QUOTA_BYTES: ${SMP_SOFTWARE_UNIT_QUOTA_BYTES:-0}
+      # My files (cloud folders): the users' own files, also on their own volume. Their limits
+      # (per file, per user, per unit) are in Settings -> My files.
+      SMP_FILES_DIR: /app/data/files
       # Device tunnel (compose profile "tunnel"): the server hands the `wg` gateway its peer
       # list through this shared volume (peers.json) and reads its status (status.json).
       SMP_WG_SHARED_DIR: /wg-shared
@@ -193,6 +196,7 @@ services:
       - dns_sync_token
     volumes:
       - softwaredata:/app/data/software
+      - filesdata:/app/data/files
       - wgshared:/wg-shared
       - dcshare:/dc-share:ro
       - dcjobs-tmpfs:/dc-jobs
@@ -533,6 +537,7 @@ volumes:
   pgdata:
   dnsdata:
   softwaredata:
+  filesdata:
   # device tunnel (profile "tunnel"): the gateway's private key / the server-gateway files
   wgdata:
   wgshared:

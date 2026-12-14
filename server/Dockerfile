@@ -133,8 +133,8 @@ COPY server/smp ./smp
 # smp/version.py reads [server] (and the others) from here, when installing and at runtime
 ENV SMP_VERSION_FILE=/app/Version.toml
 RUN pip install --quiet --no-deps . && pip check && useradd --no-create-home --shell /usr/sbin/nologin --uid 10001 smp \
- && mkdir -p /app/data/software /wg-shared && chown smp:smp /app/data/software /wg-shared
-# ^ software installers (a volume in docker-compose.yml): a new volume takes this folder's owner.
+ && mkdir -p /app/data/software /app/data/files /wg-shared && chown smp:smp /app/data/software /app/data/files /wg-shared
+# ^ software installers and users' own files (volumes in docker-compose.yml): a new volume takes this folder's owner.
 #   /wg-shared: the volume shared with the `wg` gateway (peers.json, status.json; profile `tunnel`)
 COPY --from=ui /ui/dist /app/ui
 COPY --from=agent /out /app/downloads

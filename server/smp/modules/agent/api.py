@@ -415,10 +415,12 @@ class AgentDevice:
     hostname: str
 
 
-async def authenticate_agent(request: Request) -> tuple[AgentDevice, bytes]:
+async def authenticate_agent(request: Request, max_body: int = MAX_BODY_BYTES) -> tuple[AgentDevice, bytes]:
     """For other modules' agent endpoints (e.g. classroom frame uploads): verify the
     signature of an approved device's request. Returns the device and the raw body.
-    Approved means active: a device set back to pending (or retired) is refused like an unknown one."""
+    Approved means active: a device set back to pending (or retired) is refused like an unknown one.
+    `max_body`: the largest body read (the whole body is signed, so it is read into memory; files uploads
+    pass their bigger limit, everything else keeps the default)."""
     fp = request.headers.get("x-smp-key", "")
     if not _FINGERPRINT_RE.fullmatch(fp):
         raise _unauthorized("unknown device")
@@ -430,7 +432,7 @@ async def authenticate_agent(request: Request) -> tuple[AgentDevice, bytes]:
         key = device.agent_public_key
         assert key is not None  # selected with agent_public_key IS NOT NULL
         found = AgentDevice(id=device.id, org_id=device.org_id, room_id=device.room_id, hostname=device.hostname)
-    raw = await read_limited(request, MAX_BODY_BYTES)  # only now: an unknown key never gets its body read
+    raw = await read_limited(request, max_body)  # only now: an unknown key never gets its body read
     await _verify(request, key, raw)
     return found, raw
 
@@ -583,6 +585,7 @@ async def heartbeat(request: Request):
         device.last_ip = reported or observed  # None when the agent can't tell its own
         device.observed_ip = observed
         device.logged_in_user = body.user or None
+        device.logged_in_sid = ((body.user_sid or "").strip().upper() or None) if body.user else None
         # Phase S: is the user a staff member (directory module; skipped when it isn't installed)? Computed only
         # while Monitoring or DNS wants it for the unit.
         if (directory := registry.get("directory")) is not None:

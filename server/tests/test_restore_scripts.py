@@ -29,6 +29,9 @@ pytestmark = pytest.mark.skipif(
 # --check refuses, as with a second domain controller), remote-dirs and remote-md5 (rclone lsf and md5sum on the
 # remote), remote-fetch (what `rclone copy <remote>/<name>` downloads). "encrypt" and "decrypt" pass the data through
 # as it is; pg_dump prints "dump"; the one-off nginx container works on ./nginx.
+# `smp files-backup`: an index here is plain text, the store names it lists. export sends files-export/ (or an index
+# listing nothing) and keeps what it was told in export-have; import keeps the names it got in imported. On the
+# remote: remote-files/ is its files/ folder, remote-indexes/ the indexes of its backups (<name>/files-index.smpbackup).
 FAKE_DOCKER = r"""#!/bin/sh
 printf '%s\n' "$*" | head -n 1 >>"$FAKE/calls"
 case "$*" in  # like docker: a one-off nginx can't take the fixed address the running one holds
@@ -42,12 +45,30 @@ case "$*" in
         eval "script=\${$#}"
         sh -c "$(printf '%s' "$script" | sed "s|/etc/nginx|$PWD/nginx|g")" ;;
     *"smp backup encrypt") cat ;;
+    *"smp files-backup export")
+        cat >"$FAKE/export-have"
+        if [ -d "$FAKE/files-export" ]; then tar -c -f - -C "$FAKE/files-export" .
+        else t=$(mktemp -d); echo none >"$t/files-index.smpbackup"; tar -c -f - -C "$t" .; rm -rf "$t"; fi ;;
+    *"smp files-backup list") cat ;;
+    *"smp files-backup keep") tar -x -O -f - | grep -v '^none$' | sort -u ;;
+    *"smp files-backup missing") grep -v '^none$' || true ;;
+    *"smp files-backup import") tar -t -f - >"$FAKE/imported" ;;
+    *"rclone/rclone"*" lsf b2:bucket/smp/files --max-depth 1") [ -d "$FAKE/remote-files" ] ;;
+    *"rclone/rclone"*" lsf -R --files-only b2:bucket/smp/files "*) cd "$FAKE/remote-files" && find . -type f | sed 's|^\./||' ;;
+    *"rclone/rclone"*" copy b2:bucket/smp /data/.remote-index.part "*)
+        mkdir -p "$PWD/backups/scheduled/.remote-index.part" && cp -R "$FAKE/remote-indexes/." "$PWD/backups/scheduled/.remote-index.part/" ;;
+    *"rclone/rclone"*" delete b2:bucket/smp/files --files-from "*)
+        list=$(printf '%s' "$*" | sed 's/.*--files-from \([^ ]*\).*/\1/')
+        cp "$PWD/backups/scheduled${list#/data}" "$FAKE/remote-deleted" ;;
+    *"rclone/rclone"*" copy b2:bucket/smp/files /data/files --files-from "*)
+        list=$PWD/backups/scheduled$(printf '%s' "$*" | sed 's/.*--files-from \/data\([^ ]*\).*/\1/')
+        (cd "$FAKE/remote-files" && tar -c -f - -T "$list") | tar -x -f - -C "$PWD/backups/scheduled/files" ;;
     *"rclone/rclone"*" lsf --dirs-only "*) cat "$FAKE/remote-dirs" ;;
     *"rclone/rclone"*" md5sum --download "*) cat "$FAKE/remote-md5" ;;
     "compose ps -q --status running "*)
-        eval "svc=\${$#}"  # not ${*##* }: bash (sh on some hosts) applies that to each word, dash to the whole line
+        eval "svc=\${$#}"  # (not ${*##* }: bash as sh strips each word, dash the joined string)
         [ -e "$FAKE/stopped-$svc" ] || cat "$FAKE/cid-$svc" 2>/dev/null || true ;;
-    "compose stop "*) shift 2; for s; do touch "$FAKE/stopped-$s"; done ;;
+    "compose stop "*) shift 2; for s in "$@"; do touch "$FAKE/stopped-$s"; done ;;
     *"smp backup decrypt") cat ;;
     *"/smp/dc-restore "*" --check")
         cat >/dev/null
@@ -689,7 +710,7 @@ def test_a_stopped_domain_controller_keeps_the_database_backup_and_fails_the_run
     r = subprocess.run(["bash", "tools/backup.sh", "run"], cwd=smp, env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode == 1, r.stdout + r.stderr
     assert "samba-dc isn't running" in r.stderr and "NOT in the backup: samba-dc" in r.stderr
-    [made_dir] = [d for d in (smp / "backups" / "scheduled").iterdir() if not d.name.startswith(".")]
+    [made_dir] = [d for d in (smp / "backups" / "scheduled").iterdir() if not d.name.startswith(".") and d.name != "files"]
     assert (made_dir / "database.smpbackup").read_text() == "dump\n" and not (made_dir / "domain.smpbackup").exists()
     last = last_run(smp)
     assert last["result"] == "failed" and last["skipped"] == "samba-dc" and last["remote"] == "off"
@@ -828,3 +849,174 @@ def test_monitor_names_a_service_whose_container_is_gone(tmp_path):
                                     '  "compose config --services") printf "server\\nsamba-dc\\n" ;;\nesac\n')
     ok, out = monitor(smp, env, f'check_stack "{smp}"')
     assert not ok and "samba-dc(missing)" in out
+
+
+# ---- the users' files (My files): the store beside the backups, restore, the remote
+
+H1, H2, H3 = "aa" + "1" * 62, "bb" + "2" * 62, "cc" + "3" * 62
+
+
+def store_file(store: Path, name: str) -> Path:
+    p = store / name[:2] / f"{name}.smpbackup"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("sealed " + name)
+    return p
+
+
+def files_export(tmp_path: Path, *names: str) -> None:
+    """What the next `smp files-backup export` sends: these new contents, and an index listing them."""
+    d = tmp_path / "fake" / "files-export"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir()
+    for n in names:
+        store_file(d / "files", n)
+    (d / "files-index.smpbackup").write_text("".join(f"{n}\n" for n in names) or "none\n")
+
+
+def run_backup(smp: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    (smp / "nginx" / "certs").mkdir(parents=True, exist_ok=True)
+    (smp / "nginx" / "certs" / "fullchain.pem").write_text("cert")
+    return subprocess.run(["bash", "tools/backup.sh", "run"], cwd=smp, env=env, capture_output=True, text=True, timeout=60)
+
+
+def test_a_backup_keeps_the_new_file_contents_once_and_an_index(tmp_path):
+    smp, env = folder(tmp_path, services="server\n")
+    store = smp / "backups" / "scheduled" / "files"
+    store_file(store, H1)  # from an earlier run
+    files_export(tmp_path, H2)
+    r = run_backup(smp, env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (tmp_path / "fake" / "export-have").read_text().split() == [H1]  # export is told what the store has
+    [made_dir] = [d for d in (smp / "backups" / "scheduled").iterdir() if not d.name.startswith(".") and d.name != "files"]
+    assert (made_dir / "files-index.smpbackup").read_text() == f"{H2}\n"
+    assert (store / H2[:2] / f"{H2}.smpbackup").read_text() == "sealed " + H2
+    assert stat.S_IMODE(store.stat().st_mode) == 0o700 and stat.S_IMODE((made_dir / "files-index.smpbackup").stat().st_mode) == 0o600
+    assert "files (1 new" in r.stdout
+    assert not (smp / "backups" / "scheduled" / ".files-export.part").exists()
+
+
+def test_files_can_be_left_out_of_the_backups(tmp_path):
+    smp, env = folder(tmp_path, services="server\n")
+    with (smp / ".env").open("a") as f:
+        f.write("SMP_BACKUP_FILES=no\n")
+    r = run_backup(smp, env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not [c for c in calls(tmp_path) if "files-backup" in c]
+    assert not (smp / "backups" / "scheduled" / "files").exists()
+
+
+def test_pruning_removes_the_contents_no_backup_lists(tmp_path):
+    smp, env = folder(tmp_path)
+    store = smp / "backups" / "scheduled" / "files"
+    old = made(smp, "20260101-030000", "7300000000000000001", 30)
+    (old / "files-index.smpbackup").write_text(f"{H1}\n{H2}\n")
+    aged(old, 30)
+    for i in range(1, 15):  # the newest 14 are kept whatever their age
+        young = made(smp, f"202612{i:02d}-030000", "7300000000000000001", 14 - i)
+        (young / "files-index.smpbackup").write_text(f"{H2}\n{H3}\n")
+    paths = {n: store_file(store, n) for n in (H1, H2, H3)}
+    r = prune(smp, env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not old.exists() and not paths[H1].exists() and not paths[H1].parent.exists()
+    assert paths[H2].exists() and paths[H3].exists()
+    assert "1 file content(s) no backup needs any more removed" in r.stdout
+
+
+def test_pruning_removes_no_contents_when_no_backup_has_an_index(tmp_path):
+    smp, env = folder(tmp_path)
+    made(smp, "20261213-030000", "7300000000000000001", 0)
+    kept = store_file(smp / "backups" / "scheduled" / "files", H1)
+    r = prune(smp, env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert kept.exists()
+
+
+def test_restore_tells_smp_and_puts_the_files_back(tmp_path):
+    smp, env = folder(tmp_path)
+    (tmp_path / "fake" / "cid-samba-dc").write_text("c0ffee\n")
+    backup = scheduled_backup(smp)
+    (backup / "files-index.smpbackup").write_text(f"{H1}\n{H2}\n")
+    store_file(smp / "backups" / "scheduled" / "files", H1)  # H2 isn't there: the PCs give it back
+    r = restore(smp, env, backup, "yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    log = calls(tmp_path)
+    told = [i for i, c in enumerate(log) if "SMP_FILES_DIR" in c]
+    imported = [i for i, c in enumerate(log) if c.endswith("smp files-backup import")]
+    assert told and imported and told[0] < imported[0]
+    assert [i for i, c in enumerate(log) if "pg_restore" in c][0] < told[0]
+    got = (tmp_path / "fake" / "imported").read_text().split()
+    assert got[0] == "files-index.smpbackup" and got[1:] == [f"aa/{H1}.smpbackup"]
+    assert "1 of the users' file contents this backup lists are not in" in r.stdout + r.stderr
+
+
+def test_restoring_a_backup_without_files_leaves_them(tmp_path):
+    smp, env = folder(tmp_path)
+    (tmp_path / "fake" / "cid-samba-dc").write_text("c0ffee\n")
+    r = restore(smp, env, scheduled_backup(smp), "yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "none in this backup" in r.stdout
+    log = calls(tmp_path)
+    assert [c for c in log if "SMP_FILES_DIR" in c]  # the PCs still give back what they made since
+    assert not [c for c in log if "files-backup import" in c]
+
+
+def test_the_remote_gets_the_contents_and_loses_those_no_backup_there_lists(tmp_path):
+    smp, env = remote_folder(tmp_path)
+    newest = made(smp, "20261213-030000", "7400000000000000002", 0)
+    (newest / "files-index.smpbackup").write_text(f"{H2}\n")
+    store_file(smp / "backups" / "scheduled" / "files", H2)
+    fake = tmp_path / "fake"
+    (fake / "remote-dirs").write_text("20261213-030000/\n")
+    (fake / "remote-md5").write_text("")
+    for n in (H1, H2, H3):
+        store_file(fake / "remote-files", n)
+    (fake / "remote-indexes" / "20261213-030000").mkdir(parents=True)
+    (fake / "remote-indexes" / "20261213-030000" / "files-index.smpbackup").write_text(f"{H2}\n")
+    (fake / "remote-indexes" / "20261212-030000").mkdir(parents=True)
+    (fake / "remote-indexes" / "20261212-030000" / "files-index.smpbackup").write_text(f"{H3}\n")
+    r = remote_push(smp, env, newest, "no")
+    assert r.returncode == 0, r.stdout + r.stderr
+    log = [c for c in calls(tmp_path) if "rclone/rclone" in c]
+    [copy] = [c for c in log if " copy /data/files b2:bucket/smp/files " in c]
+    assert "--max-age" not in copy and "--ignore-existing" in copy
+    assert (fake / "remote-deleted").read_text().split() == [f"aa/{H1}.smpbackup"]
+    assert not (smp / "backups" / "scheduled" / ".remote-index.part").exists()
+
+
+def test_the_remote_contents_are_not_deleted_at_the_first_backup_or_when_append_only(tmp_path):
+    smp, env = remote_folder(tmp_path)
+    newest = made(smp, "20261213-030000", "7400000000000000002", 0)
+    store_file(smp / "backups" / "scheduled" / "files", H2)
+    store_file(tmp_path / "fake" / "remote-files", H1)
+    r = remote_push(smp, env, newest, "yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    log = calls(tmp_path)
+    assert [c for c in log if " copy /data/files " in c] and not [c for c in log if " delete " in c]
+
+
+def test_fetching_a_backup_brings_the_contents_its_index_lists(tmp_path):
+    smp, env = remote_folder(tmp_path)
+    fake = tmp_path / "fake"
+    got = fake / "remote-fetch"
+    got.mkdir()
+    (got / "database.smpbackup").write_text("dump")
+    (got / "installed-version").write_text("1.1.0\n")
+    (got / "files-index.smpbackup").write_text(f"{H1}\n")
+    for n in (H1, H2):
+        store_file(fake / "remote-files", n)
+    r = subprocess.run(["bash", "tools/backup.sh", "--remote-fetch", "20260101-030000"], cwd=smp, env=env,
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stdout + r.stderr
+    store = smp / "backups" / "scheduled" / "files"
+    assert (store / "aa" / f"{H1}.smpbackup").read_text() == "sealed " + H1
+    assert not (store / "bb").exists()
+    assert not (smp / "backups" / "scheduled" / "20260101-030000" / ".files-wanted").exists()
+
+
+def test_a_rollback_tells_smp_about_the_restore(tmp_path):
+    smp, env = folder(tmp_path, services="server\n")
+    script = "source tools/db-backup.sh; smp_files_restored 30"
+    r = subprocess.run(["bash", "-c", script], cwd=smp, env=env, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    assert [c for c in calls(tmp_path) if "--entrypoint sh server -c" in c]
+    assert "smp_files_restored" in (ROOT / "upgrade.sh").read_text()

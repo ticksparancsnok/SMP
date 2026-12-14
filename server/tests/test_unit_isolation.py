@@ -172,6 +172,8 @@ AGENT_ROUTES = {
     ("POST", "/api/v1/tunnel/agent/register"), ("POST", "/api/v1/agentdns/agent/query"),
     ("POST", "/api/v1/agentdns/agent/state"),
     ("POST", "/api/v1/domainjoin/agent/blob"), ("POST", "/api/v1/domainjoin/agent/report"),
+    ("GET", "/api/v1/files/agent/changes"), ("GET", "/api/v1/files/agent/content"), ("PUT", "/api/v1/files/agent/content"),
+    ("DELETE", "/api/v1/files/agent/content"), ("PUT", "/api/v1/files/agent/folder"), ("DELETE", "/api/v1/files/agent/folder"),
 }
 
 SESSION_ROUTES = [r for r in ROUTES if r.needs_session and r.method != "WEBSOCKET"]
@@ -191,11 +193,13 @@ FIELD_KIND = {
     "package_id": "package", "upload_id": "upload", "target_id": "room",
 }
 REQUIRED_QUERY = {"domain": "evil.example", "session": "session-1", "filename": "setup.exe",
-                  "added_by": "imported by: admin", "added_at": "2026-01-01T00:00:00+00:00"}
+                  "added_by": "imported by: admin", "added_at": "2026-01-01T00:00:00+00:00", "path": "notes/essay.txt",
+                  "base": "new"}
 RAW_BODIES: dict[tuple[str, str], tuple[bytes, str]] = {
     ("POST", "/api/v1/dns/blocklist/imports"): (b"0.0.0.0 imported-by-a.example\n", "text/plain"),
     ("POST", "/api/v1/software/uploads"): (b"MZ" + bytes(200), "application/octet-stream"),
     ("POST", "/api/v1/classroom/lock-logo"): (PNG, "image/png"),
+    ("PUT", "/api/v1/files/content"): (b"a file of A's admin", "application/octet-stream"),
 }
 STRINGS = {"kind": "dns", "username": "new-user", "code": "newcode1", "role": "teacher", "target_type": "room",
            "action": "install", "mode": "auto", "locale": "en", "reboot": "never", "room_mode": "fixed"}
@@ -411,6 +415,7 @@ async def units(app, org, tmp_path, monkeypatch):
     """Unit A (the `org` fixture's school: admin/ADMIN_PW) on a.smp.tools and unit B on b.smp.tools,
     each with the same users, rooms, devices, policies ... and a DNS import in progress in B."""
     monkeypatch.setattr(get_settings(), "software_dir", str(tmp_path))  # uploads and installer downloads work
+    monkeypatch.setattr(get_settings(), "files_dir", str(tmp_path / "files"))  # users' own files can be stored
     async with db.sessionmaker()() as s:
         await s.execute(update(Organization).where(Organization.id == org.id).values(hostname=A_HOST))
         b = Organization(slug="b", name="School B", hostname=B_HOST)
@@ -761,6 +766,14 @@ def agent_request(route: Route, agent: FakeAgent, ids: dict[str, str]) -> tuple[
         return path, bytes(20), "application/dns-message"
     elif route.path in ("/api/v1/classroom/frames", "/api/v1/classroom/agent/remote/frame"):
         return path, b"\xff\xd8\xff\xd9", "image/jpeg"
+    elif route.path.startswith("/api/v1/files/agent/"):
+        # nobody is logged on at the device: its own host answers files.not_logged_on, the other one 401
+        query = "?sid=S-1-5-21-111-222-333-1105" + ("&since=0" if route.path.endswith("/changes") else "&path=notes%2Fessay.txt")
+        if route.path.endswith("/content") and route.method != "GET":
+            query += "&base=new"
+        if route.method == "PUT" and route.path.endswith("/content"):
+            return path + query, b"a file", "application/octet-stream"
+        return path + query, b"", "application/json"
     else:
         body = {}
     return path, json.dumps(body).encode(), "application/json"

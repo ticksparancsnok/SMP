@@ -35,7 +35,8 @@
 # Test hooks: SMP_SYSTEMD_DIR, SMP_CRON_DIR (where the files go), SMP_MONITOR_NO_SYSTEMCTL=1 (no systemctl calls),
 # SMP_MONITOR_SCHEDULER=systemd|cron|none (instead of detecting), SMP_MONITOR_SENDMAIL (the sendmail program).
 set -euo pipefail
-LC_COLLATE=C  # the [A-Za-z] checks below: in a UTF-8 locale they also match é and other letters
+# [A-Za-z0-9] in the checks below means ASCII only: in a UTF-8 locale bash's ranges also take é, ａ or ٣.
+unset LC_ALL; export LC_COLLATE=C
 
 if [ -t 1 ]; then R=$'\e[31m' Y=$'\e[33m' N=$'\e[0m'; else R="" Y="" N=""; fi
 say()  { printf '%s\n' "$*"; }

@@ -85,6 +85,8 @@
 # PCs update their agent by themselves to the one the new version offers (within a few
 # minutes, see agent/README.md "Updates"; Settings -> Device agents can switch it off).
 set -euo pipefail
+# [A-Za-z0-9] in the checks below means ASCII only: in a UTF-8 locale bash's ranges also take é, ａ or ٣.
+unset LC_ALL; export LC_COLLATE=C
 
 if [ -t 1 ]; then B=$'\e[1m' R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' N=$'\e[0m'; else B="" R="" G="" Y="" N=""; fi
 say()  { printf '%s\n' "$*"; }
@@ -748,6 +750,9 @@ rollback_to() {
         # installers uploaded since the backup: kept a while, not deleted at the next start (an older db-backup.sh lacks it)
         ! declare -F smp_software_hold >/dev/null || smp_software_hold \
             || warn "can't tell SMP to keep the uploaded installers for now (see above): installers uploaded since the upgrade are deleted when SMP starts"
+        # the users' files: the same, and the PCs give back what they made since (an older db-backup.sh lacks it)
+        ! declare -F smp_files_restored >/dev/null || smp_files_restored \
+            || warn "can't tell SMP about the restore (see above): the users' files made since the upgrade are deleted when SMP starts, and the PCs don't give theirs back"
     fi
     if [ $have_dc = yes ]; then
         step "Restoring the domain controller (it is offline until it's back up)"

@@ -92,6 +92,9 @@ class Settings(BaseSettings):
     # The most the installers of one school (unit) may use together (bytes); 0 = no limit. For a host shared by
     # several schools: one school's uploads can't fill the disk for the others.
     software_unit_quota_bytes: int = 0
+    # Cloud folders (files module): where users' files are kept (a volume in the Docker stack). Unset =
+    # uploads are refused (503). The size limits are the module's settings. See smp/modules/files/storage.py.
+    files_dir: str | None = None
 
     # Reverse proxies whose X-Forwarded-For is trusted (comma separated IPs/CIDRs, "*" = any).
     # Must include the proxy, or every client looks like the proxy's IP to the throttle.
