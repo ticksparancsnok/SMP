@@ -87,3 +87,14 @@ authenticated principal:
 The upload goes through `api.uploadWithProgress()` (XMLHttpRequest: fetch can't report
 upload progress) as the raw file; the server does the normalization, loopback/system
 filtering and deduplication.
+
+## My files page
+
+`/files` (permission `files.own`: students, teachers and up, not guests) is the user's own
+cloud folder (server module `files`); the agent keeps the same files in Documents\SMP on the
+school's PCs. The server lists folders only when created or empty, so `src/files.ts` derives
+the tree from the paths (names compare case-insensitively, as on Windows). Uploads are the raw
+file (`PUT /files/content`, `api.uploadWithProgress(..., 'PUT')`), one at a time with a
+progress bar, checked against `max_file_bytes` first. Each names the version it replaces
+(`base`: its sha256, or `new`): a file of the same name, or a 409 `files.conflict` (changed
+meanwhile, e.g. on a PC), asks Replace / Keep both ("name (2).ext") / Skip.

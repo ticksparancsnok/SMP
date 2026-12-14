@@ -108,12 +108,18 @@ function failure(path: string, status: number, statusText: string, text: string)
   return new ApiError(status, detail, code, params)
 }
 
-/** POST a file and report how much of it went out (0..1). fetch() can't tell upload
+/** POST (or PUT) a file and report how much of it went out (0..1). fetch() can't tell upload
  *  progress, XMLHttpRequest can; errors are the same ApiErrors as everywhere else. */
-function uploadWithProgress<T>(path: string, file: Blob, fileType: string, onProgress: (sent: number) => void): Promise<T> {
+function uploadWithProgress<T>(
+  path: string,
+  file: Blob,
+  fileType: string,
+  onProgress: (sent: number) => void,
+  method: 'POST' | 'PUT' = 'POST',
+): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
-    xhr.open('POST', new URL('/api/v1' + path, window.location.origin))
+    xhr.open(method, new URL('/api/v1' + path, window.location.origin))
     xhr.withCredentials = true
     xhr.setRequestHeader('content-type', fileType || file.type || 'application/octet-stream')
     xhr.upload.onprogress = (e) => {

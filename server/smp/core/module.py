@@ -71,6 +71,9 @@ class Permission:
     #   it inside the room's building (org-wide only for a room in no building).
     room_scoped: bool = False
     org_wide: bool = False
+    # self_only: acts on the holder's own data and nobody else's (their own cloud folder). A sign-in that holds it
+    # reaches no further, so a token may give and manage a role for it without holding it (users._grantable_roles).
+    self_only: bool = False
 
 
 @dataclass(frozen=True)

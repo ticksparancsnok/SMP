@@ -14,6 +14,8 @@
 //!                                OK
 //!   UNLOCK                       OK
 //!   STATUS                       STATUS <locked 0|1> <foreign desktop 0|1>
+//!   NOTIFY <title_len> <text_len>\n<title bytes><text bytes> (UTF-8)
+//!                                OK
 //!
 //! CAPTURE's <p>: 1 = draw the mouse pointer in (remote control). LOCK with png_len 0:
 //! the SMP logo built into the agent. CONTROL: a teacher controls the computer (tray),
@@ -24,6 +26,8 @@
 //! own desktop, which the lock, the block and the pictures don't reach). Only a service of
 //! the same exe asks it (session.rs starts the helper from its own file), so a helper never
 //! gets a request it doesn't know; the answers to the other requests are as they always were.
+//!
+//! NOTIFY: a balloon from the tray icon (capabilities/files: a conflict copy, a full folder).
 //!
 //! One request, one answer, in order. Kept free of Windows APIs so it's tested here.
 //!
@@ -45,6 +49,9 @@ const MAX_LINE: usize = 1024;
 const MAX_JPEG: usize = 16 * 1024 * 1024;
 const MAX_LOCK_TEXT: usize = 16 * 1024;
 const MAX_LOCK_PNG: usize = 4 * 1024 * 1024;
+/// Windows shows at most 63 and 255 characters of a balloon's title and text.
+const MAX_NOTIFY_TITLE: usize = 1024;
+const MAX_NOTIFY_TEXT: usize = 4096;
 
 #[derive(Debug, PartialEq)]
 pub enum Request {
@@ -58,6 +65,8 @@ pub enum Request {
     Unlock,
     /// What the screen shows now (answered with a STATUS line).
     Status,
+    /// A balloon from the tray icon.
+    Notify { title: String, text: String },
 }
 
 pub fn write_request(w: &mut impl Write, request: &Request) -> io::Result<()> {
@@ -74,6 +83,11 @@ pub fn write_request(w: &mut impl Write, request: &Request) -> io::Result<()> {
         }
         Request::Unlock => writeln!(w, "UNLOCK")?,
         Request::Status => writeln!(w, "STATUS")?,
+        Request::Notify { title, text } => {
+            writeln!(w, "NOTIFY {} {}", title.len(), text.len())?;
+            w.write_all(title.as_bytes())?;
+            w.write_all(text.as_bytes())?;
+        }
     }
     w.flush()
 }
@@ -103,6 +117,18 @@ pub fn read_request(r: &mut impl BufRead) -> io::Result<Option<Request>> {
         }
         (Some("UNLOCK"), _, _) => Ok(Some(Request::Unlock)),
         (Some("STATUS"), _, _) => Ok(Some(Request::Status)),
+        (Some("NOTIFY"), Some(title_len), Some(text_len)) => {
+            let (title_len, text_len) = (title_len as usize, text_len as usize);
+            if title_len > MAX_NOTIFY_TITLE || text_len > MAX_NOTIFY_TEXT {
+                return Err(bad("notice too large"));
+            }
+            let mut title = vec![0; title_len];
+            r.read_exact(&mut title)?;
+            let mut text = vec![0; text_len];
+            r.read_exact(&mut text)?;
+            let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| bad("the notice isn't UTF-8"));
+            Ok(Some(Request::Notify { title: utf8(title)?, text: utf8(text)? }))
+        }
         _ => Err(bad(&format!("unknown request {line:?}"))),
     }
 }
@@ -249,6 +275,19 @@ mod tests {
         assert_eq!(read_request(&mut r).unwrap(), Some(Request::Control { controlled: true, block_local: true }));
         assert_eq!(read_request(&mut r).unwrap(), None); // service gone
         assert!(read_request(&mut Cursor::new(b"FORMAT C:\n".to_vec())).is_err());
+    }
+
+    #[test]
+    fn notices_round_trip() {
+        let notice = Request::Notify { title: "SMP – Saját fájlok".into(), text: "a.txt\nőz.docx".into() };
+        let mut buf = vec![];
+        write_request(&mut buf, &notice).unwrap();
+        write_request(&mut buf, &Request::Status).unwrap();
+        let mut r = Cursor::new(buf);
+        assert_eq!(read_request(&mut r).unwrap(), Some(notice));
+        assert_eq!(read_request(&mut r).unwrap(), Some(Request::Status), "the bytes end where they say");
+        assert!(read_request(&mut Cursor::new(b"NOTIFY 9999 1\n".to_vec())).is_err());
+        assert!(read_request(&mut Cursor::new(b"NOTIFY 1 1\n\xff\xff".to_vec())).is_err());
     }
 
     #[test]

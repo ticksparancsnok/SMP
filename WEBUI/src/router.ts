@@ -44,6 +44,11 @@ const router = createRouter({
       component: () => import('./views/DnsView.vue'),
       meta: { perm: 'dns.blocklist.read' },
     },
+    {
+      path: '/files',
+      component: () => import('./views/FilesView.vue'),
+      meta: { perm: 'files.own' },
+    },
     // Planned services, modules without a UI yet, and unknown paths.
     { path: '/:pathMatch(.*)*', component: () => import('./views/PlaceholderView.vue') },
   ],

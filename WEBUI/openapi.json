@@ -7,7 +7,7 @@
    "name": "AGPL-3.0-or-later",
    "identifier": "AGPL-3.0-or-later"
   },
-  "version": "1.1.2 J"
+  "version": "1.1.3 A"
  },
  "paths": {
   "/api/v1/auth/login": {
@@ -5790,6 +5790,273 @@
     }
    }
   },
+  "/api/v1/files/tree": {
+   "get": {
+    "tags": [
+     "files"
+    ],
+    "summary": "Tree",
+    "operationId": "tree_api_v1_files_tree_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TreeOut"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/files/content": {
+   "get": {
+    "tags": [
+     "files"
+    ],
+    "summary": "Download",
+    "operationId": "download_api_v1_files_content_get",
+    "parameters": [
+     {
+      "name": "path",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "maxLength": 400,
+       "title": "Path"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/octet-stream": {}
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   },
+   "put": {
+    "tags": [
+     "files"
+    ],
+    "summary": "Upload",
+    "description": "The file as the raw request body (not a form).",
+    "operationId": "upload_api_v1_files_content_put",
+    "parameters": [
+     {
+      "name": "path",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "maxLength": 400,
+       "title": "Path"
+      }
+     },
+     {
+      "name": "base",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^(new|[0-9a-f]{64})$",
+       "description": "the sha256 of the version replaced, or \"new\"",
+       "title": "Base"
+      },
+      "description": "the sha256 of the version replaced, or \"new\""
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/FileEntryOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   },
+   "delete": {
+    "tags": [
+     "files"
+    ],
+    "summary": "Delete Content",
+    "operationId": "delete_content_api_v1_files_content_delete",
+    "parameters": [
+     {
+      "name": "path",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "maxLength": 400,
+       "title": "Path"
+      }
+     },
+     {
+      "name": "base",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "pattern": "^(new|[0-9a-f]{64})$",
+       "title": "Base"
+      }
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "Successful Response"
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/files/folder": {
+   "post": {
+    "tags": [
+     "files"
+    ],
+    "summary": "Create Folder",
+    "operationId": "create_folder_api_v1_files_folder_post",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/FolderIn"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/FileEntryOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   },
+   "delete": {
+    "tags": [
+     "files"
+    ],
+    "summary": "Remove Folder",
+    "operationId": "remove_folder_api_v1_files_folder_delete",
+    "parameters": [
+     {
+      "name": "path",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "maxLength": 400,
+       "title": "Path"
+      }
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "Successful Response"
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/files/move": {
+   "post": {
+    "tags": [
+     "files"
+    ],
+    "summary": "Move Entry",
+    "operationId": "move_entry_api_v1_files_move_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/MoveIn"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "204": {
+      "description": "Successful Response"
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/tunnel/status": {
    "get": {
     "tags": [
@@ -7704,6 +7971,47 @@
     "title": "FileDetection",
     "description": "Installed = this file exists. %ProgramFiles%, %ProgramFiles(x86)%, %SystemRoot%\nand the like are expanded on the computer. With `min_version`: and its file version (the\none in its version resource, as Explorer's Details tab shows it) is at least that one,\ncompared number by number like `at_least`, so an older copy someone put there by hand\nis upgraded instead of being taken for the package. A file without a version resource\nthen counts as not installed. An agent from before `min_version` existed ignores it and\nonly checks that the file exists."
    },
+   "FileEntryOut": {
+    "properties": {
+     "path": {
+      "type": "string",
+      "title": "Path"
+     },
+     "is_folder": {
+      "type": "boolean",
+      "title": "Is Folder"
+     },
+     "size": {
+      "type": "integer",
+      "title": "Size"
+     },
+     "sha256": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Sha256"
+     },
+     "modified_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Modified At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "path",
+     "is_folder",
+     "size",
+     "sha256",
+     "modified_at"
+    ],
+    "title": "FileEntryOut"
+   },
    "FleetVersion": {
     "properties": {
      "agent_version": {
@@ -7728,6 +8036,21 @@
      "devices"
     ],
     "title": "FleetVersion"
+   },
+   "FolderIn": {
+    "properties": {
+     "path": {
+      "type": "string",
+      "maxLength": 400,
+      "minLength": 1,
+      "title": "Path"
+     }
+    },
+    "type": "object",
+    "required": [
+     "path"
+    ],
+    "title": "FolderIn"
    },
    "FrameInfo": {
     "properties": {
@@ -9103,6 +9426,28 @@
      "display_name"
     ],
     "title": "MemberOut"
+   },
+   "MoveIn": {
+    "properties": {
+     "from_path": {
+      "type": "string",
+      "maxLength": 400,
+      "minLength": 1,
+      "title": "From Path"
+     },
+     "to_path": {
+      "type": "string",
+      "maxLength": 400,
+      "minLength": 1,
+      "title": "To Path"
+     }
+    },
+    "type": "object",
+    "required": [
+     "from_path",
+     "to_path"
+    ],
+    "title": "MoveIn"
    },
    "MsiDetection": {
     "properties": {
@@ -11754,6 +12099,42 @@
      "created_by"
     ],
     "title": "TokenOut"
+   },
+   "TreeOut": {
+    "properties": {
+     "revision": {
+      "type": "integer",
+      "title": "Revision"
+     },
+     "used_bytes": {
+      "type": "integer",
+      "title": "Used Bytes"
+     },
+     "quota_bytes": {
+      "type": "integer",
+      "title": "Quota Bytes"
+     },
+     "max_file_bytes": {
+      "type": "integer",
+      "title": "Max File Bytes"
+     },
+     "entries": {
+      "items": {
+       "$ref": "#/components/schemas/FileEntryOut"
+      },
+      "type": "array",
+      "title": "Entries"
+     }
+    },
+    "type": "object",
+    "required": [
+     "revision",
+     "used_bytes",
+     "quota_bytes",
+     "max_file_bytes",
+     "entries"
+    ],
+    "title": "TreeOut"
    },
    "TunnelAutoOut": {
     "properties": {

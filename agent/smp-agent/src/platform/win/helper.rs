@@ -94,6 +94,10 @@ pub fn run(pipe_name: &str, input_pipe_name: &str, server_pid: u32) -> Result<()
                 };
                 protocol::write_status(&mut writer, status)?;
             }
+            Request::Notify { title, text } => {
+                tray.notify(&title, &text);
+                protocol::write_ok(&mut writer)?;
+            }
         }
     }
     log::info!("the service closed the pipe; exiting");

@@ -75,6 +75,7 @@ const en = {
   'nav./dns': 'Site blocker',
   'nav./classroom': 'Monitoring',
   'nav./software': 'Software deployment',
+  'nav./files': 'My files',
 
   'nav./buildings': 'Buildings',
   // module titles, by module name
@@ -84,6 +85,7 @@ const en = {
   'module.agent': 'Device agents',
   'module.classroom': 'Monitoring',
   'module.software': 'Software deployment',
+  'module.files': 'Cloud folders',
   'module.tunnel': 'Device tunnel',
   'module.directory': 'Domain directory',
   'module.agentdns': 'Agent DNS',
@@ -130,6 +132,7 @@ const en = {
   'perm.software.status.read': 'See software packages and how their installation is going (room-scoped)',
   'perm.software.packages.write': 'Upload, change and delete software packages',
   'perm.software.assignments.write': 'Choose which computers install or remove a package',
+  'perm.files.own': 'Use own cloud folder (My files, Documents\\SMP on the school’s computers)',
 
   // ------------------------------------------------------------ lookup labels
   'role.admin': 'Administrator',
@@ -407,6 +410,8 @@ const en = {
   'widget.dns.blocklist.hint': 'DNS blocklist entries',
   'widget.software.installations': 'Failed installations',
   'widget.software.installations.hint': (p) => `${n(p, 'in_progress')} in progress`,
+  'widget.files.usage': 'My files',
+  'widget.files.usage.hint': (p) => `of ${Math.floor(n(p, 'quota_bytes') / 1024 ** 2)} MB`,
 
   // ------------------------------------------------------------ placeholder page
   'placeholder.module_without_ui': 'The {module} module is enabled, but its interface is not ready yet.',
@@ -1546,6 +1551,83 @@ const en = {
   'policies.target_not_applied': 'Not applied',
   'policies.target_not_applied_hint': 'This kind of policy acts on computers (by school, building, room or computer), not on the people logged in: this assignment does nothing. Assign it to rooms or computers instead.',
   'code.core.policy.target_not_applied': 'This kind of policy acts on computers: assign it to the school, a building, a room or a computer, not to a group or a user.',
+
+  // ------------------------------------------------------------ cloud folders (My files)
+  'files.subtitle': 'Your own folder on the school’s server: reach it from any browser, at school or at home.',
+  'files.pc_hint': 'On the school’s computers the same files are in Documents\\SMP, kept in step both ways.',
+  'files.root': 'My files',
+  'files.upload': 'Upload files',
+  'files.new_folder': 'New folder',
+  'files.folder_name': 'Folder name',
+  'files.create': 'Create',
+  'files.drop_hint': 'Drop files here to upload them into this folder (at most {max} each), or',
+  'files.choose': 'choose files',
+  'files.dropping': 'Drop the files to upload them',
+  'files.folders_not_supported': 'Folders can’t be dropped here: create the folder, then upload the files into it.',
+  'files.usage': '{used} of {quota} used',
+  'files.size': 'Size',
+  'files.modified': 'Modified',
+  'files.empty': 'This folder is empty.',
+  'files.not_loaded': 'The folder could not be loaded.',
+  'files.download': 'Download',
+  'files.open_folder': 'Open the folder {name}',
+  'files.move': 'Rename / move',
+  'files.move_title': 'Rename or move: {name}',
+  'files.new_name': 'Name',
+  'files.target_folder': 'Folder',
+  'files.confirm_delete_file': 'Delete {name}? It is deleted from Documents\\SMP on the school’s computers too.',
+  'files.confirm_delete_folder': (p) =>
+    `Delete the folder ${p.name} and everything in it (${plural(n(p, 'count'), 'item', 'items')})? It is deleted from Documents\\SMP on the school’s computers too.`,
+  'files.uploads': 'Uploads',
+  'files.clear_finished': 'Clear the list',
+  'files.waiting': 'Waiting…',
+  'files.uploaded': 'Uploaded',
+  'files.exists_ask': 'There is a file named {name} here already.',
+  'files.folder_exists_ask': 'There is a folder named {name} here already.',
+  'files.conflict_ask': 'This file was changed meanwhile (perhaps on a school computer).',
+  'files.replace': 'Replace',
+  'files.keep_both': 'Keep both',
+  'files.skip': 'Skip',
+  'code.files.bad_path': (p) => {
+    switch (p.reason) {
+      case 'empty': return 'The name can’t be empty.'
+      case 'too_long': return 'The path is too long (at most 400 characters, folders included).'
+      case 'too_deep': return 'Too many folders inside one another (at most 8).'
+      case 'empty_part': return 'A name can’t be empty, “.” or “..”.'
+      case 'name_too_long': return 'The name is too long (at most 255 characters).'
+      case 'bad_character': return 'A name can’t contain these characters: < > : " / \\ | ? *'
+      case 'trailing_dot_or_space': return 'A name can’t end with a dot or a space.'
+      case 'reserved_name': return 'Windows or SMP keeps this name for itself (e.g. CON, PRN, AUX, NUL, COM1, LPT1): choose another.'
+      default: return 'This name can’t be used.'
+    }
+  },
+  'code.files.too_large': (p) => `The file is too large: files of at most ${Math.floor(n(p, 'max_bytes') / 1024 ** 2)} MB can be uploaded.`,
+  'code.files.quota_exceeded': (p) =>
+    p.scope === 'unit'
+      ? `The school’s cloud folders are full (${Math.floor(n(p, 'quota_bytes') / 1024 ** 3)} GB together): tell the system administrator.`
+      : `Your folder is full: your files may use ${Math.floor(n(p, 'quota_bytes') / 1024 ** 2)} MB together. Delete something to make room.`,
+  'code.files.too_many': 'Your folder can hold at most {max_entries} files and folders.',
+  'code.files.disk_full': 'There isn’t enough free disk space on the SMP server for this file.',
+  'code.files.no_storage': 'This SMP server has no folder for users’ files yet (SMP_FILES_DIR): tell the system administrator.',
+  'code.files.conflict': 'This file was changed meanwhile (perhaps on a school computer).',
+  'code.files.exists': 'There is a file or folder of that name already.',
+  'code.files.is_folder': 'There is a folder of that name already.',
+  'code.files.not_a_folder': 'A folder in this path is a file.',
+  'code.files.not_found': 'This file or folder doesn’t exist any more.',
+  'code.files.into_itself': 'A folder can’t be moved into itself.',
+  'code.files.users_only': 'Only users have a cloud folder (an API token has none).',
+  'code.files.content_missing': 'The content of this file is missing on the server.',
+  'settings.files.max_file_mb': 'Largest file (MB)',
+  'settings.files.max_file_mb.help': 'The largest file a user can upload (at most 25 MB)',
+  'settings.files.user_quota_mb': 'Space per user (MB)',
+  'settings.files.user_quota_mb.help': 'How much each user’s files may use together',
+  'settings.files.unit_quota_gb': 'Space for the whole school (GB)',
+  'settings.files.unit_quota_gb.help': 'How much all users’ files of this school may use together (0: no limit)',
+  'audit.action.files.file.upload': 'File uploaded',
+  'audit.action.files.file.delete': 'File deleted',
+  'audit.action.files.folder.create': 'Folder created',
+  'audit.action.files.folder.delete': 'Folder deleted',
+  'audit.action.files.move': 'File or folder moved',
 } satisfies Record<string, Message>
 
 export default en

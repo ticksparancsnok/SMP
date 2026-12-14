@@ -73,6 +73,7 @@ const hu: Dictionary = {
   'nav./dns': 'Oldal blokkoló',
   'nav./classroom': 'Monitorozás',
   'nav./software': 'Programtelepítés',
+  'nav./files': 'Saját fájlok',
 
   'nav./buildings': 'Épületek',
   'module.core': 'Alaprendszer',
@@ -81,6 +82,7 @@ const hu: Dictionary = {
   'module.agent': 'Gépügynökök',
   'module.classroom': 'Monitorozás',
   'module.software': 'Programtelepítés',
+  'module.files': 'Felhőmappák',
   'module.tunnel': 'Gépalagút',
   'module.directory': 'Tartományi címtár',
   'module.agentdns': 'Ügynök DNS',
@@ -126,6 +128,7 @@ const hu: Dictionary = {
   'perm.software.status.read': 'Szoftvercsomagok és telepítésük állapotának megtekintése (teremhez kötött)',
   'perm.software.packages.write': 'Szoftvercsomagok feltöltése, módosítása és törlése',
   'perm.software.assignments.write': 'Annak eldöntése, mely gépek telepítsenek vagy távolítsanak el egy csomagot',
+  'perm.files.own': 'Saját felhőmappa használata (Saját fájlok; Dokumentumok\\SMP az iskolai gépeken)',
 
   // ------------------------------------------------------------ lookup labels
   'role.admin': 'Adminisztrátor',
@@ -402,6 +405,8 @@ const hu: Dictionary = {
   'widget.dns.blocklist.hint': 'DNS blokklista bejegyzések',
   'widget.software.installations': 'Sikertelen telepítések',
   'widget.software.installations.hint': (p) => `${n(p, 'in_progress')} folyamatban`,
+  'widget.files.usage': 'Saját fájlok',
+  'widget.files.usage.hint': (p) => `keret: ${Math.floor(n(p, 'quota_bytes') / 1024 ** 2)} MB`,
 
   // ------------------------------------------------------------ placeholder page
   'placeholder.module_without_ui': 'A(z) {module} modul be van kapcsolva, de a felülete még nem készült el.',
@@ -1534,6 +1539,83 @@ const hu: Dictionary = {
   'policies.target_not_applied': 'Nem érvényesül',
   'policies.target_not_applied_hint': 'Ez a szabálytípus számítógépekre hat (iskola, épület, terem vagy gép szerint), nem a bejelentkezett személyekre: ez a hozzárendelés nem csinál semmit. Rendeld inkább termekhez vagy gépekhez.',
   'code.core.policy.target_not_applied': 'Ez a szabálytípus számítógépekre hat: az iskolához, egy épülethez, teremhez vagy géphez rendeld, ne csoporthoz vagy felhasználóhoz.',
+
+  // ------------------------------------------------------------ felhőmappák (Saját fájlok)
+  'files.subtitle': 'Saját mappád az iskola szerverén: bármelyik böngészőből eléred, az iskolában és otthon is.',
+  'files.pc_hint': 'Az iskolai gépeken ugyanezek a fájlok a Dokumentumok\\SMP mappában vannak, a változások mindkét irányban átkerülnek.',
+  'files.root': 'Saját fájlok',
+  'files.upload': 'Fájlok feltöltése',
+  'files.new_folder': 'Új mappa',
+  'files.folder_name': 'A mappa neve',
+  'files.create': 'Létrehozás',
+  'files.drop_hint': 'Húzd ide a fájlokat, és ebbe a mappába kerülnek (egyenként legfeljebb {max}), vagy',
+  'files.choose': 'válaszd ki őket',
+  'files.dropping': 'Engedd el a fájlokat a feltöltéshez',
+  'files.folders_not_supported': 'Mappát nem lehet ide húzni: hozd létre a mappát, és abba töltsd fel a fájlokat.',
+  'files.usage': 'Foglalt: {used} / {quota}',
+  'files.size': 'Méret',
+  'files.modified': 'Módosítva',
+  'files.empty': 'Ez a mappa üres.',
+  'files.not_loaded': 'Nem sikerült betölteni a mappát.',
+  'files.download': 'Letöltés',
+  'files.open_folder': 'A(z) {name} mappa megnyitása',
+  'files.move': 'Átnevezés / áthelyezés',
+  'files.move_title': 'Átnevezés vagy áthelyezés: {name}',
+  'files.new_name': 'Név',
+  'files.target_folder': 'Mappa',
+  'files.confirm_delete_file': 'Biztosan törlöd: {name}? Az iskolai gépek Dokumentumok\\SMP mappájából is törlődik.',
+  'files.confirm_delete_folder': (p) =>
+    `Biztosan törlöd a mappát a teljes tartalmával együtt (${n(p, 'count')} elem): ${p.name}? Az iskolai gépek Dokumentumok\\SMP mappájából is törlődik.`,
+  'files.uploads': 'Feltöltések',
+  'files.clear_finished': 'Lista ürítése',
+  'files.waiting': 'Várakozik…',
+  'files.uploaded': 'Feltöltve',
+  'files.exists_ask': 'Már van itt egy {name} nevű fájl.',
+  'files.folder_exists_ask': 'Már van itt egy {name} nevű mappa.',
+  'files.conflict_ask': 'Ezt a fájlt közben módosították (talán egy iskolai gépen).',
+  'files.replace': 'Csere',
+  'files.keep_both': 'Mindkettő megtartása',
+  'files.skip': 'Kihagyás',
+  'code.files.bad_path': (p) => {
+    switch (p.reason) {
+      case 'empty': return 'A név nem lehet üres.'
+      case 'too_long': return 'Az útvonal túl hosszú (a mappákkal együtt legfeljebb 400 karakter).'
+      case 'too_deep': return 'Túl sok egymásba ágyazott mappa (legfeljebb 8).'
+      case 'empty_part': return 'A név nem lehet üres, „.” vagy „..”.'
+      case 'name_too_long': return 'A név túl hosszú (legfeljebb 255 karakter).'
+      case 'bad_character': return 'A név nem tartalmazhatja ezeket a karaktereket: < > : " / \\ | ? *'
+      case 'trailing_dot_or_space': return 'A név nem végződhet ponttal vagy szóközzel.'
+      case 'reserved_name': return 'Ezt a nevet a Windows vagy az SMP saját célra tartja fenn (pl. CON, PRN, AUX, NUL, COM1, LPT1): válassz másikat.'
+      default: return 'Ez a név nem használható.'
+    }
+  },
+  'code.files.too_large': (p) => `A fájl túl nagy: legfeljebb ${Math.floor(n(p, 'max_bytes') / 1024 ** 2)} MB-os fájl tölthető fel.`,
+  'code.files.quota_exceeded': (p) =>
+    p.scope === 'unit'
+      ? `Megtelt az iskola felhőmappáinak tárhelye (összesen ${Math.floor(n(p, 'quota_bytes') / 1024 ** 3)} GB): szólj a rendszergazdának.`
+      : `Megtelt a mappád: a fájljaid együtt legfeljebb ${Math.floor(n(p, 'quota_bytes') / 1024 ** 2)} MB-ot foglalhatnak. Törölj valamit, hogy legyen hely.`,
+  'code.files.too_many': 'A mappádban legfeljebb {max_entries} fájl és mappa lehet.',
+  'code.files.disk_full': 'Nincs elég szabad hely az SMP szerver lemezén ehhez a fájlhoz.',
+  'code.files.no_storage': 'Ennek az SMP szervernek még nincs mappája a felhasználók fájljaihoz (SMP_FILES_DIR): szólj a rendszergazdának.',
+  'code.files.conflict': 'Ezt a fájlt közben módosították (talán egy iskolai gépen).',
+  'code.files.exists': 'Már van ilyen nevű fájl vagy mappa.',
+  'code.files.is_folder': 'Már van ilyen nevű mappa.',
+  'code.files.not_a_folder': 'Az útvonal egyik mappája valójában fájl.',
+  'code.files.not_found': 'Ez a fájl vagy mappa már nem létezik.',
+  'code.files.into_itself': 'Mappát nem lehet saját magába áthelyezni.',
+  'code.files.users_only': 'Felhőmappája csak felhasználónak van (API-tokennek nincs).',
+  'code.files.content_missing': 'A fájl tartalma hiányzik a szerverről.',
+  'settings.files.max_file_mb': 'Legnagyobb fájl (MB)',
+  'settings.files.max_file_mb.help': 'A legnagyobb fájl, amelyet egy felhasználó feltölthet (legfeljebb 25 MB)',
+  'settings.files.user_quota_mb': 'Tárhely felhasználónként (MB)',
+  'settings.files.user_quota_mb.help': 'Ennyi helyet foglalhatnak együtt egy felhasználó fájljai',
+  'settings.files.unit_quota_gb': 'Tárhely az egész iskolának (GB)',
+  'settings.files.unit_quota_gb.help': 'Ennyi helyet foglalhatnak együtt az iskola összes felhasználójának fájljai (0: nincs korlát)',
+  'audit.action.files.file.upload': 'Fájl feltöltve',
+  'audit.action.files.file.delete': 'Fájl törölve',
+  'audit.action.files.folder.create': 'Mappa létrehozva',
+  'audit.action.files.folder.delete': 'Mappa törölve',
+  'audit.action.files.move': 'Fájl vagy mappa áthelyezve',
 }
 
 export default hu

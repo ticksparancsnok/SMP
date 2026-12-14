@@ -316,6 +316,9 @@ class Device(UUIDPk, Timestamps, OrgScoped, Base):
     # subnet of the IP the agent reports from (laptops moving between VLANs / APs).  # ruff: ignore[line-too-long]
     room_mode: Mapped[str] = mapped_column(String(16), default="fixed", server_default="fixed")  # ruff: ignore[line-too-long]
     logged_in_user: Mapped[str | None] = mapped_column(String(256))  # console session user  # ruff: ignore[line-too-long]
+    # That user's Windows SID as the agent reports it (a domain account's objectSid, "S-1-5-21-..."): who the  # ruff: ignore[line-too-long]
+    # files module syncs Documents\SMP for. None: nobody logged on, or an agent too old to report it.  # ruff: ignore[line-too-long]
+    logged_in_sid: Mapped[str | None] = mapped_column(String(256))
     agent_version: Mapped[str | None] = mapped_column(String(32))
     # What the PC's agent can do, as it reports in each heartbeat (e.g. ["classroom",  # ruff: ignore[line-too-long]
     # "lock", "remote", ...]): the UI offers a feature only to agents that have it.  # ruff: ignore[line-too-long]

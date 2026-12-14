@@ -218,3 +218,23 @@ fn fake_lock() -> std::sync::Arc<std::sync::Mutex<Option<crate::capabilities::lo
     static SHARED: OnceLock<Arc<Mutex<Option<crate::capabilities::lock::LockScreen>>>> = OnceLock::new();
     SHARED.get_or_init(Arc::default).clone()
 }
+
+/// No logged-on Windows user here: My files (capabilities/files) stays idle.
+pub fn user_files() -> Box<dyn crate::capabilities::files::sync::UserSide> {
+    struct NoUser;
+    impl crate::capabilities::files::sync::UserSide for NoUser {
+        fn documents(&mut self, _sid: &str) -> Result<PathBuf> {
+            bail!("syncing My files needs Windows")
+        }
+        fn become_user(&mut self, _sid: &str) -> Result<crate::capabilities::files::sync::UserGuard> {
+            bail!("syncing My files needs Windows")
+        }
+        fn notify(&mut self, _title: &str, text: &str) {
+            log::info!("files: {text}");
+        }
+        fn hungarian(&self) -> bool {
+            false
+        }
+    }
+    Box::new(NoUser)
+}
