@@ -349,6 +349,21 @@ def test_old_backups_of_the_same_server_are_pruned(tmp_path):
     assert "of another database server" not in r.stdout
 
 
+def test_backups_of_this_servers_earlier_database_are_pruned(tmp_path):
+    smp, env = folder(tmp_path)
+    # moved to a new PostgreSQL major: install.sh noted the old database's identifier
+    (smp / "backups").mkdir()
+    (smp / "backups" / "db-cluster-earlier").write_text("7300000000000000001\n")
+    before = made(smp, "20260101-030000", "7300000000000000001", 30)
+    other = made(smp, "20260102-030000", "7200000000000000009", 29)  # another server's: still kept
+    for i in range(1, 15):
+        made(smp, f"202612{i:02d}-030000", "7400000000000000002", 14 - i)
+    r = prune(smp, env)
+    assert r.returncode == 0, r.stderr
+    assert not before.exists() and other.exists()
+    assert "1 scheduled backup(s) of another database server" in r.stdout
+
+
 # ---- upgrade.sh: an upgrade that was cut off
 
 MARKER = "backups/.upgrade-in-progress"
@@ -599,6 +614,28 @@ def test_the_remote_keeps_another_servers_backups_and_the_newest_ones(tmp_path):
         assert f"--filter - /{n}/**" in delete
     assert "/20261101-030000/" not in delete  # this server's own, old enough: deleted by age as before
     assert "4 backup(s) of another database server" in r.stdout
+
+
+def test_the_remote_counts_backups_of_this_servers_earlier_database_as_its_own(tmp_path):
+    smp, env = remote_folder(tmp_path)
+    (smp / "backups").mkdir()
+    (smp / "backups" / "db-cluster-earlier").write_text("7300000000000000001\n")
+    newest = made(smp, "20261213-030000", "7400000000000000002", 0)
+    fake = tmp_path / "fake"
+    before = [f"2026110{i}-030000" for i in range(1, 4)]  # this server, before the move: deleted by age
+    other = ["20261001-030000"]  # another server's: kept
+    mine = [f"202612{i:02d}-030000" for i in range(1, 15)]
+    (fake / "remote-dirs").write_text("".join(f"{n}/\n" for n in before + other + mine))
+    md5 = {c: hashlib.md5(f"{c}\n".encode()).hexdigest() for c in ("7300000000000000001", "7400000000000000002", "7200000000000000009")}
+    (fake / "remote-md5").write_text("".join(f"{md5['7300000000000000001']}  {n}/db-cluster\n" for n in before)
+                                     + "".join(f"{md5['7200000000000000009']}  {n}/db-cluster\n" for n in other)
+                                     + "".join(f"{md5['7400000000000000002']}  {n}/db-cluster\n" for n in mine))
+    r = remote_push(smp, env, newest, "no")
+    assert r.returncode == 0, r.stdout + r.stderr
+    [delete] = [c for c in calls(tmp_path) if "rclone/rclone" in c and " delete b2:bucket/smp " in c]
+    assert all(f"/{n}/**" not in delete for n in before)  # not protected: they go by their age
+    assert "--filter - /20261001-030000/**" in delete
+    assert "1 backup(s) of another database server" in r.stdout
 
 
 def test_the_first_backup_of_an_install_deletes_nothing_on_the_remote(tmp_path):

@@ -24,7 +24,7 @@ containers run on the one Linux host:
 |---|---|---|
 | **nginx** | always | The only web entry (ports 80 and 443). ⚠️ **Third-party** (nginx), SMP's configuration. |
 | **server** | always | The brain: rules, users, devices, audit log, and the web UI. Built by SMP. |
-| **db** | always | PostgreSQL 17 holds all of SMP's data. ⚠️ **Third-party**. |
+| **db** | always | PostgreSQL 19 holds all of SMP's data. ⚠️ **Third-party**. |
 | **dns-sinkhole** | always | The school's DNS server and the block page. SMP's Go plugin on ⚠️ **third-party** CoreDNS. |
 | **samba-dc** | optional | The Windows domain. Starts only if you choose it at install time. ⚠️ **Third-party** (Samba AD, chrony), SMP's setup scripts. |
 | **wg** | only if the domain controller's LAN access is "off" | The tunnel gateway. With the local-mode default (LAN access "on") it does not run. |

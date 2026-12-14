@@ -40,7 +40,7 @@ only when a feature needs them (Docker Compose calls these *profiles*).
 |---|---|---|---|
 | **server** | SMP (Python, FastAPI) | always | The brain. It holds the rules, users, rooms and devices, checks every permission, writes the audit log, and serves the API. The **web UI** (Vue 3) is built into the same image. Every other part takes its orders from here. |
 | **nginx** | **Third-party** (nginx), SMP's configuration | always | The only web entry point (ports 80 and 443). It handles HTTPS and rate limits, and sends each request to the right place: SMP's own names go to the server, any other name gets the "this site is blocked" page. |
-| **db** | **Third-party** (PostgreSQL 17) | always | Stores all of SMP's data. Only the server talks to it. |
+| **db** | **Third-party** (PostgreSQL 19) | always | Stores all of SMP's data. Only the server talks to it. |
 | **dns-sinkhole** | SMP plugin (Go) on **third-party CoreDNS** | always | The school's DNS server. It answers normal lookups and points blocked sites at the block page. It keeps its own copy of the block lists, so filtering keeps working while the server restarts. |
 | **frpc** | **Third-party** (frp client) | hybrid and online | Connects **out** from the school to the VPS and carries public traffic back in. The school opens no port to the internet. |
 | **acme** | **Third-party** (lego) | when you choose Let's Encrypt | Gets and renews a trusted HTTPS certificate from Let's Encrypt, proving the name through Cloudflare DNS. |

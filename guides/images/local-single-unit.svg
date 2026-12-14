@@ -53,7 +53,7 @@
   <text x="984" y="172" font-size="12" fill="#1e293b">all SMP data;</text>
   <text x="984" y="190" font-size="12" fill="#1e293b">only the server</text>
   <text x="984" y="208" font-size="12" fill="#1e293b">talks to it</text>
-  <text x="984" y="226" font-size="11" fill="#9a3412">PostgreSQL 17 (3rd-party)</text>
+  <text x="984" y="226" font-size="11" fill="#9a3412">PostgreSQL 19 (3rd-party)</text>
   <rect x="970" y="456" width="170" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
   <text x="984" y="482" font-size="15" font-weight="700" fill="#1e3a8a">backup timer</text>
   <text x="984" y="504" font-size="12" fill="#1e293b">tools/backup.sh, daily</text>

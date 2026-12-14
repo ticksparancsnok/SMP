@@ -43,6 +43,19 @@ which upgrades when any component's version differs (`./upgrade.sh` alone points
 out). `--force` reinstalls or downgrades whatever the versions say. Before changing
 anything it checks that Docker can reach the package registries the rebuild downloads
 from (PyPI, npm, Rust crates, Go modules); without internet access it stops there.
+
+**PostgreSQL 19 (from 1.1.3 C).** Up to 1.1.3 B the database was PostgreSQL 17, in the volume
+`<project>_pgdata`. PostgreSQL can't open an older major version's files, so 1.1.3 C keeps the
+database in a new volume, `<project>_dbdata`, and the first `./upgrade.sh` (or `./install.sh`) to it
+copies the database over once, just before the containers start: the old database runs on its own,
+without a network, is dumped into PostgreSQL 19, and every table's rows are compared. SMP is offline
+during the copy (seconds for a school's database). The old volume is left as it was, so
+`./upgrade.sh --rollback` and an upgrade that goes back by itself run the old version on it again;
+delete it once you're sure (`docker volume rm <project>_pgdata`). If the old database is used again
+after the copy (a rollback), the next upgrade copies it again, and first keeps the earlier copy in
+`backups/database-postgres19-before-copy-<time>.smpbackup`. The new database has a new identifier
+(`db-cluster`); `backups/db-cluster-earlier` lists the old one, so the scheduled backups made before
+are still this server's and are pruned as usual, here and on the remote.
 `./install.sh` again first asks GitHub whether a newer version exists. If one does, it
 **stops without rebuilding** (exit status 3) and points to `./upgrade.sh`, so upgrading
 stays a deliberate step; otherwise it checks the configuration and rebuilds what's
@@ -71,7 +84,7 @@ code: to read the code first, download the release archive yourself, review it, 
 `./upgrade.sh --download-url <its URL> --sha256 <its SHA-256>` (any other download is then refused).
 
 **Pinned images and actions.** The images SMP runs or builds on are pinned by tag *and* digest
-(`postgres:17-alpine@sha256:...` in `docker-compose.yml`, the `FROM` lines of `server/Dockerfile`,
+(`postgres:19-alpine@sha256:...` in `docker-compose.yml`, the `FROM` lines of `server/Dockerfile`,
 `nginx/Dockerfile`, `wg/Dockerfile`, `samba-dc/Dockerfile`, `Site-blocker/school-dns-demo/Dockerfile`,
 `agent/Dockerfile.build`, `RCLONE_IMAGE` in `tools/backup.sh`, `SMP_CHECK_IMAGE` in `tools/preflight.sh`), the
 web UI's CI Node by its exact version (`node-version` in `.github/workflows/webui.yml`, the one in
