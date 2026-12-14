@@ -394,6 +394,15 @@ const hu: Dictionary = {
       default: return 'az ütemezett mentés ki van kapcsolva: lásd docs/operations.md'
     }
   },
+  'widget.core.domain_controllers': 'Tartományvezérlők',
+  'widget.core.domain_controllers.hint': (p) => {
+    switch (p.state) {
+      case 'ok': return `${n(p, 'dcs')} tartományvezérlő, a replikáció működik`
+      case 'failing': return n(p, 'failing') ? `${n(p, 'failing')} replikációs kapcsolat hibás` : 'a vezérlő hibát jelent'
+      case 'stale': return 'az állapot elavult: fut az elsődleges vezérlő?'
+      default: return 'a vezérlő még nem jelentett állapotot'
+    }
+  },
   'widget.core.temporary_policies': 'Ideiglenes szabályok',
   'widget.core.temporary_policies.hint': 'pl. vizsgamód',
   'widget.core.failed_logins': 'Sikertelen belépések',
@@ -894,6 +903,49 @@ const hu: Dictionary = {
   'audit.details': 'Részletek',
   'audit.open': 'megnyitás',
   'audit.empty': 'Nincs bejegyzés.',
+
+  // ------------------------------------------------------------ domain controllers
+  'nav./domain-controllers': 'Tartományvezérlők',
+  'dc.subtitle': 'A tartományvezérlők, a mesterszerepek birtokosai, és hogy a vezérlők replikálnak-e egymással. Az elsődleges vezérlő 5 percenként jelent.',
+  'dc.mode.external': 'Ez a telepítés külső tartományvezérlőt használ: az SMP nem figyeli.',
+  'dc.mode.none': 'Ennél a telepítésnél nincs Samba tartományvezérlő.',
+  'dc.unknown': 'A tartományvezérlő még nem jelentett állapotot. Az elsődleges vezérlő 5 percenként írja; a régebbi vezérlő-kép egyáltalán nem írja.',
+  'dc.stale': 'Az állapot elavult (utolsó jelentés: {at}). Fut az elsődleges vezérlő?',
+  'dc.failing': 'A replikáció hibás: lásd lent a replikációs kapcsolatokat.',
+  'dc.error': 'A vezérlő hibát jelent: {error}',
+  'dc.unpublished': 'A gépek megkapják ezeket a vezérlőcímeket, de egyetlen tartományvezérlő sem jelenti őket: {ips}',
+  'dc.reported': 'Jelentette: {reporter}, ekkor: {at}',
+  'dc.controllers': 'Vezérlők',
+  'dc.name': 'Név',
+  'dc.dns_name': 'DNS-név',
+  'dc.ip': 'IP-címek',
+  'dc.site': 'Telephely',
+  'dc.roles': 'Mesterszerepek',
+  'dc.published': 'A gépek megkapják',
+  'dc.replication': 'Replikáció',
+  'dc.yes': 'Igen',
+  'dc.no': 'Nem',
+  'dc.repl.ok': 'Rendben',
+  'dc.repl.failing': 'Hibás',
+  'dc.no_dcs': 'Egy tartományvezérlő sem jelentkezett.',
+  'dc.links': 'Replikációs kapcsolatok',
+  'dc.partner': 'Partner',
+  'dc.direction': 'Irány',
+  'dc.direction.in': 'Bejövő',
+  'dc.direction.out': 'Kimenő',
+  'dc.naming_context': 'Névkörnyezet',
+  'dc.last_success': 'Utolsó siker',
+  'dc.never': 'soha',
+  'dc.failures': 'Egymás utáni hibák',
+  'dc.last_error': 'Utolsó hiba',
+  'dc.no_links': 'Nincs jelentett replikációs kapcsolat.',
+  'dc.role.SchemaMasterRole': 'Sémamester',
+  'dc.role.InfrastructureMasterRole': 'Infrastruktúramester',
+  'dc.role.RidAllocationMasterRole': 'RID-mester',
+  'dc.role.PdcEmulationMasterRole': 'PDC-emulátor',
+  'dc.role.DomainNamingMasterRole': 'Tartománynév-mester',
+  'dc.role.DomainDnsZonesMasterRole': 'Tartományi DNS-zónák mestere',
+  'dc.role.ForestDnsZonesMasterRole': 'Erdő DNS-zónák mestere',
 
   // ------------------------------------------------------------ settings & tokens
   // domain directory status block (components/DirectoryStatus.vue)

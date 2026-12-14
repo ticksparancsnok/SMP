@@ -3397,6 +3397,28 @@
     }
    }
   },
+  "/api/v1/domain-controllers": {
+   "get": {
+    "tags": [
+     "domain-controllers"
+    ],
+    "summary": "Domain Controllers",
+    "description": "What the primary DC last reported (empty lists with mode \"external\" or \"none\").",
+    "operationId": "domain_controllers_api_v1_domain_controllers_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DcStatusOut"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/shortlinks/links": {
    "get": {
     "tags": [
@@ -6998,6 +7020,119 @@
     "title": "BuildingUpdate",
     "description": "Only what is sent changes."
    },
+   "DcOut": {
+    "properties": {
+     "name": {
+      "type": "string",
+      "title": "Name"
+     },
+     "dns_name": {
+      "type": "string",
+      "title": "Dns Name"
+     },
+     "site": {
+      "type": "string",
+      "title": "Site"
+     },
+     "ips": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Ips"
+     },
+     "roles": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Roles"
+     },
+     "published": {
+      "type": "boolean",
+      "title": "Published"
+     },
+     "failing": {
+      "type": "boolean",
+      "title": "Failing"
+     }
+    },
+    "type": "object",
+    "required": [
+     "name",
+     "dns_name",
+     "site",
+     "ips",
+     "roles",
+     "published",
+     "failing"
+    ],
+    "title": "DcOut"
+   },
+   "DcReplicationOut": {
+    "properties": {
+     "direction": {
+      "type": "string",
+      "title": "Direction"
+     },
+     "partner": {
+      "type": "string",
+      "title": "Partner"
+     },
+     "naming_context": {
+      "type": "string",
+      "title": "Naming Context"
+     },
+     "last_attempt": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Last Attempt"
+     },
+     "last_success": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Last Success"
+     },
+     "consecutive_failures": {
+      "type": "integer",
+      "title": "Consecutive Failures"
+     },
+     "last_error": {
+      "type": "string",
+      "title": "Last Error"
+     },
+     "failing": {
+      "type": "boolean",
+      "title": "Failing"
+     }
+    },
+    "type": "object",
+    "required": [
+     "direction",
+     "partner",
+     "naming_context",
+     "last_attempt",
+     "last_success",
+     "consecutive_failures",
+     "last_error",
+     "failing"
+    ],
+    "title": "DcReplicationOut"
+   },
    "DcSettingsOut": {
     "properties": {
      "dc": {
@@ -7022,6 +7157,95 @@
      "applied"
     ],
     "title": "DcSettingsOut"
+   },
+   "DcStatusOut": {
+    "properties": {
+     "mode": {
+      "type": "string",
+      "enum": [
+       "samba",
+       "external",
+       "none"
+      ],
+      "title": "Mode"
+     },
+     "state": {
+      "type": "string",
+      "enum": [
+       "ok",
+       "failing",
+       "stale",
+       "unknown"
+      ],
+      "title": "State"
+     },
+     "stale": {
+      "type": "boolean",
+      "title": "Stale"
+     },
+     "generated_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Generated At"
+     },
+     "reporter": {
+      "type": "string",
+      "title": "Reporter"
+     },
+     "error": {
+      "type": "string",
+      "title": "Error"
+     },
+     "dcs": {
+      "items": {
+       "$ref": "#/components/schemas/DcOut"
+      },
+      "type": "array",
+      "title": "Dcs"
+     },
+     "fsmo": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object",
+      "title": "Fsmo"
+     },
+     "replication": {
+      "items": {
+       "$ref": "#/components/schemas/DcReplicationOut"
+      },
+      "type": "array",
+      "title": "Replication"
+     },
+     "unpublished_ips": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Unpublished Ips"
+     }
+    },
+    "type": "object",
+    "required": [
+     "mode",
+     "state",
+     "stale",
+     "generated_at",
+     "reporter",
+     "error",
+     "dcs",
+     "fsmo",
+     "replication",
+     "unpublished_ips"
+    ],
+    "title": "DcStatusOut"
    },
    "DeletedOut": {
     "properties": {

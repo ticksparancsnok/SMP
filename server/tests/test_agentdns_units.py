@@ -43,6 +43,17 @@ def test_the_rule_lists_both_dcs_of_a_single_unit_install(monkeypatch):
     assert rule is not None and rule["servers"] == ["192.168.1.9"]
 
 
+def test_several_replicas_are_listed_in_order_up_to_the_agents_limit(monkeypatch):
+    s = get_settings()
+    monkeypatch.setattr(s, "ad_domain", "ad.school.hu")
+    monkeypatch.setattr(s, "dc_ip", "10.77.0.2")
+    monkeypatch.setattr(s, "dc2_ip", " 192.168.1.9, 192.168.1.10,,")  # spaces and stray commas are fine
+    assert ad_rule(unit())["servers"] == ["10.77.0.2", "192.168.1.9", "192.168.1.10"]  # type: ignore[index]
+    assert ad_rule(unit(), tunnel=True)["servers"] == ["10.77.0.2"]  # type: ignore[index]
+    monkeypatch.setattr(s, "dc2_ip", "192.168.1.9,192.168.1.10,192.168.1.11,192.168.1.12")
+    assert ad_rule(unit())["servers"] == ["10.77.0.2", "192.168.1.9", "192.168.1.10", "192.168.1.11"]  # type: ignore[index]
+
+
 def test_a_unit_has_its_own_domain_and_one_dc(monkeypatch):
     s = get_settings()
     monkeypatch.setattr(s, "ad_domain", "ad.school.hu")

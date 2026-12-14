@@ -399,6 +399,15 @@ const en = {
       default: return 'scheduled backups are off: see docs/operations.md'
     }
   },
+  'widget.core.domain_controllers': 'Domain controllers',
+  'widget.core.domain_controllers.hint': (p) => {
+    switch (p.state) {
+      case 'ok': return `${plural(n(p, 'dcs'), 'domain controller', 'domain controllers')}, replication works`
+      case 'failing': return n(p, 'failing') ? `${plural(n(p, 'failing'), 'replication link fails', 'replication links fail')}` : 'the controller reports a problem'
+      case 'stale': return 'the status is out of date: is the primary controller running?'
+      default: return 'no status from the controller yet'
+    }
+  },
   'widget.core.temporary_policies': 'Temporary policies',
   'widget.core.temporary_policies.hint': 'e.g. exam mode',
   'widget.core.failed_logins': 'Failed logins',
@@ -902,6 +911,49 @@ const en = {
   'audit.details': 'Details',
   'audit.open': 'open',
   'audit.empty': 'No entries.',
+
+  // ------------------------------------------------------------ domain controllers
+  'nav./domain-controllers': 'Domain controllers',
+  'dc.subtitle': 'The domain controllers, who holds the master roles, and whether they replicate with each other. The primary controller reports every 5 minutes.',
+  'dc.mode.external': 'This install uses an external domain controller: SMP does not monitor it.',
+  'dc.mode.none': 'This install has no Samba domain controller.',
+  'dc.unknown': 'No status from the domain controller yet. The primary controller writes it every 5 minutes; an older controller image does not write it at all.',
+  'dc.stale': 'The status is out of date (last report: {at}). Is the primary controller running?',
+  'dc.failing': 'Replication fails: see the replication links below.',
+  'dc.error': 'The controller reports a problem: {error}',
+  'dc.unpublished': 'The computers are told these controller addresses, but no domain controller reports them: {ips}',
+  'dc.reported': 'Reported by {reporter} at {at}',
+  'dc.controllers': 'Controllers',
+  'dc.name': 'Name',
+  'dc.dns_name': 'DNS name',
+  'dc.ip': 'IP addresses',
+  'dc.site': 'Site',
+  'dc.roles': 'Master roles',
+  'dc.published': 'Given to computers',
+  'dc.replication': 'Replication',
+  'dc.yes': 'Yes',
+  'dc.no': 'No',
+  'dc.repl.ok': 'OK',
+  'dc.repl.failing': 'Failing',
+  'dc.no_dcs': 'No domain controller reported.',
+  'dc.links': 'Replication links',
+  'dc.partner': 'Partner',
+  'dc.direction': 'Direction',
+  'dc.direction.in': 'Inbound',
+  'dc.direction.out': 'Outbound',
+  'dc.naming_context': 'Naming context',
+  'dc.last_success': 'Last success',
+  'dc.never': 'never',
+  'dc.failures': 'Failures in a row',
+  'dc.last_error': 'Last error',
+  'dc.no_links': 'No replication links reported.',
+  'dc.role.SchemaMasterRole': 'Schema master',
+  'dc.role.InfrastructureMasterRole': 'Infrastructure master',
+  'dc.role.RidAllocationMasterRole': 'RID master',
+  'dc.role.PdcEmulationMasterRole': 'PDC emulator',
+  'dc.role.DomainNamingMasterRole': 'Domain naming master',
+  'dc.role.DomainDnsZonesMasterRole': 'Domain DNS zones master',
+  'dc.role.ForestDnsZonesMasterRole': 'Forest DNS zones master',
 
   // ------------------------------------------------------------ settings & tokens
   // domain directory status block (components/DirectoryStatus.vue)

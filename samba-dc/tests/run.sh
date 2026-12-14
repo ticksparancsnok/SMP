@@ -100,7 +100,7 @@ subnet=$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$run")
 ok "docker network $subnet"
 
 section "offline self-tests of the tools"
-for tool in dc-jobs.py gpo.py sysvol_sync.py; do
+for tool in dc-jobs.py dc-status.py gpo.py sysvol_sync.py; do
     expect_ok "$tool selftest" docker run --rm --label "$label" --entrypoint python3 "$image" -I "/smp/$tool" selftest
 done
 
@@ -179,6 +179,50 @@ expect_eq "sync-password belongs to the server's user, mode 600" "$(dc_exec stat
 expect_eq "...and is a 40-character password" "$(dc_exec sh -c 'wc -c < /dc-share/sync-password')" 40
 expect_ok "ca.pem is the CA of the LDAPS certificate" \
     dc_exec sh -c 'cmp /dc-share/ca.pem /var/lib/samba/private/tls/ca.pem'
+
+section "the status file for the SMP server's domain controllers panel"
+# dc-status.py writes it once Samba answers (retrying soon while a part fails), so wait for a good one. It needs no credentials:
+# an empty "error" with all 7 FSMO roles filled in shows that samba-tool fsmo show and drs showrepl work as root here.
+status_problems() {  # prints what is wrong with /dc-share/dc-status.json (nothing = it is as it should be)
+    dc_exec python3 -I -c 'import json, os, sys
+from datetime import datetime, timezone
+p = "/dc-share/dc-status.json"
+if not os.path.exists(p):
+    sys.exit("missing")
+bad = []
+if oct(os.stat(p).st_mode & 0o777) != "0o644":
+    bad.append("mode " + oct(os.stat(p).st_mode & 0o777))
+try:
+    d = json.load(open(p))
+except ValueError:
+    sys.exit("not JSON")
+dcs = d.get("dcs")
+if not (isinstance(dcs, list) and len(dcs) == 1 and dcs[0].get("name", "").upper() == "DC"
+        and dcs[0].get("dns_name") == "dc." + sys.argv[1] and dcs[0].get("site") and dcs[0].get("ips")):
+    bad.append("dcs " + repr(dcs))
+if d.get("reporter", "").upper() != "DC":
+    bad.append("reporter " + repr(d.get("reporter")))
+fsmo = d.get("fsmo", {})
+if len(fsmo) != 7 or any(str(v).upper() != "DC" for v in fsmo.values()):
+    bad.append("fsmo " + repr(fsmo))
+if d.get("replication") != []:
+    bad.append("replication " + repr(d.get("replication")))
+if d.get("error") != "":
+    bad.append("error " + repr(d.get("error")))
+try:
+    age = (datetime.now(timezone.utc) - datetime.strptime(d["generated_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)).total_seconds()
+except (KeyError, ValueError):
+    age = 1e9
+if d.get("version") != 1 or not -60 < age < 600:
+    bad.append("version/generated_at " + repr((d.get("version"), d.get("generated_at"))))
+print("; ".join(bad))' "$domain"
+}
+status_good() { [ -z "$(status_problems 2>&1)" ]; }
+if until_ok 40 3 status_good; then
+    ok "dc-status.json: mode 644, one DC with its name and DNS addresses, all 7 FSMO roles on it, no replication, no error, fresh"
+else
+    bad "dc-status.json is as it should be" "$(status_problems 2>&1)"$'\n'"$(dc_exec cat /dc-share/dc-status.json 2>&1)"$'\n'"$(docker logs "$dc" 2>&1 | grep 'smp-dc: status')"
+fi
 
 section "LDAP"
 expect_contains "LDAPS to dc.<domain>, verified with ca.pem only, as smp-sync" "$(ldaps ldapwhoami 2>&1)" "smp-sync"

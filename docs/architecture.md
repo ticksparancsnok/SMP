@@ -403,7 +403,7 @@ Phase 11 (how to run it: [hosting.md](hosting.md), section 8). One server, one d
 
 **The second domain controller** ([domain-controller.md](domain-controller.md), "Second domain controller"). A replica of a unit's domain on **another host of the school LAN**, started from `docker-compose.dc-replica.yml` (same image, `SMP_DC_ROLE=replica`).
 - DC1 keeps all FSMO roles and **all SMP writes** (directory sync, joins, passwords, Group Policy); SYSVOL is pulled from it every 60 s.
-- The server publishes both DCs to the agents' domain-DNS rule (`SMP_DC2_IP`, `agentdns.ad_rule`), except to PCs with the tunnel on: they get DC1 only, as the tunnel's route and allow list know DC1 only (and off the school LAN they must not ask DC2's LAN address on a foreign network). So **only LAN PCs gain from DC2**.
+- The server publishes DC1 and the replicas (`SMP_DC2_IP`, a comma list; at most 4 DCs in all) to the agents' domain-DNS rule (`agentdns.ad_rule`), except to PCs with the tunnel on: they get DC1 only, as the tunnel's route and allow list know DC1 only (and off the school LAN they must not ask DC2's LAN address on a foreign network). So **only LAN PCs gain from DC2**.
 - It is for a single-unit install on the school LAN; a unit with its own `dc_ip` has one DC. It does not help online PCs: the gateway lives with DC1.
 
 ## Not done yet (intentionally)

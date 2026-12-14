@@ -884,6 +884,8 @@ replica_dc_install() {  # replica_dc_install THIS_HOSTS_MAIN_ADDRESS
     say "   and recreate its domain controller:  docker compose up -d samba-dc"
     say "2. in the .env of the SMP server (the stack with the web portal; the same host, if it is the one) set:"
     say "     SMP_DC2_IP=$DC_IP"
+    say "   (a further replica: after a comma, e.g. SMP_DC2_IP=<the first replica's address>,$DC_IP; at most 3 replicas)"
+    say "   Other replicas, if any: add $RD_HOST,$DC_IP to their SMP_DC_PEERS too and recreate their samba-dc."
     say "   and recreate the server:  docker compose up -d server"
     say "The school's PCs on the LAN then get $DC_IP as their second domain DNS server."
 }

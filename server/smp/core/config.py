@@ -186,9 +186,9 @@ class Settings(BaseSettings):
     # zone to the DC, and tunnel PCs may reach it. install.sh writes them.
     ad_domain: str = ""
     dc_ip: str = ""
-    # A second domain controller (a replica on the school LAN, docs/domain-controller.md "Second domain controller"
-    # section B): published to the PCs as a second AD server. Single-unit installs only; a unit
-    # with its own dc_ip column has the one DC. Empty = none.
+    # The replica domain controllers (on the school LAN, docs/domain-controller.md "Second domain controller"
+    # section B), comma separated: published to the PCs after dc_ip, in this order (agentdns sends at most 4 DCs in
+    # all, the agent's limit). Single-unit installs only; a unit with its own dc_ip column has the one DC. Empty = none.
     dc2_ip: str = ""
     # An external domain controller (a Windows AD DC, or another AD-compatible one) instead of the Samba DC. "" or
     # "samba": SMP's own DC (compose profile "domain"). "external": SMP only READS that AD (users and roles come from

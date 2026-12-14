@@ -50,7 +50,7 @@ All are read by `install.sh` and passed through `docker-compose.yml`. The `Admin
 | `SMP_PUBLIC_HOSTNAME` | empty | The SMP server's public name (the same variable as for the rest of the stack). The agent repair script downloads the agent from `https://<it>/downloads/smp-agent.exe`. Empty = no repair script. The unit's "Repair the agent at boot" setting (default on) can also leave it out: see "Group Policy baseline". |
 | `SMP_DOCKER_SUBNET`, `SMP_WG_SUBNET` | `172.31.255.0/24`, `10.77.0.0/16` | The same values as for the rest of the stack; the firewall trusts these two networks. |
 | `SMP_DC_PEERS` | empty | Only with a second DC: the other DC's host main LAN address and its `SMP_DC_IP`, comma separated. Those addresses may reach every port. See "Second domain controller". |
-| `SMP_DC2_IP` | empty | SMP server only: the replica's `SMP_DC_IP`, handed to LAN PCs as their second DC. |
+| `SMP_DC2_IP` | empty | SMP server only: the replicas' `SMP_DC_IP`, comma separated (at most 3), handed to LAN PCs after the first DC, in this order. |
 | `SMP_DC_ROLE`, `SMP_DC_NAME`, `SMP_DC_PRIMARY_IP` | `primary`, `dc`, none | Only on the replica's host (`docker-compose.dc-replica.yml`): `replica`, its own name (for example `dc2`) and the first DC's `SMP_DC_IP`. |
 
 ### The Administrator password
@@ -177,6 +177,24 @@ conn.simple_bind_s("smp-sync@ad.example.hu", open("/dc-share/sync-password").rea
 Setting a password: `unicodePwd` takes the password in double quotes, UTF-16LE, over LDAPS only; `userAccountControl` can be set in the same add (`512` = enabled). Both `modify_password` (the extended operation) and a replace of `unicodePwd` work; `pwdLastSet = 0` makes the user change it at the next logon.
 
 **`dcshare` needs no backup.** Everything in it is derived from the domain volume and rewritten at every start; lose it (or restore the domain from a backup) and the next DC start makes a new password and sets it in the domain. Nothing else reads it besides the server.
+
+### The status file
+
+The primary also writes **`/dc-share/dc-status.json`** (mode `644`, atomically) for the SMP server's "Domain controllers" panel: which controllers the domain has, who holds the FSMO roles, and whether replication with each partner works. `samba-dc/dc-status.py` writes it once Samba answers, then every 5 minutes (a replica writes nothing). It runs as root inside the container against the local DC and needs no password.
+
+```json
+{"version": 1, "generated_at": "2026-12-14T15:08:22Z", "reporter": "DC",
+ "dcs": [{"name": "DC", "dns_name": "dc.ad.example.org", "site": "Default-First-Site-Name", "ips": ["10.0.0.5"]}],
+ "fsmo": {"SchemaMasterRole": "DC", "InfrastructureMasterRole": "DC", "RidAllocationMasterRole": "DC",
+          "PdcEmulationMasterRole": "DC", "DomainNamingMasterRole": "DC",
+          "DomainDnsZonesMasterRole": "DC", "ForestDnsZonesMasterRole": "DC"},
+ "replication": [{"direction": "in", "partner": "DC2", "naming_context": "DC=ad,DC=example,DC=org",
+                  "last_attempt": "2026-12-14T15:08:22Z", "last_success": "2026-12-14T15:08:22Z",
+                  "consecutive_failures": 0, "last_error": ""}],
+ "error": ""}
+```
+
+`dcs` are the servers of the directory that have an NTDS Settings object (`ips`: the name's A records in Samba's own DNS, what the PCs get; best effort, `[]` if the lookup fails). `fsmo` maps each role to its holder's server name (`""` = unknown). `replication` comes from `samba-tool drs showrepl --json`: `direction` is `in` (this DC pulls from the partner) or `out`; times are UTC, `null` for never; `last_error` is filled only while `consecutive_failures` is above 0; deleted links are left out; on a single DC it is `[]`. If one part fails (showrepl timing out, say), the rest is still written and `error` names the part and a short reason, never a secret. Inspect it with `docker compose --profile domain exec samba-dc cat /dc-share/dc-status.json`; the logs show a `smp-dc: status:` line per write. Tests: `python3 -I samba-dc/dc-status.py selftest` (offline) and the image tests (`samba-dc/tests/run.sh`, `replica.sh`).
 
 ### Password and lockout policy
 
@@ -427,6 +445,8 @@ You need: the first DC running **in LAN mode** (`SMP_DC_LAN_ACCESS=on` or `allow
    - `samba-tool user list`: the same accounts as the first DC;
    - `kinit Administrator@<REALM>`.
 5. **Give the PCs both DCs.** Set `SMP_DC2_IP` in the **SMP server's** `.env` (the replica's `SMP_DC_IP`). LAN PCs then get both DCs as their domain DNS servers; tunnel PCs keep the first one only.
+
+**A third or fourth DC** is set up the same way, on its own host with its own name (`dc3`). Then add its addresses to every other DC's `SMP_DC_PEERS` (the replicas replicate with each other too, and each one's firewall lets only its peers in) and recreate their `samba-dc`, and append its `SMP_DC_IP` to `SMP_DC2_IP` after a comma (`SMP_DC2_IP=<dc2>,<dc3>`). PCs get at most 4 DCs (the agent's limit): DC1 and 3 replicas. The "Domain controllers" page (Dashboard card) shows every DC the domain has, whether the PCs get it, and replication with each partner.
 
 Check the two clocks as well: both hosts must keep the right time (`timedatectl`), or Kerberos fails.
 

@@ -884,6 +884,18 @@ else
     warn "$jobs is missing (docker-compose.yml mounts the dcjobs-tmpfs volume there): offline domain joins are not served"
 fi
 
+# The status file for the SMP server's "Domain controllers" panel (dc-status.py): /dc-share/dc-status.json, written
+# once Samba answers, then every 5 minutes. Primary only; it never stops the container. If it stops (it
+# should not), it is started again after a minute. See "The status file" in docs/domain-controller.md.
+if [ "$role" = primary ] && [ -d "$share" ]; then
+    (
+        while :; do
+            python3 -I /smp/dc-status.py serve || true
+            sleep 60
+        done
+    ) &
+fi
+
 # The baseline Group Policy, until it is complete (gpo.py settle says 0): every 30 seconds at
 # first, then every 2 minutes. Only what changed is logged. A wrong setting (2) ends it. Once complete (primary
 # only) it keeps looking every 30 seconds whether the SMP server changed the settings file (above) and settles

@@ -19,6 +19,7 @@ from smp.core.api import (
     auth,
     buildings,
     devices,
+    domain_controllers,
     groups,
     platform,
     policies,
@@ -151,6 +152,6 @@ class CoreModule(Module):  # ruff: ignore[undocumented-public-class]
 
     def router(self) -> APIRouter:  # ruff: ignore[no-self-use, undocumented-public-method]
         r = APIRouter()
-        for sub in (auth, users, groups, buildings, rooms, devices, policies, platform):
+        for sub in (auth, users, groups, buildings, rooms, devices, policies, platform, domain_controllers):
             r.include_router(sub.router)
         return r

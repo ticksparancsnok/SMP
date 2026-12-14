@@ -880,6 +880,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/domain-controllers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Domain Controllers
+         * @description What the primary DC last reported (empty lists with mode "external" or "none").
+         */
+        get: operations["domain_controllers_api_v1_domain_controllers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/shortlinks/links": {
         parameters: {
             query?: never;
@@ -2272,12 +2292,79 @@ export interface components {
             /** Description */
             description?: string | null;
         };
+        /** DcOut */
+        DcOut: {
+            /** Name */
+            name: string;
+            /** Dns Name */
+            dns_name: string;
+            /** Site */
+            site: string;
+            /** Ips */
+            ips: string[];
+            /** Roles */
+            roles: string[];
+            /** Published */
+            published: boolean;
+            /** Failing */
+            failing: boolean;
+        };
+        /** DcReplicationOut */
+        DcReplicationOut: {
+            /** Direction */
+            direction: string;
+            /** Partner */
+            partner: string;
+            /** Naming Context */
+            naming_context: string;
+            /** Last Attempt */
+            last_attempt: string | null;
+            /** Last Success */
+            last_success: string | null;
+            /** Consecutive Failures */
+            consecutive_failures: number;
+            /** Last Error */
+            last_error: string;
+            /** Failing */
+            failing: boolean;
+        };
         /** DcSettingsOut */
         DcSettingsOut: {
             /** Dc */
             dc: boolean;
             /** Applied */
             applied: boolean | null;
+        };
+        /** DcStatusOut */
+        DcStatusOut: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "samba" | "external" | "none";
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "ok" | "failing" | "stale" | "unknown";
+            /** Stale */
+            stale: boolean;
+            /** Generated At */
+            generated_at: string | null;
+            /** Reporter */
+            reporter: string;
+            /** Error */
+            error: string;
+            /** Dcs */
+            dcs: components["schemas"]["DcOut"][];
+            /** Fsmo */
+            fsmo: {
+                [key: string]: string;
+            };
+            /** Replication */
+            replication: components["schemas"]["DcReplicationOut"][];
+            /** Unpublished Ips */
+            unpublished_ips: string[];
         };
         /** DeletedOut */
         DeletedOut: {
@@ -6706,6 +6793,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    domain_controllers_api_v1_domain_controllers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DcStatusOut"];
                 };
             };
         };

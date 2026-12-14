@@ -854,12 +854,16 @@ async def purge_unfiltered_history(now: datetime | None = None) -> int:
     return deleted
 
 
+AD_MAX_SERVERS = 4  # the agent's MAX_RULE_SERVERS: a rule with more fails its config check
+
+
 def ad_rule(org: Organization, tunnel: bool = False) -> dict[str, Any] | None:
     """Names under the unit's AD domain go to its domain controllers (Phase 6), never to the sinkhole.
     Off unless the domain and at least one DC address are valid. Every valid DC is listed, in order: the
-    agent tries the next when one does not answer (a second DC is the school LAN's failover, see
-    docs/domain-controller.md "Second domain controller"). A PC with the tunnel on (`tunnel`) gets the first DC only:
-    the tunnel routes no other, and off the school LAN it must not ask DC2's LAN address on whatever network it is on."""
+    agent tries the next when one does not answer (the replicas are the school LAN's failover, see
+    docs/domain-controller.md "Second domain controller"); at most AD_MAX_SERVERS. A PC with the tunnel on (`tunnel`)
+    gets the first DC only: the tunnel routes no other, and off the school LAN it must not ask a replica's LAN address
+    on whatever network it is on."""
     unit = unit_of(org)
     domain = unit.ad_domain.strip().lower().rstrip(".")
     servers: list[str] = []
@@ -870,6 +874,9 @@ def ad_rule(org: Organization, tunnel: bool = False) -> dict[str, Any] | None:
             continue
         if not ipaddress.IPv4Address(ip).is_loopback and ip not in servers:
             servers.append(ip)
+    if len(servers) > AD_MAX_SERVERS:
+        log.warning("agentdns: unit %s: %d DC addresses, the PCs get the first %d", unit.slug, len(servers), AD_MAX_SERVERS)
+        servers = servers[:AD_MAX_SERVERS]
     if "." not in domain or not _HOSTNAME_RE.match(domain) or not servers:
         if domain and unit.dc_ips:  # both set, but not usable (else the feature is simply off)
             log.warning("agentdns: unit %s: the AD domain %r / DC address(es) %r are not usable; no rule for the domain",

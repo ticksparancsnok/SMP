@@ -253,6 +253,34 @@ else
     bad "from then on a change on the replica reaches the primary quickly" "$(x1 samba-tool drs showrepl 2>&1)"
 fi
 
+# ------------------------------------------------------------------ the status file
+
+section "the primary's status file (the SMP server's domain controllers panel)"
+# dc-status.py rewrites it every 5 minutes, so wait for the first write after the replication above.
+repl_problems() {  # prints what is wrong with the primary's /dc-share/dc-status.json (nothing = good)
+    x1 python3 -I -c 'import json, sys
+d = json.load(open("/dc-share/dc-status.json"))
+bad = []
+names = sorted(x.get("name", "").upper() for x in d.get("dcs", []))
+if names != ["DC", "DC2"]:
+    bad.append("dcs " + repr(names))
+mine = [r for r in d.get("replication", []) if r.get("partner", "").upper() == "DC2"]
+if not any(r.get("direction") == "in" for r in mine):
+    bad.append("no inbound replication from DC2")
+if any(r.get("consecutive_failures") != 0 for r in mine):
+    bad.append("failures " + repr(mine))
+if d.get("error") != "":
+    bad.append("error " + repr(d.get("error")))
+print("; ".join(bad))'
+}
+repl_good() { [ -z "$(repl_problems 2>&1)" ]; }
+if until_ok 120 5 repl_good; then
+    ok "dc-status.json lists both DCs, and replication with dc2 has no failures"
+else
+    bad "dc-status.json lists both DCs, and replication with dc2 has no failures" \
+        "$(repl_problems 2>&1)"$'\n'"$(x1 cat /dc-share/dc-status.json 2>&1)"
+fi
+
 # ------------------------------------------------------------------ failover
 
 section "the primary is down: a LAN PC logs on through the replica"

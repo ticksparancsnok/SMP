@@ -211,7 +211,7 @@ def unit_of(org: Organization) -> Unit:
     if org.dc_ip:
         dcs = [org.dc_ip]
     else:
-        dcs = [ip for ip in (settings.dc_ip, settings.dc2_ip) if ip]
+        dcs = [ip for ip in (settings.dc_ip.strip(), *(r.strip() for r in settings.dc2_ip.split(","))) if ip]
     share = Path(os.environ.get(SHARE_DIR_ENV) or DEFAULT_SHARE_DIR)
     jobs = Path(os.environ.get(JOBS_DIR_ENV) or DEFAULT_JOBS_DIR)
     if own_domain:
