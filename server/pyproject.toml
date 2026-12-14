@@ -124,6 +124,9 @@ line-length = 130
 target-version = "py315"
 
 [tool.ruff.lint]
-select = ["F", "E9", "B", "I", "UP", "ASYNC"]
+select = ["F", "E9", "B", "I", "UP", "ASYNC", "TID252"]
 ignore = ["B008"]  # FastAPI's Depends() in argument defaults is the intended idiom
 extend-safe-fixes = ["UP022", "UP031", "UP032"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"  # absolute imports only (from smp.x import y)

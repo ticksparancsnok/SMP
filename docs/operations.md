@@ -44,8 +44,8 @@ out). `--force` reinstalls or downgrades whatever the versions say. Before chang
 anything it checks that Docker can reach the package registries the rebuild downloads
 from (PyPI, npm, Rust crates, Go modules); without internet access it stops there.
 
-**PostgreSQL 19 (from 1.1.3 C).** Up to 1.1.3 B the database was PostgreSQL 17, in the volume
-`<project>_pgdata`. PostgreSQL can't open an older major version's files, so 1.1.3 C keeps the
+**PostgreSQL 19 (from 1.1.3 D).** Up to 1.1.3 C the database was PostgreSQL 17, in the volume
+`<project>_pgdata`. PostgreSQL can't open an older major version's files, so 1.1.3 D keeps the
 database in a new volume, `<project>_dbdata`, and the first `./upgrade.sh` (or `./install.sh`) to it
 copies the database over once, just before the containers start: the old database runs on its own,
 without a network, is dumped into PostgreSQL 19, and every table's rows are compared. SMP is offline

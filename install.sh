@@ -1072,7 +1072,7 @@ route_check() {
 
 # ------------------------------------------------------------------ PostgreSQL: a new major version
 # PostgreSQL can't open an older major's files, so a new major gets a new volume (docker-compose.yml, db: dbdata) and
-# db_move copies the database over once, before `up -d`: from the old volume (pgdata, PostgreSQL 17, up to 1.1.3 B),
+# db_move copies the database over once, before `up -d`: from the old volume (pgdata, PostgreSQL 17, up to 1.1.3 C),
 # run in a container of its own image with no network, into the new one, then compares every table's rows. The old
 # volume is left as it was: a rollback (./upgrade.sh --rollback) runs the old version on it again. The new volume
 # remembers which state of the old one it was copied from (its identifier and last checkpoint, smp-moved-from): when
