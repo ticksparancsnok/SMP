@@ -178,6 +178,9 @@ async def test_exe_packages_need_detection_and_an_uninstall_command_to_be_remove
         {"type": "registry", "key": r"HKLM\SOFTWARE\VLC", "value": "DisplayVersion", "at_least": "latest"},  # no version
         {"type": "file", "path": r"vlc\vlc.exe"},  # not absolute
         {"type": "file", "path": "C:\\VLC\\vlc.exe\n"},
+        {"type": "file", "path": r"C:\VLC\vlc.exe", "min_version": "latest"},  # no version
+        {"type": "file", "path": r"C:\VLC\vlc.exe", "min_version": "3." + "0" * 300},  # too long
+        {"type": "file", "path": r"C:\VLC\vlc.exe", "min_version": "3.0\r\n"},
     ]:
         assert (await admin.post("/api/v1/software/packages", json={**base, "detection": bad})).status_code == 422, bad
     r = await admin.post("/api/v1/software/packages", json={**base, "install_args": "/S\r\ndel C:\\x"})
@@ -203,6 +206,18 @@ async def test_exe_packages_need_detection_and_an_uninstall_command_to_be_remove
     newer = {**det, "equals": None, "at_least": "3.0.21"}
     r = await admin.patch(f"/api/v1/software/packages/{p['id']}", json={"detection": newer})
     assert r.status_code == 200 and r.json()["detection"] == newer
+
+    # a file rule: without a minimum version any copy of the file counts (stored as null, which
+    # the agent leaves out of the package's fingerprint); with one, only a new enough file does
+    file_rule = {"type": "file", "path": r"%ProgramFiles%\VideoLAN\VLC\vlc.exe"}
+    r = await admin.patch(f"/api/v1/software/packages/{p['id']}", json={"detection": file_rule})
+    assert r.status_code == 200 and r.json()["detection"] == {**file_rule, "min_version": None}
+    r = await admin.patch(f"/api/v1/software/packages/{p['id']}", json={"detection": {**file_rule, "min_version": "3.0.21"}})
+    assert r.status_code == 200 and r.json()["detection"] == {**file_rule, "min_version": "3.0.21"}
+    # and that is what computers get (it is assigned to be removed, above)
+    a1, _ = await pc(app, admin, "PC01", None, 1)
+    (entry,) = (await software_section(a1))["packages"]
+    assert entry["detection"] == {**file_rule, "min_version": "3.0.21"}
 
 
 # --------------------------------------------------------------------------- what computers get

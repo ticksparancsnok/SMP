@@ -23,7 +23,7 @@ import type {
 } from '../api/types'
 import Modal from '../components/Modal.vue'
 import RemotePicker from '../components/RemotePicker.vue'
-import { fmtRelative } from '../format'
+import { fmtRelative, roomLabels } from '../format'
 import { t, tOr } from '../i18n'
 import { can, canAnywhere } from '../session'
 
@@ -121,10 +121,14 @@ onMounted(() => {
 onUnmounted(() => window.clearInterval(timer))
 
 const targetLabel = (a: SoftwareAssignment) =>
-  a.target_type === 'org' ? t('software.target_org') : (a.target_name ?? '?')
+  a.target_type === 'org'
+    ? t('software.target_org')
+    : ((a.target_type === 'room' && a.target_id && roomLabel.value.get(a.target_id)) || (a.target_name ?? '?'))
 
 // New assignment (admins)
 const rooms = shallowRef<Room[]>([])
+// Two buildings may each have a room of the same name: such rooms are told apart by their building.
+const roomLabel = computed(() => roomLabels(rooms.value))
 const buildings = shallowRef<Building[]>([])
 const assignForm = reactive({ target_type: 'org' as 'org' | 'building' | 'room' | 'device', target_id: '', action: 'install' as 'install' | 'remove' })
 const assignError = ref('')
@@ -203,7 +207,7 @@ const form = reactive({
   name: '', version: '', publisher: '', notes: '',
   install_args: '', uninstall_command: '',
   detType: 'msi' as DetType, productCode: '', regKey: '', regValue: '', regCompare: 'at_least' as RegCompare,
-  regData: '', filePath: '',
+  regData: '', filePath: '', fileMinVersion: '',
   reboot: 'never' as 'never' | 'if_required' | 'always',
   timeoutMin: 60, successCodes: '',
 })
@@ -211,7 +215,9 @@ const form = reactive({
 const kind = computed(() => upload.value?.kind ?? editing.value?.kind ?? null)
 /** The rule only finds the program, whatever its version: an older one installed by hand is taken over as it is. */
 const noVersionCheck = computed(() =>
-  form.detType === 'file' || (form.detType === 'registry' && !(form.regValue.trim() && form.regData.trim())))
+  (form.detType === 'file' && !form.fileMinVersion.trim()) || (form.detType === 'registry' && !form.regData.trim()))
+/** The value a registry rule compares when the admin gives data but no value name: the version Windows shows under "Apps". */
+const DEFAULT_REG_VALUE = 'DisplayVersion'
 
 function openDialog(p: SoftwarePackage | null) {
   editing.value = p
@@ -222,7 +228,7 @@ function openDialog(p: SoftwarePackage | null) {
     name: p?.name ?? '', version: p?.version ?? '', publisher: p?.publisher ?? '', notes: p?.notes ?? '',
     install_args: p?.install_args ?? '', uninstall_command: p?.uninstall_command ?? '',
     detType: (d.type as DetType) ?? 'msi', productCode: d.product_code ?? '',
-    regKey: d.key ?? '', regValue: d.value ?? '', filePath: d.path ?? '',
+    regKey: d.key ?? '', regValue: d.value ?? '', filePath: d.path ?? '', fileMinVersion: d.min_version ?? '',
     // A rule saved with "equals" stays one; a new rule compares versions ("at least").
     regCompare: (d.equals ? 'equals' : 'at_least') as RegCompare, regData: d.equals ?? d.at_least ?? '',
     reboot: p?.reboot ?? 'never',
@@ -259,15 +265,18 @@ async function chooseFile(e: Event) {
 function detection(): SoftwarePackageIn['detection'] {
   if (form.detType === 'msi') return { type: 'msi', product_code: form.productCode.trim() || null }
   if (form.detType === 'registry') {
-    const value = form.regValue.trim() || null
-    const data = value ? form.regData.trim() || null : null
+    // Data without a value name compares DisplayVersion (the field's placeholder). A rule
+    // without data keeps its value name as it is, none included: a saved rule never changes
+    // just because the package was edited.
+    const data = form.regData.trim() || null
+    const value = form.regValue.trim() || (data ? DEFAULT_REG_VALUE : null)
     const rule = {
       type: 'registry' as const, key: form.regKey.trim(), value,
       equals: form.regCompare === 'equals' ? data : null, at_least: form.regCompare === 'at_least' ? data : null,
     }
     return rule
   }
-  return { type: 'file', path: form.filePath.trim() }
+  return { type: 'file', path: form.filePath.trim(), min_version: form.fileMinVersion.trim() || null }
 }
 
 async function savePackage() {
@@ -420,7 +429,7 @@ async function deletePackage(p: SoftwarePackage) {
         <div v-if="assignForm.target_type === 'room'" class="field">
           <label for="sw-assign-target">{{ t('software.target.room') }}</label>
           <select id="sw-assign-target" v-model="assignForm.target_id" required>
-            <option v-for="r in rooms" :key="r.id" :value="r.id">{{ r.name }}</option>
+            <option v-for="r in rooms" :key="r.id" :value="r.id">{{ roomLabel.get(r.id) ?? r.name }}</option>
           </select>
         </div>
         <div v-if="assignForm.target_type === 'device'" class="field">
@@ -457,7 +466,7 @@ async function deletePackage(p: SoftwarePackage) {
         <tbody>
           <tr v-for="d in devices" :key="d.device_id">
             <td :data-label="t('software.computer')"><span class="dot" :class="{ on: d.online }"></span> <strong>{{ d.hostname }}</strong></td>
-            <td :data-label="t('common.room')">{{ d.room_name ?? '–' }}</td>
+            <td :data-label="t('common.room')">{{ (d.room_id && roomLabel.get(d.room_id)) || (d.room_name ?? '–') }}</td>
             <td :data-label="t('software.action_label')">{{ d.action ? tOr(`software.action.${d.action}`, d.action) : t('software.no_longer_assigned') }}</td>
             <td :data-label="t('common.status')"><span class="badge" :class="STATE_CLASS[d.state ?? '']">{{ stateLabel(d.state) }}</span></td>
             <td :data-label="t('software.details')" class="muted small-text">{{ detailText(d) }}</td>
@@ -528,26 +537,35 @@ async function deletePackage(p: SoftwarePackage) {
         <div class="row">
           <div class="field">
             <label>{{ t('software.reg_value') }}</label>
-            <input v-model="form.regValue" class="mono" placeholder="DisplayVersion" />
+            <input v-model="form.regValue" class="mono" :placeholder="DEFAULT_REG_VALUE" />
           </div>
           <div class="field">
             <label>{{ t('software.reg_compare') }}</label>
-            <select v-model="form.regCompare" :disabled="!form.regValue.trim()">
+            <select v-model="form.regCompare">
               <option value="at_least">{{ t('software.reg_at_least') }}</option>
               <option value="equals">{{ t('software.reg_equals') }}</option>
             </select>
           </div>
           <div class="field">
             <label>{{ t('software.reg_data') }}</label>
-            <input v-model="form.regData" class="mono" :disabled="!form.regValue.trim()" placeholder="24.08" />
+            <input v-model="form.regData" class="mono" placeholder="24.08" />
           </div>
         </div>
         <span class="muted small-text">{{ t('software.reg_hint') }}</span>
       </template>
-      <div v-if="form.detType === 'file'" class="field">
-        <label>{{ t('software.file_path') }}</label>
-        <input v-model="form.filePath" class="mono" required placeholder="%ProgramFiles%\VideoLAN\VLC\vlc.exe" />
-      </div>
+      <template v-if="form.detType === 'file'">
+        <div class="row">
+          <div class="field">
+            <label>{{ t('software.file_path') }}</label>
+            <input v-model="form.filePath" class="mono" required placeholder="%ProgramFiles%\VideoLAN\VLC\vlc.exe" />
+          </div>
+          <div class="field">
+            <label>{{ t('software.file_min_version') }}</label>
+            <input v-model="form.fileMinVersion" class="mono" maxlength="255" placeholder="3.0.21" />
+          </div>
+        </div>
+        <span class="muted small-text">{{ t('software.file_hint') }}</span>
+      </template>
       <span v-if="noVersionCheck" class="small-text version-warning" role="note">{{ t('software.no_version_hint') }}</span>
 
       <div v-if="kind === 'exe'" class="field">

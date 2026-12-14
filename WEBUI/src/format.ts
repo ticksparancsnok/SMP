@@ -40,11 +40,52 @@ export const TEACHING_ROLES = ['teacher', 'manager', 'unit_manager'] as const
 export function roleScopeName(
   r: { room_id?: string | null; building_id?: string | null },
   buildings: { id: string; name: string }[],
-  rooms: { id: string; name: string }[],
+  rooms: { id: string; name: string; building?: string | null }[],
 ): string {
-  if (r.room_id) return rooms.find((x) => x.id === r.room_id)?.name ?? ''
+  if (r.room_id) return rooms.some((x) => x.id === r.room_id) ? (roomLabels(rooms).get(r.room_id) ?? '') : ''
   if (r.building_id) return buildings.find((x) => x.id === r.building_id)?.name ?? ''
   return ''
+}
+
+/** What two names are the same by, as the server compares class names (server/smp/core/inputs.py name_key): case and
+ *  accent form ignored. */
+export const nameKey = (name: string) => name.normalize('NFKC').toLowerCase().trim()
+
+/** Two buildings may each have a room or a class of the same name. The label of each item, by id: its name, and
+ *  where that name repeats among `items`, its place too ("Lab 1 (Main)"). `place`: the item's building(s), '' for
+ *  none (it keeps the plain name). */
+export function placeLabels<T extends { id: string; name: string }>(
+  items: readonly T[],
+  place: (item: T) => string,
+): Map<string, string> {
+  const seen = new Map<string, number>()
+  for (const x of items) seen.set(nameKey(x.name), (seen.get(nameKey(x.name)) ?? 0) + 1)
+  return new Map(
+    items.map((x) => {
+      const where = (seen.get(nameKey(x.name)) ?? 0) > 1 ? place(x) : ''
+      return [x.id, where ? `${x.name} (${where})` : x.name]
+    }),
+  )
+}
+
+/** Rooms (GET /rooms: `building` is the building's name, '' for none) labelled for a list or a picker. */
+export const roomLabels = (rooms: readonly { id: string; name: string; building?: string | null }[]) =>
+  placeLabels(rooms, (r) => r.building ?? '')
+
+/** Groups (GET /groups) labelled for a list or a picker, their buildings named from `buildings` (the ones the caller
+ *  may read; a school-wide group has none). */
+export function groupLabels(
+  groups: readonly { id: string; name: string; building_ids?: readonly string[] }[],
+  buildings: readonly { id: string; name: string }[],
+): Map<string, string> {
+  const names = new Map(buildings.map((b) => [b.id, b.name]))
+  return placeLabels(groups, (g) =>
+    (g.building_ids ?? [])
+      .map((id) => names.get(id))
+      .filter((n): n is string => !!n)
+      .sort((a, b) => a.localeCompare(b))
+      .join(', '),
+  )
 }
 
 const DEVICE_STATUS_CLASS: Record<string, string> = { pending: 'warning', active: 'ok', retired: 'closed' }

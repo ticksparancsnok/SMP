@@ -227,11 +227,14 @@ const hu: Dictionary = {
   'code.users.guest_role_fixed': 'Egy meglévő fiókból nem lehet vendég, a vendég pedig nem válhat másmilyen felhasználóvá. Hozz létre helyette új fiókot.',
   'code.users.guest_needs_smp_dc': 'A vendég fiókokhoz az SMP saját tartományvezérlője kell.',
   'code.users.import_group_out_of_scope': 'A(z) {group} osztály a saját épületeiden kívül létezik.',
+  'code.users.import_group_ambiguous': 'Az importálás épületeiben több „{group}” nevű osztály is van. Egyszerre egy épületbe importálj.',
   'code.users.caller_changed': 'A saját fiókod közben megváltozott. Töltsd újra az oldalt, és próbáld újra.',
   'code.users.last_admin': 'Ő az iskola utolsó adminisztrátora.',
   'code.users.export_busy': 'Egy korábbi exportod még készül. Próbáld újra, ha elkészült.',
   'code.groups.out_of_scope': 'Ez a csoport vagy épület nem tartozik a kezelt épületeid közé.',
   'code.groups.name_comma': 'A csoport neve nem tartalmazhat vesszőt.',
+  'code.groups.name_taken':
+    'Már van „{name}” nevű csoport ezen épületek valamelyikében vagy az egész iskolában. Két különböző épületben lehet azonos nevű osztály, egy épületen belül nem.',
   'code.tokens.exceeds_permissions': 'A token olyan jogosultságokat is tartalmaz, amelyekkel te magad nem rendelkezel.',
   'code.buildings.name_taken': 'Már van „{name}” nevű épület.',
   'code.buildings.not_empty': (p) =>
@@ -241,6 +244,7 @@ const hu: Dictionary = {
   'code.rooms.in_use': (p) =>
     `Ehhez a teremhez még ${n(p, 'roles')} szerepkör és ${n(p, 'software')} program-hozzárendelés tartozik: előbb vedd el őket (a szerepköröket a Felhasználóknál, a programokat a Programtelepítésnél).`,
   'code.rooms.subnets_unit_only': 'Egy terem alhálózatait csak az egységvezetők és az adminisztrátorok állíthatják be.',
+  'code.rooms.name_taken': 'Már van „{name}” nevű terem ugyanott. Azonos nevű terem csak különböző épületekben lehet.',
   'code.agent.room_required': 'Válassz ehhez a géphez egyet a saját termeid közül.',
   'code.agent.room_out_of_scope': 'A gép hálózata nem a saját épületeid egyik terme; válassz inkább egy termet.',
   'code.agent.building_required': 'Válaszd ki, melyik épületben van a gép.',
@@ -647,6 +651,11 @@ const hu: Dictionary = {
   'devices.agent_updating': '→ {version}',
   'devices.agent_updating_title':
     'Az SMP a(z) {version} ügynököt kínálja: ez a gép néhány percen belül magától telepíti (Beállítások → Gépügynökök).',
+  'devices.agent_updating_failed_title':
+    'Az SMP a(z) {version} ügynököt kínálja, de ezen a gépen eddig {attempts} alkalommal nem indult el rendesen (utoljára: {reason}). A gép visszaállt a saját verziójára, és egy szünet után újra megpróbálja.',
+  'devices.agent_update_stopped': 'Frissítés leállt',
+  'devices.agent_update_stopped_title':
+    'A(z) {version} ügynök ezen a gépen egymás után {attempts} alkalommal nem indult el rendesen (utoljára: {reason}), ezért a gép visszaállt a saját verziójára, és ezt a kiadást többé nem próbálja. Újra megpróbálja, ha az SMP másik kiadást kínál, vagy ha az ajánlatot visszavonják, majd újra felkínálják (Beállítások → Gépügynökök: az automatikus frissítés ki- és bekapcsolása, vagy a gép kivétele a pilot gépek közül, majd visszatétele).',
   'devices.route_lan': 'LAN',
   'devices.route_lan_title': 'A gép az iskolai hálózaton keresztül éri el az SMP-t.',
   'devices.route_public': 'Nyilvános',
@@ -1357,9 +1366,11 @@ const hu: Dictionary = {
   'software.reg_at_least': 'legalább ez a verzió',
   'software.reg_equals': 'pontosan ez',
   'software.reg_data': 'Adat (nem kötelező)',
-  'software.reg_hint': 'Többnyire a program kulcsa a ...\\CurrentVersion\\Uninstall alatt. Ajánlott: DisplayVersion legalább 24.08. Így a régebbi verziót frissíti, a magától újabbra frissült programot pedig békén hagyja. A „pontosan ez” a régi verziót telepítené az újabbra.',
-  'software.no_version_hint': 'Ez a szabály csak azt nézi, hogy a program ott van-e, a verzióját nem: a kézzel telepített régebbi verziót telepítettnek veszi, és nem frissíti, amíg a csomag nem kap új fájlt. Ha a régebbi verziókat is frissíteni kell, használjon a verziót összehasonlító beállításkulcs-szabályt (pl. DisplayVersion legalább 24.08).',
+  'software.reg_hint': 'Többnyire a program kulcsa a ...\\CurrentVersion\\Uninstall alatt. Ajánlott: DisplayVersion legalább 24.08 (érték nélkül megadott adatot a DisplayVersionnel hasonlít össze). Így a régebbi verziót frissíti, a magától újabbra frissült programot pedig békén hagyja. A „pontosan ez” a régi verziót telepítené az újabbra.',
+  'software.no_version_hint': 'Ez a szabály csak azt nézi, hogy a program ott van-e, a verzióját nem: a kézzel telepített régebbi verziót telepítettnek veszi, és nem frissíti, amíg a csomag nem kap új fájlt. Ha a régebbi verziókat is frissíteni kell, adjon meg legkisebb verziót (pl. DisplayVersion legalább 24.08, vagy a fájl verziója legalább 3.0.21).',
   'software.file_path': 'Fájl elérési útja',
+  'software.file_min_version': 'Legalább ez a verzió (nem kötelező)',
+  'software.file_hint': 'A fájl verziója a fájl Tulajdonságok ablakának Részletek lapján (pl. 3.0.21). Ha megadja, a régebbi példányt frissíti, a verzió nélküli fájlt pedig nem telepítettnek veszi. A régebbi ügynökök ezt figyelmen kívül hagyják, és csak azt nézik, hogy a fájl ott van-e.',
   'software.uninstall_command': 'Eltávolító parancs',
   'software.uninstall_hint': 'A teljes parancssor, amely csendesen eltávolítja. Üresen: az SMP nem tudja eltávolítani ezt a programot.',
   'software.advanced': 'További beállítások',

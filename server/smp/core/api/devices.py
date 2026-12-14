@@ -70,6 +70,16 @@ class DeviceUpdate(BaseModel):
     v_null = field_validator("display_name", "room_mode", "notes", "status", mode="before")(not_null)
 
 
+class UpdateFailedOut(BaseModel):
+    """The agent update that failed to come up on the PC, as its agent reports it; only while SMP still offers that
+    build. gave_up: the PC stopped trying it (until another build is offered, or the offer is withdrawn and made
+    again)."""
+    version: str
+    attempts: int
+    gave_up: bool
+    reason: str
+
+
 class DeviceOut(ORMModel):
     id: uuid.UUID
     hostname: str
@@ -91,6 +101,7 @@ class DeviceOut(ORMModel):
     logged_in_user: str | None
     staff_session: bool = False  # a staff member is logged in: lock, monitoring, remote control are off (Phase S)
     route: str | None = None  # how its agent reaches the server: "lan" / "public" (None: unknown); only meaningful while online
+    update_failed: UpdateFailedOut | None = None  # the offered agent update failed on it (see UpdateFailedOut)
     notes: str
 
 
@@ -119,6 +130,7 @@ def _out(ctx: Ctx, d: Device) -> DeviceOut:
     logged-on user only while the PC is online."""
     out = DeviceOut.model_validate(d)
     if not ctx.principal.can("core.devices.write", d.room_id):
+        out.update_failed = None  # the agent's upkeep is its manager's business (like the update offer it is about)
         out.last_ip = out.observed_ip = None
         if not _online(d):
             out.logged_in_user = None

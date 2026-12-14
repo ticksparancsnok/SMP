@@ -7,7 +7,9 @@
 //!   detection   .msi: Windows Installer's own record of the product code
 //!               (MsiQueryProductStateW); registry: HKLM, 64-bit view first, then the
 //!               32-bit one (32-bit installers write to WOW6432Node), the value's data
-//!               equal to a text or at least a version; file: exists.
+//!               equal to a text or at least a version; file: exists, and with a
+//!               minimum version its version resource says at least that (a file
+//!               without one then counts as not installed: plan::file_rule_matches).
 //!   running     CreateProcess (Rust's Command) without a window, as SYSTEM in session
 //!               0, never through cmd.exe: the admin's arguments reach the installer
 //!               as typed (`raw_arg`) and can't chain other commands. An installer that
@@ -37,10 +39,13 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
     REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_ANY,
 };
-use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FFI_SIGNATURE,
+    VS_FIXEDFILEINFO,
+};
 
 use crate::capabilities::software::config::{Detection, Package};
-use crate::capabilities::software::plan::{version_at_least, Invocation};
+use crate::capabilities::software::plan::{file_rule_matches, file_version_text, version_at_least, Invocation};
 use crate::capabilities::software::Installer;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -59,7 +64,13 @@ impl Installer for WindowsInstaller {
             Detection::Registry { key, value, equals, at_least } => {
                 registry_matches(key, value.as_deref(), equals.as_deref(), at_least.as_deref())
             }
-            Detection::File { path } => Ok(Path::new(&expand(path)).exists()),
+            Detection::File { path, min_version } => {
+                let path = expand(path);
+                let exists = Path::new(&path).exists();
+                // Only read when it matters: the file has to be there and have a minimum.
+                let version = if exists && min_version.is_some() { file_version(&path) } else { None };
+                Ok(file_rule_matches(exists, version.as_deref(), min_version.as_deref()))
+            }
         }
     }
 
@@ -174,6 +185,37 @@ fn expand(text: &str) -> String {
             return text.to_string();
         }
         String::from_utf16_lossy(&buf[..written as usize - 1]) // without the NUL
+    }
+}
+
+/// The file version in a file's version resource ("a.b.c.d", as Explorer's Details tab
+/// shows it), or None if it has none (scripts, data files, some setup-made programs) or it
+/// can't be read. The numeric one (VS_FIXEDFILEINFO), not the FileVersion text, which is
+/// free-form and sometimes out of date.
+fn file_version(path: &str) -> Option<String> {
+    let name = HSTRING::from(path);
+    // SAFETY: the size call reads the path; the buffer is the size it asked for; VerQueryValueW
+    // points into that buffer (alive until the end), and we check the length before reading.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(&name, None);
+        if size == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        GetFileVersionInfoW(&name, None, size, data.as_mut_ptr().cast()).ok()?;
+        let mut info: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        if !VerQueryValueW(data.as_ptr().cast(), &HSTRING::from("\\"), &mut info, &mut len).as_bool()
+            || info.is_null()
+            || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
+        {
+            return None;
+        }
+        let fixed = std::ptr::read_unaligned(info.cast::<VS_FIXEDFILEINFO>());
+        if fixed.dwSignature != VS_FFI_SIGNATURE as u32 {
+            return None;
+        }
+        Some(file_version_text(fixed.dwFileVersionMS, fixed.dwFileVersionLS))
     }
 }
 

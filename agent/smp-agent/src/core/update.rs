@@ -20,6 +20,9 @@
 //!      sees its update still unconfirmed from an earlier boot and starts a new watcher
 //!      (`unwatched`), so a version that can't reach the server is still undone
 //!   4. leftovers (the old exe) are removed once confirmed, then `pending` is cleared
+//!
+//! Each heartbeat reports `failed` (`failure_report`), so the Devices page can show a PC that
+//! stopped trying the offered build.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -84,6 +87,33 @@ impl Failed {
     }
 }
 
+/// What the heartbeat tells SMP about the last update that didn't come up
+/// (HeartbeatIn::update_failed), so the Devices page can say that this PC stopped trying
+/// instead of showing it as about to update forever.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UpdateFailedReport {
+    pub version: String,
+    /// The build that failed; the server compares it with the one it offers (a report about
+    /// a build no longer offered is stale). Left out when unknown (an older agent's record).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// How often it failed in a row (at least 1).
+    pub attempts: u32,
+    /// This build isn't tried again (`Failed::gave_up`).
+    pub gave_up: bool,
+    pub reason: String,
+}
+
+/// The server's limits for the report's texts (server/smp/modules/agent/api.py,
+/// UpdateFailedIn): kept to here, so a long reason can't cost the whole heartbeat.
+const REPORT_VERSION_MAX: usize = 32;
+const REPORT_SHA256_MAX: usize = 128;
+const REPORT_REASON_MAX: usize = 500;
+
+fn truncated(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
 /// Boot times can be estimated twice in one boot (two processes at once): within this, it's the same boot.
 const SAME_BOOT_S: u64 = 120;
 
@@ -134,6 +164,19 @@ impl UpdateState {
         false
     }
 
+    /// The failure to report with the heartbeat, if any. Not one of the version that runs:
+    /// the record outlives a later update to it, which evidently worked.
+    pub fn failure_report(&self) -> Option<UpdateFailedReport> {
+        let f = self.failed.as_ref().filter(|f| f.version != AGENT_VERSION)?;
+        Some(UpdateFailedReport {
+            version: truncated(&f.version, REPORT_VERSION_MAX),
+            sha256: f.sha256.as_deref().map(|s| truncated(s, REPORT_SHA256_MAX)),
+            attempts: f.attempts.max(1),
+            gave_up: f.gave_up(),
+            reason: truncated(&f.reason, REPORT_REASON_MAX),
+        })
+    }
+
     /// Called by the running version once it reached the server. True if this run is
     /// the new version of an update (it confirms it).
     pub fn confirm_running(&mut self) -> bool {
@@ -175,6 +218,12 @@ impl UpdateState {
         self.failed = Some(Failed { version: to.to_string(), until: now + pause, reason: reason.to_string(), attempts, sha256 });
         pause
     }
+}
+
+/// For each heartbeat: the failed update to report (update.json is small; a missing or
+/// damaged one reports nothing).
+pub fn failure_report(state_dir: &Path) -> Option<UpdateFailedReport> {
+    UpdateState::load(&path_in(state_dir)).failure_report()
 }
 
 /// After a successful heartbeat: confirm a pending update to this version.
@@ -291,6 +340,52 @@ mod tests {
         let old: Failed = serde_json::from_str(r#"{"version": "99.0.0", "until": 5, "reason": "x", "attempts": 9}"#).unwrap();
         assert!(!old.gave_up());
         assert!(UpdateState { pending: None, failed: Some(old) }.wants("99.0.0", "aa", now));
+    }
+
+    #[test]
+    fn a_failure_is_reported_with_the_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(failure_report(dir.path()), None, "no update.json: nothing");
+        std::fs::write(path_in(dir.path()), b"not json").unwrap();
+        assert_eq!(failure_report(dir.path()), None, "a damaged one without a backup: nothing");
+
+        let mut state = UpdateState::default();
+        assert_eq!(state.failure_report(), None);
+        state.pending = Some(Pending { sha256: Some("aa".into()), ..pending(AGENT_VERSION, "99.0.0", false).unwrap() });
+        state.record_failure("99.0.0", "didn't reach the server", 0);
+        state.save(&path_in(dir.path())).unwrap();
+        let report = failure_report(dir.path()).unwrap();
+        assert_eq!(
+            report,
+            UpdateFailedReport { version: "99.0.0".into(), sha256: Some("aa".into()), attempts: 1, gave_up: false, reason: "didn't reach the server".into() }
+        );
+
+        for _ in 1..FAILED_GIVE_UP_AFTER {
+            state.pending = Some(Pending { sha256: Some("aa".into()), ..pending(AGENT_VERSION, "99.0.0", false).unwrap() });
+            state.record_failure("99.0.0", "x", 0);
+        }
+        let report = state.failure_report().unwrap();
+        assert!(report.gave_up && report.attempts == FAILED_GIVE_UP_AFTER);
+
+        // an older agent's record: counted as once, build unknown (left out of the JSON)
+        let old: Failed = serde_json::from_str(r#"{"version": "99.0.0", "until": 5, "reason": "x"}"#).unwrap();
+        let report = UpdateState { pending: None, failed: Some(old) }.failure_report().unwrap();
+        assert!(report.attempts == 1 && !report.gave_up);
+        assert!(serde_json::to_value(&report).unwrap().get("sha256").is_none());
+
+        // a failure of the version that runs now is old news: a later update to it worked
+        state.failed.as_mut().unwrap().version = AGENT_VERSION.into();
+        assert_eq!(state.failure_report(), None);
+
+        // texts are cut to the server's limits (by characters, not bytes)
+        let long = UpdateState {
+            pending: None,
+            failed: Some(Failed { version: "9".repeat(40), until: 0, reason: "é".repeat(600), attempts: 2, sha256: Some("a".repeat(200)) }),
+        };
+        let report = long.failure_report().unwrap();
+        assert_eq!(report.version.chars().count(), REPORT_VERSION_MAX);
+        assert_eq!(report.reason.chars().count(), REPORT_REASON_MAX);
+        assert_eq!(report.sha256.unwrap().len(), REPORT_SHA256_MAX);
     }
 
     #[test]

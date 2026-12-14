@@ -219,7 +219,14 @@ visit the PCs again after the first `install`.
   side. Each service start also re-applies the service settings (recovery actions), so
   a newer agent brings its own service configuration along.
 - **Devices page:** shows each PC's agent version, with "-> version" while it differs
-  from the offered one.
+  from the offered one (its tooltip names the failures so far while the PC waits to try
+  again). A PC that **gave up** on the offered build shows **Update stopped** instead,
+  with the version, the number of failures and the last reason in the tooltip: each
+  heartbeat reports the failure recorded in `update.json` (`update_failed`), and the
+  server keeps it only while it still offers that build. It clears by itself once the
+  server offers another build or version, or the offer is withdrawn and made again (the
+  same rollout changes as above): the PC then tries again and its next heartbeat reports
+  nothing, or a new failure.
 - **Linux** (development, test PCs): the agent replaces its binary and restarts itself in
   the same process, without a watcher.
 
@@ -753,7 +760,9 @@ SMP; admins upload the installers there). Everything runs as SYSTEM, without a w
   back; failed ones are retried). One package at a time.
 - **How:** the package's detection rule says whether it's there (.msi: its product code;
   else a registry key under HKLM, a value of it, its data equal to a text or at least a
-  version, compared number by number; or a file). If something needs doing, the installer is
+  version, compared number by number; or a file, with a minimum version its file version,
+  from its version resource, compared the same way: a file without a version resource then
+  counts as not installed). If something needs doing, the installer is
   downloaded from SMP (signed, continues where it stopped; SMP lets a few PCs download at
   once and tells the others to wait), checked (size, SHA-256), and run:
   `msiexec /i <file> /qn /norestart /l*v <log>` plus the package's arguments, or the

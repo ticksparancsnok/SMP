@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 from sqlalchemy import ColumnElement, and_, delete, false, func, or_, select
 
+from smp.core import group_names
 from smp.core import roles as role_table
 from smp.core.api import ORMModel, Page
 from smp.core.config import get_settings
@@ -996,25 +997,51 @@ async def import_users(
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, result.model_dump())
 
     # Classes are matched whatever their case or accent form ("9.a" is the class 9.A, and a class the file spells in
-    # two ways is one class): an existing class keeps its name; a new one gets the file's first spelling.
+    # two ways is one class): an existing class keeps its name; a new one gets the file's first spelling. Two
+    # buildings may each have a class of the same name (smp/core/group_names.py), so a name is looked for only where
+    # the import goes: the classes that share a building with it, and the school-wide ones (or every class, for a
+    # school-wide import). More than one there (say 10.B of Main and 10.B of Annex, for an import into both): the rows
+    # that name it are refused, the file must not guess which one is meant.
     spelled: dict[str, str] = {}
     for r in new_rows:
         for c in r.classes:
             spelled.setdefault(name_key(c), unicodedata.normalize("NFC", c))
     groups: dict[str, Group] = {}  # by name_key
     if spelled:
+        if not dry_run and new_rows:
+            await group_names.lock(ctx.db, ctx.org_id)  # no other request makes one of these classes meanwhile
         ids: dict[str, uuid.UUID] = {}
-        for gid, gname in (await ctx.db.execute(
-            select(Group.id, Group.name).where(Group.org_id == ctx.org_id).order_by(Group.created_at, Group.id)
-        )).all():
-            if (k := name_key(gname)) in spelled and (k not in ids or gname == spelled[k]):  # the same spelling first
-                ids[k] = gid
+        ambiguous: set[str] = set()
+        for k, same in (await group_names.same_named(ctx.db, ctx.org_id, set(spelled))).items():
+            here = [g for g in same if group_names.overlap(g.building_ids, chosen)]
+            if len(here) > 1:  # left over from before names were per building ("10.b" and "10.B"): the spelling decides
+                here = [g for g in here if g.name == spelled[k]] or here
+            if len(here) > 1:
+                ambiguous.add(k)
+            elif here:
+                ids[k] = here[0].id
+        if ambiguous:
+            result = ImportResult(
+                dry_run=dry_run,
+                errors=[
+                    ImportIssue(
+                        row=r.row,
+                        error=f"there is more than one class {c!r} in the buildings of the import: import into one building",
+                        code="users.import_group_ambiguous",
+                        params={"group": c},
+                    )
+                    for r in new_rows
+                    for c in dict.fromkeys(r.classes)
+                    if name_key(c) in ambiguous
+                ],
+            )
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, result.model_dump())
         if ids:
             by_id = {g.id: g for g in (await ctx.db.execute(select(Group).where(Group.id.in_(ids.values())))).scalars()}
             groups = {k: by_id[i] for k, i in ids.items()}
     missing_groups = sorted((spelled[k] for k in spelled.keys() - groups.keys()), key=natural_key)
     if limit is not None:
-        # A manager can't put students into a class of another building (or a school-wide one).
+        # A manager can't put students into a class that reaches beyond their buildings (or a school-wide one).
         foreign = [g.name for g in groups.values() if not ({b.id for b in g.buildings} and {b.id for b in g.buildings} <= limit)]
         if foreign:
             result = ImportResult(

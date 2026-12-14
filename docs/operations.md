@@ -116,6 +116,14 @@ one of those in `.env`, run `./install.sh --local` rather than `docker compose u
 uses `.env` as before and leaves the files alone. The `frpc` container's health check now also checks that `frpc` is
 logged in to `frps` (a connection to its port), not only that it runs.
 
+**Upgrading to 1.1.2: room and class names per building.** Two buildings may now each have a room or a class of the
+same name (inside one building a name is still unique; a school-wide class shares its name with no other class). The
+upgrade changes no name, in SMP or in the domain: a class group that got a hex suffix in the domain keeps it. The user
+import now looks for a class only in the buildings it imports into (and among the school-wide ones), so a file that names
+a class of another building makes a new class instead of being refused. Going back to an older version (`./upgrade.sh
+--rollback` restores the database backup) is not affected; a database downgrade past this release by hand fails while two
+rooms or two classes share a name: rename one of each pair first.
+
 On the host of a **second domain controller** (a folder made by `./install.sh --replica-dc`,
 `SMP_DC_ROLE=replica` in `.env`) `./upgrade.sh` does a shorter job: the same download,
 comparison and file replacement (the replaced files are kept in `backups/`), then only
@@ -290,9 +298,10 @@ The public name needs a certificate that browsers and the PCs already trust (a s
 **Removing a school** (one that leaves the stack): `docker compose exec server smp unit remove --slug <slug>
 --confirm <slug>` erases it from the database (its users, devices, policies, settings and its audit log) and its
 uploaded installers, and prints what is left to do outside the database: stop and remove its containers, run
-`tools/units.sh`, restart the server, remove its volumes and `secrets/units/<slug>/`. Only the school added last
-can be removed (the schools' docker networks are numbered in the order they were added), never the install's own
-one or the only one. Backups made before keep its data until they are pruned.
+`tools/units.sh`, restart the server, remove its volumes and `secrets/units/<slug>/`. Any school can be removed
+except the install's own one (the one `.env` describes) and the only one; the other schools keep their docker
+networks (each has a number of its own; the next school added takes the free one). Backups made before keep its
+data until they are pruned.
 
 ## Second domain controller
 
@@ -382,7 +391,11 @@ screens on the **Monitoring** page, while the page is open; the PCs show an SMP 
 icon all the time, in colour while their screen is being viewed. After that first
 install the agents update themselves to the version SMP offers (it comes with every SMP
 update; **Settings → Device agents** can switch it off), and reconnect by themselves
-when SMP was away. **Delete** on a PC's row, `smp-agent.exe uninstall` and the **Uninstall** button of
+when SMP was away. A PC on which the new version keeps failing to start goes back to its
+own and, after 5 failures in a row, stops trying that build: **Devices** then shows
+**Update stopped** on it (the tooltip has the reason). It tries again once SMP offers
+another build, or when you switch automatic updates off and on again (or take the PC out
+of the pilots and back). **Delete** on a PC's row, `smp-agent.exe uninstall` and the **Uninstall** button of
 the Start-menu entry **SMP Agent** remove it completely: the PC leaves SMP's domain, gets its own DNS
 back, the agent and its files go, and SMP removes the device and its computer account (**Retire**
 keeps the agent). See [agent/README.md](../agent/README.md).

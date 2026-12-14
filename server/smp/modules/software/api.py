@@ -142,10 +142,16 @@ class RegistryDetection(BaseModel):
 
 class FileDetection(BaseModel):
     """Installed = this file exists. %ProgramFiles%, %ProgramFiles(x86)%, %SystemRoot%
-    and the like are expanded on the computer."""
+    and the like are expanded on the computer. With `min_version`: and its file version (the
+    one in its version resource, as Explorer's Details tab shows it) is at least that one,
+    compared number by number like `at_least`, so an older copy someone put there by hand
+    is upgraded instead of being taken for the package. A file without a version resource
+    then counts as not installed. An agent from before `min_version` existed ignores it and
+    only checks that the file exists."""
 
     type: Literal["file"]
     path: OneLine = Field(min_length=4, max_length=500, pattern=r"^([A-Za-z]:\\|%[A-Za-z0-9_()]+%\\)")
+    min_version: OneLine | None = Field(None, max_length=255, pattern=r"\d")  # a version: at least one digit
 
 
 Detection = Annotated[MsiDetection | RegistryDetection | FileDetection, Field(discriminator="type")]

@@ -16,7 +16,7 @@
     smp unit add --slug a --name "X" --hostname a.smp.tools [--ad-domain --netbios --dc-ip --tunnel-subnet --timezone]
                                       add a school to this server (several share one stack, one host name each)
     smp unit list                     the schools on this server
-    smp unit remove --slug b --confirm b   erase a school and all its data (the newest one only)
+    smp unit remove --slug b --confirm b   erase a school and all its data (not the install's own; the others keep their networks)
     smp unit set-hostname --slug a --hostname a.smp.tools | --clear
                                       give a school its host name (the first one needs it before `unit add`), or change it
     smp unit compose [--network-base 172.30.0.0/16] [--list]
@@ -115,7 +115,7 @@ async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-
         RoleAssignment,
         User,
     )
-    from smp.core.orgs import UNIT_SLUG_RE, UNIT_SLUG_RULE  # ruff: ignore[import-outside-top-level]
+    from smp.core.orgs import UNIT_SLUG_RE, UNIT_SLUG_RULE, assign_unit_net_indexes  # ruff: ignore[import-outside-top-level]
     from smp.core.otp import set_otp  # ruff: ignore[import-outside-top-level]
     from smp.core.passwords import password_problem  # ruff: ignore[import-outside-top-level]
     from smp.core.security import (  # ruff: ignore[import-outside-top-level]
@@ -155,6 +155,7 @@ async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-
             org = Organization(slug=slug, name=name, timezone=args.timezone)  # ruff: ignore[line-too-long]
             s.add(org)
             await s.flush()
+            await assign_unit_net_indexes(s)  # its docker network's number (smp unit add does the same)
             # Keep the "school name" setting (Settings page) in step with the organization.  # ruff: ignore[line-too-long]
             s.add(ModuleSetting(org_id=org.id, module="core", data=CoreSettings(school_name=name).model_dump(mode="json")))  # ruff: ignore[line-too-long]
             if not args.machine:
@@ -213,7 +214,14 @@ async def _unit_add(args) -> None:
     from smp.core.config import get_settings  # ruff: ignore[import-outside-top-level]
     from smp.core.core_module import CoreSettings  # ruff: ignore[import-outside-top-level]
     from smp.core.models import AuditLog, ModuleSetting, Organization  # ruff: ignore[import-outside-top-level]
-    from smp.core.orgs import UNIT_SLUG_RE, UNIT_SLUG_RULE, host_name, iter_orgs, unit_of  # ruff: ignore[import-outside-top-level]
+    from smp.core.orgs import (  # ruff: ignore[import-outside-top-level]
+        UNIT_SLUG_RE,
+        UNIT_SLUG_RULE,
+        assign_unit_net_indexes,
+        host_name,
+        iter_orgs,
+        unit_of,
+    )
     from smp.modules import build_registry  # ruff: ignore[import-outside-top-level]
 
     settings = get_settings()
@@ -285,6 +293,7 @@ async def _unit_add(args) -> None:
                                ad_domain=ad_domain, ad_netbios=netbios, dc_ip=dc_ip)
             s.add(org)
             await s.flush()
+            await assign_unit_net_indexes(s)  # the lowest network number free (one a removed unit left, or the next)
             if tunnel_net is not None:
                 s.add(ModuleSetting(org_id=org.id, module="tunnel", data={"subnet": str(tunnel_net)}))
             s.add(ModuleSetting(org_id=org.id, module="core", data=CoreSettings(school_name=name).model_dump(mode="json")))
@@ -406,20 +415,22 @@ async def _modules(args) -> None:
         await db.dispose_engine()
 
 
-async def _load_unit_facts() -> list[tuple[Organization, str | None]]:
-    """Every unit, oldest first, with the tunnel subnet its tunnel settings name (None: none)."""
+async def _load_unit_facts(*, number: bool = False) -> list[tuple[Organization, str | None]]:
+    """Every unit, oldest first, with the tunnel subnet its tunnel settings name (None: none). `number`: first store a
+    network number for each unit that has none (orgs.assign_unit_net_indexes), as `smp unit compose` needs."""
     from smp.core import db  # ruff: ignore[import-outside-top-level]
     from smp.core.models import ModuleSetting  # ruff: ignore[import-outside-top-level]
-    from smp.core.orgs import iter_orgs  # ruff: ignore[import-outside-top-level]
+    from smp.core.orgs import assign_unit_net_indexes, iter_orgs  # ruff: ignore[import-outside-top-level]
 
     db.init_engine()
     try:
         async with db.sessionmaker()() as s:
             out: list[tuple[Organization, str | None]] = []
-            for o in await iter_orgs(s):
+            for o in await (assign_unit_net_indexes(s) if number else iter_orgs(s)):
                 row = await s.get(ModuleSetting, (o.id, "tunnel"))
                 raw = ((row.data if row else None) or {}).get("subnet")
                 out.append((o, (str(raw).strip() or None) if raw else None))
+            await s.commit()
             return out
     finally:
         await db.dispose_engine()
@@ -427,11 +438,11 @@ async def _load_unit_facts() -> list[tuple[Organization, str | None]]:
 
 async def _unit_remove(args) -> None:
     """Erase a unit (school) and everything SMP holds for it: users, devices, policies, settings, its audit log (a
-    departing school's data, which the host must erase), and its uploaded installers. Only the newest unit: the units'
-    docker networks are numbered in the order they were added (plan_units), so removing an older one would move the
-    networks of those after it. Never the install's own unit (the one .env describes, with the main file's DC), nor
-    the only one. What lives outside the database (its containers, volumes and secrets/units/<slug>/) is printed as
-    the next steps; backups made before keep its data until they expire."""
+    departing school's data, which the host must erase), and its uploaded installers. Any unit but the install's own (the
+    one .env describes, with the main file's DC) and the only one: each unit's docker network has a number of its own
+    (Organization.unit_net_index, plan_units), so the other units keep theirs, and the next unit added takes the free
+    one. What lives outside the database (its containers, volumes and secrets/units/<slug>/) is printed as the next
+    steps; backups made before keep its data until they expire."""
     import shutil  # ruff: ignore[import-outside-top-level]
 
     from sqlalchemy import text  # ruff: ignore[import-outside-top-level]
@@ -457,9 +468,11 @@ async def _unit_remove(args) -> None:
                 sys.exit("this is the only unit: remove SMP itself instead (./uninstall.sh)")
             if env_unit(orgs) == slug:
                 sys.exit(f"unit {slug!r} is the install's own (the one .env describes, with the main domain controller): it can't be removed")
-            if org is not orgs[-1]:
-                sys.exit(f"only the newest unit ({orgs[-1].slug}) can be removed: the units' docker networks are numbered in the "
-                         "order they were added, so removing an older one would move the networks of the units after it")
+            # The install's own unit is the oldest one without a domain of its own. Every unit older than it has a domain,
+            # so removing any other unit can't make a different one the install's own (which would hand the main DC and
+            # .env to another school). Checked anyway, so a change to that rule can't do it unnoticed.
+            if env_unit([o for o in orgs if o is not org]) != env_unit(orgs):
+                sys.exit(f"removing unit {slug!r} would make another unit the install's own (the one .env describes): not removed")
             org_id = org.id
             # The audit log is append-only; its rows go with their unit only through this escape hatch.
             await s.execute(text("SET LOCAL smp.audit_purge = 'on'"))
@@ -505,7 +518,7 @@ async def _unit_list(_args) -> None:
 # What the compose file can take: 'dns-sinkhole-' + slug stays one DNS label (63). Wider than orgs.UNIT_SLUG_RE, the rule for
 # new units, so a unit made before that rule keeps working.
 _COMPOSE_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?$")
-UNIT_NETWORK_BASE = "172.30.0.0/16"  # unit i's network is the i-th /28 of it (stable: units are only ever appended)
+UNIT_NETWORK_BASE = "172.30.0.0/16"  # a unit's network is the n-th /28 of it, n its stored `unit_net_index`
 UNIT_NETWORK_PREFIX = 28
 _NO_NETBIOS = "no NetBIOS name"
 
@@ -520,6 +533,7 @@ class UnitFacts:
     netbios: str
     dc_ip: str
     tunnel_subnet: str | None
+    net_index: int | None = None  # Organization.unit_net_index; None: the lowest free one (orgs.fill_net_indexes)
 
 
 @dataclass(frozen=True)
@@ -538,7 +552,10 @@ class UnitPlan:
 def plan_units(units: list[UnitFacts], base: str = UNIT_NETWORK_BASE) -> tuple[list[UnitPlan], list[str]]:
     """The units' plans (in the given order, oldest first) and warnings. Raises ValueError for what must
     stop the generator (a bad slug, no room in the network base, overlapping networks). Fewer than two
-    units: nothing (a single-unit install is the main file's)."""
+    units: nothing (a single-unit install is the main file's). Unit u's network is the `u.net_index`-th /28
+    of `base`: a number stored with the unit, not its position, so removing a unit moves no other unit's
+    network (its number is left free for the next unit added)."""
+    from smp.core.orgs import fill_net_indexes  # ruff: ignore[import-outside-top-level]
     from smp.modules.tunnel import allocator  # ruff: ignore[import-outside-top-level]
 
     if len(units) < 2:
@@ -553,13 +570,23 @@ def plan_units(units: list[UnitFacts], base: str = UNIT_NETWORK_BASE) -> tuple[l
         raise ValueError(f"--network-base: {e}") from e
     if not isinstance(parent, ipaddress.IPv4Network) or not parent.is_private or parent.prefixlen > UNIT_NETWORK_PREFIX:
         raise ValueError(f"--network-base: a private IPv4 network of at least a /{UNIT_NETWORK_PREFIX}")
-    if len(units) > 2 ** (UNIT_NETWORK_PREFIX - parent.prefixlen):
-        raise ValueError(f"--network-base {parent} has room for {2 ** (UNIT_NETWORK_PREFIX - parent.prefixlen)} units, not {len(units)}")
+    room = 2 ** (UNIT_NETWORK_PREFIX - parent.prefixlen)
+    if len(units) > room:
+        raise ValueError(f"--network-base {parent} has room for {room} units, not {len(units)}")
+    # (the stored numbers are unique in the database; a missing one, of a unit not numbered yet, is filled in here
+    # by the rule the CLI stores it with, so what is printed now is what that unit keeps)
+    indexes = fill_net_indexes([u.net_index for u in units])
+    if len(set(indexes)) != len(indexes):
+        raise ValueError("two units have the same network number")
+    for u, i in zip(units, indexes, strict=True):
+        if not 0 <= i < room:
+            raise ValueError(f"unit {u.slug}: its network is /{UNIT_NETWORK_PREFIX} number {i} of the --network-base, which "
+                             f"has room for {room} (numbers 0 to {room - 1}): use a larger --network-base")
     size = 2 ** (32 - UNIT_NETWORK_PREFIX)
     warnings: list[str] = []
     env_slug = next((u.slug for u in units if not u.ad_domain), None)  # the unit that is the main file's
     plans: list[UnitPlan] = []
-    for i, u in enumerate(units):
+    for i, u in zip(indexes, units, strict=True):
         net = ipaddress.IPv4Network((int(parent.network_address) + i * size, UNIT_NETWORK_PREFIX))
         tunnel = None
         if u.tunnel_subnet:
@@ -683,8 +710,8 @@ def render_units_compose(plans: list[UnitPlan]) -> dict:  # pyright: ignore[repo
 
 async def _unit_compose(args) -> None:
     """Print docker-compose.units.yml (YAML, or JSON without PyYAML), or with --list one line per unit."""
-    facts = [UnitFacts(o.slug, o.hostname or "", o.ad_domain or "", o.ad_netbios or "", o.dc_ip or "", subnet)
-             for o, subnet in await _load_unit_facts()]
+    facts = [UnitFacts(o.slug, o.hostname or "", o.ad_domain or "", o.ad_netbios or "", o.dc_ip or "", subnet, o.unit_net_index)
+             for o, subnet in await _load_unit_facts(number=True)]
     try:
         plans, warnings = plan_units(facts, args.network_base)
     except ValueError as e:
@@ -1189,7 +1216,8 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     ua.add_argument("--timezone", default="Europe/Budapest", type=_timezone)
     ua.set_defaults(func=lambda a: asyncio.run(_unit_add(a)))
     un.add_parser("list", help="the schools on this server").set_defaults(func=lambda a: asyncio.run(_unit_list(a)))
-    ur = un.add_parser("remove", help="erase a school and everything SMP holds for it (the newest one only)")
+    ur = un.add_parser("remove", help="erase a school and everything SMP holds for it (any but the install's own and the last one; "
+                                       "the other schools keep their docker networks)")
     ur.add_argument("--slug", required=True)
     ur.add_argument("--confirm", default="", help="the same slug again: nothing can be undone")
     ur.set_defaults(func=lambda a: asyncio.run(_unit_remove(a)))

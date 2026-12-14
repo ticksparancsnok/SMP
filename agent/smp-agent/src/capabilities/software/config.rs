@@ -103,8 +103,17 @@ pub enum Detection {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at_least: Option<String>,
     },
-    /// This file exists (%VARIABLES% are expanded).
-    File { path: String },
+    /// This file exists (%VARIABLES% are expanded); with `min_version`, its version (the
+    /// file version in its version resource, as Explorer's Details tab shows it) is at least
+    /// that one (plan::file_rule_matches), so an older copy someone put there by hand isn't
+    /// taken as the package. An agent from before `min_version` ignores it: file exists.
+    File {
+        path: String,
+        /// Left out of the JSON when unset: the package's fingerprint (mod.rs, recipe)
+        /// stays what it was before this rule existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_version: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -341,7 +350,16 @@ pub mod tests {
         assert_eq!(serde_json::to_value(parse(old.clone())).unwrap(), old);
         assert_eq!(
             parse(serde_json::json!({"type": "file", "path": "%ProgramFiles%\\X\\x.exe"})),
-            Detection::File { path: "%ProgramFiles%\\X\\x.exe".into() }
+            Detection::File { path: "%ProgramFiles%\\X\\x.exe".into(), min_version: None }
         );
+        assert_eq!(
+            parse(serde_json::json!({"type": "file", "path": "C:\\X\\x.exe", "min_version": "3.0.21"})),
+            Detection::File { path: "C:\\X\\x.exe".into(), min_version: Some("3.0.21".into()) }
+        );
+        // a file rule without min_version (absent or null) writes back exactly as before
+        let old = serde_json::json!({"type": "file", "path": "C:\\X\\x.exe"});
+        assert_eq!(serde_json::to_value(parse(old.clone())).unwrap(), old);
+        let null = serde_json::json!({"type": "file", "path": "C:\\X\\x.exe", "min_version": null});
+        assert_eq!(serde_json::to_value(parse(null)).unwrap(), old);
     }
 }

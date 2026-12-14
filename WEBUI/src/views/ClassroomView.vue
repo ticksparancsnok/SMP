@@ -32,13 +32,15 @@ import type {
 import Modal from '../components/Modal.vue'
 import RemoteControl from '../components/RemoteControl.vue'
 import RoomAllowedSites from '../components/RoomAllowedSites.vue'
-import { fmtRelative } from '../format'
+import { fmtRelative, roomLabels } from '../format'
 import { createFrameLoader } from '../frameLoader'
 import { t } from '../i18n'
 import { can, hasModule } from '../session'
 import { serverNow } from '../serverClock'
 
 const rooms = ref<ClassroomRoom[]>([])
+// A teacher may have rooms of the same name in two buildings: such rooms are told apart by their building.
+const roomLabel = computed(() => roomLabels(rooms.value))
 const roomId = ref<string>(localStorageGet('smp.classroom.room') ?? '')
 const view = ref<ClassroomRoomView | null>(null)
 const live = ref<Record<string, WatchDevice>>({})
@@ -486,7 +488,7 @@ async function setMode(mode: 'auto' | 'grid') {
       <label for="classroom-room">{{ t('common.room') }}</label>
       <select id="classroom-room" v-model="roomId">
         <option v-for="r in rooms" :key="r.id" :value="r.id">
-          {{ t('classroom.room_option', { name: r.name, online: r.online, total: r.devices }) }}
+          {{ t('classroom.room_option', { name: roomLabel.get(r.id) ?? r.name, online: r.online, total: r.devices }) }}
         </option>
       </select>
     </div>
@@ -686,7 +688,7 @@ async function setMode(mode: 'auto' | 'grid') {
   </Teleport>
 
   <RemoteControl v-if="controlling" :device="controlling" @close="controlling = null" />
-  <RoomAllowedSites v-if="allowedOpen && view" :room-id="roomId" :room-name="view.name" @close="allowedOpen = false" />
+  <RoomAllowedSites v-if="allowedOpen && view" :room-id="roomId" :room-name="roomLabel.get(roomId) ?? view.name" @close="allowedOpen = false" />
 
   <Modal v-if="lockTarget" :title="lockTarget.device
            ? t('classroom.lock_title_one', { hostname: lockTarget.device.hostname })

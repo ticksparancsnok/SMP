@@ -376,6 +376,7 @@ async def test_tokens_die_when_an_admin_is_lowered_to_unit_manager(app, admin):
 async def test_manager_import_goes_to_own_building(app, admin):
     A, B, *_ = await school(admin)
     await admin.post(G, json={"name": "9.A", "kind": "class", "building_ids": [B]})
+    await admin.post(G, json={"name": "9.B", "kind": "class", "building_ids": [A, B]})
     async with login_scoped(app, "mgrA", [{"role": "manager", "building_id": A}]) as m:
         data = xlsx([("Kiss Péter", "kiss.peter", "10.A"), ("Nagy Anna", "nagy.anna", "10.A")])
         assert (await post_import(m, data, building_ids=B)).status_code == 403  # another building
@@ -385,12 +386,17 @@ async def test_manager_import_goes_to_own_building(app, admin):
         assert users["kiss.peter"]["roles"] == [{"role": "student", "room_id": None, "building_id": A}]
         assert users["kiss.peter"]["groups"][0]["name"] == "10.A"
         # the class the file created belongs to the manager's building ...
-        assert [g["building_ids"] for g in (await m.get(G)).json()] == [[A]]
-        # ... and one that lives elsewhere is refused (nothing written)
-        r = await post_import(m, xlsx([("Új Diák", "uj.diak", "9.A")]))
+        assert {g["name"]: g["building_ids"] for g in (await m.get(G)).json()}["10.A"] == [A]
+        # ... one that reaches beyond their buildings is refused (nothing written) ...
+        r = await post_import(m, xlsx([("Új Diák", "uj.diak", "9.B")]))
         assert r.status_code == 422 and r.json()["detail"]["errors"][0]["code"] == "users.import_group_out_of_scope"
         assert names(await admin.get(U, params={"q": "uj.diak"})) == set()
-    assert await audit_buildings("core.user.import") == [[A]]
+        # ... and another building's class of the same name is not theirs: A gets its own 9.A
+        r = await post_import(m, xlsx([("Régi Diák", "regi.diak", "9.A")]))
+        assert r.status_code == 200 and r.json()["groups_created"] == ["9.A"], r.text
+    nine_a = sorted(g["building_ids"] for g in (await admin.get(G)).json() if g["name"] == "9.A")
+    assert nine_a == sorted([[A], [B]])
+    assert await audit_buildings("core.user.import") == [[A], [A]]
 
 
 async def test_manager_import_may_pick_a_subset_of_their_buildings(app, admin):

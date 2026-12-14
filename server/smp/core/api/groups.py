@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, func, select
 
+from smp.core import group_names
 from smp.core import roles as role_table
 from smp.core.api import ORMModel
 from smp.core.api.users import group_visible, users_in_buildings, visible_user_buildings
@@ -192,6 +193,19 @@ def _check_name(name: str, current: str | None = None) -> None:
         raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "groups.name_comma", "a group name can't contain a comma")
 
 
+async def _check_name_free(ctx: Ctx, name: str, buildings: set[uuid.UUID], own_id: uuid.UUID | None = None) -> None:
+    """Two buildings may each have a class of the same name, one building may not (nor may a school-wide group share
+    its name with any other): smp/core/group_names.py. The caller holds group_names.lock. Not told: which group has
+    the name (it may be one the caller can't see)."""
+    if await group_names.clashes(ctx.db, ctx.org_id, name, buildings, own_id):
+        raise AppError(
+            status.HTTP_409_CONFLICT,
+            "groups.name_taken",
+            f"a group named {name!r} already exists in one of these buildings or school-wide",
+            name=name,
+        )
+
+
 async def _lock(ctx: Ctx, acc: _Access, g: Group) -> None:
     """Lock the group's row until the commit and read it again: two replacements of its members, teachers or
     buildings run one after the other instead of merging, and the edit right is decided on what is stored now."""
@@ -237,6 +251,8 @@ async def create_group(body: GroupIn, ctx: Ctx = Depends(require(GROUPS_WRITE, a
     acc = _Access(ctx)
     _check_name(body.name)
     buildings = await acc.buildings_for(body.building_ids)
+    await group_names.lock(ctx.db, ctx.org_id)
+    await _check_name_free(ctx, body.name, buildings)
     g = Group(org_id=ctx.org_id, **body.model_dump(exclude={"building_ids"}))
     ctx.db.add(g)
     await ctx.db.flush()
@@ -268,8 +284,10 @@ async def get_group(group_id: uuid.UUID, ctx: Ctx = Depends(require(GROUPS_READ,
 async def update_group(group_id: uuid.UUID, body: GroupUpdate, ctx: Ctx = Depends(require(GROUPS_WRITE, any_room=True))):
     acc = _Access(ctx)
     g = await acc.load(group_id, edit=True)
-    await _lock(ctx, acc, g)
     changes = body.model_dump(exclude_unset=True, exclude={"building_ids"})
+    if "name" in changes or body.building_ids is not None:
+        await group_names.lock(ctx.db, ctx.org_id)  # before the group's row (see group_names.lock)
+    await _lock(ctx, acc, g)
     if "name" in changes:
         _check_name(changes["name"], g.name)
     before = _buildings(g)
@@ -277,6 +295,9 @@ async def update_group(group_id: uuid.UUID, body: GroupUpdate, ctx: Ctx = Depend
     after = before
     if body.building_ids is not None:
         after = await acc.buildings_for(body.building_ids)
+    if ("name" in changes and changes["name"] != g.name) or after != before:
+        await _check_name_free(ctx, changes.get("name", g.name), after, own_id=g.id)
+    if body.building_ids is not None:
         moved = await _set_buildings(ctx, g, after)
         if moved:
             changes["building_ids"] = sorted(map(str, after))

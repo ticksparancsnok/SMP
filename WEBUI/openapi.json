@@ -7151,6 +7151,16 @@
       ],
       "title": "Route"
      },
+     "update_failed": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/UpdateFailedOut"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
      "notes": {
       "type": "string",
       "title": "Notes"
@@ -7672,6 +7682,18 @@
       "minLength": 4,
       "pattern": "^([A-Za-z]:\\\\|%[A-Za-z0-9_()]+%\\\\)",
       "title": "Path"
+     },
+     "min_version": {
+      "anyOf": [
+       {
+        "type": "string",
+        "maxLength": 255
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Min Version"
      }
     },
     "type": "object",
@@ -7680,7 +7702,7 @@
      "path"
     ],
     "title": "FileDetection",
-    "description": "Installed = this file exists. %ProgramFiles%, %ProgramFiles(x86)%, %SystemRoot%\nand the like are expanded on the computer."
+    "description": "Installed = this file exists. %ProgramFiles%, %ProgramFiles(x86)%, %SystemRoot%\nand the like are expanded on the computer. With `min_version`: and its file version (the\none in its version resource, as Explorer's Details tab shows it) is at least that one,\ncompared number by number like `at_least`, so an older copy someone put there by hand\nis upgraded instead of being taken for the package. A file without a version resource\nthen counts as not installed. An agent from before `min_version` existed ignores it and\nonly checks that the file exists."
    },
    "FleetVersion": {
     "properties": {
@@ -10127,6 +10149,11 @@
       "type": "string",
       "title": "Name"
      },
+     "building": {
+      "type": "string",
+      "title": "Building",
+      "default": ""
+     },
      "devices": {
       "type": "integer",
       "title": "Devices"
@@ -11791,6 +11818,35 @@
      "kind"
     ],
     "title": "UnmanagedOut"
+   },
+   "UpdateFailedOut": {
+    "properties": {
+     "version": {
+      "type": "string",
+      "title": "Version"
+     },
+     "attempts": {
+      "type": "integer",
+      "title": "Attempts"
+     },
+     "gave_up": {
+      "type": "boolean",
+      "title": "Gave Up"
+     },
+     "reason": {
+      "type": "string",
+      "title": "Reason"
+     }
+    },
+    "type": "object",
+    "required": [
+     "version",
+     "attempts",
+     "gave_up",
+     "reason"
+    ],
+    "title": "UpdateFailedOut",
+    "description": "The agent update that failed to come up on the PC, as its agent reports it; only while SMP still offers that\nbuild. gave_up: the PC stopped trying it (until another build is offered, or the offer is withdrawn and made\nagain)."
    },
    "UserCreate": {
     "properties": {

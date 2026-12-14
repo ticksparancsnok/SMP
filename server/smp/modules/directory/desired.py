@@ -228,15 +228,39 @@ def build(snap: Snapshot, ctx: BuildContext) -> Desired:  # noqa: PLR0915
                                      naming.cut_utf16(f"{naming.role_plural(role)} of the building {b.name}", 1000),
                                      frozenset(by_building_role.get((b.id, role), ()))))
 
+    # Class groups all sit in OU=Groups, while two buildings may each have a "10.B": the newer one is told apart by its
+    # building ("10.B (Annex)"), or by ` (<hex>)` when that is taken too (or it is school-wide). A group keeps the name
+    # it has in the directory (any of those forms) while its plain name is someone else's: an upgrade, or a third
+    # class of the name, renames nobody.
+    building_names = {b.id: b.name for b in buildings}
     class_alloc = naming.NameAllocator()
+    class_forms: dict[uuid.UUID, tuple[str, tuple[str, ...]]] = {}  # the plain name, the building-suffixed one
+    kept: dict[uuid.UUID, str] = {}  # a suffixed name the group has in the directory already
     for g in snap.groups:
-        keep(class_alloc, KIND_GROUP, f"g:{g.id}", str(g.id), OU_GROUPS, naming.clean_rdn(g.name))
+        plain = naming.clean_rdn(g.name)
+        named = naming.with_buildings(plain, sorted((building_names[b] for b in g.building_ids if b in building_names),
+                                                    key=lambda n: (n.casefold(), n)))
+        class_forms[g.id] = (plain, (named,) if named else ())
+        cur = ctx.current.get((KIND_GROUP, f"g:{g.id}"))
+        if cur is None or cur[0] != OU_GROUPS:
+            continue
+        for form in (plain, *class_forms[g.id][1], *naming.hex_forms(plain, str(g.id))):
+            if naming.rdn_key(cur[1]) == naming.rdn_key(form):
+                class_alloc.claim(form, str(g.id))
+                if form != plain:
+                    kept[g.id] = form
+                break
     for g in sorted(snap.groups, key=lambda g: (g.created_at, g.id)):
         if (sam := group_sam(naming.class_group_sam(g.id), f"group {g.name!r}", f"g:{g.id}")) is None:
             continue
+        plain, alternatives = class_forms[g.id]
+        own = kept.get(g.id)
+        if own is not None and not class_alloc.free_for(plain, str(g.id)) and class_alloc.free_for(own, str(g.id)):
+            cn = class_alloc.take(own, str(g.id))
+        else:
+            cn = class_alloc.take(plain, str(g.id), alternatives=alternatives)
         description = g.name + (f": {g.description}" if g.description else "")
-        out.groups.append(DGroup(f"g:{g.id}", "group", OU_GROUPS, class_alloc.take(naming.clean_rdn(g.name), str(g.id)),
-                                 sam, naming.cut_utf16(description, 1000),
+        out.groups.append(DGroup(f"g:{g.id}", "group", OU_GROUPS, cn, sam, naming.cut_utf16(description, 1000),
                                  frozenset(user_keys[m] for m in g.member_ids if m in user_keys)))
 
     # ---- computers: where the account of each device belongs; the OU of its room (under its building) or Unassigned

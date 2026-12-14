@@ -24,6 +24,7 @@ use crate::core::presence::PresenceProbe;
 use crate::core::route::{self, Route, RouteResolver, Routes, Why};
 use crate::core::sysinfo::SysInfo;
 use crate::core::tls::{client_config, PinningVerifier};
+use crate::core::update::UpdateFailedReport;
 
 /// [agent] version of Version.toml in the repository root, compiled in by build.rs.
 pub const AGENT_VERSION: &str = env!("SMP_AGENT_VERSION");
@@ -168,6 +169,11 @@ pub struct HeartbeatIn {
     /// Left out when there is no hybrid (the server named no LAN address): unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<&'static str>,
+    /// The last update that didn't come up (core/update.rs, `failed`): the Devices page shows
+    /// a PC that stopped trying a build. Left out when there is none, which also tells the
+    /// server to forget an earlier report; older servers ignore it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_failed: Option<UpdateFailedReport>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -890,6 +896,7 @@ mod tests {
             user_sid: user_sid.map(str::to_string),
             user_local_admin: None,
             route: None,
+            update_failed: None,
         }
     }
 
@@ -924,6 +931,25 @@ mod tests {
         assert_eq!(serde_json::to_value(&body).unwrap()["route"], "lan");
         body.route = Some(Route::Public.label());
         assert_eq!(serde_json::to_value(&body).unwrap()["route"], "public");
+    }
+
+    #[test]
+    fn the_heartbeat_carries_a_failed_update_only_when_there_is_one() {
+        let json = serde_json::to_value(heartbeat(None)).unwrap();
+        assert!(json.get("update_failed").is_none(), "none: the field is omitted, not null");
+
+        let mut body = heartbeat(None);
+        body.update_failed = Some(UpdateFailedReport {
+            version: "1.2.0".into(),
+            sha256: Some("ab".into()),
+            attempts: 5,
+            gave_up: true,
+            reason: "didn't reach the server".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(&body).unwrap()["update_failed"],
+            serde_json::json!({"version": "1.2.0", "sha256": "ab", "attempts": 5, "gave_up": true, "reason": "didn't reach the server"})
+        );
     }
 
     // ---- hybrid HTTPS, with real TLS on loopback (the public name is "localhost") ----

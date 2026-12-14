@@ -10,14 +10,16 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { api, errorText } from '../api/client'
 import type { components } from '../api/schema'
 import type { Device, Page, Room } from '../api/types'
-import { fmtRelative } from '../format'
+import { fmtRelative, roomLabels } from '../format'
 import { t } from '../i18n'
 import { canAnywhere } from '../session'
 import RemotePicker from './RemotePicker.vue'
 
 type Rollout = components['schemas']['RolloutOut']
 
-defineProps<{ rooms: Room[] }>()
+const props = defineProps<{ rooms: Room[] }>()
+// Two buildings may each have a room of the same name: such rooms are told apart by their building.
+const roomLabel = computed(() => roomLabels(props.rooms))
 
 const canManage = computed(() => canAnywhere('agent.rollout.manage'))
 const data = ref<Rollout | null>(null)
@@ -105,7 +107,7 @@ function promote() {
             :class="{ info: form.roomIds.includes(r.id) }"
             :style="{ cursor: canManage ? 'pointer' : 'default' }"
           >
-            <input type="checkbox" :checked="form.roomIds.includes(r.id)" :disabled="!canManage" style="display: none" @change="toggle(form.roomIds, r.id)" />{{ r.name }}
+            <input type="checkbox" :checked="form.roomIds.includes(r.id)" :disabled="!canManage" style="display: none" @change="toggle(form.roomIds, r.id)" />{{ roomLabel.get(r.id) ?? r.name }}
           </label>
         </div>
       </div>
@@ -144,7 +146,7 @@ function promote() {
           <tbody>
             <tr v-for="d in data.pilot_devices" :key="d.id">
               <td :data-label="t('devices.device')"><strong class="mono nowrap">{{ d.hostname }}</strong></td>
-              <td :data-label="t('common.room')">{{ rooms.find((r) => r.id === d.room_id)?.name ?? '–' }}</td>
+              <td :data-label="t('common.room')">{{ (d.room_id && roomLabel.get(d.room_id)) || '–' }}</td>
               <td class="mono nowrap" :data-label="t('rollout.agent_version')">{{ d.agent_version ?? '–' }}</td>
               <td :data-label="t('devices.last_seen')">{{ fmtRelative(d.last_seen_at) }}</td>
               <td :data-label="t('rollout.on_current')"><span class="badge" :class="d.on_current_build ? 'ok' : 'warning'">{{ d.on_current_build ? '✓' : '✗' }}</span></td>

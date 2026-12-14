@@ -20,6 +20,9 @@ const SERVER_KEYS = [
   'audit.action.domainjoin.retry_leave',
   'audit.action.core.user.export',
   'audit.action.core.user.credentials_export',
+  'code.rooms.name_taken',
+  'code.groups.name_taken',
+  'code.users.import_group_ambiguous',
 ]
 
 describe('translations of server keys', () => {

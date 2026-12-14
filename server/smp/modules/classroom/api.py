@@ -190,6 +190,8 @@ async def put_screen_state(request: Request):
 class RoomSummary(BaseModel):
     id: uuid.UUID
     name: str
+    # The room's building ("" for none): two buildings may each have a room of the same name.
+    building: str = ""
     devices: int
     online: int
 
@@ -207,7 +209,8 @@ async def list_rooms(ctx: Ctx = Depends(require(VIEW, any_room=True))):
                                                                Device.agent_id.is_not(None)))
         online = await ctx.db.scalar(select(func.count()).where(Device.org_id == ctx.org_id, Device.room_id == room.id,
                                                                 Device.agent_id.is_not(None), Device.last_seen_at >= since))
-        out.append(RoomSummary(id=room.id, name=room.name, devices=total or 0, online=online or 0))
+        out.append(RoomSummary(id=room.id, name=room.name, building=room.building.name if room.building else "",
+                               devices=total or 0, online=online or 0))
     return out
 
 

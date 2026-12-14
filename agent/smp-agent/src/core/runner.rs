@@ -310,6 +310,7 @@ impl Agent {
                 user_sid: presence.sid.clone(),
                 user_local_admin: presence.user.as_ref().and_then(|_| console_user_local_admin()),
                 route: self.client.route_label(),
+                update_failed: update::failure_report(&self.state_dir()),
             };
             sent += 1;
             let (client, answers_tx, number) = (self.client.clone(), answers_tx.clone(), sent);

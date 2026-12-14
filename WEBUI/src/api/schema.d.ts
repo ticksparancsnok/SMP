@@ -2328,6 +2328,7 @@ export interface components {
             staff_session: boolean;
             /** Route */
             route?: string | null;
+            update_failed?: components["schemas"]["UpdateFailedOut"] | null;
             /** Notes */
             notes: string;
         };
@@ -2516,7 +2517,12 @@ export interface components {
         /**
          * FileDetection
          * @description Installed = this file exists. %ProgramFiles%, %ProgramFiles(x86)%, %SystemRoot%
-         *     and the like are expanded on the computer.
+         *     and the like are expanded on the computer. With `min_version`: and its file version (the
+         *     one in its version resource, as Explorer's Details tab shows it) is at least that one,
+         *     compared number by number like `at_least`, so an older copy someone put there by hand
+         *     is upgraded instead of being taken for the package. A file without a version resource
+         *     then counts as not installed. An agent from before `min_version` existed ignores it and
+         *     only checks that the file exists.
          */
         FileDetection: {
             /**
@@ -2526,6 +2532,8 @@ export interface components {
             type: "file";
             /** Path */
             path: string;
+            /** Min Version */
+            min_version?: string | null;
         };
         /** FleetVersion */
         FleetVersion: {
@@ -3483,6 +3491,11 @@ export interface components {
             id: string;
             /** Name */
             name: string;
+            /**
+             * Building
+             * @default
+             */
+            building: string;
             /** Devices */
             devices: number;
             /** Online */
@@ -4091,6 +4104,22 @@ export interface components {
             dn: string;
             /** Kind */
             kind: string;
+        };
+        /**
+         * UpdateFailedOut
+         * @description The agent update that failed to come up on the PC, as its agent reports it; only while SMP still offers that
+         *     build. gave_up: the PC stopped trying it (until another build is offered, or the offer is withdrawn and made
+         *     again).
+         */
+        UpdateFailedOut: {
+            /** Version */
+            version: string;
+            /** Attempts */
+            attempts: number;
+            /** Gave Up */
+            gave_up: boolean;
+            /** Reason */
+            reason: string;
         };
         /** UserCreate */
         UserCreate: {

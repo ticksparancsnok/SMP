@@ -71,7 +71,8 @@ class FakeAgent:
 
     async def heartbeat(self, user: str | None = "diak01", wait: bool = False, platform: str | None = None,
                         capabilities: list[str] | None = None, user_sid: str | None = None,
-                        route: str | None = None, user_local_admin: bool | None = None) -> httpx.Response:
+                        route: str | None = None, user_local_admin: bool | None = None,
+                        update_failed: dict | None = None) -> httpx.Response:
         r = await self.post("/api/v1/agent/heartbeat", {
             "hostname": self.hostname, "user": user, "agent_version": "0.1.0",
             "config_version": self.config_version, "wait": wait, "platform": platform,
@@ -80,6 +81,7 @@ class FakeAgent:
             **({"user_sid": user_sid} if user_sid is not None else {}),  # absent from agents before Phase S
             **({"user_local_admin": user_local_admin} if user_local_admin is not None else {}),  # absent from older agents
             **({"route": route} if route is not None else {}),  # absent while the agent has no LAN address
+            **({"update_failed": update_failed} if update_failed is not None else {}),  # absent: no failed update
         })
         if r.status_code == 200:
             self.config_version = r.json()["config_version"]

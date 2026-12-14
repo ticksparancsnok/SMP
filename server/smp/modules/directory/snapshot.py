@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import lazyload
 
 from smp.core.db import Base
-from smp.core.models import Building, Device, DeviceStatus, Group, GroupMember, Room, User
+from smp.core.models import Building, Device, DeviceStatus, Group, GroupBuilding, GroupMember, Room, User
 from smp.core.roles import is_guest
 from smp.core.security import decrypt_secret
 from smp.modules.directory.models import KIND_COMPUTER, DirectoryObject
@@ -49,6 +49,8 @@ class SGroup:
     description: str
     created_at: datetime
     member_ids: frozenset[uuid.UUID] = frozenset()
+    # Its buildings (none = school-wide): when two classes share a name, the building tells them apart in the domain.
+    building_ids: frozenset[uuid.UUID] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -207,9 +209,13 @@ async def load_snapshot(db: AsyncSession, org_id: uuid.UUID, *, computers: bool 
     members: dict[uuid.UUID, set[uuid.UUID]] = {}
     for gid, uid in (await db.execute(select(GroupMember.group_id, GroupMember.user_id).where(GroupMember.org_id == org_id))):
         members.setdefault(gid, set()).add(uid)
+    group_buildings: dict[uuid.UUID, set[uuid.UUID]] = {}
+    for gid, bid in (await db.execute(select(GroupBuilding.group_id, GroupBuilding.building_id)
+                                      .where(GroupBuilding.org_id == org_id))):
+        group_buildings.setdefault(gid, set()).add(bid)
     groups = [
         SGroup(id=g.id, name=g.name, description=g.description or "", created_at=g.created_at,
-               member_ids=frozenset(members.get(g.id, ())))
+               member_ids=frozenset(members.get(g.id, ())), building_ids=frozenset(group_buildings.get(g.id, ())))
         for g in (await db.execute(
             select(Group).where(Group.org_id == org_id).options(lazyload(Group.teachers), lazyload(Group.buildings))
         )).scalars()

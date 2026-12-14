@@ -232,11 +232,15 @@ const en = {
   'code.users.guest_role_fixed': 'An existing account cannot become a guest or stop being one. Create a new account instead.',
   'code.users.guest_needs_smp_dc': "Guest accounts need SMP's own domain controller.",
   'code.users.import_group_out_of_scope': 'The class {group} exists outside your buildings.',
+  'code.users.import_group_ambiguous':
+    'There is more than one class {group} in the buildings of the import. Import into one building at a time.',
   'code.users.caller_changed': 'Your own account was changed meanwhile. Reload the page and try again.',
   'code.users.last_admin': "This is the school's last administrator.",
   'code.users.export_busy': 'An export of yours is still being made. Try again when it is done.',
   'code.groups.out_of_scope': 'That group or building is outside the buildings you manage.',
   'code.groups.name_comma': "A group name can't contain a comma.",
+  'code.groups.name_taken':
+    'A group named {name} already exists in one of these buildings or for the whole school. Two buildings may each have a class of the same name, one building may not.',
   'code.tokens.exceeds_permissions': 'The token has permissions you do not have yourself.',
   'code.buildings.name_taken': 'A building named {name} already exists.',
   'code.buildings.not_empty': (p) =>
@@ -246,6 +250,7 @@ const en = {
   'code.rooms.in_use': (p) =>
     `This room still has ${plural(n(p, 'roles'), 'role', 'roles')} and ${plural(n(p, 'software'), 'software assignment', 'software assignments')}: remove them first (roles under Users, software under Software deployment).`,
   'code.rooms.subnets_unit_only': "Only unit managers and administrators can set a room's subnets.",
+  'code.rooms.name_taken': 'A room named {name} already exists there. Rooms of the same name may only be in different buildings.',
   'code.agent.room_required': 'Choose one of your rooms for this computer.',
   'code.agent.room_out_of_scope': "This computer's network is not a room of your buildings; choose a room instead.",
   'code.agent.building_required': 'Choose the building the computer is in.',
@@ -654,6 +659,11 @@ const en = {
   'devices.agent_updating': '→ {version}',
   'devices.agent_updating_title':
     'SMP offers agent {version}: this computer installs it by itself within a few minutes (Settings → Device agents).',
+  'devices.agent_updating_failed_title':
+    'SMP offers agent {version}, but on this computer it has failed to come up {attempts} time(s) (last: {reason}). The computer went back to its own version and tries again after a pause.',
+  'devices.agent_update_stopped': 'Update stopped',
+  'devices.agent_update_stopped_title':
+    'Agent {version} failed to come up on this computer {attempts} times in a row (last: {reason}), so the computer went back to its own version and stopped trying this build. It tries again when SMP offers another build, or when the offer is withdrawn and made again (Settings → Device agents: automatic updates off and on, or the computer out of the pilots and back).',
   'devices.route_lan': 'LAN',
   'devices.route_lan_title': 'This computer reaches SMP over the school network.',
   'devices.route_public': 'Public',
@@ -1368,9 +1378,11 @@ const en = {
   'software.reg_at_least': 'is at least this version',
   'software.reg_equals': 'equals exactly',
   'software.reg_data': 'Data (optional)',
-  'software.reg_hint': 'Usually the program\'s key under ...\\CurrentVersion\\Uninstall. Recommended: DisplayVersion at least 24.08. An older version is then upgraded, and a program that updated itself to a newer version is left alone. "Equals exactly" would install the old version over a newer one.',
-  'software.no_version_hint': 'This rule only checks that the program is there, not its version: an older version someone installed by hand counts as installed and is not upgraded until the package gets a new file. To have older versions upgraded, use a registry rule that compares the version (e.g. DisplayVersion at least 24.08).',
+  'software.reg_hint': 'Usually the program\'s key under ...\\CurrentVersion\\Uninstall. Recommended: DisplayVersion at least 24.08 (data without a value name compares DisplayVersion). An older version is then upgraded, and a program that updated itself to a newer version is left alone. "Equals exactly" would install the old version over a newer one.',
+  'software.no_version_hint': 'This rule only checks that the program is there, not its version: an older version someone installed by hand counts as installed and is not upgraded until the package gets a new file. To have older versions upgraded, give a minimum version (e.g. DisplayVersion at least 24.08, or the file\'s version at least 3.0.21).',
   'software.file_path': 'File path',
+  'software.file_min_version': 'Version at least (optional)',
+  'software.file_hint': 'The file version in the file\'s Properties, on the Details tab (e.g. 3.0.21). With one, an older copy is upgraded, and a file without a version counts as not installed. Older agents ignore it and only check that the file is there.',
   'software.uninstall_command': 'Uninstall command',
   'software.uninstall_hint': 'The full command line that removes it silently. Empty: SMP can\'t remove this program.',
   'software.advanced': 'More settings',

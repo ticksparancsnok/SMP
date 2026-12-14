@@ -1057,4 +1057,52 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a, SoftwareConfig::from_section(Some(&section(vec![package("A", "install", "msi")]))));
     }
+
+    #[test]
+    fn an_older_copy_put_there_by_hand_is_not_taken_over_by_a_rule_with_a_minimum_version() {
+        let path = "C:\\Tool\\tool.exe";
+        // What happens to a package whose program someone already put there by hand, at `found`.
+        let outcome = |min_version: Option<&str>, found: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut w = worker(dir.path());
+            let mut v = package("Tool", "install", "exe");
+            v["detection"] = serde_json::json!({"type": "file", "path": path, "min_version": min_version});
+            let p: Package = serde_json::from_value(v).unwrap();
+            std::fs::create_dir_all(dir.path().join("software")).unwrap(); // its installer is here (no download)
+            std::fs::write(dir.path().join("software").join(format!("{}.exe", p.sha256)), vec![0u8; p.size as usize]).unwrap();
+            let fake = FakeInstaller::new(dir.path().join("fake.json"));
+            fake.set_file_version(path, found);
+            fake.set_exit_code(1603); // so a run shows in the report
+            w.handle(&p, "/s");
+            let report = w.reporter.queued().last().unwrap().clone();
+            (report.state, report.exit_code)
+        };
+        // an older copy: the package's installer runs
+        assert_eq!(outcome(Some("2.0"), "1.5.0.0"), ("failed", Some(1603)));
+        // the same version or a newer one (it updated itself): adopted, nothing runs
+        assert_eq!(outcome(Some("2.0"), "2.0.0.0"), ("installed", None));
+        assert_eq!(outcome(Some("2.0"), "2.1.3.0"), ("installed", None));
+        // without a minimum version any copy is taken, as before
+        assert_eq!(outcome(None, "1.5.0.0"), ("installed", None));
+    }
+
+    #[test]
+    fn a_file_rule_without_a_minimum_version_keeps_its_fingerprint() {
+        // The recipe of a file-rule package as agents wrote it before `min_version` existed:
+        // a changed recipe would retry (and maybe re-run) every installed package after an update.
+        let file_package = |detection: Value| {
+            let mut v = package("Tool", "install", "exe");
+            v["detection"] = detection;
+            serde_json::from_value::<Package>(v).unwrap()
+        };
+        let before = "711d2b1fbd7c3d5c23fe3faf070210cfc573d83df80cf483bf6d0c85c016af6f";
+        let old = file_package(serde_json::json!({"type": "file", "path": "C:\\Tool\\tool.exe"}));
+        assert_eq!(recipe(&old), before);
+        // a newer server sends `min_version: null` for a rule without one: the same package
+        let null = file_package(serde_json::json!({"type": "file", "path": "C:\\Tool\\tool.exe", "min_version": null}));
+        assert_eq!(recipe(&null), before);
+        // with a minimum version it is another recipe (a changed rule is a new try)
+        let min = file_package(serde_json::json!({"type": "file", "path": "C:\\Tool\\tool.exe", "min_version": "2.1"}));
+        assert_ne!(recipe(&min), before);
+    }
 }

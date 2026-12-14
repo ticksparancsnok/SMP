@@ -12,7 +12,7 @@ import Modal from '../components/Modal.vue'
 import OtpDisplay from '../components/OtpDisplay.vue'
 import Pager from '../components/Pager.vue'
 import UserDialog from '../components/UserDialog.vue'
-import { fmtDate, fmtRelative, roleLabel, roleScopeName, ROLES, warningText } from '../format'
+import { fmtDate, fmtRelative, groupLabels, roleLabel, roleScopeName, ROLES, warningText } from '../format'
 import { locale, t } from '../i18n'
 import { usePageSize } from '../paging'
 import { can, canAnywhere, session } from '../session'
@@ -29,6 +29,8 @@ const groupFilter = ref('')
 const rooms = ref<Room[]>([])
 const buildings = ref<Building[]>([])
 const groups = ref<Group[]>([])
+// Two buildings may each have a class of the same name: such classes are told apart by their buildings.
+const groupLabel = computed(() => groupLabels(groups.value, buildings.value))
 const error = ref('')
 const dialog = ref<{ user: User | null } | null>(null)
 // A manager writes users of their buildings only (permissions exist per building); the
@@ -173,7 +175,7 @@ function saved() {
       <label for="usr-f3">{{ t('common.class_or_group') }}</label>
       <select id="usr-f3" v-model="groupFilter">
         <option value="">{{ t('common.all') }}</option>
-        <option v-for="g in groups" :key="g.id" :value="g.id">{{ g.name }}</option>
+        <option v-for="g in groups" :key="g.id" :value="g.id">{{ groupLabel.get(g.id) ?? g.name }}</option>
       </select>
     </div>
     <span class="grow"></span>
@@ -228,7 +230,7 @@ function saved() {
             </span>
           </div></td>
           <td :data-label="t('common.class_or_group')"><div class="chips">
-            <span v-for="g in u.groups" :key="g.id" class="badge">{{ g.name }}</span>
+            <span v-for="g in u.groups" :key="g.id" class="badge">{{ groupLabel.get(g.id) ?? g.name }}</span>
           </div></td>
           <td :data-label="t('common.status')">
             <div class="chips">

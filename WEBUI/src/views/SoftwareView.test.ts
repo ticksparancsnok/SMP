@@ -2,7 +2,8 @@
 // License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 // Attribution required in modified versions: see NOTICE
 
-// The package dialog says when a detection rule doesn't look at the version (an older version is then taken over).
+// The package dialog says when a detection rule doesn't look at the version (an older version is then taken over),
+// and builds the rules: a file's minimum version, a registry version compared with DisplayVersion by default.
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { t } from '../i18n'
@@ -43,6 +44,51 @@ describe('SoftwareView package dialog', () => {
 
     await wrapper.find('select').setValue('file')
     expect(warning().exists()).toBe(true)
+    await wrapper.find('input[placeholder="3.0.21"]').setValue('2.0')
+    expect(warning().exists()).toBe(false) // the file's version at least 2.0
     wrapper.unmount()
+  })
+
+  /** Edits a package with this rule: `edit` changes the dialog, the rule saved is returned. */
+  async function saved(detection: Record<string, unknown>, edit: (w: ReturnType<typeof mount>) => Promise<void> = async () => {}) {
+    api.get.mockImplementation((path: string) => Promise.resolve(path === '/software/packages' ? [{ ...tool, detection }] : []))
+    api.patch.mockResolvedValue({})
+    const wrapper = mount(SoftwareView, { global: { stubs: { Modal: { template: '<div><slot /></div>' }, RemotePicker: true } } })
+    await flushPromises()
+    await wrapper.findAll('button').find((b) => b.text() === t('common.edit'))!.trigger('click')
+    await edit(wrapper)
+    await wrapper.find('form.stack').trigger('submit')
+    await flushPromises()
+    wrapper.unmount()
+    return api.patch.mock.calls.at(-1)![1].detection
+  }
+
+  it('saves a file rule with its minimum version, and one without as before', async () => {
+    const rule = { type: 'file', path: 'C:\\Tool\\tool.exe', min_version: '2.0' }
+    expect(await saved(rule, async (w) => {
+      expect((w.find('input[placeholder="3.0.21"]').element as HTMLInputElement).value).toBe('2.0')
+      expect(w.find('.version-warning').exists()).toBe(false)
+    })).toEqual(rule)
+    expect(await saved(rule, async (w) => {
+      await w.find('input[placeholder="3.0.21"]').setValue('  ')
+      expect(w.find('.version-warning').exists()).toBe(true)
+    })).toEqual({ ...rule, min_version: null })
+    // a rule from before minimum versions existed
+    expect(await saved({ type: 'file', path: 'C:\\Tool\\tool.exe' })).toEqual({ ...rule, min_version: null })
+  })
+
+  it('compares DisplayVersion when a registry rule gets a version without a value name', async () => {
+    // a saved rule without a value stays exactly as it was
+    expect(await saved(tool.detection)).toEqual(tool.detection)
+    expect(await saved(tool.detection, async (w) => {
+      const data = w.find('input[placeholder="24.08"]')
+      expect((data.element as HTMLInputElement).disabled).toBe(false) // a version can be typed at once
+      await data.setValue('2.0')
+    })).toEqual({ ...tool.detection, value: 'DisplayVersion', at_least: '2.0' })
+    // a value name the admin typed is kept
+    expect(await saved(tool.detection, async (w) => {
+      await w.find('input[placeholder="DisplayVersion"]').setValue('Version')
+      await w.find('input[placeholder="24.08"]').setValue('2.0')
+    })).toEqual({ ...tool.detection, value: 'Version', at_least: '2.0' })
   })
 })

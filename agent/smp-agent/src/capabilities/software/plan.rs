@@ -46,7 +46,6 @@ pub fn decide(action: Action, installed: bool, installed_sha256: Option<&str>, c
 /// Compared number by number: the runs of digits in each, in order, so "24.9" < "24.10",
 /// "24.08" = "24.8" = "24.8.0", and "v3.0.21" is 3, 0, 21. Whatever isn't a digit only
 /// separates the numbers. Data without a single digit is no version: false.
-#[cfg_attr(not(windows), allow(dead_code))] // the registry is read on Windows only
 pub fn version_at_least(have: &str, want: &str) -> bool {
     use std::cmp::Ordering;
     fn numbers(text: &str) -> Vec<&str> {
@@ -66,6 +65,28 @@ pub fn version_at_least(have: &str, want: &str) -> bool {
         }
     }
     true
+}
+
+/// A file's version as its version resource holds it (VS_FIXEDFILEINFO's dwFileVersionMS
+/// and dwFileVersionLS: four 16-bit numbers) -> "a.b.c.d", as Explorer's Details tab shows it.
+#[cfg_attr(not(windows), allow(dead_code))] // version resources are read on Windows only
+pub fn file_version_text(ms: u32, ls: u32) -> String {
+    format!("{}.{}.{}.{}", ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff)
+}
+
+/// Does a file rule find the program? `version`: the file's version (None: the file has no
+/// version resource, or it couldn't be read). Without `min_version` the file only has to
+/// exist. With one, a file whose version can't be read counts as not installed: we can't
+/// tell it from an older copy someone put there by hand, and taking that as the package
+/// would leave the old program in place for good, while installing over it is what the
+/// admin asked for. A rule naming a file that has no version at all then fails after the
+/// installation ("the detection rule doesn't find the program: check the rule"), and is
+/// fixed by dropping its minimum version.
+pub fn file_rule_matches(exists: bool, version: Option<&str>, min_version: Option<&str>) -> bool {
+    match min_version {
+        None => exists,
+        Some(want) => exists && version.is_some_and(|have| version_at_least(have.trim(), want.trim())),
+    }
 }
 
 /// A program to start: `args` are quoted the normal way (paths with spaces), `raw` is
@@ -258,6 +279,28 @@ mod tests {
         assert!(!version_at_least("24", "24.0.1"));
         assert!(!version_at_least("", "1.0"));
         assert!(!version_at_least("unknown", "1.0"), "no digits: not a version");
+    }
+
+    #[test]
+    fn file_versions_and_file_rules() {
+        // 3.0.21.0: 0x0003_0000, 0x0015_0000; every part is 16 bits
+        assert_eq!(file_version_text(0x0003_0000, 0x0015_0000), "3.0.21.0");
+        assert_eq!(file_version_text(0x007c_0000, 0x18df_005b), "124.0.6367.91");
+        assert_eq!(file_version_text(0xffff_ffff, 0), "65535.65535.0.0");
+        assert_eq!(file_version_text(0, 0), "0.0.0.0");
+
+        // without a minimum version: the file only has to be there, as before
+        assert!(file_rule_matches(true, None, None));
+        assert!(file_rule_matches(true, Some("1.0.0.0"), None));
+        assert!(!file_rule_matches(false, None, None));
+        // with one: new enough
+        assert!(file_rule_matches(true, Some("3.0.21.0"), Some("3.0.21")));
+        assert!(file_rule_matches(true, Some("3.0.22.0"), Some(" 3.0.21 ")), "updated itself: still installed");
+        // an older copy someone put there by hand is not the package
+        assert!(!file_rule_matches(true, Some("3.0.20.0"), Some("3.0.21")));
+        // no version resource: can't tell it from an older copy
+        assert!(!file_rule_matches(true, None, Some("3.0.21")));
+        assert!(!file_rule_matches(false, Some("9.0.0.0"), Some("3.0.21")), "not there at all");
     }
 
     #[test]

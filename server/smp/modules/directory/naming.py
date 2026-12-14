@@ -160,11 +160,36 @@ class NameAllocator:
         """`name` is `key`'s already (unless someone claimed it first): `take(name, key)` will hand it back."""
         self.used.setdefault(rdn_key(name), key)
 
-    def take(self, name: str, key: str, max_len: int = RDN_MAX) -> str:
+    def free_for(self, name: str, key: str) -> bool:
+        """May `key` have `name` (nobody has it, or `key` itself)?"""
+        return self.used.get(rdn_key(name), key) == key
+
+    def take(self, name: str, key: str, max_len: int = RDN_MAX, alternatives: tuple[str, ...] = ()) -> str:
+        """The plain name if it is free, else the first free one of `alternatives` (more readable suffixes, such as a
+        class's building), else ` (<hex>)` from the key."""
         candidate = name
+        if not self.free_for(candidate, key):
+            candidate = next((a for a in alternatives if self.free_for(a, key)), candidate)
         n = 0
-        while self.used.get(rdn_key(candidate), key) != key:
+        while not self.free_for(candidate, key):
             candidate = suffixed(name, key, n, max_len)
             n += 1
         self.used[rdn_key(candidate)] = key
         return candidate
+
+
+HEX_TRIES = 4  # the ` (<hex>)` suffixes a name kept from earlier runs is recognised by (one try is almost always enough)
+
+
+def hex_forms(name: str, key: str, max_len: int = RDN_MAX) -> list[str]:
+    """The names `NameAllocator.take` may have given `key` for `name` with a ` (<hex>)` suffix."""
+    return [suffixed(name, key, n, max_len) for n in range(HEX_TRIES)]
+
+
+def with_buildings(name: str, buildings: list[str]) -> str | None:
+    """`10.B (Main)`: a class named after its building(s), to tell it from another building's class of the same name.
+    None when no building is known or the names leave no room for the class's own name."""
+    if not buildings:
+        return None
+    suffix = f" ({cut_utf16(', '.join(clean_rdn(b) for b in buildings), RDN_MAX // 2).rstrip()})"
+    return cut_utf16(name, RDN_MAX - len(suffix.encode("utf-16-le")) // 2).rstrip() + suffix

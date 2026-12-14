@@ -12,7 +12,19 @@ import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
 import RemotePicker from '../components/RemotePicker.vue'
 import SchemaForm from '../components/SchemaForm.vue'
-import { DAY_INDEXES, dayLabel, describeWindows, fmtDate, fromLocalInput, moduleTitle, TARGET_TYPES, targetApplies, targetTypeLabel } from '../format'
+import {
+  DAY_INDEXES,
+  dayLabel,
+  describeWindows,
+  fmtDate,
+  fromLocalInput,
+  groupLabels,
+  moduleTitle,
+  roomLabels,
+  TARGET_TYPES,
+  targetApplies,
+  targetTypeLabel,
+} from '../format'
 import { t, tOr } from '../i18n'
 import { usePage } from '../paging'
 import { dataFitsSchema, extraKeys, isSimpleSchema, schemaDefaults } from '../policySchema'
@@ -33,6 +45,9 @@ const assignments = shallowRef<Assignment[]>([])
 const rooms = shallowRef<Room[]>([])
 const groups = shallowRef<Group[]>([])
 const buildings = shallowRef<Building[]>([])
+// Two buildings may each have a room or a class of the same name: such ones are told apart by their buildings.
+const roomLabel = computed(() => roomLabels(rooms.value))
+const groupLabel = computed(() => groupLabels(groups.value, buildings.value))
 let targetsLoaded = false
 const error = ref('')
 
@@ -140,7 +155,9 @@ onBeforeUnmount(() => window.clearInterval(clock))
 /** Target names come with the assignments (server-side, limited to what we may read). */
 function targetName(a: Assignment): string {
   if (a.target_type === 'org') return targetTypeLabel('org')
-  return a.target_name ?? a.target_id ?? ''
+  // A room or class of a name another building has too: with its building, once the pickers' lists are loaded.
+  const labels = a.target_type === 'room' ? roomLabel.value : a.target_type === 'group' ? groupLabel.value : null
+  return (a.target_id && labels?.get(a.target_id)) || (a.target_name ?? a.target_id ?? '')
 }
 const policyById = computed(() => new Map(policies.value.map((p) => [p.id, p])))
 const scheduleById = computed(() => new Map(schedules.value.map((s) => [s.id, s])))
@@ -358,9 +375,9 @@ const targetOptions = computed<{ id: string; name: string }[]>(() => {
     case 'building':
       return buildings.value.map((b) => ({ id: b.id, name: b.name }))
     case 'room':
-      return rooms.value.map((r) => ({ id: r.id, name: r.name }))
+      return rooms.value.map((r) => ({ id: r.id, name: roomLabel.value.get(r.id) ?? r.name }))
     case 'group':
-      return groups.value.map((g) => ({ id: g.id, name: g.name }))
+      return groups.value.map((g) => ({ id: g.id, name: groupLabel.value.get(g.id) ?? g.name }))
   }
   return []
 })

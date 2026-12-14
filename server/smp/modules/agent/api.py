@@ -50,6 +50,7 @@ import re
 import time
 import unicodedata
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
@@ -57,7 +58,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, Request, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 from sqlalchemy import Table, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -437,6 +438,30 @@ async def authenticate_agent(request: Request) -> tuple[AgentDevice, bytes]:
 # --------------------------------------------------------------------------- heartbeat
 
 
+def _cut(limit: int) -> Callable[[Any], Any]:
+    """A before-validator that shortens an over-long text instead of refusing it: the report it is part of is only
+    for show, and must never cost the PC its heartbeat (and with it its config)."""
+    def cut(v: Any) -> Any:
+        return v[:limit] if isinstance(v, str) else v
+    return cut
+
+
+class UpdateFailedIn(BaseModel):
+    """The agent update that failed to come up on the PC (agent core/update.rs, UpdateFailedReport)."""
+    version: Annotated[str, BeforeValidator(_cut(32))]
+    sha256: Annotated[str | None, BeforeValidator(_cut(128))] = None  # the build that failed (None: unknown)
+    attempts: int = Field(default=1, ge=0)  # failures in a row
+    gave_up: bool = False  # the PC doesn't try this build again
+    reason: Annotated[str, BeforeValidator(_cut(500))] = ""
+
+    def about(self, offer: dict[str, Any] | None) -> bool:
+        """It is about the build `offer` names. A report about an older offer is stale: the PC tries a newly offered
+        build at once (and a withdrawn offer makes it forget a build it gave up on)."""
+        if offer is None or offer.get("version") != self.version:
+            return False
+        return self.sha256 is None or str(offer.get("sha256", "")).lower() == self.sha256.lower()
+
+
 class HeartbeatIn(BaseModel):
     hostname: str | None = Field(default=None, max_length=255)
     agent_version: str | None = Field(default=None, max_length=32)
@@ -461,6 +486,9 @@ class HeartbeatIn(BaseModel):
     # Hybrid HTTPS: which route the agent used for this request, "lan" or "public"; absent
     # while it has no LAN address. Anything else is ignored (see ROUTES), not rejected.
     route: str | None = None
+    # The last agent update that failed to come up on the PC; absent when there is none (and from agents that don't
+    # report it), which clears what an earlier heartbeat reported.
+    update_failed: UpdateFailedIn | None = None
 
 
 class HeartbeatOut(BaseModel):
@@ -589,6 +617,13 @@ async def heartbeat(request: Request):
                    building_ids=sorted((b for b in buildings if b is not None), key=str) or None)
         gen = mod.hub.generation_for(device.org_id, device.id)
         config, version = await agent_config(registry, s, device, body.platform)
+        # Kept only while it is about the build offered now: the Devices page then says the PC stopped trying it
+        # instead of showing it as about to update for ever.
+        failed = body.update_failed
+        update_failed = failed.model_dump(include={"version", "attempts", "gave_up", "reason"}) \
+            if failed is not None and failed.about(config["agent"].get("update")) else None
+        if device.update_failed != update_failed:
+            device.update_failed = update_failed
         device_id, org_id = device.id, device.org_id
         await s.commit()
 
@@ -799,6 +834,7 @@ async def approve(request_id: uuid.UUID, body: ApproveIn, ctx: Ctx = Depends(req
     device.hostname = req.hostname
     device.mac = req.mac or device.mac
     device.os_name, device.os_version, device.agent_version = req.os_name, req.os_version, req.agent_version
+    device.update_failed = None  # the old agent's; the new one reports its own
     device.agent_id, device.agent_public_key = req.fingerprint, req.public_key
     device.status = DeviceStatus.ACTIVE
     device.room_mode = body.room_mode

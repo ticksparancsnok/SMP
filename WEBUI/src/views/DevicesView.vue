@@ -6,6 +6,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { agentUpdateBadge, agentUpdateLabel, agentUpdateTitle, type AgentUpdateBadge } from '../agentUpdate'
 import { ApiError, api, errorText } from '../api/client'
 import type { components } from '../api/schema'
 import type { AgentDownload, ApproveIn, Building, Device, DeviceJoin, DeviceStatus, DeviceTunnel, InstallCommand, JoinRequest, Page, Room } from '../api/types'
@@ -15,7 +16,7 @@ import ColumnPicker, { savedColumns } from '../components/ColumnPicker.vue'
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
 import RemotePicker from '../components/RemotePicker.vue'
-import { deviceStatusClass, deviceStatusLabel, fmtDate, fmtFingerprint, fmtRelative, isOnline } from '../format'
+import { deviceStatusClass, deviceStatusLabel, fmtDate, fmtFingerprint, fmtRelative, isOnline, roomLabels } from '../format'
 import { t, tOr } from '../i18n'
 import { usePage, usePageSize } from '../paging'
 import { serverNow } from '../serverClock'
@@ -59,7 +60,9 @@ const canWriteDevice = (d: Device) => can('core.devices.write', d.room_id)
 const orgWide = computed(() => can('core.devices.write'))
 const writableRooms = computed(() => rooms.value.filter((r) => can('core.devices.write', r.id)))
 
-const roomName = (id: string | null | undefined) => (id ? (rooms.value.find((r) => r.id === id)?.name ?? '?') : '–')
+// Two buildings may each have a room of the same name: such rooms are told apart by their building.
+const roomLabel = computed(() => roomLabels(rooms.value))
+const roomName = (id: string | null | undefined) => (id ? (roomLabel.value.get(id) ?? '?') : '–')
 
 async function load() {
   try {
@@ -469,10 +472,11 @@ async function loadInstallCommand() {
 watch(installBuilding, loadInstallCommand)
 const verifyCommand = 'Get-FileHash .\\smp-agent.exe'
 
-/** The agent version SMP offers, if it differs from what `d` runs (it updates itself). */
-function updatingTo(d: Device): string | null {
-  const offered = download.value?.available ? download.value.version : null
-  return offered && d.agent_version && d.agent_version !== offered ? offered : null
+/** `d`'s agent-update badge, as a list of none or one (for v-for): about to update to the version SMP
+ *  offers, or stopped trying it after it kept failing to come up (agentUpdate.ts). */
+function updateBadges(d: Device): AgentUpdateBadge[] {
+  const b = agentUpdateBadge(d, download.value?.available ? download.value.version : null)
+  return b ? [b] : []
 }
 
 async function openDownload() {
@@ -694,7 +698,7 @@ async function showPolicies(d: Device) {
       <select id="dev-filter-room" v-model="roomFilter">
         <option value="">{{ t('common.all_rooms') }}</option>
         <option value="__none">{{ t('devices.no_room') }}</option>
-        <option v-for="r in rooms" :key="r.id" :value="r.id">{{ r.name }}</option>
+        <option v-for="r in rooms" :key="r.id" :value="r.id">{{ roomName(r.id) }}</option>
       </select>
     </div>
     <div class="field">
@@ -852,8 +856,8 @@ async function showPolicies(d: Device) {
           <td v-if="cols.includes('agent')" class="muted small" :data-label="t('devices.agent')">
             <template v-if="d.agent_version">
               <span class="nowrap">{{ t('devices.agent_version', { version: d.agent_version }) }}</span>
-              <span v-if="updatingTo(d)" class="badge info" :title="t('devices.agent_updating_title', { version: updatingTo(d) ?? '' })">
-                {{ t('devices.agent_updating', { version: updatingTo(d) ?? '' }) }}
+              <span v-for="b in updateBadges(d)" :key="b.kind" class="badge" :class="b.kind === 'stopped' ? 'warning' : 'info'" :title="agentUpdateTitle(b)">
+                {{ agentUpdateLabel(b) }}
               </span>
             </template>
             <template v-else>–</template>
@@ -912,7 +916,7 @@ async function showPolicies(d: Device) {
           <select id="dev-room" v-model="form.room_id" :disabled="form.room_mode === 'network'" :required="!orgWide && form.room_mode !== 'network'">
             <option v-if="orgWide" value="">{{ t('devices.none') }}</option>
             <option v-else value="" disabled>{{ t('policies.choose') }}</option>
-            <option v-for="r in writableRooms" :key="r.id" :value="r.id">{{ r.name }}</option>
+            <option v-for="r in writableRooms" :key="r.id" :value="r.id">{{ roomName(r.id) }}</option>
           </select>
         </div>
       </div>
@@ -927,8 +931,8 @@ async function showPolicies(d: Device) {
         <label>{{ t('devices.agent') }}</label>
         <span class="small">
           <span class="mono">{{ fmtFingerprint(edit.agent_id) }}</span> · v{{ edit.agent_version ?? '?' }}
-          <span v-if="updatingTo(edit)" class="badge info" :title="t('devices.agent_updating_title', { version: updatingTo(edit) ?? '' })">
-            {{ t('devices.agent_updating', { version: updatingTo(edit) ?? '' }) }}
+          <span v-for="b in updateBadges(edit)" :key="b.kind" class="badge" :class="b.kind === 'stopped' ? 'warning' : 'info'" :title="agentUpdateTitle(b)">
+            {{ agentUpdateLabel(b) }}
           </span>
           <template v-if="edit.logged_in_user && isOnline(edit.last_seen_at)"> · 👤 {{ edit.logged_in_user }}
             <span v-if="edit.staff_session" class="badge info" :title="t('devices.staff_session_hint')">{{ t('classroom.staff_session') }}</span></template>
@@ -1049,7 +1053,7 @@ async function showPolicies(d: Device) {
         <select v-if="approveForm.room_mode === 'fixed'" v-model="approveForm.room_id" :required="!orgWide">
           <option v-if="orgWide" value="">{{ approveForm.as === 'existing' ? t('devices.room_keep') : t('devices.none') }}</option>
           <option v-else value="" disabled>{{ t('policies.choose') }}</option>
-          <option v-for="r in writableRooms" :key="r.id" :value="r.id">{{ r.name }}</option>
+          <option v-for="r in writableRooms" :key="r.id" :value="r.id">{{ roomName(r.id) }}</option>
         </select>
         <label class="check"><input v-model="approveForm.room_mode" type="radio" value="network" /> {{ t('devices.room_network') }}</label>
       </div>
