@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-WATCH_S = 30.0  # how often the watcher reads the units' switches
+WATCH_S = 5.0  # how often the watcher reads the units' switches
 CHANGED = "core.modules.changed"
 
 # What the watcher saw last: (unit, feature) -> on. The web route updates it when it announces a switch itself.

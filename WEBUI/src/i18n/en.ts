@@ -1020,6 +1020,8 @@ const en = {
   'settings.agent.repair_agent_at_boot': 'Repair the agent at boot',
   'settings.agent.repair_agent_at_boot.help':
     'The domain controller\'s Group Policy runs a start-up script on every domain PC that reinstalls the agent when it is missing or broken. Off: the script is left out of the policy. Applies to a unit with its own domain controller; the change reaches the policy within about a minute.',
+  'settings.agent.dc_not_applied':
+    'Not applied by the domain controller yet. An older domain controller image ignores this setting until it is rebuilt.',
   'settings.agent.lan_address': 'Server address on the school network',
   'settings.agent.lan_address.help':
     'An IPv4 address such as 192.168.1.10. Computers in the school try it first and fall back to the public address, so school traffic stays in the school. Empty: public address only. Needs a Let\'s Encrypt (operating-system-trusted) certificate for the public host name: over the school network the computers accept only such a certificate, never the self-signed one, so without it they never use this address.',

@@ -4700,6 +4700,28 @@
     }
    }
   },
+  "/api/v1/agent/dc-settings": {
+   "get": {
+    "tags": [
+     "agent"
+    ],
+    "summary": "Dc Settings",
+    "description": "Whether the unit's domain controller has applied the \"Repair the agent at boot\" setting (Settings, agent card).",
+    "operationId": "dc_settings_api_v1_agent_dc_settings_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DcSettingsOut"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/agent/rollout": {
    "get": {
     "tags": [
@@ -6377,7 +6399,7 @@
      "domainjoin"
     ],
     "summary": "Retry Leave",
-    "description": "A PC whose leave failed (`leave_failed`) is told to leave again: the row is `leaving` again, without the error, and\nthe agent is woken. Not the join retry: that one needs the policy and `domainjoin.manage`, both gone while Domain is\noff, which is when most leaves happen; whoever may retire the computer may retry its leave. The agent paces its own\nattempts (its back-off grows to 30 minutes), so the PC may take a while to report.",
+    "description": "A PC whose leave failed (`leave_failed`) is told to leave again: the row is `leaving` again, without the error, and\nthe agent is woken. Not the join retry: that one needs the policy and `domainjoin.manage`, both gone while Domain is\noff, which is when most leaves happen; whoever may retire the computer may retry its leave. The agent paces its own\nattempts (its back-off grows to 30 minutes), but the press bumps `leave_retry` in its leave section, which makes it\ntry at once.",
     "operationId": "retry_leave_api_v1_domainjoin_devices__device_id__retry_leave_post",
     "parameters": [
      {
@@ -6975,6 +6997,31 @@
     "type": "object",
     "title": "BuildingUpdate",
     "description": "Only what is sent changes."
+   },
+   "DcSettingsOut": {
+    "properties": {
+     "dc": {
+      "type": "boolean",
+      "title": "Dc"
+     },
+     "applied": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Applied"
+     }
+    },
+    "type": "object",
+    "required": [
+     "dc",
+     "applied"
+    ],
+    "title": "DcSettingsOut"
    },
    "DeletedOut": {
     "properties": {

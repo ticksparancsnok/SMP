@@ -143,6 +143,10 @@ impl Engine {
         if news {
             self.retry_at = None;
         }
+        // An admin's retry press starts the back-off over: the next failure waits the minimum again.
+        if self.config.as_ref().zip(new.as_ref()).is_some_and(|(old, new)| old.retry != new.retry) {
+            self.retry_delay = FAIL_MIN / 2;
+        }
         self.config = new;
     }
 
@@ -185,6 +189,12 @@ impl Engine {
         };
         let mut saved = self.store.load();
         self.remember_ours(config, &membership, &mut saved);
+        // A leave that was cancelled after the PC unjoined: the unjoin only takes effect at the restart, and a join
+        // applied before it would be lost to it. Restart first; the server asks for the join once we report `left`.
+        if let Some(p) = saved.leave_pending.clone().filter(|p| !self.restarted(p)) {
+            self.set(State::LeftPendingReboot, Some(p.domain), None);
+            return self.restart_step(now, saved, true);
+        }
         let had_pending = saved.pending.is_some();
         let waiting = saved.pending.clone().filter(|p| !self.restarted(p));
         match membership {

@@ -856,8 +856,10 @@ async def purge_unfiltered_history(now: datetime | None = None) -> int:
 def ad_rule(org: Organization) -> dict[str, Any] | None:
     """Names under the unit's AD domain go to its domain controllers (Phase 6), never to the sinkhole.
     Off unless the domain and at least one DC address are valid. Every valid DC is listed, in order: the
-    agent tries the next when one does not answer (a second DC is the school LAN's failover, section B of
-    docs/plans/phase11-multiunit-dc2.md)."""
+    agent tries the next when one does not answer (a second DC is the school LAN's failover, see
+    docs/domain-controller.md "Second domain controller").
+    shortcut: tunnel PCs get DC2's LAN address too, so with DC1 unreachable they may ask it on a foreign LAN; per-device
+    rule (DC1 only for tunnel PCs) if that matters (docs/plans/dc2-plan.md)."""
     unit = unit_of(org)
     domain = unit.ad_domain.strip().lower().rstrip(".")
     servers: list[str] = []

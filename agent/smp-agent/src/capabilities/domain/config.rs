@@ -13,7 +13,8 @@
 //! `state` is the server's view of this PC (mostly informational); `blob` says the server has
 //! the join data ready to be fetched; `reboot.nightly` is the local time of the nightly
 //! restart window (default 02:00); `leave: true` tells the PC to leave the domain instead of
-//! joining it (default false; old servers never send it). Unknown fields are ignored.
+//! joining it (default false; old servers never send it); `retry` counts an admin's "retry leaving"
+//! presses (default 0; absent from servers that don't know it). Unknown fields are ignored.
 
 use serde_json::Value;
 
@@ -30,6 +31,8 @@ pub struct DomainConfig {
     pub blob: bool,
     /// The server wants this PC out of the domain (retire, or the Domain module switched off).
     pub leave: bool,
+    /// How many times an admin pressed "retry leaving": a change cuts the back-off short.
+    pub retry: u64,
     /// Minutes after local midnight.
     pub nightly: u16,
     /// What the server thinks the state is: logged, and a PC the server has as joined while
@@ -99,13 +102,17 @@ fn parse_enabled(section: &Value) -> Result<DomainConfig, String> {
         Some(Value::Bool(b)) => *b,
         Some(other) => return Err(format!("leave {other} is not true or false")),
     };
+    let retry = match section.get("retry") {
+        None | Some(Value::Null) => 0,
+        Some(other) => other.as_u64().ok_or_else(|| format!("retry {other} is not a count"))?,
+    };
     let nightly = match section.get("reboot").and_then(|r| r.get("nightly")) {
         None | Some(Value::Null) => DEFAULT_NIGHTLY,
         Some(Value::String(s)) => parse_time(s).ok_or_else(|| format!("reboot.nightly {s:?} is not HH:MM"))?,
         Some(other) => return Err(format!("reboot.nightly {other} is not HH:MM")),
     };
     let server_state = section.get("state").and_then(Value::as_str).map(str::to_string);
-    Ok(DomainConfig { domain: domain.to_string(), netbios, blob, leave, nightly, server_state })
+    Ok(DomainConfig { domain: domain.to_string(), netbios, blob, leave, retry, nightly, server_state })
 }
 
 /// "02:00" or "2:05" -> minutes after midnight.
@@ -169,6 +176,18 @@ mod tests {
         assert!(!on(&section).leave);
         section.as_object_mut().unwrap().remove("leave");
         assert!(!on(&section).leave, "an old server sends no leave key");
+    }
+
+    #[test]
+    fn retry_is_a_count_that_defaults_to_zero() {
+        let mut section = full();
+        assert_eq!(on(&section).retry, 0, "an old server sends no retry key");
+        section["retry"] = Value::Null;
+        assert_eq!(on(&section).retry, 0);
+        section["retry"] = json!(3);
+        assert_eq!(on(&section).retry, 3);
+        section["retry"] = json!("3");
+        assert!(matches!(parse(Some(&section)), Parsed::Invalid(_)));
     }
 
     #[test]

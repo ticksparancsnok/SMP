@@ -745,6 +745,56 @@ fn an_admins_retry_of_a_failed_leave_cuts_the_backoff_short() {
 }
 
 #[test]
+fn an_admins_retry_counter_acts_at_once_even_if_leave_failed_was_never_seen() {
+    let mut rig = Rig::joined_and_told_to_leave();
+    rig.os.with(|o| o.leave_result = Err("error 5: access denied".into()));
+    rig.step(1);
+    rig.step(FAIL_MIN.as_secs());
+    assert_eq!(rig.os.with(|o| o.leaves), 2);
+    let with_retry = |n: u64| {
+        let mut section = leave_section(true);
+        section["state"] = json!("leaving"); // never "leave_failed": the PC did not fetch in between
+        section["retry"] = json!(n);
+        config::parse(Some(&section))
+    };
+    rig.engine.apply(with_retry(0));
+    rig.step(1);
+    assert_eq!(rig.os.with(|o| o.leaves), 2, "same counter: still waiting");
+    rig.engine.apply(with_retry(1));
+    rig.step(1);
+    assert_eq!(rig.os.with(|o| o.leaves), 3, "the counter moved: now, not after the pause");
+    // and the pause starts over from the minimum, not from where it had grown to
+    rig.step(FAIL_MIN.as_secs() - 2);
+    assert_eq!(rig.os.with(|o| o.leaves), 3);
+    rig.step(2);
+    assert_eq!(rig.os.with(|o| o.leaves), 4);
+}
+
+#[test]
+fn a_cancelled_leave_does_not_join_before_the_pending_unjoin_restart() {
+    let mut rig = Rig::joined_and_told_to_leave();
+    rig.os.with(|o| o.sessions = Ok(vec![Rig::working()]));
+    rig.step(1);
+    assert_eq!(rig.os.with(|o| o.leaves), 1);
+    // the server cancelled the leave before it heard of it: a join section with join data arrives
+    rig.leaving = false;
+    rig.configure(true);
+    rig.step(30);
+    assert!(rig.os.with(|o| o.joined_with.is_empty()), "no join over an unjoin that waits for its restart");
+    assert_eq!((rig.api.with(|a| a.fetches), rig.restarts()), (0, 0));
+    assert_eq!(rig.api.states(), ["left_pending_reboot"]);
+    // the restart goes ahead when it may (nobody working), saying it is about leaving
+    rig.os.with(|o| o.sessions = Ok(vec![]));
+    rig.step(30);
+    assert_eq!(rig.restarts(), 1);
+    assert!(rig.os.with(|o| o.restarts[0].1.contains("leaving")));
+    // afterwards the join goes through
+    rig.os.reboot();
+    rig.step(60);
+    assert!(!rig.os.with(|o| o.joined_with.is_empty()));
+}
+
+#[test]
 fn a_pc_in_another_domain_is_left_alone_when_told_to_leave() {
     let mut rig = Rig::new();
     rig.os.with(|o| o.membership = Membership::Domain("SCHOOL".into()));

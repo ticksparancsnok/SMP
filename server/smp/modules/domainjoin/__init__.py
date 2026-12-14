@@ -294,10 +294,13 @@ class DomainJoinModule(Module):
             return None
         netbios = (info.netbios if info else org.ad_netbios) or domain.split(".")[0].upper()
         nightly = policy.nightly_reboot if (policy := await domainjoin_policy(db, device)) else DomainJoinPolicy().nightly_reboot
-        return {
+        section: dict[str, Any] = {
             "enabled": True, "domain": domain, "netbios": netbios, "state": row.state, "blob": False, "leave": True,
             "reboot": {"nightly": nightly},
         }
+        if row.leave_retry > 0:  # only after a retry press: the sections (and hashes) of untouched PCs stay as they were
+            section["retry"] = row.leave_retry
+        return section
 
     async def feature_available(self, db: AsyncSession, org: Organization) -> str | None:
         if get_settings().external_dc:

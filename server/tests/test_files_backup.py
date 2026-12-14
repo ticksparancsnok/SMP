@@ -34,10 +34,10 @@ def put(base: Path, org: str, data: bytes) -> str:
 
 def unpack(raw: bytes) -> dict[str, bytes]:
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r|") as tar:
-        return {i.name: tar.extractfile(i).read() for i in tar if i.isfile()}
+        return {i.name: f.read() for i in tar if i.isfile() and (f := tar.extractfile(i)) is not None}
 
 
-def export(base: Path, have: set[str] = frozenset(), key: str = KEY) -> dict[str, bytes]:
+def export(base: Path, have: frozenset[str] | set[str] = frozenset(), key: str = KEY) -> dict[str, bytes]:
     out = io.BytesIO()
     fb.export(base, set(have), out, key)
     return unpack(out.getvalue())

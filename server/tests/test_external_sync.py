@@ -198,6 +198,19 @@ async def test_creates_users_with_roles_and_mapping(app, org, ad):
     assert found is not None and found.username == "anna"
 
 
+async def test_env_groups_stand_in_while_the_settings_are_empty(app, org, ad, monkeypatch):
+    from smp.core.config import get_settings
+    ad.user("anna", STUDENTS_DN)
+    ad.user("tom", STAFF_DN)
+    monkeypatch.setattr(get_settings(), "ext_dc_student_group", "Students")
+    monkeypatch.setattr(get_settings(), "ext_dc_staff_group", "Staff")
+    await settings(org, "", "")  # nothing set in Settings -> Directory
+    counts = await sync(org)
+    assert counts["students"] == 1 and counts["staff"] == 1
+    await settings(org, "Students", "")  # a Settings value wins; the empty staff field still takes the env group
+    assert (await sync(org))["staff"] == 1
+
+
 async def test_second_run_changes_nothing_and_a_change_is_picked_up(app, org, ad):
     ad.user("anna", STUDENTS_DN, name="Kiss Anna")
     await settings(org)

@@ -185,7 +185,7 @@ class Settings(BaseSettings):
     # zone to the DC, and tunnel PCs may reach it. install.sh writes them.
     ad_domain: str = ""
     dc_ip: str = ""
-    # A second domain controller (a replica on the school LAN, docs/plans/phase11-multiunit-dc2.md
+    # A second domain controller (a replica on the school LAN, docs/domain-controller.md "Second domain controller"
     # section B): published to the PCs as a second AD server. Single-unit installs only; a unit
     # with its own dc_ip column has the one DC. Empty = none.
     dc2_ip: str = ""
@@ -206,6 +206,10 @@ class Settings(BaseSettings):
     ext_dc_bind_password_file: str = ""
     # Search base; empty = made from SMP_AD_DOMAIN (DC=a,DC=b).
     ext_dc_base_dn: str = ""
+    # The AD groups (sAMAccountName or DN) that are students / staff, asked by install.sh. Used by the directory sync
+    # while the same Settings -> Directory field is empty.
+    ext_dc_student_group: str = ""
+    ext_dc_staff_group: str = ""
 
     @field_validator("dc_mode")
     @classmethod

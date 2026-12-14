@@ -68,13 +68,14 @@ declare -A ANS_KEYS=(
     [DC_LAN]=SMP_DC_LAN_ACCESS [DC_ALLOW]=SMP_DC_LAN_ALLOW [DC_IP]=SMP_DC_IP
     [DC_MODE]=SMP_DC_MODE [EXT_ENC]=SMP_EXT_DC_ENCRYPTION [EXT_TLS_NAME]=SMP_EXT_DC_TLS_NAME [EXT_CA]=SMP_EXT_DC_CA_FILE
     [EXT_USER]=SMP_EXT_DC_BIND_USER [EXT_PASS]=SMP_EXT_DC_BIND_PASSWORD
+    [EXT_STUDENTS]=SMP_EXT_DC_STUDENT_GROUP [EXT_STAFF]=SMP_EXT_DC_STAFF_GROUP
     [BK_INTERVAL]=SMP_BACKUP_INTERVAL [BK_KEEP]=SMP_BACKUP_KEEP_DAYS
     [extra]=SMP_EXTRA_SERVER_NAMES [sinkhole]=SMP_SINKHOLE_IP [school]=SMP_SCHOOL_NAME [admin]=SMP_ADMIN_USERNAME
     [UNITS_BASE]=SMP_UNITS_BASE
     [RD_NAME]=SMP_DC_NAME [RD_PRIMARY]=SMP_DC_PRIMARY_IP [RD_PRIMARY_HOST]=SMP_DC_PRIMARY_HOST [RD_HOST]=SMP_DC_HOST_ADDR
     [RD_PASS]=SMP_AD_ADMIN_PASSWORD
 )
-ANS_OPTIONAL=" ca_path ACC_FRP_TLS_NAME EXT_CA "  # questions an empty answer is fine for: no key = empty
+ANS_OPTIONAL=" ca_path ACC_FRP_TLS_NAME EXT_CA EXT_STUDENTS EXT_STAFF "  # questions an empty answer is fine for: no key = empty
 # Not questions: settings of the stack that are written into .env as they are (checked when loaded)
 ANS_SETTINGS=(SMP_DOCKER_SUBNET SMP_HTTP_PORT SMP_HTTPS_PORT SMP_DNS_PORT SMP_WG_PORT SMP_WG_SUBNET SMP_WG_PUBLIC_UDP_PORT SMP_PUBLIC_PORT SMP_DB_PORT SMP_BIND_ADDR SMP_ACME_STAGING)
 ANS_YESNO=(SMP_FRP_TLS_VERIFY SMP_UNITS SMP_DOMAIN_JOIN)  # the yes/no questions that have a key (the domain controller's is SMP_DC_MODE / SMP_AD_DOMAIN)
@@ -499,7 +500,7 @@ dc_ip_check() {
 # dc_ask_external: the questions for a domain controller the school already has (answers in DC_DOMAIN / DC_IP and
 # EXT_*; nothing is written yet). SMP only reads it over LDAP: it never provisions or changes that domain.
 dc_ask_external() {
-    DC_EXT=yes EXT_ENC=ldaps EXT_TLS_NAME="" EXT_CA="" EXT_USER="" EXT_PASS=""
+    DC_EXT=yes EXT_ENC=ldaps EXT_TLS_NAME="" EXT_CA="" EXT_USER="" EXT_PASS="" EXT_STUDENTS="" EXT_STAFF=""
     say ""
     say "The external domain controller: the school's own (Windows Server AD or compatible). SMP reads its users"
     say "and groups over LDAP with a read-only account. It needs the DC's address and a certificate SMP can check."
@@ -549,8 +550,20 @@ dc_ask_external() {
         warn "the password is empty"
     done
     say ""
-    say "SMP never changes this domain. Its users come from the AD groups you set in Settings -> Directory"
-    say "(the student group and the staff group). Domain join and group policies (GPO) are not available."
+    say "Which AD groups are the students and the staff: their members (nested groups included) become SMP students"
+    say "and teachers. A group's name (sAMAccountName) or its full DN; empty = map it later in Settings -> Directory."
+    local g var
+    for g in "EXT_STUDENTS|students" "EXT_STAFF|staff"; do
+        var=${g%%|*}
+        while :; do
+            ask "$var" "AD group of the ${g#*|}, or empty"
+            printf -v "$var" %s "$(trim "${!var}")"
+            case ${!var} in *[\|\&\\\$\#\"\'\`]*) ;; *) break ;; esac
+            warn "has a character that .env can't hold (| & \\ \$ # quotes)"
+        done
+    done
+    say ""
+    say "SMP never changes this domain. Domain join and group policies (GPO) are not available."
     say "If the PCs must use the DC's DNS, set the DNS upstream in Settings."
 }
 # ext_dc_ask_ip EXCLUDE: the external DC's IPv4 address in DC_IP; never EXCLUDE (this server's own: the DNS sinkhole's)
@@ -705,6 +718,8 @@ dc_save_external() {
     env_set SMP_EXT_DC_TLS_NAME "$EXT_TLS_NAME"
     env_set SMP_EXT_DC_CA_FILE "${EXT_CA:+/run/ext_dc/ca.pem}"
     env_set SMP_EXT_DC_BIND_USER "$EXT_USER"
+    [ -z "$EXT_STUDENTS" ] || env_set SMP_EXT_DC_STUDENT_GROUP "$EXT_STUDENTS"
+    [ -z "$EXT_STAFF" ] || env_set SMP_EXT_DC_STAFF_GROUP "$EXT_STAFF"
     env_set SMP_EXT_DC_BIND_PASSWORD_FILE /run/ext_dc/bind_password
 }
 
@@ -1196,6 +1211,7 @@ without the check: ./install.sh --local.
   SMP_AD_DOMAIN*  SMP_AD_NETBIOS  SMP_DC_LAN_ACCESS  SMP_DC_LAN_ALLOW*  SMP_DC_IP*   (SMP's own domain controller; * where that applies)
   with SMP_DC_MODE=external (local or hybrid only): SMP_AD_DOMAIN*  SMP_DC_IP*  SMP_EXT_DC_ENCRYPTION (ldaps, or starttls)
   SMP_EXT_DC_TLS_NAME*  SMP_EXT_DC_CA_FILE (empty: the system CAs)  SMP_EXT_DC_BIND_USER*  SMP_EXT_DC_BIND_PASSWORD*
+  SMP_EXT_DC_STUDENT_GROUP  SMP_EXT_DC_STAFF_GROUP (the AD groups that are students / staff; sAMAccountName or DN; empty: map them in Settings later)
   SMP_UNITS (no: the base of several schools, online with letsencrypt only; still being tested, not stable yet)  SMP_UNITS_BASE*  (e.g. smp.tools)
   with --replica-dc: SMP_AD_DOMAIN*  SMP_AD_NETBIOS  SMP_DC_HOST_ADDR (this host's main address)  SMP_DC_IP*  SMP_DC_NAME (dc2)
   SMP_DC_PRIMARY_IP*  SMP_DC_PRIMARY_HOST*  SMP_AD_ADMIN_PASSWORD*  SMP_DC_LAN_ACCESS (on)  SMP_DC_LAN_ALLOW  SMP_DOCKER_SUBNET

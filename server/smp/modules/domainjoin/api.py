@@ -388,7 +388,8 @@ async def retry_leave(device_id: uuid.UUID, ctx: Ctx = Depends(require("core.dev
     """A PC whose leave failed (`leave_failed`) is told to leave again: the row is `leaving` again, without the error, and
     the agent is woken. Not the join retry: that one needs the policy and `domainjoin.manage`, both gone while Domain is
     off, which is when most leaves happen; whoever may retire the computer may retry its leave. The agent paces its own
-    attempts (its back-off grows to 30 minutes), so the PC may take a while to report."""
+    attempts (its back-off grows to 30 minutes), but the press bumps `leave_retry` in its leave section, which makes it
+    try at once."""
     device = await ctx.get(Device, device_id)
     ctx.check("core.devices.write", device.room_id)
     org = await ctx.get_org()
@@ -397,6 +398,7 @@ async def retry_leave(device_id: uuid.UUID, ctx: Ctx = Depends(require("core.dev
         raise AppError(status.HTTP_409_CONFLICT, "domainjoin.not_retryable",
                        f"a computer that is {row.state if row else 'not joined'} cannot retry leaving", state=row.state if row else None)
     row.state, row.last_error, row.attempts, row.next_attempt_at = m.LEAVING, None, 0, None
+    row.leave_retry += 1  # the agent sees the counter change and tries at once, even if it never saw `leave_failed`
     ctx.audit("domainjoin.retry_leave", device, {"hostname": device.hostname})
     ctx.emit("agent.config.changed", {"device_id": str(device.id), "reason": "domain leave retried"})
     await ctx.commit()

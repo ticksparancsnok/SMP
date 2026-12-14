@@ -206,14 +206,15 @@ class Reconciler:
     def run(self) -> Outcome:
         try:
             self._ous()
+            if self.only_users is None:
+                self._soft_delete_users()  # before the adds: a name freed by a deleted user/group is free for a new one
+                self._delete_groups()
             self._users()
             if self.only_users is None:
                 self._computers()
                 self._groups()
                 self._memberships()
-                self._soft_delete_users()
                 self._soft_delete_computers()
-                self._delete_groups()
                 self._delete_ous()
                 self._purge()
                 self._report_unmanaged()
@@ -359,6 +360,12 @@ class Reconciler:
         target = f"OU={escape(d.name)},{parent}"
         obj = self._find(key, "ou", lambda: self.tree.by_dn.get(norm_dn(target)))
         if obj is None:
+            held = self.tree.by_dn.get(norm_dn(target))
+            if held is not None and held.kind == "ou" and (old := self.owner.get(held.guid)) is not None \
+                    and old[0] == KIND_OU and not any(x.key == old[1] for x in self.desired.ous):
+                # the name is held by the OU of a deleted building/room (recreated under a new key): it moves aside, its
+                # contents follow it and are moved out by the later steps; _delete_ous removes it when it is empty
+                self._relocate(held, "OU", naming.suffixed(d.name, old[1]), parent)
             self.ld.add(target, ["top", "organizationalUnit"], {"ou": d.name})
             guid, sid, dn = self.ld.ids_of(target)
             obj = AObj(dn=dn, guid=guid, kind="ou", sid=sid, attrs={"ou": [d.name]})

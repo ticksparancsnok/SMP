@@ -19,7 +19,16 @@ export const session = reactive({
   failed: '',
 })
 
-export async function loadSession(): Promise<void> {
+// Concurrent callers (App.vue's refresh events, the router) share one load.
+let pending: Promise<void> | null = null
+
+export function loadSession(): Promise<void> {
+  return (pending ??= doLoadSession().finally(() => {
+    pending = null
+  }))
+}
+
+async function doLoadSession(): Promise<void> {
   session.failed = ''
   try {
     session.me = await api.get<Me>('/auth/me')

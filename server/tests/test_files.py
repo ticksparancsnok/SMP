@@ -19,7 +19,7 @@ import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-from sqlalchemy import select, update
+from sqlalchemy import delete, insert, select, update
 
 from smp.core import db
 from smp.core.config import get_settings
@@ -404,8 +404,8 @@ async def test_after_a_restore_contents_are_kept_and_pcs_give_back_what_was_lost
 
         # the restore (tools/backup.sh --restore): the database goes back, smp_files_restored writes the two files
         async with db.sessionmaker()() as s:
-            await s.execute(FileEntry.__table__.delete().where(FileEntry.owner_id == uid))
-            await s.execute(FileEntry.__table__.insert(), rows)
+            await s.execute(delete(FileEntry).where(FileEntry.owner_id == uid))
+            await s.execute(insert(FileEntry), rows)
             await s.execute(update(FileSpace).where(FileSpace.owner_id == uid).values(revision=2))
             await s.commit()
         (files_dir / storage.HOLD_FILE).write_text(str(int(time.time()) + 86400))

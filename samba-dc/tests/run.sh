@@ -410,6 +410,9 @@ before=$(dc_exec sh -c 'cd /var/lib/samba/sysvol && find . -type f | sort | xarg
 expect_ok "gpo.py settle has nothing left to do (exit 0)" dc_exec python3 -I /smp/gpo.py settle "$domain"
 expect_eq "...and changes nothing in SYSVOL" \
     "$(dc_exec sh -c 'cd /var/lib/samba/sysvol && find . -type f | sort | xargs -d "\n" sha256sum')" "$before"
+# ...and it tells the SMP server what it applied (no gpo.json: the default, on), in a file the server can read
+expect_eq "settle says what it applied (settings/gpo-applied.json)" \
+    "$(dc_exec sh -c 'cat /dc-jobs/settings/gpo-applied.json; stat -c " %a" /dc-jobs/settings/gpo-applied.json')" '{"repair_agent": true} 644'
 # (not `ntacl sysvolcheck`: it reads security.NTACL, this DC keeps them in user.NTACL; see the docs.
 # aclcheck fails with "Invalid GPO ACL" when a GPO folder's permissions are wrong.)
 expect_ok "SYSVOL's permissions match the GPOs (samba-tool gpo aclcheck)" dc_exec samba-tool gpo aclcheck -A /tmp/auth
