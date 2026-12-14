@@ -68,6 +68,7 @@
 # Test hooks: SMP_RCLONE_DOCKER_ARGS (more `docker run` arguments for rclone, e.g. -v for a local remote), SMP_SYSTEMD_DIR, SMP_CRON_DIR (where the files go), SMP_BACKUP_NO_SYSTEMCTL=1 (no
 # systemctl calls), SMP_BACKUP_SCHEDULER=systemd|cron|none (instead of detecting).
 set -euo pipefail
+LC_COLLATE=C  # the [A-Za-z] checks below: in a UTF-8 locale they also match é and other letters
 
 if [ -t 1 ]; then B=$'\e[1m' R=$'\e[31m' Y=$'\e[33m' N=$'\e[0m'; else B="" R="" Y="" N=""; fi
 say()  { printf '%s\n' "$*"; }
@@ -340,7 +341,8 @@ remote_ready() {  # remote_ready -> sets $remote; dies unless a remote, its conf
 # remote_kept REMOTE CLUSTER_FILE: sets REMOTE_KEPT to the backups on the remote that are never deleted there, one name
 # per line: the newest REMOTE_KEEP_NEWEST, and those of another database server than CLUSTER_FILE names (db-cluster: a
 # rebuilt server's first runs would otherwise delete the old server's backups, the ones a restore needs), and
-# REMOTE_OTHER to how many of those are another server's. Returns 1 when the remote can't be read.
+# REMOTE_OTHER to how many of those are another server's, and REMOTE_STAMPS to all backup folders there. Returns 1 when
+# the remote can't be read.
 remote_kept() {
     local own names hashes other newest_n
     own=$(md5sum <"$2" | cut -d' ' -f1)
@@ -349,6 +351,7 @@ remote_kept() {
     hashes=$(rclone_run md5sum --download "$1" --include '/*/db-cluster' </dev/null) || return 1
     other=$(awk -v own="$own" '$1 != own { sub("/db-cluster$", "", $2); print $2 }' <<<"$hashes" | grep -E '^[0-9]{8}-[0-9]{6}$' || true)
     REMOTE_OTHER=$(grep -c . <<<"$other" || true)
+    REMOTE_STAMPS=$(sed -n 's|/$||p' <<<"$names" | grep -E '^[0-9]{8}-[0-9]{6}$' || true)
     newest_n=$(keep_count "$(backup_remote_keep_days)")
     [ "$newest_n" -ge "$REMOTE_KEEP_NEWEST" ] || newest_n=$REMOTE_KEEP_NEWEST
     REMOTE_KEPT=$({ sed -n 's|/$||p' <<<"$names" | grep -E '^[0-9]{8}-[0-9]{6}$' | sort | tail -n "$newest_n"; printf '%s\n' "$other"; } | grep . | sort -u || true)
@@ -372,14 +375,18 @@ remote_push() {  # remote_push NEWEST_DIR FIRST(yes|no): the copy after a schedu
         warn "this backup has no db-cluster (the database server's identity): no backups are deleted on $remote this time"
         delete=no
     fi
-    REMOTE_KEPT="" REMOTE_OTHER=0
+    REMOTE_KEPT="" REMOTE_OTHER=0 REMOTE_STAMPS=""
     if (remote_ready) && rclone_run copy /data "$remote" "${RCLONE_FILTER[@]}" --max-age "${keep}d" -v --stats 0 </dev/null \
         && { [ $delete = no ] || remote_kept "$remote" "$newest/db-cluster"; } \
         && { [ $delete = no ] || {
             for n in $REMOTE_KEPT; do filters+=(--filter "- /$n/**"); done
             rclone_run delete "$remote" ${filters[@]+"${filters[@]}"} "${RCLONE_FILTER[@]}" --min-age "${keep}d" -v --stats 0 </dev/null
         }; } \
-        && { [ "$(backup_remote_prune)" = no ] || rclone_run rmdirs "$remote" --leave-root </dev/null; }; then
+        && { [ $delete = no ] || {  # only the backup folders just emptied: rmdir refuses one that still holds files
+            for n in $REMOTE_STAMPS; do
+                grep -qx "$n" <<<"$REMOTE_KEPT" || rclone_run rmdir "$remote/$n" </dev/null 2>/dev/null || true
+            done
+        }; }; then
         if [ "$(backup_remote_prune)" = no ]; then
             say "copied to $remote (SMP_BACKUP_REMOTE_PRUNE=no: nothing is deleted there by this server)"
         else

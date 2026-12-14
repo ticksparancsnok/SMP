@@ -1419,6 +1419,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agent/dc-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Dc Settings
+         * @description Whether the unit's domain controller has applied the "Repair the agent at boot" setting (Settings, agent card).
+         */
+        get: operations["dc_settings_api_v1_agent_dc_settings_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agent/rollout": {
         parameters: {
             query?: never;
@@ -1962,7 +1982,8 @@ export interface paths {
          * @description A PC whose leave failed (`leave_failed`) is told to leave again: the row is `leaving` again, without the error, and
          *     the agent is woken. Not the join retry: that one needs the policy and `domainjoin.manage`, both gone while Domain is
          *     off, which is when most leaves happen; whoever may retire the computer may retry its leave. The agent paces its own
-         *     attempts (its back-off grows to 30 minutes), so the PC may take a while to report.
+         *     attempts (its back-off grows to 30 minutes), but the press bumps `leave_retry` in its leave section, which makes it
+         *     try at once.
          */
         post: operations["retry_leave_api_v1_domainjoin_devices__device_id__retry_leave_post"];
         delete?: never;
@@ -2176,6 +2197,13 @@ export interface components {
             name?: string | null;
             /** Description */
             description?: string | null;
+        };
+        /** DcSettingsOut */
+        DcSettingsOut: {
+            /** Dc */
+            dc: boolean;
+            /** Applied */
+            applied: boolean | null;
         };
         /** DeletedOut */
         DeletedOut: {
@@ -7488,6 +7516,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    dc_settings_api_v1_agent_dc_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DcSettingsOut"];
                 };
             };
         };

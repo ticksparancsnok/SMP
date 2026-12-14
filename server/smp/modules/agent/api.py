@@ -70,10 +70,10 @@ from smp.core.dashboard import ONLINE_WINDOW
 from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import AuditLog, Building, Device, DeviceStatus, ModuleSetting, Organization, Room
-from smp.core.orgs import module_on, require_org, unknown_unit
+from smp.core.orgs import module_on, require_org, unit_of, unknown_unit
 from smp.core.policy import emit_policy_changed, room_for_ip
 from smp.core.uploads import read_limited
-from smp.modules.agent import AgentSettings, RolloutSettings, crypto, download
+from smp.modules.agent import AgentSettings, RolloutSettings, crypto, dcsettings, download
 from smp.modules.agent.models import AgentJoinRequest
 
 router = APIRouter()
@@ -1037,6 +1037,19 @@ async def _save_rollout(ctx: Ctx, new: RolloutSettings, action: str) -> None:
     ctx.audit(action, target_type="module", target_id="agent", details={"old": old, "new": row.data})
     ctx.emit("agent.config.changed", {"reason": "staged rollout"})  # the pilots' long polls get the offer at once
     await ctx.commit()
+
+
+class DcSettingsOut(BaseModel):
+    dc: bool  # the unit has a domain controller that reads the settings (its settings/ folder exists)
+    applied: bool | None  # "Repair the agent at boot" as the DC applied it; None: not said (an older DC image, or not yet)
+
+
+@router.get("/dc-settings", response_model=DcSettingsOut)
+async def dc_settings(ctx: Ctx = Depends(require("core.settings.read"))):
+    """Whether the unit's domain controller has applied the "Repair the agent at boot" setting (Settings, agent card)."""
+    jobs = unit_of(await ctx.get_org()).jobs_dir
+    dc, applied = await run_in_threadpool(lambda: ((jobs / "settings").is_dir(), dcsettings.read_applied(jobs)))
+    return DcSettingsOut(dc=dc, applied=applied)
 
 
 @router.get("/rollout", response_model=RolloutOut)

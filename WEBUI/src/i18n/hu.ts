@@ -1000,6 +1000,8 @@ const hu: Dictionary = {
   'settings.agent.repair_agent_at_boot': 'Az ügynök javítása indításkor',
   'settings.agent.repair_agent_at_boot.help':
     'A tartományvezérlő csoportházirendje minden tartományi gépen indítási szkriptet futtat, amely újratelepíti az ügynököt, ha hiányzik vagy hibás. Kikapcsolva a szkript kimarad a házirendből. Saját tartományvezérlővel rendelkező egységre vonatkozik; a változás körülbelül egy percen belül eljut a házirendbe.',
+  'settings.agent.dc_not_applied':
+    'A tartományvezérlő még nem alkalmazta. A régebbi tartományvezérlő-image figyelmen kívül hagyja ezt a beállítást, amíg újra nem építik.',
   'settings.agent.auto_update': 'Ügynökök automatikus frissítése',
   'settings.agent.auto_update.help':
     'A gépek maguktól telepítik az ügynöknek azt a verzióját, amelyet ez az SMP kínál (az SMP frissítéseivel érkezik). Kikapcsolva: kézzel kell telepíteni.',

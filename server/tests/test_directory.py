@@ -540,6 +540,46 @@ def test_user_delete_disables_renames_and_moves_to_disabled(dc):
     assert dc.find("anna")[0] == f"CN=Anna Second,{STUDENTS}"
 
 
+def test_a_group_deleted_and_recreated_with_the_same_name_in_one_sync_has_no_clash(dc):
+    sim = Sim(dc, school())
+    sim.clean()
+    old = sim.snap.groups[0]
+    sim.snap.groups = [SGroup(uuid.uuid4(), old.name, old.description, old.created_at, old.member_ids)]
+    sim.clean()  # no "already exists": the old group is deleted before the new one is made
+    assert sim.snap.groups[0].id != old.id
+    cn = f"CN=10.B,OU=Groups,{SMP_OU}"
+    assert [dn for dn in dc.entries(GROUPS) if dn.startswith("CN=10.B,")] == [cn]
+    assert dc.members(naming.class_group_sam(sim.snap.groups[0].id)) == {f"CN=Anna Kiss,{STUDENTS}", f"CN=Bela Nagy,{STUDENTS}"}
+    assert sim.run().total_writes == 0
+
+
+def test_a_user_deleted_and_recreated_with_the_same_name_in_one_sync_has_no_clash(dc):
+    sim = Sim(dc, school())
+    sim.clean()
+    old = sim.user("anna")
+    new = su("anna", "student", display="Anna Kiss")
+    sim.snap.users = [new if u.id == old.id else u for u in sim.snap.users]
+    sim.snap.groups = [SGroup(g.id, g.name, g.description, g.created_at, (g.member_ids - {old.id}) | {new.id}) for g in sim.snap.groups]
+    sim.clean()
+    assert dc.find("anna")[0] == f"CN=Anna Kiss,{STUDENTS}"
+    assert dc.has(f"CN={naming.deleted_sam(str(old.id))},{DISABLED}")
+    assert dc.members(naming.class_group_sam(sim.snap.groups[0].id)) == {f"CN=Anna Kiss,{STUDENTS}", f"CN=Bela Nagy,{STUDENTS}"}
+    assert sim.run().total_writes == 0
+
+
+def test_a_building_deleted_and_recreated_with_the_same_name_in_one_sync_has_no_clash(dc):
+    sim = Sim(dc, school())
+    sim.clean()
+    old = next(b for b in sim.snap.buildings if b.name == "Main")
+    new = SBuilding(uuid.uuid4(), "Main", old.created_at)
+    sim.snap.buildings = [new if b.id == old.id else b for b in sim.snap.buildings]
+    sim.snap.rooms = [SRoom(r.id, r.name, new.id, r.created_at) if r.building_id == old.id else r for r in sim.snap.rooms]
+    sim.snap.users = [su("vezeto", ("manager", None, new.id)) if u.username == "vezeto" else u for u in sim.snap.users]
+    sim.clean()
+    assert dc.has(f"OU=Lab 1,OU=Main,{COMPUTERS}") and len([d for d in dc.entries(COMPUTERS) if d.startswith("OU=Main")]) == 1
+    assert sim.run().total_writes == 0
+
+
 def test_purge_after_the_retention_period(dc):
     sim = Sim(dc, school())
     sim.clean()

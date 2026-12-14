@@ -31,6 +31,10 @@ pytestmark = pytest.mark.skipif(
 # as it is; pg_dump prints "dump"; the one-off nginx container works on ./nginx.
 FAKE_DOCKER = r"""#!/bin/sh
 printf '%s\n' "$*" | head -n 1 >>"$FAKE/calls"
+case "$*" in  # like docker: a one-off nginx can't take the fixed address the running one holds
+    *" nginx "*) if grep -qs '^SMP_NGINX_IP=.' .env && [ "${SMP_NGINX_IP-unset}" != "" ]; then
+        echo "Error response from daemon: failed to set up container networking: Address already in use" >&2; exit 1; fi ;;
+esac
 case "$*" in
     "compose config --services") cat "$FAKE/services" ;;
     *"--entrypoint tar nginx "*) tar -c -f - -C "$PWD/nginx" certs ;;
@@ -41,9 +45,9 @@ case "$*" in
     *"rclone/rclone"*" lsf --dirs-only "*) cat "$FAKE/remote-dirs" ;;
     *"rclone/rclone"*" md5sum --download "*) cat "$FAKE/remote-md5" ;;
     "compose ps -q --status running "*)
-        svc=${*##* }
+        eval "svc=\${$#}"  # not ${*##* }: bash (sh on some hosts) applies that to each word, dash to the whole line
         [ -e "$FAKE/stopped-$svc" ] || cat "$FAKE/cid-$svc" 2>/dev/null || true ;;
-    "compose stop "*) for s in ${*#compose stop }; do touch "$FAKE/stopped-$s"; done ;;
+    "compose stop "*) shift 2; for s; do touch "$FAKE/stopped-$s"; done ;;
     *"smp backup decrypt") cat ;;
     *"/smp/dc-restore "*" --check")
         cat >/dev/null
@@ -80,7 +84,7 @@ def folder(tmp_path: Path, services: str = "server\nsamba-dc\n") -> tuple[Path, 
     (smp / "install.sh").write_text('#!/usr/bin/env bash\necho "install.sh $*"\n[ "${1:-}" != --fetch ]\n')
     (smp / "docker-compose.yml").write_text("services: {}\n")
     (smp / ".smp-manifest").write_text("")
-    (smp / ".env").write_text("SMP_BACKUP_KEY=" + "k" * 40 + "\n")
+    (smp / ".env").write_text("SMP_BACKUP_KEY=" + "k" * 40 + "\nSMP_NGINX_IP=172.31.255.254\n")  # as install.sh sets it
     fake = tmp_path / "fake"
     fake.mkdir()
     (fake / "services").write_text(services)
@@ -577,6 +581,8 @@ def test_the_remote_keeps_another_servers_backups_and_the_newest_ones(tmp_path):
     for n in old + mine[1:]:
         assert f"--filter - /{n}/**" in delete
     assert "/20261101-030000/" not in delete  # this server's own, old enough: deleted by age as before
+    # only the folder it emptied is removed, never a kept one nor anything else in the remote folder
+    assert [c.rsplit(" ", 1)[1] for c in calls(tmp_path) if " rmdir " in c] == ["b2:bucket/smp/20261101-030000"]
     assert "4 backup(s) of another database server" in r.stdout
 
 
@@ -587,7 +593,7 @@ def test_the_first_backup_of_an_install_deletes_nothing_on_the_remote(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     assert "no backups are deleted" in r.stdout
     log = calls(tmp_path)
-    assert [c for c in log if " copy /data " in c] and not [c for c in log if " delete " in c]
+    assert [c for c in log if " copy /data " in c] and not [c for c in log if " delete " in c or " rmdir " in c]
 
 
 def test_fetching_from_the_remote_waits_for_no_one_and_takes_the_lock(tmp_path):
@@ -729,7 +735,7 @@ def test_a_remote_that_must_not_be_pruned_gets_only_copies(tmp_path):
     assert "nothing is deleted there" in r.stdout
     log = [c for c in calls(tmp_path) if "rclone/rclone" in c]
     assert [c for c in log if " copy /data " in c]
-    assert not [c for c in log if " delete " in c or " rmdirs " in c or " deletefile " in c]
+    assert not [c for c in log if " delete " in c or " rmdir " in c or " deletefile " in c]
 
 
 def test_a_wrong_prune_setting_stops_the_copy(tmp_path):

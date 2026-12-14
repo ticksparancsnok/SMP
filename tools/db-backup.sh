@@ -228,7 +228,8 @@ smp_software_hold() {
 _smp_nginx_run() {
     local err status=0
     err=$(mktemp)
-    docker compose run --rm --no-deps -T --entrypoint "$1" nginx "${@:2}" 2>"$err" || status=$?
+    # SMP_NGINX_IP empty: the running nginx holds its fixed address, a one-off container takes any free one
+    SMP_NGINX_IP= docker compose run --rm --no-deps -T --entrypoint "$1" nginx "${@:2}" 2>"$err" || status=$?
     [ $status = 0 ] || grep -v -E '^ *Container .* (Creating|Created)' "$err" >&2
     rm -f "$err"
     return $status

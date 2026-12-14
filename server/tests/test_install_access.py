@@ -446,8 +446,8 @@ EXT_FLOW = 'ACC_MODE={mode} ACC_HOST=smp.iskola.hu {extra}\ndc_ask && echo "EXT=
 
 
 def ext_answers(ca: str = "", password: str = "s3cret pw") -> list[str]:
-    # mode 2, domain, IP, encryption (Enter = ldaps), host name, CA, account, password
-    return ["2", "School.LAN", "192.168.1.10", "", "DC1.school.lan", ca, "smp-read@school.lan", password]
+    # mode 2, domain, IP, encryption (Enter = ldaps), host name, CA, account, password, student group, staff group
+    return ["2", "School.LAN", "192.168.1.10", "", "DC1.school.lan", ca, "smp-read@school.lan", password, "", ""]
 
 
 def test_external_dc_is_offered_only_for_local_and_hybrid(fresh: Path) -> None:
@@ -505,12 +505,14 @@ def test_external_dc_refuses_a_bad_ca_and_asks_again(fresh: Path) -> None:
 
 
 def test_external_dc_asks_again_on_bad_input(fresh: Path) -> None:
-    answers = ["2", "school", "School.LAN", "10.0.0.999", "192.168.1.10", "tls", "ldaps", "1.2.3.4", "dc1.school.lan", "", "a|b", "smp-read", "pw"]
+    answers = ["2", "school", "School.LAN", "10.0.0.999", "192.168.1.10", "tls", "ldaps", "1.2.3.4", "dc1.school.lan", "", "a|b", "smp-read", "pw", "Stu|dents", "Students", ""]
     r = run(fresh, EXT_FLOW.format(mode="local", extra=""), answers)
     assert r.returncode == 0, r.stderr
     for text in ("not a valid domain name: school", "not an IPv4 address: 10.0.0.999", "type ldaps or starttls", "not a valid host name: 1.2.3.4", "can't hold"):
         assert text in r.stdout
     assert env_of(fresh)["SMP_EXT_DC_BIND_USER"] == "smp-read"
+    env = env_of(fresh)
+    assert env["SMP_EXT_DC_STUDENT_GROUP"] == "Students" and "SMP_EXT_DC_STAFF_GROUP" not in env  # empty = not written
 
 
 def test_dot_local_domain_is_accepted_for_external_but_not_for_samba(fresh: Path) -> None:
@@ -547,6 +549,14 @@ def test_answers_external_dc(fresh: Path) -> None:
     assert env["SMP_EXT_DC_URL"] == "ldap://192.168.1.10" and env["SMP_DC_MODE"] == "external"
     assert (fresh / "secrets" / "ext_dc" / "bind_password").read_text() == "pw-1"
     assert "pw-1" not in r.stdout and "SMP_EXT_DC_BIND_PASSWORD, not shown" in r.stdout
+    assert "SMP_EXT_DC_STUDENT_GROUP" not in env  # optional: absent = empty
+
+
+def test_answers_external_dc_groups(fresh: Path) -> None:
+    r = answers_flow(fresh, [*EXT_KEYS, "SMP_EXT_DC_STUDENT_GROUP=Students", "SMP_EXT_DC_STAFF_GROUP=CN=Staff,OU=Groups,DC=school,DC=lan"])
+    assert r.returncode == 0, r.stderr
+    env = env_of(fresh)
+    assert env["SMP_EXT_DC_STUDENT_GROUP"] == "Students" and env["SMP_EXT_DC_STAFF_GROUP"] == "CN=Staff,OU=Groups,DC=school,DC=lan"
 
 
 def test_answers_external_dc_refused_in_online_mode_and_with_a_missing_key(fresh: Path) -> None:

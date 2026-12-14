@@ -5,7 +5,7 @@
 """Units (schools): which one a request belongs to, and each one's own facts.
 
 Several units (= `Organization` rows) can share one SMP stack, one host name each
-(a.smp.tools, b.smp.tools; docs/plans/phase11-multiunit-dc2.md). This is the one place that
+(a.smp.tools, b.smp.tools; docs/hosting.md "Several schools on one stack"). This is the one place that
 decides, so no caller reads `default_org` or the install-wide domain settings itself:
 
   * `resolve_org(db, host)`: the unit of a request's Host header.

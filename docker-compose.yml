@@ -181,6 +181,8 @@ services:
       SMP_EXT_DC_BIND_USER: ${SMP_EXT_DC_BIND_USER:-}
       SMP_EXT_DC_BIND_PASSWORD_FILE: ${SMP_EXT_DC_BIND_PASSWORD_FILE:-}
       SMP_EXT_DC_BASE_DN: ${SMP_EXT_DC_BASE_DN:-}
+      SMP_EXT_DC_STUDENT_GROUP: ${SMP_EXT_DC_STUDENT_GROUP:-}
+      SMP_EXT_DC_STAFF_GROUP: ${SMP_EXT_DC_STAFF_GROUP:-}
     secrets:
       - source: smp_secret_key
         uid: "10001"  # the image's `smp` user

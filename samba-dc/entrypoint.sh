@@ -824,8 +824,6 @@ if [ "$role" = primary ] && [ -d /dc-jobs ]; then
     mkdir -p "${gpo_settings%/*}" && chown "$server_uid:$server_uid" "${gpo_settings%/*}" && chmod 0755 "${gpo_settings%/*}" \
         || warn "cannot make ${gpo_settings%/*}: the agent repair setting of the SMP server does not reach the Group Policy (it stays on)"
 fi
-# (read by gpo.py: a plain file only, never through a link, a FIFO or a device; the folder is the server's)
-gpo_sig() { python3 -I /smp/gpo.py sig 2> /dev/null || echo none; }
 gpo_rc=0
 [ "$role" != primary ] || python3 -I /smp/gpo.py settle "$domain" || gpo_rc=$?
 case $gpo_rc in
@@ -883,37 +881,7 @@ fi
 # only) it keeps looking every 30 seconds whether the SMP server changed the settings file (above) and settles
 # again only then; a settle that fails after that goes back to the retry schedule.
 if [ "$role" = primary ] && [ "$gpo_rc" != 2 ]; then
-    (
-        n=0
-        last=''
-        settled=0
-        [ "$gpo_rc" != 0 ] || settled=1
-        seen=$(gpo_sig)
-        while :; do
-            if [ "$settled" = 1 ] || [ "$n" -lt 5 ]; then
-                n=$((n + 1))
-                sleep 30
-            else
-                sleep 120
-            fi
-            now=$(gpo_sig)
-            if [ "$settled" = 1 ] && [ "$now" = "$seen" ]; then
-                continue
-            fi
-            seen=$now
-            rc=0
-            out=$(python3 -I /smp/gpo.py settle "$domain" 2>&1) || rc=$?
-            if [ "$out" != "$last" ]; then
-                printf '%s\n' "$out"
-                last=$out
-            fi
-            case $rc in
-                0) settled=1 ;;
-                2) break ;;
-                *) settled=0; n=0 ;;
-            esac
-        done
-    ) &
+    gpo_watch "$domain" "$gpo_rc" &
 fi
 
 # SYSVOL between the controllers (sysvol_sync.py; "Second domain controller" in the docs):

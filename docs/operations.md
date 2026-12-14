@@ -210,8 +210,7 @@ A remote that needs a browser sign-in (Google Drive, OneDrive, Dropbox) can't fi
 browser. On a computer that has one, with the same rclone version as in `tools/backup.sh` (`RCLONE_IMAGE`), run
 `rclone authorize "drive"` (or `"onedrive"`, `"dropbox"`), sign in, and copy the token it prints. In
 `tools/backup.sh --remote-config` choose that type and answer `n` to "Use web browser to automatically authenticate"
-(or "Use auto config?"), then paste the token when asked. After each copy SMP also removes the empty folders in the
-remote folder (`rclone rmdirs`), not only its own: use a folder that holds nothing else.
+(or "Use auto config?"), then paste the token when asked.
 
 Only the encrypted `*.smpbackup` files go out, plus `installed-version`, `db-revision` and `db-cluster` (the SMP
 version, the database revision and the database server's identity, one line each, no secrets) and
@@ -365,8 +364,8 @@ that is off, or is needed by one that is on, a Domain switch without a usable do
 while the unit's sinkhole doesn't answer is refused with the reason, and nothing is changed. Switching Domain
 prints how many PCs it will move (`will_join`, `will_leave`, `too_old`) and asks `[y/N]` first (no terminal
 counts as no; `--yes` answers yes). The CLI runs in its own process, so the running server doesn't hear the
-switch at once: it reads every unit's switches every 30 seconds and then announces each change like the web
-page does (agents and modules react within about half a minute; DNS lists are pushed by the command itself).
+switch at once: it reads every unit's switches every 5 seconds and then announces each change like the web
+page does (agents and modules react within a few seconds; DNS lists are pushed by the command itself).
 
 `smp policies-seed [--unit SLUG] [--domain-join] [--tunnel]` makes the whole-school policies `install.sh` offers at the
 first-time setup: `--domain-join` an Agent DNS and a Domain join policy, `--tunnel` a Tunnel policy (all enabled, assigned to

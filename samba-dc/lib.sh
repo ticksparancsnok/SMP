@@ -93,3 +93,45 @@ domain_name() {
         done
     )
 }
+
+# gpo_sig, gpo_settle DOMAIN, gpo_sleep SECONDS: what gpo_watch runs (tests replace them).
+# (gpo.py reads the settings file: a plain file only, never through a link, a FIFO or a device)
+gpo_sig() { python3 -I /smp/gpo.py sig 2> /dev/null || echo none; }
+gpo_settle() { python3 -I /smp/gpo.py settle "$1" 2>&1; }
+gpo_sleep() { sleep "$1"; }
+
+# gpo_watch DOMAIN BASELINE_RC: the baseline Group Policy re-settle loop (entrypoint.sh runs it in the background).
+# Until gpo.py settle says 0: every 30 seconds, five times, then every 2 minutes. Once settled it looks every 30 seconds
+# at the settings file's checksum and settles again only when it changed; a settle that fails then goes back to the
+# retry schedule. Only changed output is printed. A wrong setting (2) ends it.
+gpo_watch() (
+    n=0
+    last=''
+    settled=0
+    [ "$2" != 0 ] || settled=1
+    seen=$(gpo_sig)
+    while :; do
+        if [ "$settled" = 1 ] || [ "$n" -lt 5 ]; then
+            n=$((n + 1))
+            gpo_sleep 30
+        else
+            gpo_sleep 120
+        fi
+        now=$(gpo_sig)
+        if [ "$settled" = 1 ] && [ "$now" = "$seen" ]; then
+            continue
+        fi
+        seen=$now
+        rc=0
+        out=$(gpo_settle "$1") || rc=$?
+        if [ "$out" != "$last" ]; then
+            printf '%s\n' "$out"
+            last=$out
+        fi
+        case $rc in
+            0) settled=1 ;;
+            2) break ;;
+            *) [ "$settled" = 0 ] || n=0; settled=0 ;;  # restart the schedule only when it was settled
+        esac
+    done
+)

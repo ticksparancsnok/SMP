@@ -249,7 +249,7 @@ async def effective_subnet(db: AsyncSession, org_id) -> ipaddress.IPv4Network | 
 
 def allowed_destinations(settings: TunnelSettings, unit: Unit) -> list[str]:
     """What tunnel PCs may reach: the admin's list plus the unit's domain controller, when it has one.
-    Tunnel PCs use the first DC only (docs/plans/phase11-multiunit-dc2.md, D-R2): a second DC lives on
+    Tunnel PCs use the first DC only (docs/domain-controller.md "Second domain controller", D-R2): a second DC lives on
     the school LAN, out of the tunnel's reach."""
     return destinations.with_domain_controller(settings.allowed_destinations, unit.dc_ips[0] if unit.dc_ips else "")
 

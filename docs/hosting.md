@@ -140,7 +140,7 @@ Every stack schedules its own encrypted backups (`tools/backup.sh`, `SMP_BACKUP_
 
 > **Multi-unit (several schools on one instance) is still being tested and is not stable yet.** Use a single-unit install for production.
 
-The default is one stack per school (above). Several schools ("units") can also share ONE stack: one server, one database, one gateway (`wg0`), one public name per school (`a.smp.tools`, `b.smp.tools`). They are **hosted only**: tunnel and DNS over HTTPS, no school LAN (decision D-M6). Design: `docs/plans/phase11-multiunit-dc2.md` section A.
+The default is one stack per school (above). Several schools ("units") can also share ONE stack: one server, one database, one gateway (`wg0`), one public name per school (`a.smp.tools`, `b.smp.tools`). They are **hosted only**: tunnel and DNS over HTTPS, no school LAN (decision D-M6).
 
 ```sh
 cd /opt/smp-multi
@@ -172,7 +172,7 @@ Before the first run:
 - `.env`: `SMP_WG_DNS_UPSTREAM` must be empty or absent (the script refuses otherwise); give the first school an explicit tunnel subnet in its tunnel settings and, if it has a domain controller, set `SMP_WG_SUBNET` to that subnet (the default `10.77.0.0/16` would cover the others).
 - Names: `SMP_SERVER_NAMES`, `SMP_CERT_NAMES` and `SMP_FRP_DOMAINS` need the wildcard and the bare name (`*.smp.tools,smp.tools`); the wildcard certificate needs the Cloudflare DNS challenge.
 - The docker networks of the schools are /28s of `172.30.0.0/16` (`SMP_UNIT_NETWORK_BASE` in `.env` to change it); they must not overlap `SMP_DOCKER_SUBNET`, the tunnel subnets or the host's networks. A school keeps its network when others are added or removed: the network is the school's numbered /28 (fixed when the school is added, the lowest free number; an upgrade numbers the existing schools in the order they were added, so nothing moves).
-- The generated file makes `/dc-share` read-write in the `server` service (a mount below a read-only mount cannot be created); the server only reads it.
+- The generated file mounts each unit's share read-only at its own path in the `server` service (`dcshare-<slug>:/dc-share-<slug>:ro`, next to the main `/dc-share`), and its join queue at `/dc-jobs-<slug>`; the server only reads the share.
 
 ## Known limits
 

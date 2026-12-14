@@ -6,6 +6,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, shallowRef, useId } from 'vue'
 import { api, errorText } from '../api/client'
+import type { components } from '../api/schema'
 import type { JsonSchema, Token, TokenCreated, TunnelGateway } from '../api/types'
 import DirectoryStatus from '../components/DirectoryStatus.vue'
 import LangSwitch from '../components/LangSwitch.vue'
@@ -44,6 +45,7 @@ onMounted(async () => {
     }
   }
   if (can('core.tokens.manage')) loadTokens()
+  if (values.agent) await loadDcApplied()
   // The gateway's status is for those who read the settings (core.settings.read): nobody else sees the tunnel form.
   if (hasModule('tunnel') && can('core.settings.read')) {
     await loadGateway()
@@ -85,6 +87,16 @@ const tunnelHints = computed<Record<string, string>>(() => {
   return out
 })
 
+// Whether the unit's domain controller applied "Repair the agent at boot" (a DC only answers from this version on).
+const dcApplied = ref<components['schemas']['DcSettingsOut'] | null>(null)
+const loadDcApplied = async () => {
+  dcApplied.value = await api.get<components['schemas']['DcSettingsOut']>('/agent/dc-settings').catch(() => null)
+}
+const dcNotApplied = computed(() => {
+  const dc = dcApplied.value
+  return !!dc?.dc && dc.applied !== values.agent?.repair_agent_at_boot
+})
+
 // Bumped when the directory settings were saved, so its status block looks again.
 const directoryReload = ref(0)
 
@@ -95,6 +107,7 @@ async function saveSettings(name: string) {
     status[name] = { ok: true, text: t('common.saved') }
     if (name === 'directory') directoryReload.value++
     if (name === 'tunnel') await loadGateway()
+    if (name === 'agent') await loadDcApplied()
   } catch (e) {
     status[name] = { ok: false, text: errorText(e) }
   }
@@ -159,6 +172,7 @@ async function revoke(token: Token) {
         <div v-for="w in gateway.warnings" :key="w" class="alert warn">{{ tOr(`settings.tunnel.warning.${w}`, w, gatewayPorts) }}</div>
       </template>
       <SchemaForm v-if="values[m.name]" v-model="values[m.name]!" :schema="formSchema(m)" :disabled="!canWrite(m)" :i18n-prefix="`settings.${m.name}`" :required="m.name === 'tunnel' ? tunnelRequired : []" :hints="m.name === 'tunnel' ? tunnelHints : undefined" />
+      <div v-if="m.name === 'agent' && dcNotApplied" class="alert warn">{{ t('settings.agent.dc_not_applied') }}</div>
       <div v-if="hasBlockLang(m) && values[m.name]" class="field">
         <span class="muted small">{{ t('settings.dns.block_page_language') }}</span>
         <div>
