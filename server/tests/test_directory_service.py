@@ -579,6 +579,14 @@ async def test_status_before_and_after(app, org, admin, dc):  # noqa: F811
     assert body["unmanaged"] == [{"dn": stray, "kind": "ou"}] and body["kept_ous"] == []
 
 
+async def test_status_delivers_the_env_groups_only_in_external_mode(app, org, admin, dc, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(get_settings(), "ext_dc_student_group", "Students")
+    monkeypatch.setattr(get_settings(), "ext_dc_staff_group", "Staff")
+    assert (await admin.get(STATUS)).json()["env_groups"] == {"student": "", "staff": ""}  # samba: not in play
+    monkeypatch.setattr(get_settings(), "dc_mode", "external")
+    assert (await admin.get(STATUS)).json()["env_groups"] == {"student": "Students", "staff": "Staff"}
+
+
 async def test_status_when_not_configured_not_ready_disabled_and_failing(app, org, admin, dc, tmp_path, monkeypatch):  # noqa: F811
     s = (await admin.get(STATUS)).json()
     assert s["state"] == "idle"

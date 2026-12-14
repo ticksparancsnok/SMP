@@ -932,6 +932,8 @@ def _preflight_problems() -> list[tuple[str, str]]:
         ))
     if p := settings.ext_dc_problem():  # None unless SMP_DC_MODE=external
         problems.append((p, "Fix the SMP_EXT_DC_* settings in .env (docs/domain-controller.md), then\ndocker compose up -d"))
+    elif settings.external_dc and (p := settings.ext_join_problem()):  # only a warning: joining is off, the rest works
+        print(f"preflight: WARNING: {p}; joining PCs to the external domain is off until it is fixed", file=sys.stderr, flush=True)
 
     url = make_url(settings.database_url)
     dsn = url.set(drivername="postgresql").render_as_string(hide_password=False)

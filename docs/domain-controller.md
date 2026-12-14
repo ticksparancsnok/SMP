@@ -138,6 +138,7 @@ These are the paths Samba reads by default, so `smb.conf` needs no `tls ...` lin
 - **Backups and restore:** the files are part of the volume, so of the domain backups. A restored state that lacks them (an older backup) gets a new CA and certificate at its next start; `ca.pem` in `/dc-share` follows within the same start.
 - If the certificate cannot be made (the start log says `could not set up the LDAPS certificate: ...`), Samba falls back to its own certificate: Windows and plain `ldapsearch` still work, a verifying client refuses it.
 - To look at it: `docker compose --profile domain exec samba-dc python3 -I /smp/tls-cert.py check /var/lib/samba/private/tls <domain> 180` (exit 0 = fine, otherwise it says why); to force a new server certificate delete `cert.pem` in that directory and restart the container.
+- **A second domain controller** (replica) makes **its own** pair the same way: its own CA (`CN=SMP domain controller CA <name> (<domain>)`, e.g. `dc2`) and a certificate for `<name>.<domain>`, in the same files of its own volume, renewed by the same rules. Its CA key stays on the replica and signs only that certificate; the first DC's CA key is never copied, and the first DC's CA does not verify the replica's certificate. The SMP server talks to the first DC only, so nothing needs the replica's CA today; a tool that wants to verify the replica's LDAPS copies its public CA once, on the replica's host: `docker compose exec samba-dc cat /var/lib/samba/private/tls/ca.pem` (the replica's start log names it). An older replica served Samba's own certificate; it gets its own at its next start (`./upgrade.sh` on that host restarts it). Its check command is the one above with the name at the end (`... <domain> 180 dc2`).
 
 LDAP over plain 389 stays on (Windows needs it) but Samba requires signing there (`ldap server require strong auth = yes`): a simple bind on 389 is refused with `strongerAuthRequired: BindSimple: Transport encryption required` (tested). Also set by `smb.conf`: SMB signing mandatory, SMB1 off (minimum SMB2), NTLMv1 and LANMAN off.
 
@@ -384,8 +385,8 @@ Optional. A **replica**: a second `samba-dc` on **another host of the school LAN
 ### What it is for
 
 - **LAN PCs keep logging on when the first DC's host is down** (a power cut, a dead disk, a rebuild). Domain PCs find a DC through the SRV records in DNS, which list both.
-- **Tunnel PCs keep the first DC only.** The replica has no tunnel. A PC that is away from the school behaves as before.
-- **SMP keeps writing to the first DC only.** The directory sync, the offline joins and the baseline Group Policy all go to `dc`. Nothing in SMP depends on the replica. While `dc` is down: no new SMP accounts, no new joins, no new SMP changes. PCs that are already joined keep logging on through the replica.
+- **Tunnel PCs keep the first DC only.** The replica has no tunnel. A PC that is away from the school behaves as before. This is on purpose: the tunnel gateway runs on the first DC's host, so the replica would help a tunnel PC only while the first DC's container alone is down, and the PC's cached logons already cover that. Letting tunnel traffic through to the replica would also give it the replica's peer rights (it would arrive from the first host's address, which `SMP_DC_PEERS` trusts on every port).
+- **SMP keeps writing to the first DC only.** The directory sync, the offline joins and the baseline Group Policy all go to `dc`. Nothing in SMP depends on the replica. While `dc` is down: no new SMP accounts, no new joins, no new SMP changes, and no sign-in to the SMP web page with a domain password (it checks the password on `dc`). PCs that are already joined keep logging on through the replica.
 
 Not for load sharing, and not a backup: a deleted account is deleted on both (see "Backups and restore").
 
@@ -562,7 +563,7 @@ What SMP does with it:
 - Each sync that changes users writes one audit entry (`directory.external_sync`): the users created, disabled and enabled, and for each updated user what changed (roles added or removed, old and new user name, display name, e-mail). An SMP user is found again by its directory object (objectGUID). By its user name only while it is a domain user bound to no object yet: one bound to another object is never moved to a new account of the same name (a deleted teacher's logon name given to a new student must not get the teacher's SMP roles). That new account is skipped, and audited once (`directory.external_rebind_refused`, with both objectGUIDs and the roles the SMP user had); if it really is the same person, rename or delete the old SMP user and the next sync makes one for the new account. A user whom SMP-given roles (admin, unit manager, building or room roles) kept enabled after leaving both groups is looked up by objectGUID at each sync: once the object is gone from the directory, the user is disabled and logged out like one who left the groups (an object that cannot be read changes nothing). Older versions moved the SMP user to the new account instead (`directory.external_rebind` entries).
 - The PCs use the DC's address (`SMP_DC_IP`) as the DNS server for the AD zone. If they must use the DC's DNS for more, set the DNS upstream in Settings.
 
-What SMP does not do: it never changes that domain (no accounts, no passwords, no policies), and domain join and the baseline GPOs are not available. No `samba-dc` container runs, so no `domain` profile and no `ad_admin_password`.
+What SMP does not do: it never changes that domain (no accounts, no passwords, no policies), and the baseline GPOs are not available. Domain join is not available either, unless the school opts in (see "Joining PCs to the external domain" below: then SMP touches computer accounts in one OU, nothing else). No `samba-dc` container runs, so no `domain` profile and no `ad_admin_password`.
 
 An existing domain may end in `.local`: the installer accepts it here (it still refuses it for SMP's own DC) and warns, because `.local` clashes with mDNS. The PCs then need the DC's DNS.
 
@@ -572,7 +573,7 @@ Prepare on the DC:
 - A certificate for LDAPS (port 636) or for StartTLS (port 389). The name in it must be the DC's DNS host name, for example `dc1.school.lan`, the name you give the installer. The DC's IP address in the certificate is not enough. If a private CA signed it, keep the CA certificate (PEM) ready.
 - The two groups for students and staff.
 
-The installer asks for the domain, the DC's IPv4 address, `ldaps` or `starttls`, the DC's host name, the CA file (empty means the system's CAs), the account and its password, then the student group and the staff group (a group's sAMAccountName or full DN; empty means map it later in Settings, Directory). It writes these `.env` keys: `SMP_DC_MODE=external`, `SMP_AD_DOMAIN`, `SMP_DC_IP`, `SMP_EXT_DC_URL` (`ldaps://<ip>` or `ldap://<ip>` for StartTLS, default ports), `SMP_EXT_DC_TLS_NAME`, `SMP_EXT_DC_CA_FILE`, `SMP_EXT_DC_BIND_USER`, `SMP_EXT_DC_BIND_PASSWORD_FILE`, and `SMP_EXT_DC_STUDENT_GROUP` / `SMP_EXT_DC_STAFF_GROUP` when given. These two apply to the directory sync while the same fields in Settings, Directory are empty; a value set there wins (change `.env` and `docker compose up -d` to change the default). `SMP_EXT_DC_BASE_DN` is optional (empty: derived from the domain). A different port goes into `SMP_EXT_DC_URL` (`ldaps://10.0.0.5:3269`). The server checks `SMP_EXT_DC_URL` when it starts, and `smp preflight` runs the same check: it must be `ldaps://host[:port]` or `ldap://host[:port]`. A URL that has no host once the spaces around it are removed, such as `ldaps:// ` (only a space after `//`), is refused with the reason, and the directory stays not configured. The password and the CA go into `secrets/ext_dc/` (`bind_password`, `ca.pem`), which `docker-compose.ext-dc.yml` mounts read-only into the server at `/run/ext_dc`. The installer adds that file to `COMPOSE_FILE` in `.env` (`docker-compose.yml:docker-compose.ext-dc.yml`), like `docker-compose.dc-lan.yml`. It also empties `SMP_DC_IP` for the tunnel gateway, which would otherwise route that address to a `samba-dc` container that does not exist. `upgrade.sh` never touches `secrets/`; back that folder up yourself.
+The installer asks for the domain, the DC's IPv4 address, `ldaps` or `starttls`, the DC's host name, the CA file (empty means the system's CAs), the account and its password, then the student group and the staff group (a group's sAMAccountName or full DN; empty means map it later in Settings, Directory), then "Let SMP join PCs to this domain?" (default no, see below). It writes these `.env` keys: `SMP_DC_MODE=external`, `SMP_AD_DOMAIN`, `SMP_DC_IP`, `SMP_EXT_DC_URL` (`ldaps://<ip>` or `ldap://<ip>` for StartTLS, default ports), `SMP_EXT_DC_TLS_NAME`, `SMP_EXT_DC_CA_FILE`, `SMP_EXT_DC_BIND_USER`, `SMP_EXT_DC_BIND_PASSWORD_FILE`, and `SMP_EXT_DC_STUDENT_GROUP` / `SMP_EXT_DC_STAFF_GROUP` when given, and `SMP_EXT_DC_JOIN` (`on` or `off`) with `SMP_EXT_DC_COMPUTERS_OU` when joining is on. These two apply to the directory sync while the same fields in Settings, Directory are empty; a value set there wins (change `.env` and `docker compose up -d` to change the default). `SMP_EXT_DC_BASE_DN` is optional (empty: derived from the domain). A different port goes into `SMP_EXT_DC_URL` (`ldaps://10.0.0.5:3269`). The server checks `SMP_EXT_DC_URL` when it starts, and `smp preflight` runs the same check: it must be `ldaps://host[:port]` or `ldap://host[:port]`. A URL that has no host once the spaces around it are removed, such as `ldaps:// ` (only a space after `//`), is refused with the reason, and the directory stays not configured. The password and the CA go into `secrets/ext_dc/` (`bind_password`, `ca.pem`), which `docker-compose.ext-dc.yml` mounts read-only into the server at `/run/ext_dc`. The installer adds that file to `COMPOSE_FILE` in `.env` (`docker-compose.yml:docker-compose.ext-dc.yml`), like `docker-compose.dc-lan.yml`. It also empties `SMP_DC_IP` for the tunnel gateway, which would otherwise route that address to a `samba-dc` container that does not exist. `upgrade.sh` never touches `secrets/`; back that folder up yourself.
 
 **How the certificate is checked.** It must chain to `SMP_EXT_DC_CA_FILE` (the system's CAs when empty) and carry `SMP_EXT_DC_TLS_NAME`; when that is empty, the host in `SMP_EXT_DC_URL`. The address in the URL is only where to connect: a certificate that names the address but not `SMP_EXT_DC_TLS_NAME` is refused, and `*` is a name like any other (it does not turn the check off). libldap can only check the name it connects to, so with StartTLS the server opens the connection to the address itself and hands it to libldap under the name. With `ldaps` it checks the certificate with Python's `ssl` first, and binds only if the DC then presents libldap exactly the same certificate. That takes two connections to the URL, one after the other, so both must reach a DC with the same certificate. Behind a load balancer or a round-robin DNS name whose DCs have certificates of their own, the binds then fail now and then. In that case use StartTLS (one connection), or put the DC's own name in `SMP_EXT_DC_URL` (`ldaps://dc1.school.lan`; when it equals `SMP_EXT_DC_TLS_NAME`, one connection). Nothing is sent before TLS is up: a refused StartTLS or a certificate that does not verify fails the connection (`directory.unavailable`).
 
@@ -584,7 +585,62 @@ openssl s_client -connect 192.168.1.10:636 -CAfile secrets/ext_dc/ca.pem -verify
 
 `Verification: OK` is fine. `hostname mismatch` means the certificate lacks the name: give the DC a certificate that carries it, or set `SMP_EXT_DC_TLS_NAME` to a DNS name the certificate does carry (the installer refuses an IP address there). Without a CA file (the system's CAs), leave out `-CAfile`. A `*` in `SMP_EXT_DC_TLS_NAME` must be replaced by the DC's name. Installs made with the installer have the DC's name there, and a certificate made for that name keeps working.
 
-Unattended: `SMP_DC_MODE=external` in the `--answers` file, with `SMP_AD_DOMAIN`, `SMP_DC_IP`, `SMP_EXT_DC_TLS_NAME`, `SMP_EXT_DC_BIND_USER` and `SMP_EXT_DC_BIND_PASSWORD` (and optionally `SMP_EXT_DC_ENCRYPTION`, `SMP_EXT_DC_CA_FILE`, `SMP_EXT_DC_STUDENT_GROUP`, `SMP_EXT_DC_STAFF_GROUP`).
+Unattended: `SMP_DC_MODE=external` in the `--answers` file, with `SMP_AD_DOMAIN`, `SMP_DC_IP`, `SMP_EXT_DC_TLS_NAME`, `SMP_EXT_DC_BIND_USER` and `SMP_EXT_DC_BIND_PASSWORD` (and optionally `SMP_EXT_DC_ENCRYPTION`, `SMP_EXT_DC_CA_FILE`, `SMP_EXT_DC_STUDENT_GROUP`, `SMP_EXT_DC_STAFF_GROUP`, and `SMP_EXT_DC_JOIN=yes` with `SMP_EXT_DC_COMPUTERS_OU`, which is then required).
+
+### Joining PCs to the external domain (optional)
+
+**Built, but not yet tested against a real Windows DC.** The delegation snippet below was never run on one; it is a draft. Test it on a lab domain first.
+
+By default PCs are joined to an external domain by hand (decision D15 in `docs/architecture.md`). A school can opt in so that SMP joins them, with the same Domain join policy and offline-join flow as with SMP's own DC (`docs/domainjoin.md`); the agents need no change. The installer asks "Let SMP join PCs to this domain?" (default no) and then for the full DN of the computers OU, e.g. `OU=SMP Computers,DC=school,DC=lan`. Yes writes `SMP_EXT_DC_JOIN=on` and `SMP_EXT_DC_COMPUTERS_OU` into `.env`, and adds `docker-compose.ext-join.yml` to `COMPOSE_FILE`; no writes `SMP_EXT_DC_JOIN=off` and leaves that file out (switching to no removes it again). Without it no join container exists and the external DC stays read-only, exactly as before.
+
+How it works: a small helper container `ext-join` (the `samba-dc` image, run as `/smp/dc-jobs.py serve-external`, no Samba daemon, no published port, read-only, all capabilities dropped but three) answers the same `/dc-jobs` queue as `samba-dc`. It creates or resets the computer account in the OU and builds the offline-join blob with Samba's `net` against the school's DC, with the bind account's password from `secrets/ext_dc/bind_password`. The server never runs `net`; it only holds the account name and password file as before.
+
+The decisions:
+
+- **One account.** The read account (`smp-read`) gets the join rights too; there is no second join account. So the server container, which reads the same password file, holds a credential that can create, delete and reset the passwords of computer accounts in that one OU (nothing on users, groups or other OUs): see `docs/security.md`.
+- **Protected Users is required** for that account (Kerberos with AES only, no NTLM, 4-hour tickets). The reason: with it the stolen password alone is useless over NTLM and the account cannot be delegated.
+- **One flat OU.** SMP puts every computer in `SMP_EXT_DC_COMPUTERS_OU` and creates no OUs and holds no rights on OUs.
+- **PCs joined by hand are never adopted.** An account of the same name outside the OU (or one SMP did not create) is refused as "name taken"; delete it in AD and retry. The Domain join policy must not target PCs that are already joined by hand.
+- **Retire and delete leave the account enabled.** SMP's sync is read-only here, so the AD admin disables or deletes the computer account of a retired PC. The PC itself leaves the domain without credentials, as with SMP's own DC.
+- **The helper is opt-in** (see above).
+
+**Delegation (run once as a Domain Admin).** The OU must exist. This gives `smp-read` exactly: create and delete `computer` objects in the OU, and on those computers reset password, the validated writes to DNS host name and SPN, and write on `userAccountControl`, `description` and `adminDescription` (SMP's ownership tag). Nothing on users, groups, other OUs, and never "write all properties" or "full control". Adjust the names; this is a draft, check the inheritance with `Get-Acl` and a test join:
+
+```powershell
+Import-Module ActiveDirectory
+$domain  = (Get-ADDomain).NetBIOSName
+$ou      = 'OU=SMP Computers,DC=school,DC=lan'
+$join    = New-Object System.Security.Principal.NTAccount("$domain\smp-read")
+$sid     = $join.Translate([System.Security.Principal.SecurityIdentifier])
+$computer = [Guid]'bf967a86-0de6-11d0-a285-00aa003049e2'   # class: computer
+$resetPw  = [Guid]'00299570-246d-11d0-a768-00aa006e0529'   # Reset password
+$vDns     = [Guid]'72e39547-7b18-11d1-adef-00c04fd8d5cd'   # Validated write to DNS host name
+$vSpn     = [Guid]'f3a64788-5306-11d1-a9c5-0000f80367c1'   # Validated write to SPN
+$attrs = @{ userAccountControl='bf967a68-0de6-11d0-a285-00aa003049e2'; description='bf967950-0de6-11d0-a285-00aa003049e2'; adminDescription='bf967919-0de6-11d0-a285-00aa003049e2' }
+$acl = Get-Acl "AD:\$ou"
+$desc = [System.DirectoryServices.ActiveDirectorySecurityInheritance]::Descendents
+$allow = [System.Security.AccessControl.AccessControlType]::Allow
+$R = [System.DirectoryServices.ActiveDirectoryRights]
+# create / delete computer objects in the OU (and below)
+$acl.AddAccessRule((New-Object System.DirectoryServices.ActiveDirectoryAccessRule $sid, ($R::CreateChild -bor $R::DeleteChild), $allow, $computer, ([System.DirectoryServices.ActiveDirectorySecurityInheritance]::All)))
+# on the computer objects below
+$acl.AddAccessRule((New-Object System.DirectoryServices.ActiveDirectoryAccessRule $sid, $R::ExtendedRight, $allow, $resetPw, $desc, $computer))
+$acl.AddAccessRule((New-Object System.DirectoryServices.ActiveDirectoryAccessRule $sid, $R::Self,          $allow, $vDns,    $desc, $computer))
+$acl.AddAccessRule((New-Object System.DirectoryServices.ActiveDirectoryAccessRule $sid, $R::Self,          $allow, $vSpn,    $desc, $computer))
+foreach ($g in $attrs.Values) {
+  $acl.AddAccessRule((New-Object System.DirectoryServices.ActiveDirectoryAccessRule $sid, $R::WriteProperty, $allow, ([Guid]$g), $desc, $computer))
+}
+Set-Acl "AD:\$ou" $acl
+# hardening, independent of SMP
+Set-ADDomain -Identity (Get-ADDomain) -Replace @{'ms-DS-MachineAccountQuota'=0}
+Add-ADGroupMember 'Protected Users' smp-read    # required
+```
+
+`ms-DS-MachineAccountQuota=0` is recommended: the delegated create right works without the quota, and with 0 no ordinary user (and no leaked read account without this delegation) can create computers. Whether `net offlinejoin provision` needs more rights than these on a real Windows DC is not yet known; add only what a test shows is denied. Also not tested: whether the account's simple LDAPS bind for the sync and the sign-in lookups still works as a Protected Users member (it should: Protected Users blocks NTLM and RC4, not simple binds over TLS). If it does not, tell the maintainers before relying on this.
+
+**Ports to open** on the DC's firewall, from the SMP server's address only (Docker cannot filter the container's egress): 636 (LDAPS), 88 (Kerberos, TCP and UDP) and 464 (password change). `net` may also need 445 (SMB) and 135 (RPC endpoint mapper, plus the dynamic RPC range); this is not yet known. Kerberos needs the clocks within 5 minutes: keep the SMP host on NTP. The helper finds the DC by name through the compose `extra_hosts` entry (`SMP_EXT_DC_TLS_NAME` at `SMP_DC_IP`), so the DC's certificate name is also its Kerberos host name.
+
+**Rotation.** Change the account's password in AD, write the new one into `secrets/ext_dc/bind_password` (mode 644, as the installer writes it, the server runs as uid 10001), and the sync, the sign-in lookups and the join helper use it from their next use: the helper rereads the file for every job. If something still fails, `docker compose restart server ext-join`. Rotating changes reading, sign-in and joining at once. Rotate after any suspected leak of the server, the `secrets/` folder or a backup of it.
 
 ## Troubleshooting
 

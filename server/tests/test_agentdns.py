@@ -349,12 +349,20 @@ async def test_agent_config_shapes(app, admin, monkeypatch):
 
 async def test_the_ad_zone_goes_to_the_domain_controller(app, admin, monkeypatch):
     settings = get_settings()
-    agent, _ = await pc(app, admin)
+    agent, device_id = await pc(app, admin)
     await switch(admin, "org")
     monkeypatch.setattr(settings, "ad_domain", "AD.Iskola.hu.")
     assert "rules" not in await section_of(app, agent)  # no DC address: no rule
     monkeypatch.setattr(settings, "dc_ip", "10.77.0.2")
     assert (await section_of(app, agent))["rules"] == [{"zone": "ad.iskola.hu", "servers": ["10.77.0.2"]}]
+    # a second DC: LAN PCs get both, a PC with the tunnel on only the first (DC2's LAN address never off the LAN)
+    monkeypatch.setattr(settings, "dc2_ip", "192.168.1.9")
+    assert (await section_of(app, agent))["rules"] == [{"zone": "ad.iskola.hu", "servers": ["10.77.0.2", "192.168.1.9"]}]
+    t = await switch(admin, "device", device_id, kind="tunnel")
+    assert (await section_of(app, agent))["rules"] == [{"zone": "ad.iskola.hu", "servers": ["10.77.0.2"]}]
+    assert (await admin.delete(f"/api/v1/policy-assignments/{t}")).status_code == 204
+    assert (await section_of(app, agent))["rules"][0]["servers"] == ["10.77.0.2", "192.168.1.9"]
+    monkeypatch.setattr(settings, "dc2_ip", "")
     for domain, ip in (("local", "10.77.0.2"), ("a..b", "10.77.0.2"), ("ad.iskola.hu", "127.0.0.1"), ("ad.iskola.hu", "dc")):
         monkeypatch.setattr(settings, "ad_domain", domain)
         monkeypatch.setattr(settings, "dc_ip", ip)

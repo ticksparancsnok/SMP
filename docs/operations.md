@@ -336,6 +336,10 @@ data until they are pruned.
 
 **Second domain controller.** A replica of the school's domain controller on another host of the school network keeps LAN PCs logging on when the first one's host fails: `./install.sh --replica-dc` in a fresh SMP folder on that host. PCs over the tunnel keep using the first one. See [docs/domain-controller.md](domain-controller.md), "Second domain controller".
 
+## External domain controller: rotating the bind account
+
+With an external domain controller (`SMP_DC_MODE=external`), the one bind account (`smp-read`) is used by the directory sync, the sign-in lookups and, when joining is on (`SMP_EXT_DC_JOIN=on`, the `ext-join` helper), the joins. To rotate its password: set the new one in AD, write it into `secrets/ext_dc/bind_password` (mode 644), nothing more: the server and the helper read the file again when they need it. If something still fails, `docker compose restart server ext-join`. With joining on, rotate after any suspected compromise of the server too (it holds a credential that can create, delete and reset computer accounts in the join OU). Details and the delegation: [domain-controller.md](domain-controller.md), "Joining PCs to the external domain". Built, not yet tested against a real Windows DC.
+
 ## DNS filtering
 
 The stack also runs the Go DNS sinkhole on **port 53 (UDP/TCP) of this server's LAN

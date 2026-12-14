@@ -1118,6 +1118,7 @@ const en = {
   'settings.directory.external_staff_group': 'Staff group (external domain)',
   'settings.directory.external_staff_group.help':
     'Only with an external domain controller: the AD group (name or full DN) whose members, nested groups included, become SMP teachers (school-wide). Empty: the group chosen at install (SMP_EXT_DC_STAFF_GROUP in .env), or off.',
+  'settings.directory.env_in_effect': 'In effect: {value} (from .env)',
   'settings.software.max_parallel_downloads': 'Downloads at the same time',
   'settings.software.max_parallel_downloads.help':
     'How many computers may download installers at once; the others wait their turn. A 500 MB installer takes about a minute on 100 Mbps, so 5 at once fill such a network.',

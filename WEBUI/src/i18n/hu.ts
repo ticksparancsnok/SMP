@@ -1109,6 +1109,7 @@ const hu: Dictionary = {
   'settings.directory.external_staff_group': 'Tanári csoport (külső tartomány)',
   'settings.directory.external_staff_group.help':
     'Csak külső tartományvezérlővel: az az AD-csoport (név vagy teljes DN), amelynek tagjai – a beágyazott csoportokkal együtt – SMP-tanárok lesznek (iskolaszinten). Üresen: a telepítéskor megadott csoport (SMP_EXT_DC_STAFF_GROUP a .env-ben), ha van; különben kikapcsolva.',
+  'settings.directory.env_in_effect': 'Érvényben: {value} (a .env-ből)',
   'settings.software.max_parallel_downloads': 'Egyszerre futó letöltések',
   'settings.software.max_parallel_downloads.help':
     'Hány gép tölthet le telepítőt egyszerre; a többi kivárja a sorát. Egy 500 MB-os telepítő 100 Mbps-on kb. egy perc, így 5 egyszerre megtölt egy ilyen hálózatot.',

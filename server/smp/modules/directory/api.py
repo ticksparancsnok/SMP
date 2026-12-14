@@ -79,10 +79,18 @@ class MappedOut(BaseModel):
     computers_pending_purge: int = 0  # of devices deleted in SMP: disabled, waiting for the retention period
 
 
+class EnvGroupsOut(BaseModel):
+    """The groups of .env (SMP_EXT_DC_*_GROUP) that stand in while the directory settings' fields are empty."""
+
+    student: str = ""
+    staff: str = ""
+
+
 class StatusOut(BaseModel):
     # "external": the domain controller is an external AD that SMP only reads (SMP_DC_MODE=external); "samba": SMP's own.
     mode: Literal["samba", "external"] = "samba"
     external: dict[str, Any] | None = None  # external mode: what the last read-only sync returned (counts)
+    env_groups: EnvGroupsOut = EnvGroupsOut()  # external mode: empty strings otherwise
     # not_configured: no domain on this install (SMP_AD_DOMAIN); dc_not_ready: the DC has not published its files
     # (it is starting, or the dcshare volume is missing); disabled: switched off in the settings; idle: configured,
     # no run since the server started; ok / error: the last run's result.
@@ -137,8 +145,10 @@ async def directory_status(ctx: Ctx = Depends(require(MANAGE))) -> StatusOut:
         state = "idle"
     else:
         state = "ok" if st.last_run.ok else "error"
+    env = get_settings()
     return StatusOut(
-        mode="external" if get_settings().external_dc else "samba", external=st.external,
+        mode="external" if env.external_dc else "samba", external=st.external,
+        env_groups=EnvGroupsOut(student=env.ext_dc_student_group, staff=env.ext_dc_staff_group) if env.external_dc else EnvGroupsOut(),
         state=state, detail=ready.detail if ready.state != "ok" else "", domain=ready.info.domain if ready.info else None,
         sync_enabled=settings.sync_enabled, reconcile_interval_minutes=settings.reconcile_interval_minutes,
         deleted_retention_days=settings.deleted_retention_days, running=st.running,

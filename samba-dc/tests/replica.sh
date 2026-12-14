@@ -107,6 +107,8 @@ printf '[libdefaults]\n\tdefault_realm = %s\n\tdns_lookup_kdc = false\n[realms]\
 section "the primary, with SMP_DC_PEERS naming the replica"
 start_primary dc1 SMP_DC_PEERS=$dc2_ip
 wait_healthy "$dc1" 120 || exit 1
+tls_files='/var/lib/samba/private/tls'
+dc1_tls_before=$(x1 sh -c "cd $tls_files && sha256sum ca.pem cert.pem key.pem smp-ca.key")
 fw=$(x1 nft list table inet smp_dc 2>&1)
 expect_contains "firewall: the replica may reach every port" "$fw" "set dc_peers" "$dc2_ip" "ip saddr @dc_peers accept"
 expect_contains "...and the log says so" "$(docker logs "$dc1" 2>&1)" "the other domain controller(s) $dc2_ip may reach every port"
@@ -151,12 +153,39 @@ wait_healthy "$dc2" 200 || exit 1
 log=$(docker logs "$dc2" 2>&1)
 expect_contains "it joins (no domain of its own)" "$log" "joined $realm as dc2 (replica)"
 expect_lacks "...it does not provision, nor make what SMP owns" "$log" "provisioning" "smp-sync is ready" "password policy:"
-expect_contains "...it keeps Samba's own LDAPS certificate (no SMP CA)" "$log" "LDAPS certificate: Samba's own"
+expect_contains "...it makes its own LDAPS certificate (its own CA, for dc2.<domain>)" "$log" "LDAPS certificate for dc2.$domain: made"
+expect_contains "...and says where its public CA file is" "$log" "docker compose exec samba-dc cat $tls_files/ca.pem"
 expect_lacks "no password in the log" "$log" "$admin_pw"
 expect_user "the account made before the join is on the replica" "$dc2" alice
 fsmo=$(x2 samba-tool fsmo show 2>&1)
 expect_eq "every FSMO role stays with the primary" "$(grep -c 'CN=NTDS Settings,CN=DC,CN=Servers' <<<"$fsmo")" 7
 expect_ok "kinit on the replica (its own KDC)" x2 sh -c "printf '%s\n' 'Alice-Pass-1' | kinit alice@$realm >/dev/null"
+
+section "the replica's LDAPS certificate"
+tls2_before=$(x2 sh -c "cd $tls_files && sha256sum ca.pem cert.pem key.pem smp-ca.key")
+expect_ok "cert.pem is for dc2.<domain>, signed by the replica's own ca.pem, 180 days or more left (tls-cert.py check)" \
+    x2 python3 -I /smp/tls-cert.py check "$tls_files" "$domain" 180 dc2
+expect_contains "...subjectAltName dc2.<domain> and the CA's name says dc2" "$(x2 python3 -I -c '
+import sys
+from cryptography import x509
+d = sys.argv[1]
+c = x509.load_pem_x509_certificate(open(d + "/cert.pem", "rb").read())
+a = x509.load_pem_x509_certificate(open(d + "/ca.pem", "rb").read())
+print(c.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName))
+print(a.subject.rfc4514_string())' "$tls_files" 2>&1)" "['dc2.$domain']" "SMP domain controller CA dc2 ($domain)"
+ldaps2() {  # ldaps2 CAFILE: anonymous LDAPS to dc2.<domain> on the replica, trusting only that file
+    x2 env LDAPTLS_CACERT="$1" LDAPTLS_REQCERT=demand \
+        ldapsearch -x -H "ldaps://dc2.$domain" -s base -b '' -LLL defaultNamingContext
+}
+expect_contains "Samba serves it: LDAPS verified against the replica's own ca.pem" "$(ldaps2 "$tls_files/ca.pem" 2>&1)" \
+    "defaultNamingContext: $base_dn"
+x1 cat "$tls_files/ca.pem" | x2 sh -c 'cat > /tmp/dc1-ca.pem'
+expect_fails "...but not against the primary's ca.pem" "Can't contact LDAP server" ldaps2 /tmp/dc1-ca.pem
+expect_eq "the primary's CA, certificate and keys are unchanged by the join" \
+    "$(x1 sh -c "cd $tls_files && sha256sum ca.pem cert.pem key.pem smp-ca.key")" "$dc1_tls_before"
+key_of() { grep -F smp-ca.key <<<"$1" | cut -d' ' -f1; }
+expect_ok "...and the replica's CA key is its own, not a copy of the primary's" \
+    test -n "$(key_of "$tls2_before")" -a "$(key_of "$tls2_before")" != "$(key_of "$dc1_tls_before")"
 
 section "replication"
 x1 samba-tool user create bob 'Bob-Pass-1' >/dev/null
@@ -247,6 +276,15 @@ section "the primary returns"
 docker start "$dc1" >/dev/null
 wait_healthy "$dc1" 60 || true
 expect_user "the account made on the replica meanwhile reaches the primary" "$dc1" dave
+
+section "the replica restarts"
+restarted=$(date +%s)
+docker restart -t 30 "$dc2" >/dev/null
+wait_healthy "$dc2" 120 || true
+expect_contains "it keeps its LDAPS certificate (a second start does not reissue it)" \
+    "$(docker logs --since "$restarted" "$dc2" 2>&1)" "LDAPS certificate for dc2.$domain: unchanged"
+expect_eq "...and the files are the same" \
+    "$(x2 sh -c "cd $tls_files && sha256sum ca.pem cert.pem key.pem smp-ca.key")" "$tls2_before"
 
 # ------------------------------------------------------------------ backup and restore
 

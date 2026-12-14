@@ -46,6 +46,7 @@ from smp.core.module import EventSubject, Module, Permission
 from smp.core.orgs import unit_of
 from smp.core.policy import effective_policies
 from smp.modules.directory import ldapconn
+from smp.modules.domainjoin import dcqueue
 from smp.modules.domainjoin import models as m
 from smp.modules.domainjoin.models import DomainJoin
 
@@ -107,6 +108,13 @@ async def agentdns_applies(db: AsyncSession, device: Device) -> bool:
     except ImportError:
         return False
     return await agentdns_enabled(db, device) is not None
+
+
+def ext_netbios(org: Organization) -> str | None:
+    """With joins to an external domain: the NetBIOS name the helper read from the AD (<jobs>/ext-info.json), else None."""
+    if not get_settings().external_join or (info := dcqueue.ext_info(unit_of(org))) is None:
+        return None
+    return info["netbios"].strip()
 
 
 def initial_state(device: Device) -> str:
@@ -268,7 +276,7 @@ class DomainJoinModule(Module):
         return {
             "enabled": True,
             "domain": info.domain,
-            "netbios": info.netbios or info.domain.split(".")[0].upper(),
+            "netbios": ext_netbios(org) or info.netbios or info.domain.split(".")[0].upper(),
             "state": state,
             "blob": blob,
             "reboot": {"nightly": policy.nightly_reboot},
@@ -292,7 +300,7 @@ class DomainJoinModule(Module):
         domain = info.domain if info else unit_of(org).ad_domain or row.reported_domain
         if not domain:
             return None
-        netbios = (info.netbios if info else org.ad_netbios) or domain.split(".")[0].upper()
+        netbios = ext_netbios(org) or (info.netbios if info else org.ad_netbios) or domain.split(".")[0].upper()
         nightly = policy.nightly_reboot if (policy := await domainjoin_policy(db, device)) else DomainJoinPolicy().nightly_reboot
         section: dict[str, Any] = {
             "enabled": True, "domain": domain, "netbios": netbios, "state": row.state, "blob": False, "leave": True,
@@ -303,7 +311,7 @@ class DomainJoinModule(Module):
         return section
 
     async def feature_available(self, db: AsyncSession, org: Organization) -> str | None:
-        if get_settings().external_dc:
+        if get_settings().external_dc and not get_settings().external_join:
             # D15: the external domain's own admins join the PCs. Locked both ways: "off" would make PCs that were
             # joined to that domain by hand leave it. The UI tells this case apart by the word "external".
             return "the PCs are joined to the external domain controller by its own admins"
@@ -320,7 +328,7 @@ class DomainJoinModule(Module):
             Device, Device.id == DomainJoin.device_id).where(
             DomainJoin.org_id == org.id, Device.status == DeviceStatus.ACTIVE))).all()
         leave = [device for state, device in rows if state in m.JOINED_TO_OURS]
-        if reason and (enabled or get_settings().external_dc or not leave):
+        if reason and (enabled or (get_settings().external_dc and not get_settings().external_join) or not leave):
             raise AppError(409, "module.unavailable", reason, feature=self.feature)
         # A PC that is too old to leave stays joined: not counted in will_leave.
         too_old = sum(1 for d in leave if "domain_leave" not in (d.agent_capabilities or []))

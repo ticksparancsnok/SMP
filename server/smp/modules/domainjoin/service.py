@@ -75,7 +75,10 @@ def now() -> datetime:
 
 async def computer_ou(s, device: Device) -> str:
     """The DN of the OU the PC's account goes in (the directory module makes it when it is missing).
-    Imported late: the directory module owns it."""
+    Imported late: the directory module owns it. With an external domain: the one flat OU of SMP_EXT_DC_COMPUTERS_OU
+    (nothing is made there; the helper's account goes in it)."""
+    if get_settings().external_join:
+        return get_settings().ext_dc_computers_ou.strip()
     from smp.modules.directory.lookup import computer_ou_dn
 
     return await computer_ou_dn(s, device)
@@ -190,9 +193,12 @@ class DomainJoinService:
         await self._housekeeping(org_id, unit)
         if await self._sync_leaves(org_id):
             return  # Domain is off for this unit: nothing is provisioned, PCs leave
-        if get_settings().external_dc:
+        settings = get_settings()
+        if settings.external_dc and not settings.external_join:
             return  # an external domain controller is read only for SMP: no computer accounts, no join blobs
-        if not dcqueue.dir_present(unit) or ldapconn.readiness(unit).info is None:
+        # (an external DC with joins: the helper container answers the queue, and its ext-info.json shows it has read the AD)
+        if not dcqueue.dir_present(unit) or ldapconn.readiness(unit).info is None or (
+                settings.external_join and dcqueue.ext_info(unit) is None):
             return  # no domain controller (yet): nothing to ask
         todo = await self._plan(org_id)
         for i in range(0, len(todo), BATCH):

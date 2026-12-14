@@ -2553,6 +2553,22 @@ export interface components {
             /** Inactivereason */
             inactiveReason?: string | null;
         };
+        /**
+         * EnvGroupsOut
+         * @description The groups of .env (SMP_EXT_DC_*_GROUP) that stand in while the directory settings' fields are empty.
+         */
+        EnvGroupsOut: {
+            /**
+             * Student
+             * @default
+             */
+            student: string;
+            /**
+             * Staff
+             * @default
+             */
+            staff: string;
+        };
         /** FeatureOut */
         FeatureOut: {
             /** Feature */
@@ -4075,6 +4091,13 @@ export interface components {
             external?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * @default {
+             *       "student": "",
+             *       "staff": ""
+             *     }
+             */
+            env_groups: components["schemas"]["EnvGroupsOut"];
             /**
              * State
              * @enum {string}

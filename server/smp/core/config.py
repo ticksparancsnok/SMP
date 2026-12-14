@@ -3,6 +3,7 @@
 # Attribution required in modified versions: see NOTICE
 
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -210,6 +211,16 @@ class Settings(BaseSettings):
     # while the same Settings -> Directory field is empty.
     ext_dc_student_group: str = ""
     ext_dc_staff_group: str = ""
+    # Joining PCs to the external domain (SMP_EXT_DC_JOIN=on): SMP asks the helper container (samba-dc/dc-jobs.py
+    # serve-external, the same file queue as the Samba DC) for an offline-join blob per PC. SMP writes nothing to the AD
+    # itself; the helper makes the computer account in this one flat OU (a full DN below the base DN).
+    ext_dc_join: bool = False
+    ext_dc_computers_ou: str = ""  # e.g. OU=SMP,OU=Computers,DC=school,DC=lan
+
+    @field_validator("ext_dc_join", mode="before")
+    @classmethod
+    def _ext_dc_join_empty(cls, v: object) -> object:
+        return False if isinstance(v, str) and not v.strip() else v  # compose passes an unset SMP_EXT_DC_JOIN as ""
 
     @field_validator("dc_mode")
     @classmethod
@@ -222,6 +233,29 @@ class Settings(BaseSettings):
     @property
     def external_dc(self) -> bool:
         return self.dc_mode == "external"
+
+    @property
+    def external_join(self) -> bool:
+        """SMP joins the PCs to the external domain: opted in, and the OU is usable (else ext_join_problem() says why not)."""
+        return self.external_dc and self.ext_dc_join and self.ext_join_problem() is None
+
+    def ext_join_problem(self) -> str | None:
+        """Why joining to the external domain is off although SMP_EXT_DC_JOIN is on, or None. Only joining is off then: the
+        read-only sync and sign-in go on (a typo in this optional setting must not lock the school out)."""
+        if not (self.external_dc and self.ext_dc_join):
+            return None
+        if not self.ext_dc_computers_ou.strip():
+            return "SMP_EXT_DC_JOIN is on but SMP_EXT_DC_COMPUTERS_OU is not set"
+
+        def rdns(dn: str) -> list[str]:  # shortcut: only "\," is understood as an escape, which is all an OU name needs
+            return [r.strip().lower() for r in re.split(r"(?<!\\),", dn)]
+
+        ou = rdns(self.ext_dc_computers_ou)
+        base = rdns(self.ext_dc_base_dn.strip() or ",".join(f"DC={p}" for p in self.ad_domain.strip().split(".")))
+        if (not all(re.fullmatch(r"[a-z][a-z0-9-]*=\S.*", r) for r in ou) or not ou[0].startswith("ou=")
+                or len(ou) <= len(base) or ou[-len(base):] != base):
+            return "SMP_EXT_DC_COMPUTERS_OU must be the DN of an OU below the domain's base DN, e.g. OU=SMP,OU=Computers,DC=school,DC=lan"
+        return None
 
     def ext_dc_problem(self) -> str | None:
         """Why the external DC settings are unusable, or None if they are fine (also None when the mode is not external)."""

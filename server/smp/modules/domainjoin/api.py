@@ -232,7 +232,7 @@ class DeviceJoin(BaseModel):
 
 async def _entry(s, device: Device, row: DomainJoin | None, enabled: bool, org: Organization) -> DeviceJoin:
     state = row.state if row is not None else (initial_state(device) if enabled and device.status == DeviceStatus.ACTIVE else None)
-    if enabled and state in m.NOT_JOINED and get_settings().external_dc:
+    if enabled and state in m.NOT_JOINED and get_settings().external_dc and not get_settings().external_join:
         state = "external_dc"  # shown only: SMP provisions no joins with an external domain controller
     elif enabled and state in m.NOT_JOINED and not await agentdns_applies(s, device):
         state = m.NEEDS_AGENT_DNS  # shown only, like external_dc

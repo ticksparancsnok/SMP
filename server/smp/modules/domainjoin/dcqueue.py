@@ -90,6 +90,18 @@ def dir_present(unit: Unit | None = None) -> bool:
     return (jobs_dir(unit) / "requests").is_dir()
 
 
+def ext_info(unit: Unit | None = None) -> dict[str, str] | None:
+    """<jobs>/ext-info.json, which the external-DC helper writes once it has read the domain's NetBIOS name from the AD
+    ({"domain", "netbios", "computers_ou"}). None while it is missing, garbled, or has no usable "netbios"."""
+    try:
+        doc = json.loads((jobs_dir(unit) / "ext-info.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("netbios"), str) or not doc["netbios"].strip():
+        return None
+    return {k: v for k, v in doc.items() if isinstance(v, str)}
+
+
 def _write_request(jobs: Path, job_id: str, machine_name: str, ou_dn: str, reuse: bool, expect_sid: str | None = None,
                    owner: str | None = None) -> None:
     d = jobs / "requests"

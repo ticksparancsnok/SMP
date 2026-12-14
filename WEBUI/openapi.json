@@ -7843,6 +7843,23 @@
     ],
     "title": "EntryOut"
    },
+   "EnvGroupsOut": {
+    "properties": {
+     "student": {
+      "type": "string",
+      "title": "Student",
+      "default": ""
+     },
+     "staff": {
+      "type": "string",
+      "title": "Staff",
+      "default": ""
+     }
+    },
+    "type": "object",
+    "title": "EnvGroupsOut",
+    "description": "The groups of .env (SMP_EXT_DC_*_GROUP) that stand in while the directory settings' fields are empty."
+   },
    "FeatureOut": {
     "properties": {
      "feature": {
@@ -11741,6 +11758,13 @@
        }
       ],
       "title": "External"
+     },
+     "env_groups": {
+      "$ref": "#/components/schemas/EnvGroupsOut",
+      "default": {
+       "student": "",
+       "staff": ""
+      }
      },
      "state": {
       "type": "string",

@@ -81,6 +81,7 @@ jobs:
           SMP_DNS_SYNC_TOKEN=ci-placeholder
           SMP_SINKHOLE_IP=192.0.2.10
           SMP_DC_IP=192.0.2.11
+          SMP_EXT_DC_TLS_NAME=dc1.school.example
           SMP_DC_PRIMARY_IP=192.0.2.12
           SMP_AD_DOMAIN=school.example
           SMP_AD_NETBIOS=SCHOOL
@@ -97,6 +98,7 @@ jobs:
           check -f docker-compose.yml                                # no DC, or the DC behind the tunnel only
           check -f docker-compose.yml -f docker-compose.dc-lan.yml   # the DC on the school's LAN
           check -f docker-compose.yml -f docker-compose.ext-dc.yml   # the school's own, external DC
+          check -f docker-compose.yml -f docker-compose.ext-dc.yml -f docker-compose.ext-join.yml   # ... and SMP joins PCs to it
           check -f docker-compose.dc-replica.yml                     # a second DC on another host
           check -f docker-compose.yml -f docker-compose.dev-db.yml   # development: the database on 127.0.0.1
           exit "$fail"

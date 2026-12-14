@@ -30,6 +30,7 @@ def test_the_rule_lists_both_dcs_of_a_single_unit_install(monkeypatch):
     assert ad_rule(unit()) == {"zone": "ad.school.hu", "servers": ["10.77.0.2"]}
     monkeypatch.setattr(s, "dc2_ip", "192.168.1.9")
     assert ad_rule(unit()) == {"zone": "ad.school.hu", "servers": ["10.77.0.2", "192.168.1.9"]}
+    assert ad_rule(unit(), tunnel=True) == {"zone": "ad.school.hu", "servers": ["10.77.0.2"]}  # the tunnel's DC only
     monkeypatch.setattr(s, "dc2_ip", "10.77.0.2")  # the same twice: once
     rule = ad_rule(unit())
     assert rule is not None and rule["servers"] == ["10.77.0.2"]

@@ -7,7 +7,7 @@
 import { computed, onMounted, reactive, ref, shallowRef, useId } from 'vue'
 import { api, errorText } from '../api/client'
 import type { components } from '../api/schema'
-import type { JsonSchema, Token, TokenCreated, TunnelGateway } from '../api/types'
+import type { DirectoryStatus as DirectoryStatusData, JsonSchema, Token, TokenCreated, TunnelGateway } from '../api/types'
 import DirectoryStatus from '../components/DirectoryStatus.vue'
 import LangSwitch from '../components/LangSwitch.vue'
 import LockLogoSettings from '../components/LockLogoSettings.vue'
@@ -46,6 +46,7 @@ onMounted(async () => {
   }
   if (can('core.tokens.manage')) loadTokens()
   if (values.agent) await loadDcApplied()
+  if (hasModule('directory') && can('directory.manage')) loadEnvGroups()
   // The gateway's status is for those who read the settings (core.settings.read): nobody else sees the tunnel form.
   if (hasModule('tunnel') && can('core.settings.read')) {
     await loadGateway()
@@ -83,6 +84,20 @@ const tunnelHints = computed<Record<string, string>>(() => {
       a.value === null || a.value === undefined
         ? t(`settings.tunnel.auto_none.${key}`)
         : t('settings.tunnel.auto', { value: a.value, source: tOr(`settings.tunnel.auto_source.${a.source}`, a.source ?? '') })
+  }
+  return out
+})
+
+// The groups of .env that an empty student/staff group field falls back to (external domain controller), as a read-only
+// line under the field while it is empty. They come with the directory status, so they need directory.manage.
+const envGroups = ref<DirectoryStatusData['env_groups'] | null>(null)
+const loadEnvGroups = async () => {
+  envGroups.value = (await api.get<DirectoryStatusData>('/directory/status').catch(() => null))?.env_groups ?? null
+}
+const directoryHints = computed<Record<string, string>>(() => {
+  const out: Record<string, string> = {}
+  for (const [key, env] of [['external_student_group', envGroups.value?.student], ['external_staff_group', envGroups.value?.staff]] as const) {
+    if (env && !values.directory?.[key]) out[key] = t('settings.directory.env_in_effect', { value: env })
   }
   return out
 })
@@ -171,7 +186,7 @@ async function revoke(token: Token) {
       <template v-if="m.name === 'tunnel' && gateway">
         <div v-for="w in gateway.warnings" :key="w" class="alert warn">{{ tOr(`settings.tunnel.warning.${w}`, w, gatewayPorts) }}</div>
       </template>
-      <SchemaForm v-if="values[m.name]" v-model="values[m.name]!" :schema="formSchema(m)" :disabled="!canWrite(m)" :i18n-prefix="`settings.${m.name}`" :required="m.name === 'tunnel' ? tunnelRequired : []" :hints="m.name === 'tunnel' ? tunnelHints : undefined" />
+      <SchemaForm v-if="values[m.name]" v-model="values[m.name]!" :schema="formSchema(m)" :disabled="!canWrite(m)" :i18n-prefix="`settings.${m.name}`" :required="m.name === 'tunnel' ? tunnelRequired : []" :hints="m.name === 'tunnel' ? tunnelHints : m.name === 'directory' ? directoryHints : undefined" />
       <div v-if="m.name === 'agent' && dcNotApplied" class="alert warn">{{ t('settings.agent.dc_not_applied') }}</div>
       <div v-if="hasBlockLang(m) && values[m.name]" class="field">
         <span class="muted small">{{ t('settings.dns.block_page_language') }}</span>

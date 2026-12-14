@@ -68,7 +68,7 @@ declare -A ANS_KEYS=(
     [DC_LAN]=SMP_DC_LAN_ACCESS [DC_ALLOW]=SMP_DC_LAN_ALLOW [DC_IP]=SMP_DC_IP
     [DC_MODE]=SMP_DC_MODE [EXT_ENC]=SMP_EXT_DC_ENCRYPTION [EXT_TLS_NAME]=SMP_EXT_DC_TLS_NAME [EXT_CA]=SMP_EXT_DC_CA_FILE
     [EXT_USER]=SMP_EXT_DC_BIND_USER [EXT_PASS]=SMP_EXT_DC_BIND_PASSWORD
-    [EXT_STUDENTS]=SMP_EXT_DC_STUDENT_GROUP [EXT_STAFF]=SMP_EXT_DC_STAFF_GROUP
+    [EXT_STUDENTS]=SMP_EXT_DC_STUDENT_GROUP [EXT_STAFF]=SMP_EXT_DC_STAFF_GROUP [EXT_JOIN_OU]=SMP_EXT_DC_COMPUTERS_OU
     [BK_INTERVAL]=SMP_BACKUP_INTERVAL [BK_KEEP]=SMP_BACKUP_KEEP_DAYS
     [extra]=SMP_EXTRA_SERVER_NAMES [sinkhole]=SMP_SINKHOLE_IP [school]=SMP_SCHOOL_NAME [admin]=SMP_ADMIN_USERNAME
     [UNITS_BASE]=SMP_UNITS_BASE
@@ -78,7 +78,7 @@ declare -A ANS_KEYS=(
 ANS_OPTIONAL=" ca_path ACC_FRP_TLS_NAME EXT_CA EXT_STUDENTS EXT_STAFF "  # questions an empty answer is fine for: no key = empty
 # Not questions: settings of the stack that are written into .env as they are (checked when loaded)
 ANS_SETTINGS=(SMP_DOCKER_SUBNET SMP_HTTP_PORT SMP_HTTPS_PORT SMP_DNS_PORT SMP_WG_PORT SMP_WG_SUBNET SMP_WG_PUBLIC_UDP_PORT SMP_PUBLIC_PORT SMP_DB_PORT SMP_BIND_ADDR SMP_ACME_STAGING)
-ANS_YESNO=(SMP_FRP_TLS_VERIFY SMP_UNITS SMP_DOMAIN_JOIN)  # the yes/no questions that have a key (the domain controller's is SMP_DC_MODE / SMP_AD_DOMAIN)
+ANS_YESNO=(SMP_FRP_TLS_VERIFY SMP_UNITS SMP_DOMAIN_JOIN SMP_EXT_DC_JOIN)  # the yes/no questions that have a key (the domain controller's is SMP_DC_MODE / SMP_AD_DOMAIN)
 
 ans_ask() {  # ans_ask VAR "question" [default] [secret]: the same contract as ask
     local key=${ANS_KEYS[$1]:-} v
@@ -500,7 +500,7 @@ dc_ip_check() {
 # dc_ask_external: the questions for a domain controller the school already has (answers in DC_DOMAIN / DC_IP and
 # EXT_*; nothing is written yet). SMP only reads it over LDAP: it never provisions or changes that domain.
 dc_ask_external() {
-    DC_EXT=yes EXT_ENC=ldaps EXT_TLS_NAME="" EXT_CA="" EXT_USER="" EXT_PASS="" EXT_STUDENTS="" EXT_STAFF=""
+    DC_EXT=yes EXT_ENC=ldaps EXT_TLS_NAME="" EXT_CA="" EXT_USER="" EXT_PASS="" EXT_STUDENTS="" EXT_STAFF="" EXT_JOIN=no EXT_JOIN_OU=""
     say ""
     say "The external domain controller: the school's own (Windows Server AD or compatible). SMP reads its users"
     say "and groups over LDAP with a read-only account. It needs the DC's address and a certificate SMP can check."
@@ -563,7 +563,24 @@ dc_ask_external() {
         done
     done
     say ""
-    say "SMP never changes this domain. Domain join and group policies (GPO) are not available."
+    say "SMP can also join the PCs to this domain: it then creates, removes and resets their computer accounts in ONE OU"
+    say "of the domain, with the bind account's delegated rights (nothing else in the domain). Not yet tested against a real Windows DC."
+    if yesno "Let SMP join PCs to this domain? (needs the bind account's delegated rights on one OU, see docs/domain-controller.md)" n SMP_EXT_DC_JOIN; then
+        EXT_JOIN=yes
+        while :; do
+            ask EXT_JOIN_OU "The OU for the computer accounts, as a full DN (e.g. OU=SMP Computers,DC=${DC_DOMAIN//./,DC=})"
+            EXT_JOIN_OU=$(trim "$EXT_JOIN_OU")
+            case ${EXT_JOIN_OU^^} in *[\|\&\\\$\#\"\'\`]*) warn "has a character that .env can't hold (| & \\ \$ # quotes)"; continue ;; esac
+            [[ ${EXT_JOIN_OU^^} == OU=* && ${EXT_JOIN_OU^^} == *DC=* ]] && break
+            warn "a full DN of an OU is needed: it starts with OU= and has the domain's DC= parts"
+        done
+        say ""
+        say "SMP changes this domain only in that OU. Before the first join, delegate the rights to the bind account and put it"
+        say "into Protected Users: the PowerShell snippet is in docs/domain-controller.md (External domain controller). Group policies (GPO) are not available."
+    else
+        say ""
+        say "SMP never changes this domain. Domain join and group policies (GPO) are not available."
+    fi
     say "If the PCs must use the DC's DNS, set the DNS upstream in Settings."
 }
 # ext_dc_ask_ip EXCLUDE: the external DC's IPv4 address in DC_IP; never EXCLUDE (this server's own: the DNS sinkhole's)
@@ -710,7 +727,9 @@ dc_save_external() {
         # shellcheck disable=SC2015  # die if either the copy or the chmod fails
         cp "$EXT_CA" secrets/ext_dc/ca.pem && chmod 644 secrets/ext_dc/ca.pem || die "can't write secrets/ext_dc/ca.pem"
     fi
-    env_set COMPOSE_FILE docker-compose.yml:docker-compose.ext-dc.yml
+    local compose=docker-compose.yml:docker-compose.ext-dc.yml  # the join helper is opt-in: the file is left out (or removed again) on "no"
+    [ "${EXT_JOIN:-no}" != yes ] || compose+=:docker-compose.ext-join.yml
+    env_set COMPOSE_FILE "$compose"
     env_set SMP_DC_MODE external
     env_set SMP_AD_DOMAIN "$DC_DOMAIN"
     env_set SMP_DC_IP "$DC_IP"
@@ -721,6 +740,12 @@ dc_save_external() {
     [ -z "$EXT_STUDENTS" ] || env_set SMP_EXT_DC_STUDENT_GROUP "$EXT_STUDENTS"
     [ -z "$EXT_STAFF" ] || env_set SMP_EXT_DC_STAFF_GROUP "$EXT_STAFF"
     env_set SMP_EXT_DC_BIND_PASSWORD_FILE /run/ext_dc/bind_password
+    if [ "${EXT_JOIN:-no}" = yes ]; then
+        env_set SMP_EXT_DC_JOIN on
+        env_set SMP_EXT_DC_COMPUTERS_OU "$EXT_JOIN_OU"
+    else
+        env_set SMP_EXT_DC_JOIN off
+    fi
 }
 
 # dc_save: writes the answers of dc_ask into .env (and the Administrator password into secrets/) (after access_save: COMPOSE_PROFILES keeps its profiles).
@@ -1212,6 +1237,7 @@ without the check: ./install.sh --local.
   with SMP_DC_MODE=external (local or hybrid only): SMP_AD_DOMAIN*  SMP_DC_IP*  SMP_EXT_DC_ENCRYPTION (ldaps, or starttls)
   SMP_EXT_DC_TLS_NAME*  SMP_EXT_DC_CA_FILE (empty: the system CAs)  SMP_EXT_DC_BIND_USER*  SMP_EXT_DC_BIND_PASSWORD*
   SMP_EXT_DC_STUDENT_GROUP  SMP_EXT_DC_STAFF_GROUP (the AD groups that are students / staff; sAMAccountName or DN; empty: map them in Settings later)
+  SMP_EXT_DC_JOIN (no)  SMP_EXT_DC_COMPUTERS_OU*  (yes: SMP joins PCs to that domain; the OU's full DN, e.g. OU=SMP Computers,DC=school,DC=lan; * when yes)
   SMP_UNITS (no: the base of several schools, online with letsencrypt only; still being tested, not stable yet)  SMP_UNITS_BASE*  (e.g. smp.tools)
   with --replica-dc: SMP_AD_DOMAIN*  SMP_AD_NETBIOS  SMP_DC_HOST_ADDR (this host's main address)  SMP_DC_IP*  SMP_DC_NAME (dc2)
   SMP_DC_PRIMARY_IP*  SMP_DC_PRIMARY_HOST*  SMP_AD_ADMIN_PASSWORD*  SMP_DC_LAN_ACCESS (on)  SMP_DC_LAN_ALLOW  SMP_DOCKER_SUBNET
@@ -1838,7 +1864,12 @@ if [ $dc_on = yes ]; then
 elif [ "$(env_get SMP_DC_MODE)" = external ]; then
     say ""
     say "Domain:      $(env_get SMP_AD_DOMAIN), external DC $(env_get SMP_EXT_DC_URL) (at $(env_get SMP_DC_IP)), read with $(env_get SMP_EXT_DC_BIND_USER)"
-    say "             SMP never changes that domain: set the student and staff groups in Settings -> Directory"
+    if [ "$(env_get SMP_EXT_DC_JOIN)" = on ]; then
+        say "             SMP joins PCs to it, in $(env_get SMP_EXT_DC_COMPUTERS_OU) only (the bind account needs the delegated rights, docs/domain-controller.md)"
+        say "             set the student and staff groups in Settings -> Directory"
+    else
+        say "             SMP never changes that domain: set the student and staff groups in Settings -> Directory"
+    fi
 fi
 bk_interval=$(env_get SMP_BACKUP_INTERVAL)
 bk_keep=$(env_get SMP_BACKUP_KEEP_DAYS)

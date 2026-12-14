@@ -568,16 +568,24 @@ fi
 # less than 180 days left. Offline, like everything below. A failure only warns: Samba then
 # uses (or makes) its own certificate, which Windows and `ldapsearch -x` still accept.
 #
-# A replica does not make one: the CA's private key stays on the primary alone (a second copy
-# would make every controller a CA), and the SMP server only ever talks to the primary. The
-# replica's LDAPS (636) therefore uses Samba's own self-signed certificate, which Windows (Kerberos
-# and signed LDAP on 389) never looks at; see docs/domain-controller.md.
+# A replica makes its own: a CA of its own (common name with the controller's name) and a
+# certificate for <SMP_DC_NAME>.<domain>. The CA's private key stays on the replica and signs
+# only its certificate; the primary's CA key is never copied (a second copy would make every
+# controller a CA). The SMP server talks to the primary only; an operator who wants to verify
+# the replica's LDAPS copies its public CA file once (see docs/domain-controller.md). The
+# primary's certificate is the one it always was (name "dc": same names, same CA).
 tls_ok=0
 if [ "$role" = replica ]; then
-    say "LDAPS certificate: Samba's own (a replica has no SMP CA; the SMP server talks to the primary)"
-elif tls_out=$(python3 -I /smp/tls-cert.py ensure "$data/private/tls" "$domain" 180 2>&1); then
+    tls_name=$dc_name
+else
+    tls_name=dc
+fi
+if tls_out=$(python3 -I /smp/tls-cert.py ensure "$data/private/tls" "$domain" 180 "$tls_name" 2>&1); then
     tls_ok=1
-    say "LDAPS certificate for dc.$domain: $tls_out"
+    say "LDAPS certificate for $tls_name.$domain: $tls_out"
+    if [ "$role" = replica ]; then
+        say "this controller's own CA certificate (public) is $data/private/tls/ca.pem; copy it with: docker compose exec samba-dc cat $data/private/tls/ca.pem"
+    fi
 else
     warn "could not set up the LDAPS certificate: $tls_out; Samba's own certificate stays (a client that verifies it will refuse it)"
 fi
@@ -906,9 +914,23 @@ elif [ -n "$peers" ]; then
     ) &
 fi
 
+# A replica's certificate (5 years) is renewed the same way as the primary's (loop below): once a
+# day, a certificate with less than 30 days left restarts the container.
+if [ "$role" = replica ] && [ "$tls_ok" = 1 ]; then
+    (
+        while :; do
+            sleep 86400
+            if ! python3 -I /smp/tls-cert.py check "$data/private/tls" "$domain" 30 "$tls_name" > /dev/null 2>&1; then
+                warn "the LDAPS certificate needs renewing: restarting this container"
+                kill -TERM 1
+            fi
+        done
+    ) &
+fi
+
 # While Samba runs: re-check the gateway's address, and publish the TLS CA certificate again
 # if it did not work before (it normally already did, above). Every 2 seconds at first, then
-# every 10. (A replica has neither a tunnel gateway nor a CA to publish.)
+# every 10. (A replica has neither a tunnel gateway nor a CA to publish to /dc-share.)
 (
     [ "$role" = primary ] || exit 0
     n=0
@@ -928,7 +950,7 @@ fi
         if [ "$day" -ge 8640 ]; then
             day=0
             # (only when this start could make a certificate: else a daily restart would not help)
-            if [ "$tls_ok" = 1 ] && ! python3 -I /smp/tls-cert.py check "$data/private/tls" "$domain" 30 > /dev/null 2>&1; then
+            if [ "$tls_ok" = 1 ] && ! python3 -I /smp/tls-cert.py check "$data/private/tls" "$domain" 30 "$tls_name" > /dev/null 2>&1; then
                 warn "the LDAPS certificate needs renewing: restarting this container"
                 kill -TERM 1
             fi
