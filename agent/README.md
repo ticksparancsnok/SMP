@@ -836,6 +836,12 @@ log on to.
 - **Notices:** a balloon from the tray icon, in Hungarian or English by the Windows
   language, once per thing: a conflict copy was made, a file is too big or its name can't
   be used, the cloud folder is full, too many files.
+- **After a restore of SMP's database:** the server forgets what was saved after the
+  backup. A PC that synced after the backup point notices (the server tells it) and gives
+  back what the server lost: its files are uploaded again under their own names, and where
+  it can't tell which copy is newer (changed in the portal since the restore) it keeps
+  both, the PC's as a conflict copy. Nothing is deleted on either side in that pass, so a
+  file deleted after the backup can come back.
 - Code: `capabilities/files/` (`plan.rs` decides, `sync.rs` runs a pass, `local.rs` is the
   folder), `platform/win/userfiles.rs` (the user's token, Documents, impersonation).
 

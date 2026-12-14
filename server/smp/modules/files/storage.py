@@ -9,6 +9,7 @@ Layout under SMP_FILES_DIR (a Docker volume in the stack), one folder per school
     <org_id>/blobs/<sha256[:2]>/<sha256>   file contents, once per content (two users saving the same
                                            worksheet store it once; quotas still count it for each)
     <org_id>/incoming/<random>.part        uploads still arriving
+    .keep-unused-until, .restore-id       after a database restore (HOLD_FILE, RESTORE_ID_FILE)
 
 Names: the files end up in Documents\\SMP on the school's Windows PCs, so every path must be one Windows can
 create there (clean_path). Checked here, on the server, for every path from the browser and the PCs alike.
@@ -19,6 +20,7 @@ file uses any more, abandoned partial uploads.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import os
@@ -65,6 +67,51 @@ _RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
              *(f"COM{i}" for i in "123456789¹²³"), *(f"LPT{i}" for i in "123456789¹²³")}
 # The PC's agent keeps its partial downloads in this folder of Documents\SMP: never a user's name.
 AGENT_WORK_DIR = ".smp-sync"
+
+# After a database restore (tools/db-backup.sh smp_files_restored writes both into SMP_FILES_DIR):
+# - HOLD_FILE: until this time (Unix seconds) no content is removed as unused. The restored database doesn't know
+#   the files made after its backup, but their contents are still needed: the PCs give those files back, and going
+#   back to the database from before the restore needs them too.
+# - RESTORE_ID_FILE: a new random id per restore. A space that hasn't seen it yet was restored (api.agent_changes).
+HOLD_FILE = ".keep-unused-until"
+RESTORE_ID_FILE = ".restore-id"
+_RESTORE_ID_RE = re.compile(r"^[0-9A-Za-z-]{1,64}$")
+
+
+def restore_id() -> str:
+    """The id of the last database restore ("" when there was none, or the server has no files folder)."""
+    folder = get_settings().files_dir
+    if not folder:
+        return ""
+    try:
+        value = (Path(folder) / RESTORE_ID_FILE).read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeDecodeError) as e:
+        log.warning("files: can't read %s (%s): taking it as no restore", RESTORE_ID_FILE, e)
+        return ""
+    if not _RESTORE_ID_RE.match(value):
+        log.warning("files: %s holds no valid id: taking it as no restore", RESTORE_ID_FILE)
+        return ""
+    return value
+
+
+def _held(base: Path) -> bool:
+    """Whether HOLD_FILE says to keep unused contents for now (a file that has run out is removed)."""
+    hold = base / HOLD_FILE
+    try:
+        until = int(hold.read_text(encoding="ascii").strip())
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        log.warning("files: can't read %s (%s): keeping every content", hold, e)
+        return True
+    if time.time() < until:
+        log.info("files: a restore asked to keep contents the database doesn't know until %s", time.ctime(until))
+        return True
+    with contextlib.suppress(OSError):
+        hold.unlink(missing_ok=True)
+    return False
 
 
 def root() -> Path:
@@ -289,14 +336,15 @@ def _remove_unused_files(base: Path, keep: dict[str, set[str]]) -> int:
     removed = 0
     if not base.is_dir():
         return 0
-    now = time.time()
+    now, held = time.time(), _held(base)
     for org_dir in base.iterdir():
         try:
             uuid.UUID(org_dir.name)
         except ValueError:
             continue
         wanted = keep.get(org_dir.name, set())
-        candidates = [*(org_dir / "blobs").glob("??/*"), *(org_dir / "incoming").glob("*")]
+        # (abandoned partial uploads go even while a restore holds the contents: they are never anybody's file)
+        candidates = [*([] if held else (org_dir / "blobs").glob("??/*")), *(org_dir / "incoming").glob("*")]
         for p in candidates:
             try:
                 if (p.parent.parent.name == "blobs" and p.name in wanted) or not p.is_file() \

@@ -237,9 +237,13 @@ fn url(endpoint: &str, sid: &str, path: Option<&str>, base: Option<&str>) -> Str
     out
 }
 
+fn changes_url(sid: &str, since: i64, epoch: &str) -> String {
+    format!("{}&since={since}&epoch={}", url("changes", sid, None, None), enc(epoch))
+}
+
 impl Remote for ClientRemote {
-    fn changes(&self, sid: &str, since: i64) -> Result<Changes, ApiError> {
-        self.0.get_json(&format!("{}&since={since}", url("changes", sid, None, None)), TIMEOUT)
+    fn changes(&self, sid: &str, since: i64, epoch: &str) -> Result<Changes, ApiError> {
+        self.0.get_json(&changes_url(sid, since, epoch), TIMEOUT)
     }
 
     fn download(&self, sid: &str, path: &str, max_bytes: u64) -> Result<Vec<u8>, ApiError> {
@@ -272,6 +276,8 @@ mod tests {
         assert_eq!(enc("S-1-5-21-1"), "S-1-5-21-1");
         assert_eq!(enc("a b/ő&=?.txt"), "a%20b%2F%C5%91%26%3D%3F.txt");
         assert_eq!(url("content", "S-1", Some("d/x y"), Some("new")), "/api/v1/files/agent/content?sid=S-1&path=d%2Fx%20y&base=new");
+        assert_eq!(changes_url("S-1", 7, ""), "/api/v1/files/agent/changes?sid=S-1&since=7&epoch=");
+        assert_eq!(changes_url("S-1", 7, "r 2"), "/api/v1/files/agent/changes?sid=S-1&since=7&epoch=r%202");
     }
 
     #[test]

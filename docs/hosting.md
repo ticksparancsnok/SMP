@@ -126,6 +126,7 @@ Every stack schedules its own encrypted backups (`tools/backup.sh`, `SMP_BACKUP_
 
 - The backups are **on the same host**: copy them off it (rsync/restic of `/opt/smp-*/backups/` to another machine), together with each stack's **`.env` and `secrets/`** (with `secrets/units/`): a backup only opens with its `SMP_BACKUP_KEY`, and the domain's Administrator password is in `secrets/ad_admin_password`. Keep those copies away from the host.
 - Each backup holds the stack's `nginx/certs/` (encrypted: the certificate its PCs trust) and, with several schools, `docker-compose.units.yml`; a restore puts both back, so a stack rebuilt from them keeps its PCs and its schools' domains (`docs/operations.md`, "Backups").
+- The users' files (volume `filesdata`, My files) are in the scheduled backups (`backups/scheduled/files/`), encrypted with the stack's `SMP_BACKUP_KEY`: one stack's backups hold all its schools' files.
 - Uploaded software installers (volume `softwaredata`) are not in the backups. After a restore onto a new machine, packages whose file is gone are marked "file missing" in Software (their computers report the install as failed): upload the installers again. With several schools on one volume, `SMP_SOFTWARE_UNIT_QUOTA_BYTES` (default 0: no limit) caps what each school's installers may take.
 - The VPS has no state but `/etc/frp`.
 

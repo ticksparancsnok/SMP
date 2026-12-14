@@ -107,6 +107,18 @@ class FilesModule(Module):
             log.exception("files: clean-up failed")
 
     async def startup(self) -> None:
+        from smp.core import db
+        from smp.modules.files.api import note_restore
+
+        # Before any change: after a database restore, every space notes the revision it went back to.
+        try:
+            async with db.sessionmaker()() as s:
+                if n := await note_restore(s):
+                    log.warning("files: the database was restored: %d cloud folder(s) noted it", n)
+                await s.commit()
+        except Exception:  # noqa: BLE001 - agent_changes and every change note it too
+            log.exception("files: noting a database restore failed")
+
         async def loop() -> None:
             while True:
                 await self._collect()

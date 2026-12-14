@@ -31,6 +31,10 @@ class FileSpace(UUIDPk, Timestamps, OrgScoped, Base):
     # The newest tombstone the clean-up has forgotten: a PC whose last sync is older than this may have missed a
     # deletion, so it gets the whole list (api.agent_changes).
     purged_revision: Mapped[int] = mapped_column(BigInteger, default=0)
+    # The database restore (storage.restore_id) this space was last checked against, and its revision then: a PC
+    # that synced past that revision remembers files the restored database lost (api.agent_changes).
+    restore_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    restored_revision: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
 
 
 class FileEntry(UUIDPk, Timestamps, OrgScoped, Base):

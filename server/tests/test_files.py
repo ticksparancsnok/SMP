@@ -386,6 +386,89 @@ async def test_old_deletions_are_forgotten_and_their_content_collected(app, admi
         assert r.json()["full"] is False and r.json()["entries"] == []
 
 
+async def test_after_a_restore_contents_are_kept_and_pcs_give_back_what_was_lost(app, admin, files_dir):
+    async with login_as(app, admin, "f.rs", [{"role": "student"}]) as st:
+        await link_sid("f.rs", SID)
+        pc = await pc_of(app, admin, "AD\\f.rs", SID)
+        uid = await user_id("f.rs")
+        assert (await put(st, "a.txt", b"monday")).status_code == 200
+        assert (await put(st, "b.txt", b"b")).status_code == 200
+        # the backup: what the database holds at revision 2
+        async with db.sessionmaker()() as s:
+            rows = [{c.name: getattr(e, c.name) for c in FileEntry.__table__.columns}
+                    for e in (await s.execute(select(FileEntry).where(FileEntry.owner_id == uid))).scalars()]
+        # after it: a new file and an edit, both synced to the PC (revision 4)
+        assert (await put(st, "essay.txt", b"tuesday")).status_code == 200
+        assert (await put(st, "a.txt", b"tuesday edit", base=sha(b"monday"))).status_code == 200
+        assert (await pc.call("GET", f"{F}/agent/changes", {"sid": SID, "since": 0})).json()["revision"] == 4
+
+        # the restore (tools/backup.sh --restore): the database goes back, smp_files_restored writes the two files
+        async with db.sessionmaker()() as s:
+            await s.execute(FileEntry.__table__.delete().where(FileEntry.owner_id == uid))
+            await s.execute(FileEntry.__table__.insert(), rows)
+            await s.execute(update(FileSpace).where(FileSpace.owner_id == uid).values(revision=2))
+            await s.commit()
+        (files_dir / storage.HOLD_FILE).write_text(str(int(time.time()) + 86400))
+        (files_dir / storage.RESTORE_ID_FILE).write_text("restore-1")
+
+        # the clean-up keeps the contents the restored database doesn't know
+        age_files(files_dir)
+        async with db.sessionmaker()() as s:
+            await storage.collect_garbage(s)
+        assert list(files_dir.rglob(sha(b"tuesday"))) and list(files_dir.rglob(sha(b"tuesday edit")))
+
+        # SMP starts: the space notes the restore at the revision it went back to
+        from smp.modules.files.api import note_restore
+
+        async with db.sessionmaker()() as s:
+            assert await note_restore(s) >= 1
+            await s.commit()
+            space = (await s.execute(select(FileSpace).where(FileSpace.owner_id == uid))).scalar_one()
+            assert (space.restore_id, space.restored_revision) == ("restore-1", 2)
+
+        # the PC synced after the backup: it is told to give back what it has, not to delete
+        r = (await pc.call("GET", f"{F}/agent/changes", {"sid": SID, "since": 4, "epoch": ""})).json()
+        assert (r["reset"], r["full"], r["epoch"], r["revision"]) == (True, True, "restore-1", 2)
+        assert [(e["path"], e["sha256"], e["fresh"]) for e in r["entries"]] == [
+            ("a.txt", sha(b"monday"), False), ("b.txt", sha(b"b"), False)]
+        # what was written after the restore is "fresh" (another PC, or the portal, gave it back already)
+        assert (await put(st, "essay.txt", b"tuesday")).status_code == 200
+        r = (await pc.call("GET", f"{F}/agent/changes", {"sid": SID, "since": 4, "epoch": ""})).json()
+        assert r["reset"] is True and {e["path"]: e["fresh"] for e in r["entries"]} == {
+            "a.txt": False, "b.txt": False, "essay.txt": True}
+        # at the backup's revision: reset too (the PC's uploads after that pass don't move its `since`)
+        r = (await pc.call("GET", f"{F}/agent/changes", {"sid": SID, "since": 2, "epoch": ""})).json()
+        assert r["reset"] is True
+        # a PC that last synced before the backup's time gets the plain changes
+        r = (await pc.call("GET", f"{F}/agent/changes", {"sid": SID, "since": 1, "epoch": ""})).json()
+        assert (r["reset"], r["full"]) == (False, False) and [e["path"] for e in r["entries"]] == ["b.txt", "essay.txt"]
+        # one that saw this restore already: plain changes too
+        r = (await pc.call("GET", f"{F}/agent/changes", {"sid": SID, "since": 3, "epoch": "restore-1"})).json()
+        assert (r["reset"], r["full"], r["entries"]) == (False, False, [])
+        # a database put back by hand (no new restore id): a PC ahead of the server is reset, nothing is fresh
+        r = (await pc.call("GET", f"{F}/agent/changes", {"sid": SID, "since": 9, "epoch": "restore-1"})).json()
+        assert r["reset"] is True and not any(e["fresh"] for e in r["entries"])
+
+        # the hold runs out: unused contents go, and so does the hold file
+        (files_dir / storage.HOLD_FILE).write_text(str(int(time.time()) - 1))
+        async with db.sessionmaker()() as s:
+            await storage.collect_garbage(s)
+        assert not list(files_dir.rglob(sha(b"tuesday edit"))) and list(files_dir.rglob(sha(b"tuesday")))
+        assert not (files_dir / storage.HOLD_FILE).exists()
+
+
+async def test_a_new_folder_after_a_restore_is_not_taken_as_restored(app, admin, files_dir):
+    (files_dir / storage.RESTORE_ID_FILE).write_text("restore-2")
+    async with login_as(app, admin, "f.nw", [{"role": "student"}]) as st:
+        await link_sid("f.nw", SID)
+        pc = await pc_of(app, admin, "AD\\f.nw", SID)
+        assert (await put(st, "a.txt", b"a")).status_code == 200
+        r = (await pc.call("GET", f"{F}/agent/changes", {"sid": SID, "since": 0, "epoch": ""})).json()
+        assert (r["reset"], r["epoch"]) == (False, "restore-2")
+        r = (await pc.call("GET", f"{F}/agent/changes", {"sid": SID, "since": 1, "epoch": "restore-2"})).json()
+        assert (r["reset"], r["full"], r["entries"]) == (False, False, [])
+
+
 async def test_without_storage_uploads_are_refused(app, admin, monkeypatch):
     monkeypatch.setattr(get_settings(), "files_dir", None)
     async with login_as(app, admin, "f.nostore", [{"role": "student"}]) as st:

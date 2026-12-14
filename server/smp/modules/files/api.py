@@ -19,8 +19,9 @@ The portal (session, files.own; users only, not API tokens):
 The PCs (signed agent requests, include_in_schema=False). `sid` is the Windows user the PC syncs for: refused
 unless it is still the user logged on at that PC (Device.logged_in_sid, from its heartbeats), so a PC can only
 ever reach the folder of whoever sits at it right now:
-    GET    /agent/changes?sid=&since=N    what changed after revision N (deletions too); the whole list when N
-                                          is 0 or older than the deletions still remembered ("full": true)
+    GET    /agent/changes?sid=&since=N&epoch=   what changed after revision N (deletions too); the whole list
+                                          when N is 0 or older than the deletions still remembered ("full": true),
+                                          or when the PC remembers more than a restored database ("reset": true)
     GET    /agent/content?sid=&path=      a file
     PUT    /agent/content?sid=&path=&base=   a file (signed as a whole, so at most storage.MAX_FILE_BYTES_CAP)
     DELETE /agent/content?sid=&path=&base=
@@ -45,7 +46,7 @@ from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -99,11 +100,18 @@ class MoveIn(BaseModel):
 class AgentEntry(FileEntryOut):
     deleted: bool
     revision: int
+    # Only in a `reset` answer: written after the database restore (by the portal, or by a PC that gave it back
+    # already), so not the backup's version.
+    fresh: bool = False
 
 
 class ChangesOut(BaseModel):
     revision: int
     full: bool  # True: `entries` is every file and folder (no deletions): anything else the PC knows is gone
+    # True: the database went back to a backup, and this PC synced after the backup's time: what it remembers is
+    # newer than the server, so it gives back what it has instead of deleting what the server lacks (`full` too).
+    reset: bool = False
+    epoch: str = ""  # the last restore's id (storage.restore_id): the PC sends it back as `epoch`
     entries: list[AgentEntry]
 
 
@@ -159,11 +167,28 @@ async def space_owner(s: AsyncSession, registry, org_id: uuid.UUID, sid: str | N
 
 async def _lock_space(s: AsyncSession, org_id: uuid.UUID, owner_id: uuid.UUID) -> FileSpace:
     """The user's space, made if need be, locked until the commit: changes to one space happen one at a time (the
-    revision counts them, the usage adds them up)."""
+    revision counts them, the usage adds them up). A space that hasn't seen the last restore yet notes it first, so
+    the change about to be made counts as one after the restore."""
+    rid = storage.restore_id()
     await s.execute(insert(FileSpace).values(id=uuid.uuid4(), org_id=org_id, owner_id=owner_id, revision=0,
-                                             used_bytes=0, purged_revision=0)
+                                             used_bytes=0, purged_revision=0, restore_id=rid, restored_revision=0)
                     .on_conflict_do_nothing(index_elements=["owner_id"]))
-    return (await s.execute(select(FileSpace).where(FileSpace.owner_id == owner_id).with_for_update())).scalar_one()
+    space = (await s.execute(select(FileSpace).where(FileSpace.owner_id == owner_id).with_for_update())).scalar_one()
+    if (space.restore_id or "") != rid:
+        space.restore_id, space.restored_revision = rid, space.revision
+    return space
+
+
+async def note_restore(s: AsyncSession, owner_id: uuid.UUID | None = None) -> int:
+    """Spaces (all, or one user's) that haven't seen the last database restore note it: their revision now is the
+    restored one (see agent_changes). Run at startup, before any change, and again by agent_changes. Returns how
+    many spaces it changed."""
+    rid = storage.restore_id()
+    q = (update(FileSpace).where(func.coalesce(FileSpace.restore_id, "") != rid)
+         .values(restore_id=rid, restored_revision=FileSpace.revision))
+    if owner_id is not None:
+        q = q.where(FileSpace.owner_id == owner_id)
+    return (await s.execute(q)).rowcount or 0  # type: ignore[attr-defined]
 
 
 async def _entry(s: AsyncSession, owner_id: uuid.UUID, path: str) -> FileEntry | None:
@@ -573,16 +598,37 @@ SID = Query(min_length=1, max_length=256)
 
 
 @router.get("/agent/changes", response_model=ChangesOut, include_in_schema=False)
-async def agent_changes(request: Request, sid: str = SID, since: int = Query(0, ge=0)):
+async def agent_changes(request: Request, sid: str = SID, since: int = Query(0, ge=0),
+                        epoch: str = Query("", max_length=64)):
+    """What changed after revision `since`. After a database restore the revisions start again from the backup's,
+    so a PC that synced after the backup's time knows files (and revisions) the server lost: it gets `reset`, the
+    whole list, and `fresh` on what was written after the restore. `epoch` is the restore id the PC last saw: a
+    different one with `since` at the restored revision or past it is such a PC (at it: its own uploads after that
+    pass don't move its `since`, and the backup may not have them). One that synced before the backup's time gets
+    the plain changes: the restored history is the one it knew. `since` past the revision means the same
+    without a restore id (a database put back by hand): every entry counts as the backup's."""
     org_id, owner_id, _ = await _agent_user(request, sid)
+    rid = storage.restore_id()
     async with db.sessionmaker()() as s:
+        if await note_restore(s, owner_id):
+            await s.commit()
         space = (await s.execute(select(FileSpace).where(FileSpace.owner_id == owner_id))).scalar_one_or_none()
         revision = space.revision if space else 0
-        full = since == 0 or since > revision or since < (space.purged_revision if space else 0)
+        restored = space.restored_revision if space else 0
+        after_restore = since > 0 and epoch != rid and since >= restored
+        reset = after_restore or since > revision
+        cutoff = restored if after_restore else revision  # entries written after it are `fresh`
+        full = reset or since == 0 or since < (space.purged_revision if space else 0)
         q = select(FileEntry).where(FileEntry.owner_id == owner_id)
         q = q.where(FileEntry.deleted.is_(False)) if full else q.where(FileEntry.revision > since)
         entries = (await s.execute(q.order_by(FileEntry.revision, FileEntry.path_key))).scalars()
-        return ChangesOut(revision=revision, full=full, entries=[_agent_out(e) for e in entries])
+        out = [_agent_out(e) for e in entries]
+        if reset:
+            log.warning("files: a PC of user %s remembers more than the restored database (since %d, revision %d)",
+                        owner_id, since, revision)
+            for o in out:
+                o.fresh = o.revision > cutoff
+        return ChangesOut(revision=revision, full=full, reset=reset, epoch=rid, entries=out)
 
 
 @router.get("/agent/content", include_in_schema=False)

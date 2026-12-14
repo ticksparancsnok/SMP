@@ -83,6 +83,10 @@ pub struct State {
     pub base: BTreeMap<String, BaseFile>,
     /// Folders both sides had (key -> path), marker or not.
     pub folders: BTreeMap<String, String>,
+    /// The server's restore id as of the last finished pass ("": none), so it can tell this PC that it
+    /// went back to a backup older than what this PC synced (sync.rs).
+    #[serde(default)]
+    pub epoch: String,
 }
 
 impl State {
@@ -343,7 +347,7 @@ mod tests {
     }
 
     fn state(server: Vec<(String, ServerEntry)>, base: Vec<(String, BaseFile)>) -> State {
-        State { revision: 5, server: server.into_iter().collect(), base: base.into_iter().collect(), folders: BTreeMap::new() }
+        State { revision: 5, server: server.into_iter().collect(), base: base.into_iter().collect(), ..Default::default() }
     }
 
     fn local(files: Vec<(String, LocalFile)>) -> Local {
@@ -505,6 +509,12 @@ mod tests {
         l.files.extend([lf("a (conflict PC-1 2026-12-14).txt", "x")]);
         let got = plan(&s, &l, STAMP);
         assert!(got.iter().any(|a| matches!(a, Action::Conflict { copy, .. } if copy == "a (conflict PC-1 2026-12-14 2).txt")), "{got:?}");
+    }
+
+    #[test]
+    fn a_state_file_from_before_restores_loads() {
+        let st: State = serde_json::from_str(r#"{"revision":3,"server":{},"base":{},"folders":{}}"#).unwrap();
+        assert_eq!((st.revision, st.epoch.as_str()), (3, ""));
     }
 
     #[test]

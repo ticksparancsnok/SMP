@@ -40,6 +40,9 @@ pub struct WireEntry {
     pub sha256: Option<String>,
     #[serde(default)]
     pub deleted: bool,
+    /// Written on the server after its last restore (only meaningful in a `reset` answer).
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 impl WireEntry {
@@ -52,12 +55,19 @@ impl WireEntry {
 pub struct Changes {
     pub revision: i64,
     pub full: bool,
+    /// The server went back to a backup older than what this PC synced (always with `full`).
+    #[serde(default)]
+    pub reset: bool,
+    /// The server's restore id ("": never restored).
+    #[serde(default)]
+    pub epoch: String,
     pub entries: Vec<WireEntry>,
 }
 
 /// The server's side of a pass (smp/modules/files/api.py, the PC endpoints). `sid`: whose folder.
 pub trait Remote {
-    fn changes(&self, sid: &str, since: i64) -> Result<Changes, ApiError>;
+    /// `epoch`: the restore id as of the last finished pass ("": none).
+    fn changes(&self, sid: &str, since: i64, epoch: &str) -> Result<Changes, ApiError>;
     fn download(&self, sid: &str, path: &str, max_bytes: u64) -> Result<Vec<u8>, ApiError>;
     /// `base` None: a new file.
     fn upload(&self, sid: &str, path: &str, base: Option<&str>, body: &[u8]) -> Result<WireEntry, ApiError>;
@@ -192,7 +202,8 @@ pub fn pass(
     let mut p = Pass { remote, user, cfg, root, max, notices, full: false };
 
     // The server first: a scan that waited for the network would be older than it needs to be.
-    let changes = remote.changes(sid, state.revision).map_err(|e| anyhow::Error::new(e).context("asking for changes"))?;
+    let changes =
+        remote.changes(sid, state.revision, &state.epoch).map_err(|e| anyhow::Error::new(e).context("asking for changes"))?;
     if changes.full {
         state.server.clear();
     }
@@ -204,8 +215,21 @@ pub fn pass(
         }
     }
     state.revision = changes.revision;
+    if changes.reset {
+        // The server's database went back to a backup older than what this PC synced: what it lacks
+        // now isn't deleted, it's lost. Nothing remembered is trusted (the scan hashes everything again)
+        // and nothing is deleted on either side this pass; see `restored_base`.
+        log::warn!("files: the server went back to a backup; giving back what this PC has for {sid}");
+        state.base.clear();
+        state.folders.clear();
+    } else {
+        state.epoch.clone_from(&changes.epoch);
+    }
 
     let Some(local) = p.scan(state)? else { return Ok(Outcome::Done) };
+    if changes.reset {
+        restored_base(state, &changes.entries, &local);
+    }
     let actions = plan::plan(state, &local, stamp);
     if !actions.is_empty() {
         log::info!("files: {} change(s) to sync for {sid}", actions.len());
@@ -220,7 +244,24 @@ pub fn pass(
         }
     }
     p.settle(state);
+    // Only now: a reset pass that didn't finish is asked for (and done) again.
+    state.epoch = changes.epoch;
     Ok(Outcome::Done)
+}
+
+/// After a reset, the base is only the backup's files that this PC has too, with the backup's hash: one
+/// that differs here is uploaded over it (the PC's is the newer one, and keeps its name), an equal one
+/// agrees. Everything else has no base, so it's copied to the side that lacks it, or both are kept (a
+/// conflict copy) where a file written on the server since the restore differs from this PC's. Without
+/// a base nothing reads as deleted (plan.rs). The impossible size and time keep the next scans from
+/// trusting the hash, should the upload not happen in this pass.
+fn restored_base(state: &mut State, entries: &[WireEntry], local: &Local) {
+    for e in entries.iter().filter(|e| !e.is_folder && !e.deleted && !e.fresh) {
+        let k = key(&e.path);
+        if let Some(sha) = e.sha256.as_ref().filter(|_| local.files.contains_key(&k)) {
+            state.base.insert(k, BaseFile { path: e.path.clone(), sha256: sha.clone(), size: u64::MAX, modified_ns: 0 });
+        }
+    }
 }
 
 impl Pass<'_> {
@@ -450,14 +491,23 @@ mod tests {
         inner: Mutex<FakeInner>,
     }
 
+    /// key -> (entry, revision, content)
+    type Entries = BTreeMap<String, (WireEntry, i64, Vec<u8>)>;
+
     #[derive(Default)]
     struct FakeInner {
         revision: i64,
-        /// key -> (entry, revision, deleted, content)
-        entries: BTreeMap<String, (WireEntry, i64, Vec<u8>)>,
+        entries: Entries,
         quota_left: Option<u64>,
         /// Saved by "the portal" just before the next upload is looked at.
         race: Option<(String, Vec<u8>)>,
+        /// The restore id, and the revision the last restore went back to.
+        epoch: String,
+        restored_revision: Option<i64>,
+        /// A backup of the database (`snapshot`), for `restore`.
+        backup: Option<(i64, Entries)>,
+        /// Reset answers given.
+        resets: usize,
     }
 
     fn conflict() -> ApiError {
@@ -485,6 +535,28 @@ mod tests {
             inner.entries.values().filter(|(e, _, _)| !e.deleted).map(|(e, _, _)| e.path.clone()).collect()
         }
 
+        fn snapshot(&self) {
+            let mut inner = self.inner.lock().unwrap();
+            inner.backup = Some((inner.revision, inner.entries.clone()));
+        }
+
+        /// The database goes back to the snapshot: what came after is forgotten.
+        fn restore(&self) {
+            let mut inner = self.inner.lock().unwrap();
+            let (revision, entries) = inner.backup.clone().expect("a snapshot");
+            (inner.revision, inner.entries) = (revision, entries);
+            inner.restored_revision = Some(revision);
+            inner.epoch = format!("restore-{}", rand_secs()); // a new id each time
+        }
+
+        fn epoch(&self) -> String {
+            self.inner.lock().unwrap().epoch.clone()
+        }
+
+        fn resets(&self) -> usize {
+            self.inner.lock().unwrap().resets
+        }
+
         fn set(&self, path: &str, entry: Option<(WireEntry, Vec<u8>)>) {
             let mut inner = self.inner.lock().unwrap();
             inner.revision += 1;
@@ -504,17 +576,21 @@ mod tests {
     }
 
     impl Remote for FakeServer {
-        fn changes(&self, sid: &str, since: i64) -> Result<Changes, ApiError> {
+        fn changes(&self, sid: &str, since: i64, epoch: &str) -> Result<Changes, ApiError> {
             assert_eq!(sid, SID);
-            let inner = self.inner.lock().unwrap();
-            let full = since == 0 || since > inner.revision;
+            let mut inner = self.inner.lock().unwrap();
+            // the server's rule: this PC synced up to the backup point or past it (or past what the server knows)
+            let restored = inner.restored_revision.unwrap_or(0);
+            let reset = (since > 0 && epoch != inner.epoch && since >= restored) || since > inner.revision;
+            let full = since == 0 || reset;
+            inner.resets += usize::from(reset);
             let entries = inner
                 .entries
                 .values()
                 .filter(|(e, rev, _)| if full { !e.deleted } else { *rev > since })
-                .map(|(e, _, _)| e.clone())
+                .map(|(e, rev, _)| WireEntry { fresh: inner.restored_revision.is_some_and(|r| *rev > r), ..e.clone() })
                 .collect();
-            Ok(Changes { revision: inner.revision, full, entries })
+            Ok(Changes { revision: inner.revision, full, reset, epoch: inner.epoch.clone(), entries })
         }
 
         fn download(&self, _: &str, path: &str, _: u64) -> Result<Vec<u8>, ApiError> {
@@ -538,7 +614,7 @@ mod tests {
                     *left -= body.len() as u64;
                 }
             }
-            let e = WireEntry { path: path.into(), is_folder: false, size: body.len() as u64, sha256: Some(hex(&Sha256::digest(body))), deleted: false };
+            let e = WireEntry { path: path.into(), is_folder: false, size: body.len() as u64, sha256: Some(hex(&Sha256::digest(body))), deleted: false, fresh: false };
             self.set(path, Some((e.clone(), body.to_vec())));
             Ok(e)
         }
@@ -552,7 +628,7 @@ mod tests {
         }
 
         fn make_folder(&self, _: &str, path: &str) -> Result<WireEntry, ApiError> {
-            let e = WireEntry { path: path.into(), is_folder: true, size: 0, sha256: None, deleted: false };
+            let e = WireEntry { path: path.into(), is_folder: true, size: 0, sha256: None, deleted: false, fresh: false };
             self.set(path, Some((e.clone(), vec![])));
             Ok(e)
         }
@@ -630,6 +706,28 @@ mod tests {
 
         fn read(&self, path: &str) -> Option<Vec<u8>> {
             fs::read(self.root().join(path)).ok()
+        }
+
+        /// What's in the folder's top level (the work folder left out).
+        fn names(&self) -> Vec<String> {
+            let mut out: Vec<String> = fs::read_dir(self.root())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n != local::WORK_DIR)
+                .collect();
+            out.sort();
+            out
+        }
+
+        fn revision(&self) -> i64 {
+            self.server.inner.lock().unwrap().revision
+        }
+
+        /// A pass, and the one its own changes on the server wake (it learns their revision: only then
+        /// has this PC synced past them).
+        fn sync_up(&mut self) {
+            self.sync();
+            self.sync();
         }
     }
 
@@ -757,6 +855,125 @@ mod tests {
         w.sync();
         assert_eq!(w.server.live().len(), 2);
         assert_eq!(w.read("d/b.txt").unwrap(), b"2", "downloaded again");
+    }
+
+    #[test]
+    fn after_a_restore_new_files_are_given_back() {
+        let mut w = World::new();
+        w.server.put("old.txt", b"before the backup");
+        w.sync();
+        w.server.snapshot();
+        w.write("new.txt", b"made after the backup");
+        w.sync_up();
+        w.server.restore();
+        assert!(w.server.content("new.txt").is_none());
+        assert_eq!(w.sync(), vec![]);
+        assert_eq!(w.read("new.txt").unwrap(), b"made after the backup", "not deleted here");
+        assert_eq!(w.server.content("new.txt").unwrap(), b"made after the backup", "uploaded again, same name");
+        assert_eq!(w.server.live(), ["new.txt", "old.txt"]);
+        assert_eq!(w.names(), ["new.txt", "old.txt"]);
+        assert_eq!(w.server.resets(), 1);
+        assert_eq!(w.state.epoch, w.server.epoch(), "the restore is remembered");
+        // the next pass is an ordinary one, with nothing to do
+        let before = w.revision();
+        assert_eq!(w.sync(), vec![]);
+        assert_eq!((w.revision(), w.server.resets()), (before, 1));
+    }
+
+    #[test]
+    fn a_restore_right_after_an_upload_still_gives_it_back() {
+        // the upload's pass doesn't move the PC's revision: it is still the backup's when the restore comes
+        let mut w = World::new();
+        w.server.put("old.txt", b"before the backup");
+        w.sync();
+        w.server.snapshot();
+        w.write("new.txt", b"uploaded just after the backup");
+        assert_eq!(w.sync(), vec![]);
+        w.server.restore();
+        assert!(w.server.content("new.txt").is_none());
+        assert_eq!(w.sync(), vec![]);
+        assert_eq!(w.server.content("new.txt").unwrap(), b"uploaded just after the backup");
+        assert_eq!(w.names(), ["new.txt", "old.txt"]);
+        assert_eq!(w.server.resets(), 1);
+    }
+
+    #[test]
+    fn after_a_restore_an_edit_made_since_is_uploaded_again() {
+        let mut w = World::new();
+        w.server.put("a.txt", b"v1");
+        w.sync();
+        w.server.snapshot();
+        w.write("a.txt", b"v2 after the backup");
+        w.sync_up();
+        w.server.restore();
+        assert_eq!(w.server.content("a.txt").unwrap(), b"v1");
+        assert_eq!(w.sync(), vec![], "no conflict copy");
+        assert_eq!(w.server.content("a.txt").unwrap(), b"v2 after the backup");
+        assert_eq!(w.read("a.txt").unwrap(), b"v2 after the backup");
+        w.sync();
+        assert_eq!(w.server.live(), ["a.txt"]);
+        assert_eq!(w.names(), ["a.txt"]);
+    }
+
+    #[test]
+    fn after_a_restore_a_newer_server_copy_keeps_both() {
+        let mut w = World::new();
+        w.server.put("a.txt", b"v1");
+        w.sync();
+        w.server.snapshot();
+        w.write("a.txt", b"this PC, after the backup");
+        w.sync_up();
+        w.server.restore();
+        // saved in the portal after the restore: newer than the backup, unknown to this PC
+        w.server.put("a.txt", b"portal, after the restore");
+        let copy = "a (conflict PC-1 2026-12-14).txt";
+        assert_eq!(w.sync(), vec![Notice::Conflict { copy: copy.into() }]);
+        assert_eq!(w.read("a.txt").unwrap(), b"portal, after the restore");
+        assert_eq!(w.read(copy).unwrap(), b"this PC, after the backup");
+        w.sync(); // the copy goes up with the next pass
+        assert_eq!(w.server.content("a.txt").unwrap(), b"portal, after the restore");
+        assert_eq!(w.server.content(copy).unwrap(), b"this PC, after the backup");
+    }
+
+    #[test]
+    fn a_pass_after_a_restore_deletes_nothing() {
+        let mut w = World::new();
+        w.server.put("keep.txt", b"1");
+        w.server.put("gone.txt", b"2");
+        w.sync();
+        w.server.snapshot();
+        fs::remove_file(w.root().join("gone.txt")).unwrap();
+        fs::create_dir_all(w.root().join("made")).unwrap();
+        w.sync_up();
+        assert_eq!(w.server.live(), ["keep.txt", "made"]);
+        w.server.restore(); // gone.txt is back, "made" is lost
+        w.server.set("keep.txt", None); // deleted in the portal after the restore
+        w.sync();
+        assert_eq!(w.names(), ["gone.txt", "keep.txt", "made"], "a file deleted after the backup comes back");
+        assert_eq!(w.read("gone.txt").unwrap(), b"2");
+        assert_eq!(w.server.live(), ["gone.txt", "keep.txt", "made"]);
+        assert_eq!(w.server.content("keep.txt").unwrap(), b"1");
+    }
+
+    #[test]
+    fn a_pc_that_synced_before_the_backup_syncs_as_usual() {
+        let mut w = World::new();
+        w.server.put("a.txt", b"1");
+        w.server.put("b.txt", b"2");
+        w.sync();
+        // the portal, before the backup: still in the restored database
+        w.server.set("a.txt", None);
+        w.server.put("c.txt", b"3");
+        w.server.snapshot();
+        w.server.put("d.txt", b"lost by the restore");
+        w.server.restore();
+        w.sync();
+        assert_eq!(w.server.resets(), 0);
+        assert_eq!(w.names(), ["b.txt", "c.txt"], "a deletion before the backup is still one");
+        assert_eq!(w.server.live(), ["b.txt", "c.txt"]);
+        assert_eq!(w.state.epoch, w.server.epoch());
+        w.sync();
+        assert_eq!(w.server.resets(), 0);
     }
 
     #[test]

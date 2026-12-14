@@ -29,6 +29,7 @@
     smp reencrypt-otps                re-encrypt stored OTPs after rotating SMP_SECRET_KEY
     smp backup encrypt|decrypt|verify database dumps with SMP_BACKUP_KEY, stdin -> stdout
     smp backup report --result ok|failed --interval daily ...   what a scheduled run did (tools/backup.sh): the home-page card
+    smp files-backup export|list|keep|missing|import   the users' files in the scheduled backups (tools/db-backup.sh)
     smp openapi -o ../WEBUI/openapi.json   dump the API schema for the UI
     smp serve                         run the API server
 """  # ruff: ignore[line-too-long, over-indentation]
@@ -1177,6 +1178,50 @@ def cmd_backup(args) -> None:
         sys.exit(1)
 
 
+def cmd_files_backup(args) -> None:
+    """The users' files in the scheduled backups, stdin -> stdout (smp/modules/files/backup.py, tools/db-backup.sh)."""
+    from pathlib import Path  # ruff: ignore[import-outside-top-level]
+
+    from smp.core.backup import BackupError  # ruff: ignore[import-outside-top-level]
+    from smp.core.config import get_settings  # ruff: ignore[import-outside-top-level]
+    from smp.modules.files import backup as fb  # ruff: ignore[import-outside-top-level]
+
+    settings = get_settings()
+    if problem := settings.backup_key_problem():
+        sys.exit(f"smp files-backup: {problem}")
+    key = settings.backup_key
+    base = Path(settings.files_dir) if settings.files_dir else None
+    if args.action == "export" and sys.stdout.isatty():
+        sys.exit("smp files-backup: the output is binary; redirect it to a file or a pipe")
+    out = sys.stdout
+    try:
+        if args.action == "export":
+            have = {line.strip() for line in sys.stdin}
+            added, size = fb.export(base, have, sys.stdout.buffer, key)
+            print(f"files: {added} new content(s), {size} bytes", file=sys.stderr)  # ruff: ignore[print]
+        elif args.action == "list":
+            out.writelines(f"{org}/{sha256}\n" for org, sha256 in fb.read_index(sys.stdin.buffer, key))
+        elif args.action == "keep":
+            out.writelines(f"{name}\n" for name in sorted(fb.keep(sys.stdin.buffer, key)))
+        elif args.action == "missing":
+            out.writelines(f"{name}\n" for name in fb.missing(fb.read_index(sys.stdin.buffer, key), base, key))
+        else:
+            if base is None:
+                sys.exit("smp files-backup: this server has no folder for users' files (SMP_FILES_DIR)")
+            written, already, problems = fb.import_(sys.stdin.buffer, base, key)
+            for p in problems:
+                print(f"smp files-backup: {p}", file=sys.stderr)  # ruff: ignore[print]
+            print(f"files: {written} content(s) put back, {already} were there already")  # ruff: ignore[print]
+            if problems:
+                sys.exit(f"smp files-backup: {len(problems)} content(s) could not be put back (see above)")
+        sys.stdout.flush()
+    except (BackupError, fb.FilesBackupError) as e:
+        sys.exit(f"smp files-backup: {e}")
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
+
+
 def _timezone(name: str) -> str:
     """--timezone: an IANA name (Europe/Budapest); refused here, not stored to fail every later export."""
     from smp.core.inputs import check_timezone  # ruff: ignore[import-outside-top-level]
@@ -1291,6 +1336,10 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     bk.add_argument("--at", help="report: when the run was (ISO 8601; default: now)")
     bk.add_argument("--last-ok-at", help="report: when the last successful run was (ISO 8601)")
     bk.set_defaults(func=cmd_backup)
+
+    fb = sub.add_parser("files-backup", help="the users' files in the scheduled backups (stdin -> stdout; tools/db-backup.sh)")  # ruff: ignore[line-too-long]
+    fb.add_argument("action", choices=["export", "list", "keep", "missing", "import"])
+    fb.set_defaults(func=cmd_files_backup)
 
     o = sub.add_parser("openapi", help="dump the OpenAPI schema as JSON")
     o.add_argument("-o", "--output", default="-")
