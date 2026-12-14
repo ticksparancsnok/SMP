@@ -285,37 +285,11 @@ The `tools/backup.sh` timer works exactly as in local mode (database and domain
 controller, encrypted). The VPS holds no SMP data. Keep your own note of its
 `frps.toml` and token so a lost VPS can be rebuilt.
 
-## Several sites or schools
-
-In hybrid mode, "several" means one of two setups.
-
-### One school with several sites
+## Several sites
 
 Keep **one install** and use **Buildings**: managers are limited to their own building. A
 site with no network link to the server simply uses the public route, because its PCs
 cannot reach the LAN address.
-
-### Several schools
-
-**Each school runs its own SMP stack in hybrid mode.** They can share **one VPS**.
-
-![Hybrid mode for two schools: each with its own server and LAN, sharing one VPS](../images/hybrid-several-schools.svg)
-
-What is shared and what is not:
-
-| Shared | Separate for each school |
-|---|---|
-| The VPS and its one `frps` | The SMP server, database, users, rooms and rules |
-| The VPS's TCP 443 and 7000 | Its own public hostname (for example `smp.school-a.hu`) |
-| | Its own certificate |
-| | Its own UDP port for the tunnel, if used (for example 7002 and 7003) |
-
-`frps` shows each visitor to the right school by the **name** they ask for.
-
-⚠️ **One token for the whole VPS.** Any school with the token could take over another
-school's name while that school is offline. It could not read the traffic, but it could
-break that school's public route. Share a VPS only between schools run by the same
-people.
 
 ## When something is down
 
@@ -336,8 +310,7 @@ stops it as well. That is the one setting to check after installing hybrid mode.
 
 - [Component overview and glossary](README.md)
 - [1. Local mode](1-local-mode.md) and [3. Online mode](3-online-mode.md)
-- [`docs/frps-vps.md`](../../docs/frps-vps.md): setting up the VPS, its firewall, and sharing it
-- [`docs/hosting.md`](../../docs/hosting.md): running several schools, and the shared-token limits
+- [`docs/frps-vps.md`](../../docs/frps-vps.md): setting up the VPS and its firewall
 - [`docs/tunnel-gateway.md`](../../docs/tunnel-gateway.md): the WireGuard tunnel
 - [`docs/domain-controller.md`](../../docs/domain-controller.md): the Windows domain
 - [`docs/security.md`](../../docs/security.md): what the public route exposes

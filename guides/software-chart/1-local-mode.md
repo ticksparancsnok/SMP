@@ -9,8 +9,8 @@ Choose it when the PCs you manage are on the school's own network and you do not
 to reach SMP from home or manage PCs that leave the building. If you do, look at
 [hybrid mode](2-hybrid-mode.md) or [online mode](3-online-mode.md) instead.
 
-This page covers one school and then explains what to do when you
-have several sites or several schools. For the list of components and a glossary, see
+This page covers one school and then explains what to do when it has
+several sites. For the list of components and a glossary, see
 the [software chart](README.md).
 
 ![Local mode, one school: the PCs, the router, and the containers on the SMP server](../images/local-single-unit.svg)
@@ -252,29 +252,18 @@ controller, **encrypted** with the key `SMP_BACKUP_KEY`, into
 `backups/scheduled/<date-time>/`. The default is once a day, keeping 14 days. Nothing
 leaves the server by itself: copying the backups somewhere safe is up to you.
 
-## Several sites or schools
+## Several sites
 
-> **In short:** one SMP install serves **one school.** Several sites of one school use
-> buildings; several schools each get their own install.
-
-![Two ways to cover several sites: one school with buildings, or one SMP per school](../images/local-several-schools.svg)
-
-Pick the option that fits your situation.
-
-**Option A: one school with several buildings or sites.** Stay with one install and use
-**Buildings**. SMP organises places as *Organization > Building > Room > Device*, and
-a manager can be limited to one building: they administer only that building's users,
-rooms, devices, groups, policies and audit log.
+One SMP install serves **one school**. Several sites of one school use buildings: stay with
+one install and use **Buildings**. SMP organises places as *Organization > Building > Room >
+Device*, and a manager can be limited to one building: they administer only that building's
+users, rooms, devices, groups, policies and audit log.
 
 - The DNS block lists stay school-wide.
 - In local mode the sites' networks must form **one routed network** that reaches the
   SMP server. PCs need to reach the server on port 443 and its sinkhole on port 53. If
-  the sites cannot reach each other, use option B.
-
-**Option B: several separate schools.** Install SMP once per school, each with its own
-server, database, domain controller and DNS. The installs do not talk to each other.
-Each has its own administrators, updates, certificate and backups. To run several
-schools yourself, see [docs/hosting.md](../../docs/hosting.md) (one stack each, `tools/new-school.sh`).
+  the sites cannot reach each other, use [hybrid mode](2-hybrid-mode.md), where a site
+  without a link to the server reaches it over the public route.
 
 ## When something is down
 

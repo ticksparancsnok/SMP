@@ -2,9 +2,9 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""uninstall.sh removes its own folder's compose project and nothing else, also with several schools on one
-host (tools/new-school.sh) and a .env that `docker compose config` can't read. Run against a fake `docker`
-that knows two stacks: the first school's (project "smp", folder smp/) and another's (smp-school-b/)."""
+"""uninstall.sh removes its own folder's compose project and nothing else, also with another stack on the
+host and a .env that `docker compose config` can't read. Run against a fake `docker`
+that knows two stacks: this one's (project "smp", folder smp/) and another's (smp-school-b/)."""
 
 import json
 import shutil

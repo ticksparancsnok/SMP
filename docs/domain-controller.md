@@ -575,7 +575,7 @@ A Kerberos test from inside: `kinit Administrator@<REALM>` (the container's `krb
 
 ## External domain controller
 
-The installer can also connect SMP to a domain controller the school already has (Windows Server AD or compatible), instead of running `samba-dc`. Choose option 2 in the installer's domain question. It is offered for the `local` and `hybrid` access modes only, never for `online` or several schools.
+The installer can also connect SMP to a domain controller the school already has (Windows Server AD or compatible), instead of running `samba-dc`. Choose option 2 in the installer's domain question. It is offered for the `local` and `hybrid` access modes only, never for `online`.
 
 What SMP does with it:
 

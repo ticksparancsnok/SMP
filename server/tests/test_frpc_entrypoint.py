@@ -47,8 +47,8 @@ def test_proxy_is_named_after_the_hostname(tmp_path: Path) -> None:
     assert "s3cret-token" not in r.stdout  # the dry run hides it
 
 
-def test_two_schools_get_different_names(tmp_path: Path) -> None:
-    # frps accepts each proxy name once: two schools on one frps must never share one
+def test_two_host_names_get_different_proxy_names(tmp_path: Path) -> None:
+    # frps accepts each proxy name once: two stacks on one frps must never share one
     a = render(tmp_path, SMP_PUBLIC_HOSTNAME="a.smp.tools")
     b = render(tmp_path, SMP_PUBLIC_HOSTNAME="b.smp.tools")
     assert a.returncode == b.returncode == 0

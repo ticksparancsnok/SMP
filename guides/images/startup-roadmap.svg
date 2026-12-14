@@ -58,7 +58,7 @@
 
     <rect x="986" y="56" width="114" height="110" rx="10" fill="#ffffff" stroke="#1a56db" stroke-width="2" stroke-dasharray="6 4"/>
     <circle cx="1008" cy="80" r="13" fill="#ffffff" stroke="#1a56db" stroke-width="2"/><text x="1008" y="85" font-size="13" font-weight="700" fill="#1a56db" text-anchor="middle">8</text>
-    <text x="1028" y="85" font-size="14" font-weight="700" fill="#1e3a8a">Schools</text>
-    <text x="998" y="114">one stack each</text><text x="998" y="131">(optional)</text><text x="998" y="153" fill="#475569">section 4.7</text>
+    <text x="1028" y="85" font-size="14" font-weight="700" fill="#1e3a8a">Sites</text>
+    <text x="998" y="114">Buildings</text><text x="998" y="131">(optional)</text><text x="998" y="153" fill="#475569">section 4.7</text>
   </g>
 </svg>

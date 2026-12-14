@@ -23,8 +23,8 @@ cd "$(dirname "$0")"
 # this must also work when .env is gone or broken. Nothing outside this project is touched.
 # Which project is this folder's? What compose says (a broken .env makes `compose config` fail, and
 # with pipefail so would the line: || true), else the project of the containers compose started from
-# this folder, else compose's own default: the folder name. Never a fixed name: with several schools on
-# one host (tools/new-school.sh) that would be another school's stack.
+# this folder, else compose's own default: the folder name. Never a fixed name: another stack on this
+# host (a test install, say) could carry it.
 # Compose records the folder as the shell named it, which may be through a symlink: compare resolved paths.
 here=$(pwd -P)
 # "project<TAB>folder, resolved" for every compose container on this host.

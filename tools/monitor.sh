@@ -3,8 +3,8 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-# Monitoring and alerts for a hosting setup (docs/hosting.md): run it every minute or two from a systemd timer on
-# the VPS running frps and/or on a host running school stacks. It runs the checks listed in a small config file
+# Monitoring and alerts (docs/operations.md, "Monitoring"): run it every minute or two from a systemd timer on
+# the VPS running frps and/or on the school's server. It runs the checks listed in a small config file
 # (tools/monitor.conf.example), and tells you when one STARTS failing and when it is OK again, never on every run:
 # the state of each check is kept in a state file.
 #
@@ -316,7 +316,7 @@ run_all() {  # run_all VERBOSE
         fi
         N_STATUS[$name]=$status N_FAILS[$name]=$fails N_ALERTED[$name]=$alerted N_SINCE[$name]=$since
     done
-    # One message per run, however many checks changed (a dead VPS fails every school at once).
+    # One message per run, however many checks changed (a dead VPS fails several checks at once).
     for name in "${pend_alert[@]}"; do text="${text}FAIL $name: ${N_MSG[$name]}"$'\n'; done
     for name in "${pend_recover[@]}"; do text="${text}OK again $name: ${N_MSG[$name]} (was failing for $(duration $((now - ${P_SINCE[$name]:-$now}))))"$'\n'; done
     if [ -n "$text" ]; then

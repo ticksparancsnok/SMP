@@ -204,6 +204,9 @@ in `Documents\SMP` under the same name. A file that was deleted after the backup
 changed on two PCs is kept twice, as with any conflict. `./upgrade.sh --rollback` does the same, without
 the backup's files (an upgrade doesn't touch them). Backups made before 1.1.3 B have no files: a restore of
 one says so and leaves the files as they are.
+Uploaded software installers (the `softwaredata` volume) are not in the backups. After a restore onto a
+new machine, packages whose file is gone show "file missing" in Software (their computers report the install as
+failed): upload the installers again.
 A backup only opens with the `SMP_BACKUP_KEY` in `.env`: keep `.env` and `secrets/` (the domain
 Administrator's password) safe **away from this server**, or the backups are no use after a disk
 failure; a copy of `nginx/certs/` there too saves the PCs if the backups are lost as well. The
@@ -258,6 +261,29 @@ into `backups/scheduled/` (it holds the backup lock meanwhile, so a scheduled ru
 it again): the new, still empty install's scheduled backups then stay on the server instead of going next
 to the ones you need.
 
+## Monitoring
+
+`tools/monitor.sh` runs the checks you list in a small config file and alerts **on a change only** (a
+failure once, the recovery once; a state file keeps track), by webhook (ntfy, Slack, Discord: `webhook_field`)
+and/or e-mail through `sendmail`.
+
+```sh
+cp tools/monitor.conf.example /etc/smp-monitor.conf   # then edit: keep what applies to this machine
+tools/monitor.sh --test-alert                         # does the channel work?
+tools/monitor.sh -v                                   # run once, show every result
+tools/monitor.sh --install-timer                      # every `interval` minutes (systemd timer; cron fallback). root.
+tools/monitor.sh --status                             # the state as of the last run
+```
+
+Useful checks: on the school's server `stack <folder>` (every container running and healthy), `backup <folder> 36`
+(the newest scheduled backup is at most 36 hours old for daily backups, not dated in the future, and the last run
+neither failed, nor failed to copy it off the server, nor left out a domain controller) and `disk`; for the public
+route, on the VPS `service frps` and `tcp` of its control port, and from outside `url https://<host>/readyz`
+(`/readyz` also fails while the database is down, `/healthz` only checks that the server runs) and
+`cert <host> 443 14` (certificate days left). The monitor can't tell you when the machine it runs on is dead: use
+an independent watcher for that (any external uptime service that hits `https://<host>/readyz`). The `udp` check
+only notices an ICMP "port unreachable"; it is a hint, not proof that WireGuard works.
+
 ## When the server doesn't start
 
 If the server doesn't come up, `docker compose logs server` starts with a plain
@@ -311,7 +337,7 @@ monitors and uptime services at `/readyz`.
 - `local` (default): SMP is reachable on the school network only. Nothing else is started or opened; this is how SMP has always run.
 - `hybrid` and `online`: SMP is also reachable from the internet through a small public server (a VPS) that runs `frps`, frp's server. `frpc`, a container of the compose profile `frp`, connects out from the school to it, so the school opens no inbound port, and the traffic arrives at a separate internal HTTPS listener of nginx (`SMP_PROXY_PORT`, default 8443, never published) that is used only by `frpc`; SMP then sees the real client addresses. The LAN listener on 443 is unchanged. TLS ends in the school's own nginx, so the VPS can't read or change the traffic. `./install.sh` sets up the same route for both modes; what makes an install hybrid is **Settings → Device agents → Server address on the school network**: with it, each PC tries that LAN address first and falls back to the public route by itself (this needs a certificate the PCs' Windows trusts for the public name, e.g. Let's Encrypt). Left empty, PCs always use the public route (online). Features that work outside the school need this route; without it everything keeps working inside the school only.
 - `SMP_PUBLIC_PORT` (default 443) is the HTTPS port PCs use on the public name when it isn't 443 (e.g. a router that forwards public 8443 to this server's HTTPS port, or a VPS whose frps serves 8443). It only changes the address handed to PCs (the install command, `./install.sh`'s summary and its firewall hints: `smp.iskola.hu:8443`); it configures nothing itself. **With frp** the port is the VPS's: `frps.toml`'s `vhostHTTPSPort` and the VPS's firewalls must be that port (frpc registers the name and never sees the public port, so it doesn't use `SMP_PUBLIC_PORT`; one frps serves one port for all its schools, [frps-vps.md](frps-vps.md)). **Without frp** it is the port the router forwards to this host's HTTPS port.
-- Settings: `SMP_PUBLIC_HOSTNAME` (the public name, e.g. `smp.iskola.hu`, with a DNS record, "DNS only", pointing at the VPS), `SMP_FRP_SERVER_ADDR`, `SMP_FRP_SERVER_PORT` (default 7000) and `SMP_FRP_TOKEN` (the shared secret configured in `frps`). Setting up the VPS: [docs/frps-vps.md](frps-vps.md). When someone else runs the VPS, what to ask them for and where each value goes: [the startup guide](../guides/startup-guide.md), section 2.3. `frpc` names its proxies after the route's first hostname (`smp-https-<hostname>`), so several schools can share one `frps`; up to 1.1.1 the name was fixed (`smp-https`), and a second school on the same `frps` was refused with `proxy [smp-https] already exists` (fix: [frps-vps.md](frps-vps.md), "Verify it end to end").
+- Settings: `SMP_PUBLIC_HOSTNAME` (the public name, e.g. `smp.iskola.hu`, with a DNS record, "DNS only", pointing at the VPS), `SMP_FRP_SERVER_ADDR`, `SMP_FRP_SERVER_PORT` (default 7000) and `SMP_FRP_TOKEN` (the shared secret configured in `frps`). Setting up the VPS: [docs/frps-vps.md](frps-vps.md). When someone else runs the VPS, what to ask them for and where each value goes: [the startup guide](../guides/startup-guide.md), section 2.3. `frpc` names its proxies after the route's first hostname (`smp-https-<hostname>`; see [frps-vps.md](frps-vps.md), "Names and the HTTPS port").
 - **Without frp** (`SMP_PUBLIC_ROUTE=direct`; `./install.sh` asks, default `frp`): for a server that the internet can reach itself (a public address of its own, or the router forwards ports to it). `frpc` is not started (leave `frp` out of `COMPOSE_PROFILES`), there is no PROXY-protocol listener, and the public traffic arrives at nginx's 443 like the LAN's. Point `SMP_PUBLIC_HOSTNAME`'s DNS record at that public address and forward **only** TCP 443 (or the port in `SMP_PUBLIC_PORT`, if the public side isn't 443) to this host's HTTPS port and, for the device tunnel, the WireGuard UDP port (`SMP_WG_PORT`, default 51820; set the tunnel's public endpoint in SMP to the public name). Never forward 53 or 80: the DNS filter and the block page are for the school network only. The `SMP_FRP_*` settings are not used.
 
 The public name needs a certificate that browsers and the PCs already trust (a self-signed one is refused there); `SMP_CERT_MODE` picks how you get it:
@@ -321,7 +347,7 @@ The public name needs a certificate that browsers and the PCs already trust (a s
 
 ## Extra host names
 
-One school can answer on more names than `SMP_PUBLIC_HOSTNAME`, e.g. a wildcard plus the bare name (`*.iskola.hu,iskola.hu`; a wildcard does not cover the bare name): `SMP_SERVER_NAMES` (nginx), `SMP_FRP_DOMAINS` (the names `frpc` registers at the VPS; empty = `SMP_PUBLIC_HOSTNAME` only) and `SMP_CERT_NAMES` (the names on the Let's Encrypt certificate; a wildcard needs `letsencrypt-cloudflare`, DNS validation, or your own wildcard certificate; empty = `SMP_PUBLIC_HOSTNAME` only). DNS needs a record for each name at the VPS ([frps-vps.md](frps-vps.md)). There is still one school, one WireGuard UDP port and one server per stack; for several schools run one stack each ([hosting.md](hosting.md)).
+One school can answer on more names than `SMP_PUBLIC_HOSTNAME`, e.g. a wildcard plus the bare name (`*.iskola.hu,iskola.hu`; a wildcard does not cover the bare name): `SMP_SERVER_NAMES` (nginx), `SMP_FRP_DOMAINS` (the names `frpc` registers at the VPS; empty = `SMP_PUBLIC_HOSTNAME` only) and `SMP_CERT_NAMES` (the names on the Let's Encrypt certificate; a wildcard needs `letsencrypt-cloudflare`, DNS validation, or your own wildcard certificate; empty = `SMP_PUBLIC_HOSTNAME` only). DNS needs a record for each name at the VPS ([frps-vps.md](frps-vps.md)). There is one school, one WireGuard UDP port and one server per install.
 
 ## Second domain controller
 

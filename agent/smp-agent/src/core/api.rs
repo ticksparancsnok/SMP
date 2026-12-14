@@ -32,8 +32,6 @@ pub const AGENT_VERSION: &str = env!("SMP_AGENT_VERSION");
 /// The server this agent was built for (install.sh's address for the PCs: the LAN address, or the
 /// public name on hybrid/online), compiled in by build.rs from SMP_AGENT_SERVER. None for a
 /// build that wasn't given one (a development build, or a server image built by hand).
-/// shortcut: several schools on one machine (tools/new-school.sh units) get the base
-/// install's address, as the build is shared; a unit's PCs pass `--server`.
 pub fn built_for_server() -> Option<&'static str> {
     non_empty(env!("SMP_DEFAULT_SERVER"))
 }

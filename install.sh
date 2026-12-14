@@ -39,7 +39,7 @@
 # Answers can also be piped in (one per line), e.g. for automated test installs
 # (`bash install.sh < answers`, not `curl ... | bash`: the script itself would be stdin).
 #
-# Fully unattended (hosting many schools, tools/new-school.sh): `bash install.sh --answers FILE`.
+# Fully unattended: `bash install.sh --answers FILE`.
 # FILE holds KEY=VALUE lines (# comments), the same keys the installer writes into .env, and every
 # question of a NEW .env is answered from it (see --help); nothing is read from stdin. A required
 # answer that is missing, or one that is invalid, stops the installer and names the key.
@@ -928,7 +928,7 @@ pc_server() {
 }
 # url_port NAME -> ":port" (or nothing) to put after NAME; status 1 if NAME can't be reached that way. SMP_HTTPS_PORT is the port
 # published on THIS host. The public name is reached on SMP_PUBLIC_PORT (default 443: frp, or the router's forward); and a stack bound
-# to 127.x (tools/new-school.sh) answers on this host only, not on the host's own names and addresses.
+# to 127.x answers on this host only, not on the host's own names and addresses.
 url_port() {
     local https_port bind_addr; https_port=$(env_get SMP_HTTPS_PORT); https_port=${https_port:-443}; bind_addr=$(env_get SMP_BIND_ADDR)
     if [ "$(env_get SMP_ACCESS_MODE)" != local ] && [ "$1" = "$(env_get SMP_PUBLIC_HOSTNAME)" ]; then public_port_suffix; return 0; fi

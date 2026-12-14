@@ -380,7 +380,7 @@ The full setup is in [domain-controller.md](domain-controller.md), "Second domai
 
 - Agent: key in the TPM, automatic DNS setting on install; an MSI/installer around `smp-agent install`; software packages that are more than one file (a folder with setup.exe), MSIX/AppX, per-user (HKCU) installs
 - Monitoring with several server processes (viewer/frame state is per process)
-- A second domain controller for tunnel PCs and for hosted schools (the replica serves the school LAN only)
+- A second domain controller for tunnel PCs (the replica serves the school LAN only)
 - Per-org overrides of role → permission mappings (defaults come from manifests)
 - Roles granted via groups (e.g. everyone in "Staff" is a teacher). Planned with directory sync.
 - OIDC login, MFA

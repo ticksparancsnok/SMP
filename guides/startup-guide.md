@@ -157,7 +157,7 @@ Setting up the VPS, in short (full instructions in
 
 #### Option B, when someone else runs the VPS
 
-Often an administrator already runs frps for several schools and only gives you a few
+Sometimes an administrator already runs frps and only gives you a few
 values. You then skip the VPS steps above. Ask them for:
 
 | Ask the administrator for | Often called | Installer question (section 3.3) |
@@ -171,8 +171,7 @@ values. You then skip the VPS steps above. Ask them for:
 | Whether frps has a certificate you can verify | | Verify the frps certificate? (`n` if they don't know) |
 
 Answer `hybrid` or `online` to "Access mode" and `frp` to "Public route". The e-mail
-for Let's Encrypt is your own. Then check the route (section 3.6). Other schools on the
-same frps are normal: each one registers its own hostname.
+for Let's Encrypt is your own. Then check the route (section 3.6).
 
 ### 2.4 Software on the SMP server
 
@@ -369,8 +368,8 @@ curl -sS https://smp.iskola.hu/healthz
 What `frpc`'s warnings mean (it repeats them every few seconds while the problem lasts):
 
 - `start error: proxy [smp-https] already exists`: another SMP on the same frps
-  registered the same proxy name. SMP up to 1.1.1 named every school's proxy
-  `smp-https`, so on a shared frps only the first school got through. Upgrade (later
+  registered the same proxy name. SMP up to 1.1.1 named its proxy always
+  `smp-https`, so on an frps that several SMP installs use only the first got through. Upgrade (later
   versions name it after the hostname, e.g. `smp-https-smp.iskola.hu`), or fix it in
   place:
   ```sh
@@ -630,15 +629,10 @@ Through **frp**, to offer it:
 Details and the server's requirements are in
 [docs/tunnel-gateway.md](../docs/tunnel-gateway.md).
 
-### 4.7 More than one school or site (optional)
+### 4.7 More than one site (optional)
 
-One SMP install serves **one school**. Pick your situation:
-
-| Your situation | What to do |
-|---|---|
-| One school with several buildings or sites | **Stay with one install** and use **Buildings** (section 4.2). Managers can be limited to their building. |
-| Several schools, each with SMP at the school | **One SMP install per school**, set up with this guide. In hybrid mode they can share one VPS: each school gets its own public hostname and its own UDP port. |
-| You host several schools yourself | Use `tools/new-school.sh`, which creates one complete SMP stack per school. Several stacks can share one host and one VPS. See [docs/hosting.md](../docs/hosting.md). |
+One SMP install serves **one school**. A school with several buildings or sites **stays with
+one install** and uses **Buildings** (section 4.2): managers can be limited to their building.
 
 ---
 
