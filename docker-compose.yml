@@ -321,7 +321,7 @@ services:
   # SMP_CERT_MODE=letsencrypt-cloudflare. See acme/entrypoint.sh.
   acme:
     profiles: ["acme"]
-    image: goacme/lego:v4.35.2@sha256:ae124a405844759b201b31efbd7a0ba302dbd16e86f2fb177c4b6db8bdc782c8
+    image: goacme/lego:v5.10.0@sha256:433f118def4a00a75abe7737ae28e26f03e5250ae14a5f5195b471371c0eaef2
     entrypoint: ["/bin/sh", "/smp/entrypoint.sh"]
     environment:
       SMP_CERT_MODE: ${SMP_CERT_MODE:-manual}
