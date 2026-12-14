@@ -33,7 +33,6 @@
     <dl>
       <dt>Kért domain</dt><dd>{{.Domain}}</dd>
       <dt>Indok</dt><dd>{{if .Reason}}{{.Reason}}{{else}}Az iskolai tartalomszűrő szabályzata{{end}}</dd>
-      <dt>Hozzáadta</dt><dd>{{.AddedBy}}</dd>
       {{with .Confidence}}<dt>AI-bizonyosság</dt><dd>{{printf "%.2f" .}}</dd>{{end}}
     </dl>
   </main>

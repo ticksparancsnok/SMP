@@ -15,7 +15,7 @@ import pytest
 
 from smp.core import db
 from smp.core.backup_status import BACKUP_KEY, card
-from smp.core.models import ModuleSetting
+from smp.core.models import ModuleSetting, Organization
 from tests.conftest import login_scoped
 
 API = "/api/v1"
@@ -58,7 +58,11 @@ def test_card_states():
     assert state(status(timedelta(hours=3), remote="failed")) == "remote_failed"
     assert state(status(timedelta(hours=60), remote="failed")) == "stale"
     assert state(status(interval="off")) == "off"
-    assert state(status(timedelta(days=90), interval="off")) == "ok"  # a hand-made one: never "stale" without a schedule
+    # switched off after earlier backups (or a hand-made one since): neutral, never "stale", whatever the last result was
+    assert state(status(timedelta(days=90), interval="off")) == "off"
+    assert state(status(timedelta(hours=3), interval="off", remote="failed")) == "off"
+    off = card(status(timedelta(days=90), interval="off"), NOW)
+    assert off is not None and off.value == "–" and "last backup" in off.hint
 
     failed = status(timedelta(hours=3), last_run={"at": NOW.isoformat(), "result": "failed", "message": "disk full"})
     w = card(failed, NOW)
@@ -94,6 +98,34 @@ async def test_report_cli_stores_the_outcome_for_every_unit(org):
         d2 = await stored(s, org)
     assert d2["last_run"]["result"] == "failed" and len(d2["last_run"]["message"]) == 300
     assert d2["last_ok_at"] == d["last_ok_at"]  # a failure doesn't touch the last good one
+    from sqlalchemy import select
+
+    from smp.core.models import AuditLog
+
+    async with db.sessionmaker()() as s:  # every report is in the unit's audit log, without the message
+        rows = (await s.execute(select(AuditLog).where(AuditLog.action == "core.backup.report").order_by(AuditLog.id))).scalars().all()
+    assert [a.details for a in rows] == [{"interval": "daily"}, {"interval": "daily", "result": "ok", "remote": "failed"},
+                                         {"result": "failed"}]
+    assert {a.actor_name for a in rows} == {"cli"}
+
+
+async def test_with_several_units_only_the_installs_own_unit_gets_the_failure_message(org):
+    async with db.sessionmaker()() as s:
+        # newer units: one with a domain of its own (never the install's), one without (the install's is the oldest such)
+        b = Organization(slug="b", name="School B", hostname="b.smp.tools", ad_domain="ad.b.smp.tools")
+        c = Organization(slug="c", name="School C", hostname="c.smp.tools")
+        s.add_all([b, c])
+        await s.commit()
+    msg = "these domain controllers weren't running: samba-dc-b; the copy to b2:host-backups failed"
+    r = smp("backup", "report", "--interval", "daily", "--result", "failed", "--remote", "failed", "--message", msg)
+    assert r.returncode == 0, r.stderr
+    async with db.sessionmaker()() as s:
+        own, others = await stored(s, org), [await stored(s, b), await stored(s, c)]
+    assert own["last_run"]["message"] == msg
+    for d in others:  # the outcome, without the install's details
+        assert d["last_run"]["result"] == "failed" and d["remote"] == "failed" and d["last_run"]["message"] == ""
+        w = card(d, NOW)
+        assert w is not None and w.data["state"] == "failed" and "samba-dc" not in w.hint and "b2:" not in w.hint
 
 
 async def test_only_admins_see_the_card(app, admin):
@@ -145,6 +177,12 @@ def test_a_failed_run_is_reported_and_a_run_that_did_nothing_is_not(tmp_path):
     assert calls[0].endswith("--interval=daily --result=failed --message=the database backup failed")
     (tmp_path / "b").mkdir()
     assert run_report(tmp_path / "b", "report_outcome 0") == []  # e.g. the lock was taken: nothing happened
+
+
+def test_the_reason_of_a_die_inside_a_command_substitution_reaches_the_card(tmp_path):
+    # (set -e inside: in a `|| true` context bash would ignore it and the run would go on past the first die)
+    calls = run_report(tmp_path, "set +e; (set -e; run_backup); true", "SMP_BACKUP_INTERVAL=daily\nSMP_BACKUP_KEEP_DAYS=abc\n")
+    assert calls[-1].endswith('--result=failed --message=SMP_BACKUP_KEEP_DAYS in .env is "abc": use a whole number of days, 1 or more')
 
 
 @pytest.mark.parametrize("fail", ["", "1"])

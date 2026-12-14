@@ -7,7 +7,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api, errorText } from '../api/client'
 import type { Building, DirectoryStatus, DirectoryWarning, Group, PasswordReset, Role, Room, User, UserCreated } from '../api/types'
-import { groupKindLabel, passwordRules, roleLabel, ROLE_TABLE, ROLES, warningText } from '../format'
+import { groupKindLabel, groupLabels, passwordRules, roleLabel, roomLabels, ROLE_TABLE, ROLES, warningText } from '../format'
 import { t } from '../i18n'
 import { can, canAnywhere, grantableRoles, hasModule } from '../session'
 import Modal from './Modal.vue'
@@ -44,6 +44,9 @@ const mayEdit = isNew || props.user!.can_edit
 const grantable = grantableRoles()
 const buildingChoices = props.buildings
 const roomChoices = props.rooms.filter((r) => can('core.users.write', r.id))
+// Two buildings may each have a room or a class of the same name: such ones are told apart by their buildings.
+const roomLabel = roomLabels(props.rooms)
+const groupLabel = groupLabels(props.groups, props.buildings)
 const scopeKinds = (role: Role) => ROLE_TABLE[role].scopes
 const orgAllowed = (role: Role) => orgWide && scopeKinds(role).includes('org')
 const buildingsFor = (role: Role) => (scopeKinds(role).includes('building') ? buildingChoices : [])
@@ -272,7 +275,7 @@ async function resetPassword(generate: boolean) {
                 <option v-for="b in buildingsFor(r.role)" :key="b.id" :value="`b:${b.id}`">{{ b.name }}</option>
               </optgroup>
               <optgroup v-if="roomsFor(r.role).length" :label="t('userdlg.scope_rooms')">
-                <option v-for="room in roomsFor(r.role)" :key="room.id" :value="`r:${room.id}`">{{ room.name }}</option>
+                <option v-for="room in roomsFor(r.role)" :key="room.id" :value="`r:${room.id}`">{{ roomLabel.get(room.id) ?? room.name }}</option>
               </optgroup>
             </select>
             <button v-if="!wasGuest" type="button" class="ghost small" @click="roles.splice(i, 1)">✕</button>
@@ -302,7 +305,7 @@ async function resetPassword(generate: boolean) {
               :disabled="!canEditGroups"
               style="display: none"
               @change="toggleGroup(g.id)"
-            />{{ g.kind === 'class' ? '🎓 ' : '' }}{{ g.name }}
+            />{{ g.kind === 'class' ? '🎓 ' : '' }}{{ groupLabel.get(g.id) ?? g.name }}
           </label>
         </div>
         <span v-else class="muted small">{{ t('userdlg.no_groups') }}</span>

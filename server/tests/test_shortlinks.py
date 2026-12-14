@@ -5,6 +5,7 @@
 """Short links after they are made: editing, switching off, deleting, and whose links who may touch.
 (Making and following them: test_api.py.)"""
 
+import asyncio
 from datetime import datetime, timedelta
 
 from smp.core.db import utcnow
@@ -82,3 +83,60 @@ async def test_default_expiry_applies_only_without_own(admin):
 async def test_duplicate_code_is_a_conflict(admin):
     assert (await admin.post(L, json={"target_url": "https://a.example/", "code": "same"})).status_code == 201
     assert (await admin.post(L, json={"target_url": "https://b.example/", "code": "same"})).status_code == 409
+
+
+async def test_codes_match_whatever_the_letter_case(admin, anon):
+    assert (await admin.post(L, json={"target_url": "https://a.example/", "code": "Lesson"})).status_code == 201
+    r = await admin.post(L, json={"target_url": "https://b.example/", "code": "lesson"})
+    assert r.status_code == 409 and r.json()["code"] == "shortlinks.code_taken"
+    for code in ("Lesson", "lesson", "LESSON"):
+        r = await anon.get(f"/s/{code}")
+        assert r.status_code == 302 and r.headers["location"] == "https://a.example/"
+
+
+async def test_a_link_follows_its_owners_standing(app, admin, anon):
+    async with login_as(app, admin, "t-leaver", [{"role": "teacher"}]) as t:
+        me = (await t.get("/api/v1/auth/me")).json()
+        assert (await t.post(L, json={"target_url": "https://t.example/", "code": "leaver"})).status_code == 201
+    users = f"/api/v1/users/{me['id']}"
+    assert (await anon.get("/s/leaver")).status_code == 302
+
+    assert (await admin.patch(users, json={"disabled": True})).status_code == 200
+    assert (await anon.get("/s/leaver")).status_code == 404
+    assert (await admin.patch(users, json={"disabled": False})).status_code == 200
+    assert (await anon.get("/s/leaver")).status_code == 302
+
+    assert (await admin.put(f"{users}/roles", json=[{"role": "student"}])).status_code == 200
+    assert (await anon.get("/s/leaver")).status_code == 404
+    assert (await admin.put(f"{users}/roles", json=[{"role": "teacher"}])).status_code == 200
+    assert (await anon.get("/s/leaver")).status_code == 302
+
+    assert (await admin.delete(users)).status_code == 204
+    assert (await anon.get("/s/leaver")).status_code == 404
+
+
+async def test_browsers_get_a_page_in_their_language(admin, anon):
+    r = await anon.get("/s/nothing-here", headers={"Accept": "text/html,*/*"})
+    assert r.status_code == 404 and r.headers["content-type"].startswith("text/html")
+    assert 'lang="hu"' in r.text and "A link nem működik" in r.text
+    r = await anon.get("/s/nothing-here", headers={"Accept": "text/html", "Accept-Language": "de, en;q=0.8, hu;q=0.5"})
+    assert 'lang="en"' in r.text and "typed it correctly" in r.text
+    r = await anon.get("/s/nothing-here")
+    assert r.status_code == 404 and r.json()["code"] == "shortlinks.not_found_or_expired"
+
+
+async def test_expiry_dates_must_be_sane(admin):
+    for when in ("0001-01-01T00:00:00Z", "9999-12-31T23:59:59Z", "1999-12-31T00:00:00Z"):
+        assert (await admin.post(L, json={"target_url": "https://a.example/", "expires_at": when})).status_code == 422
+    r = await admin.post(L, json={"target_url": "https://a.example/", "expires_at": "2030-01-01T12:00:00+02:00"})
+    assert r.status_code == 201 and datetime.fromisoformat(r.json()["expires_at"]) == datetime.fromisoformat(
+        "2030-01-01T10:00:00+00:00")
+    link = r.json()
+    assert (await admin.patch(f"{L}/{link['id']}", json={"expires_at": "9999-12-31T23:59:59Z"})).status_code == 422
+
+
+async def test_parallel_creates_keep_to_the_link_limit(admin):
+    assert (await admin.put("/api/v1/modules/shortlinks/settings", json={"max_links_per_user": 3})).status_code == 200
+    rs = await asyncio.gather(*(admin.post(L, json={"target_url": f"https://a.example/{i}"}) for i in range(8)))
+    assert sorted(r.status_code for r in rs) == [201] * 3 + [409] * 5
+    assert len((await admin.get(L)).json()) == 3

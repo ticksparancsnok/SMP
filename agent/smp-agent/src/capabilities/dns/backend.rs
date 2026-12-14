@@ -5,14 +5,13 @@
 //! What the resolver needs from the operating system, behind one trait (made by
 //! `platform::dns_backend()`): binding its sockets, pointing the PC's network adapters
 //! at it, switching the browsers' own secure DNS off, and giving them the school's block list. Windows' implementation is
-//! `platform/win/dns.rs` (a stub in this step: it binds sockets and touches nothing
-//! else); everything else gets `fake::FakeBackend`, which records what it was asked and
+//! `platform/win/dns.rs`; everything else gets `fake::FakeBackend`, which records what it was asked and
 //! keeps an in-memory "adapter", so the whole lifecycle is testable on Linux.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 
-use super::config::{BrowserBlock, FailureMode};
+use super::config::BrowserBlock;
 
 /// What `point_adapters` did, for the log.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -30,6 +29,39 @@ pub struct PortHolder {
     pub stopped: bool,
 }
 
+/// What one process the IP Helper tables name as the owner of the port is (`classify_holder`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))] // made by the Windows backend
+pub enum Holder {
+    /// This process.
+    Us,
+    /// A service (session 0): left alone, it may be a DNS server the PC's admins chose.
+    Service,
+    /// A signed-in user's program: named, and stopped when the policy says so.
+    User,
+    /// Not known for sure: the process is gone (the socket may have been handed to another
+    /// program before it exited), or its id now belongs to a newer process. Named, never stopped.
+    Unknown,
+}
+
+/// The table names the process that CREATED a socket, by id. That process may have exited
+/// (its socket handed to a child, which keeps the port), and its id may since be another
+/// process's. So: `session` is ProcessIdToSessionId's answer (None: it failed),
+/// `process_created` the process's start time (None: it couldn't be opened or asked), and
+/// `socket_created` the socket's timestamp from the table (both FILETIME; 0: not given). A
+/// process that started after the socket was made can't have made it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn classify_holder(pid: u32, own_pid: u32, session: Option<u32>, process_created: Option<i64>, socket_created: i64) -> Holder {
+    if pid == own_pid {
+        return Holder::Us;
+    }
+    let (Some(session), Some(started)) = (session, process_created) else { return Holder::Unknown };
+    if socket_created != 0 && started > socket_created {
+        return Holder::Unknown;
+    }
+    if session == 0 { Holder::Service } else { Holder::User }
+}
+
 pub trait DnsBackend: Send {
     /// A UDP socket bound to `addr` (always a loopback address). The generic version is a
     /// plain std socket; Windows adds SO_EXCLUSIVEADDRUSE so nobody else can bind next to it.
@@ -41,17 +73,18 @@ pub trait DnsBackend: Send {
     /// holds it? A student can keep the filter off by taking the port while the agent restarts
     /// (Windows lets any user bind port 53). With `stop` (the policy's `stop_port_holders`) such a
     /// program is stopped; without, it is only named, for the report the school's admins see.
-    /// Services (session 0) are left alone: one may be a DNS server the PC's admins chose.
+    /// Services (session 0) are left alone: one may be a DNS server the PC's admins chose. A
+    /// holder that can't be told for sure (`Holder::Unknown`) is named but never stopped.
     /// None when no such program was found.
     fn port_holder(&self, _port: u16, _stop: bool) -> Option<PortHolder> {
         None
     }
 
-    /// Set the physical adapters' DNS servers to `listen` (our loopback addresses). With
-    /// `FailOpen` the servers they had stay behind ours as a fallback; with `FailClosed`
-    /// they don't. The first call takes a snapshot of the previous settings (which
-    /// `restore_adapters` puts back); calling it again changes nothing that is already right.
-    fn point_adapters(&mut self, listen: &[IpAddr], mode: FailureMode) -> Result<AdapterReport, String>;
+    /// Set the physical adapters' DNS servers to `listen` (our loopback addresses) and nothing
+    /// else: the servers they had are never kept behind ours (adapters.rs). The first call
+    /// takes a snapshot of the previous settings (which `restore_adapters` puts back); calling
+    /// it again changes nothing that is already right.
+    fn point_adapters(&mut self, listen: &[IpAddr]) -> Result<AdapterReport, String>;
 
     /// Are the adapters' settings still the ones `point_adapters` made? (DHCP renewals,
     /// group policy or another tool may have changed them.)
@@ -100,7 +133,7 @@ pub mod fake {
     use std::sync::{Arc, Mutex};
 
     use super::{bind_tcp_std, bind_udp_std, AdapterReport, DnsBackend, PortHolder};
-    use crate::capabilities::dns::config::{BrowserBlock, FailureMode};
+    use crate::capabilities::dns::config::BrowserBlock;
 
     /// What the backend was asked, in order.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,7 +141,7 @@ pub mod fake {
         BindUdp(SocketAddr),
         BindTcp(SocketAddr),
         PortHolder(u16, bool),
-        Point(Vec<IpAddr>, FailureMode),
+        Point(Vec<IpAddr>),
         Restore,
         Browser(bool),
         BrowserBlocklist(Vec<BrowserBlock>),
@@ -131,6 +164,8 @@ pub mod fake {
         snapshot: Option<Vec<IpAddr>>,
         /// Binding these (loopback) ports fails, as if something else owned them.
         pub busy_ports: Vec<u16>,
+        /// Binding these addresses fails the same way (one family only, e.g. [::1]:53).
+        pub busy_addrs: Vec<SocketAddr>,
         /// Of those, the ones a signed-in user's program holds: `port_holder` names it, and stops it
         /// (freeing the port) when asked to.
         pub squatted_ports: Vec<u16>,
@@ -154,6 +189,7 @@ pub mod fake {
                 adapter: AdapterState { servers: ORIGINAL_SERVERS.to_vec() },
                 snapshot: None,
                 busy_ports: Vec::new(),
+                busy_addrs: Vec::new(),
                 squatted_ports: Vec::new(),
                 fail_point: None,
                 fail_browser: None,
@@ -199,7 +235,7 @@ pub mod fake {
         fn bind_udp(&self, addr: SocketAddr) -> io::Result<UdpSocket> {
             let mut s = self.state.lock().unwrap();
             s.calls.push(Call::BindUdp(addr));
-            if s.busy_ports.contains(&addr.port()) {
+            if s.busy_ports.contains(&addr.port()) || s.busy_addrs.contains(&addr) {
                 return Err(io::Error::new(io::ErrorKind::AddrInUse, "address in use (fake)"));
             }
             bind_udp_std(addr)
@@ -208,7 +244,7 @@ pub mod fake {
         fn bind_tcp(&self, addr: SocketAddr) -> io::Result<TcpListener> {
             let mut s = self.state.lock().unwrap();
             s.calls.push(Call::BindTcp(addr));
-            if s.busy_ports.contains(&addr.port()) {
+            if s.busy_ports.contains(&addr.port()) || s.busy_addrs.contains(&addr) {
                 return Err(io::Error::new(io::ErrorKind::AddrInUse, "address in use (fake)"));
             }
             bind_tcp_std(addr)
@@ -223,23 +259,20 @@ pub mod fake {
             if stop {
                 s.squatted_ports.retain(|p| *p != port);
                 s.busy_ports.retain(|p| *p != port);
+                s.busy_addrs.retain(|a| a.port() != port);
             }
             Some(PortHolder { what: "squatter.exe (pid 4242, session 1)".into(), stopped: stop })
         }
 
-        fn point_adapters(&mut self, listen: &[IpAddr], mode: FailureMode) -> Result<AdapterReport, String> {
+        fn point_adapters(&mut self, listen: &[IpAddr]) -> Result<AdapterReport, String> {
             let mut s = self.state.lock().unwrap();
-            s.calls.push(Call::Point(listen.to_vec(), mode));
+            s.calls.push(Call::Point(listen.to_vec()));
             if let Some(why) = s.fail_point.clone() {
                 return Err(why);
             }
             let current = s.adapter.servers.clone();
-            let snapshot = s.snapshot.get_or_insert(current).clone();
-            let mut servers = listen.to_vec();
-            if mode == FailureMode::FailOpen {
-                servers.extend(snapshot);
-            }
-            s.adapter.servers = servers;
+            s.snapshot.get_or_insert(current);
+            s.adapter.servers = listen.to_vec();
             log::info!("dns: fake adapter now uses {:?} (no real adapter on this platform)", s.adapter.servers);
             Ok(AdapterReport { adapters: vec!["fake0".into()] })
         }

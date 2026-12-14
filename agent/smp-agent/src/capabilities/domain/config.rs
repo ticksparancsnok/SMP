@@ -10,7 +10,7 @@
 //!  "state": "blob_ready", "blob": true, "leave": false, "reboot": {"nightly": "02:00"}}
 //! ```
 //!
-//! `state` is the server's view of this PC (informational); `blob` says the server has
+//! `state` is the server's view of this PC (mostly informational); `blob` says the server has
 //! the join data ready to be fetched; `reboot.nightly` is the local time of the nightly
 //! restart window (default 02:00); `leave: true` tells the PC to leave the domain instead of
 //! joining it (default false; old servers never send it). Unknown fields are ignored.
@@ -32,7 +32,8 @@ pub struct DomainConfig {
     pub leave: bool,
     /// Minutes after local midnight.
     pub nightly: u16,
-    /// What the server thinks the state is (logged only).
+    /// What the server thinks the state is: logged, and a PC the server has as joined while
+    /// it is in a workgroup reports that (engine.rs, join_step).
     pub server_state: Option<String>,
 }
 

@@ -32,6 +32,7 @@ from __future__ import annotations
 import logging
 import re
 import secrets
+import time
 import uuid
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -52,7 +53,7 @@ from smp.core.dashboard import ONLINE_WINDOW
 from smp.core.errors import AppError
 from smp.core.models import Building, Device, DeviceStatus, Room
 from smp.modules.agent.api import authenticate_agent
-from smp.modules.software import ASSIGN, PACKAGES_WRITE, READ, settings_for, storage
+from smp.modules.software import ASSIGN, PACKAGES_WRITE, READ, msi, settings_for, storage
 from smp.modules.software.desired import (
     FAILED,
     IN_PROGRESS,
@@ -67,6 +68,9 @@ router = APIRouter()
 log = logging.getLogger(__name__)
 
 READ_CHUNK = 256 * 1024
+# A missing installer file is logged at most this often per file (every computer that should have it keeps asking).
+_MISSING_LOG_EVERY_S = 3600.0
+_MISSING_LOGGED: dict[str, float] = {}
 
 
 def _mod(request: Request):
@@ -80,7 +84,9 @@ def _wake(ctx: Ctx, reason: str) -> None:
 
 # --------------------------------------------------------------------------- schemas
 
-_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+# C0, DEL and C1 (U+0080-U+009F): what the agent counts as control characters too (Rust's char::is_control),
+# so a package it would skip is refused here instead.
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def _one_line(v: str | None) -> str | None:
@@ -96,8 +102,9 @@ GUID_RE = r"^\{[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}\}$"
 
 
 class MsiDetection(BaseModel):
-    """Installed = Windows Installer knows the product code. Without one, the agent
-    reads it from the .msi file itself. Only for .msi packages."""
+    """Installed = Windows Installer knows the product code. Without one, the .msi file's
+    own (read by the server at upload, else by the agent from the file), and the one of an
+    older file of the package the agent installed. Only for .msi packages."""
 
     type: Literal["msi"]
     product_code: str | None = Field(None, pattern=GUID_RE)
@@ -106,12 +113,16 @@ class MsiDetection(BaseModel):
 class RegistryDetection(BaseModel):
     """Installed = this key exists under HKEY_LOCAL_MACHINE (the agent looks in the 64-
     and the 32-bit view). With `value`: that value exists in it; with `equals` too: its
-    data is exactly that (e.g. DisplayVersion = 24.08, so a new version reinstalls)."""
+    data is exactly that; with `at_least` instead: its data is a version at least that one,
+    compared number by number (e.g. DisplayVersion at least 24.08: an older version is
+    upgraded, and a program that updated itself to a newer one is left alone). An agent from
+    before `at_least` existed ignores it and only checks that the value exists."""
 
     type: Literal["registry"]
     key: OneLine = Field(min_length=6, max_length=500)  # e.g. HKLM\SOFTWARE\...\Uninstall\7-Zip
     value: OneLine | None = Field(None, max_length=255)
     equals: OneLine | None = Field(None, max_length=255)
+    at_least: OneLine | None = Field(None, max_length=255, pattern=r"\d")  # a version: at least one digit
 
     @field_validator("key")
     @classmethod
@@ -122,17 +133,25 @@ class RegistryDetection(BaseModel):
 
     @model_validator(mode="after")
     def _equals_needs_value(self):
-        if self.equals is not None and self.value is None:
-            raise ValueError("'equals' needs 'value' (which value's data to compare)")
+        if (self.equals is not None or self.at_least is not None) and self.value is None:
+            raise ValueError("'equals' and 'at_least' need 'value' (which value's data to compare)")
+        if self.equals is not None and self.at_least is not None:
+            raise ValueError("use either 'equals' or 'at_least', not both")
         return self
 
 
 class FileDetection(BaseModel):
     """Installed = this file exists. %ProgramFiles%, %ProgramFiles(x86)%, %SystemRoot%
-    and the like are expanded on the computer."""
+    and the like are expanded on the computer. With `min_version`: and its file version (the
+    one in its version resource, as Explorer's Details tab shows it) is at least that one,
+    compared number by number like `at_least`, so an older copy someone put there by hand
+    is upgraded instead of being taken for the package. A file without a version resource
+    then counts as not installed. An agent from before `min_version` existed ignores it and
+    only checks that the file exists."""
 
     type: Literal["file"]
     path: OneLine = Field(min_length=4, max_length=500, pattern=r"^([A-Za-z]:\\|%[A-Za-z0-9_()]+%\\)")
+    min_version: OneLine | None = Field(None, max_length=255, pattern=r"\d")  # a version: at least one digit
 
 
 Detection = Annotated[MsiDetection | RegistryDetection | FileDetection, Field(discriminator="type")]
@@ -177,6 +196,8 @@ class SoftwareUploadOut(BaseModel):
     size: int
     sha256: str
     kind: str
+    # .msi: its ProductCode, read from the file (null: an .exe, or it couldn't be read: the computers read it then)
+    product_code: str | None = None
     created_at: datetime
 
 
@@ -185,19 +206,23 @@ class SoftwarePackageOut(BaseModel):
     name: str
     version: str
     publisher: str
-    notes: str
+    notes: str | None  # null like install_args
     upload_id: uuid.UUID
     kind: str
     file_name: str
     size: int
     sha256: str
-    install_args: str
-    uninstall_command: str
+    # null for callers who can't change packages or assignments (teachers): the arguments often carry licence keys
+    install_args: str | None
+    uninstall_command: str | None
     detection: dict[str, Any]
     reboot: str
     success_codes: list[int]
     timeout_s: int
     removable: bool  # SMP can uninstall it (.msi, or an uninstall command is set)
+    # The installer file isn't on the server's disk (e.g. a restore onto a new server: installers aren't backed up).
+    # Computers can't get it until someone uploads it again (a new file for the package).
+    file_missing: bool = False
     created_at: datetime
     updated_at: datetime
     assignments: int = 0
@@ -263,6 +288,21 @@ def removable(kind: str, uninstall_command: str) -> bool:
     return kind == "msi" or bool(uninstall_command.strip())
 
 
+def _check_uninstall(kind: str, command: str) -> None:
+    """An .exe uninstall command whose program isn't in quotes ends at the first space: that is only surely the whole
+    program for a bare name (`msiexec`) or a path ending in `.exe`. `D:\\Apps\\My Tool\\un.exe /S` would start
+    `D:\\Apps\\My` (or `D:\\Apps\\My.exe`, which anyone may be able to create there) as SYSTEM. The agent
+    refuses such a command too (capabilities/software/plan.rs)."""
+    command = command.strip()
+    if kind != "exe" or not command or command.startswith('"'):
+        return
+    program = command.split(" ", 1)[0]
+    if any(c in program for c in "\\/:") and not program.lower().endswith(".exe"):
+        raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "software.uninstall_needs_quotes",
+                       "put the uninstall command's program path in quotes (\"...\") when it may contain spaces: "
+                       f"without them Windows would start {program}", program=program)
+
+
 def _settle_detection(kind: str, detection: Any) -> dict[str, Any]:
     """The detection rule to store, checked against the file kind."""
     if detection is None:
@@ -276,14 +316,35 @@ def _settle_detection(kind: str, detection: Any) -> dict[str, Any]:
     return detection.model_dump()
 
 
-def _out(p: SoftwarePackage, counts: Counter | None = None, assignments: int = 0) -> SoftwarePackageOut:
+def _sees_arguments(ctx: Ctx) -> bool:
+    """Who may read a package's command lines and notes: those who change packages or choose where they go."""
+    return ctx.principal.can_anywhere(PACKAGES_WRITE) or ctx.principal.can_anywhere(ASSIGN)
+
+
+async def _files_missing(org_id: uuid.UUID, packages: list[SoftwarePackage]) -> set[uuid.UUID]:
+    """The packages whose installer file isn't on the disk (looked up once per file)."""
+    def check() -> set[str]:
+        try:
+            return {sha for sha in {p.upload.sha256 for p in packages} if not storage.file_path(org_id, sha).is_file()}
+        except AppError:  # no software folder at all: nothing can be offered, nothing is "missing" either
+            return set()
+
+    missing = await run_in_threadpool(check)
+    return {p.id for p in packages if p.upload.sha256 in missing}
+
+
+def _out(p: SoftwarePackage, counts: Counter | None = None, assignments: int = 0, *, full: bool = True,
+         file_missing: bool = False) -> SoftwarePackageOut:
+    """`full`: with the command lines and notes (see _sees_arguments)."""
     u = p.upload
     return SoftwarePackageOut(
-        id=p.id, name=p.name, version=p.version, publisher=p.publisher, notes=p.notes, upload_id=u.id,
-        kind=u.kind, file_name=u.file_name, size=u.size, sha256=u.sha256, install_args=p.install_args,
-        uninstall_command=p.uninstall_command, detection=p.detection, reboot=p.reboot,
+        id=p.id, name=p.name, version=p.version, publisher=p.publisher, notes=p.notes if full else None, upload_id=u.id,
+        kind=u.kind, file_name=u.file_name, size=u.size, sha256=u.sha256,
+        install_args=p.install_args if full else None, uninstall_command=p.uninstall_command if full else None,
+        detection=p.detection, reboot=p.reboot,
         success_codes=p.success_codes, timeout_s=p.timeout_s, removable=removable(u.kind, p.uninstall_command),
         created_at=p.created_at, updated_at=p.updated_at, assignments=assignments, counts=dict(counts or {}),
+        file_missing=file_missing,
     )
 
 
@@ -326,21 +387,51 @@ def _online(d: Device) -> bool:
 
 async def overview(ctx: Ctx) -> tuple[int, int]:
     """(failed, in progress) installations on the computers the caller can see: the
-    home-page card. Plain counts of the last reports (cheap: it refreshes every 10 s)."""
+    home-page card. Only what still counts, as the package pages show it: a report about
+    the package's current file and what the computer should still do (a package given a
+    new file, or no longer assigned there, has nothing failed any more), and "in
+    progress" only on computers that are online (an offline one isn't getting on with it)."""
     stmt = (
-        select(SoftwareDeviceState.state, func.count())
+        select(SoftwareDeviceState, Device.room_id, Device.last_seen_at)
         .join(Device, Device.id == SoftwareDeviceState.device_id)
         .where(SoftwareDeviceState.org_id == ctx.org_id, Device.status != DeviceStatus.RETIRED,
-               SoftwareDeviceState.state.in_(FAILED | IN_PROGRESS))
-        .group_by(SoftwareDeviceState.state)
+               Device.agent_id.is_not(None), SoftwareDeviceState.state.in_(FAILED | IN_PROGRESS))
     )
     if (rooms := ctx.principal.rooms_with(READ)) is not None:
         stmt = stmt.where(Device.room_id.in_(rooms))
-    by_state = dict((await ctx.db.execute(stmt)).all())
-    return sum(by_state.get(s, 0) for s in FAILED), sum(by_state.get(s, 0) for s in IN_PROGRESS)
+    found = (await ctx.db.execute(stmt)).all()
+    if not found:
+        return 0, 0
+    current = dict((await ctx.db.execute(
+        select(SoftwarePackage.id, SoftwareUpload.sha256).join(SoftwareUpload, SoftwareUpload.id == SoftwarePackage.upload_id)
+        .where(SoftwarePackage.org_id == ctx.org_id)
+    )).all())
+    desired = await desired_for_devices(ctx.db, ctx.org_id, {(row.device_id, room) for row, room, _ in found})
+    since = datetime.now(UTC) - ONLINE_WINDOW
+    failed = in_progress = 0
+    for row, _room, seen in found:
+        action = desired.get(row.device_id, {}).get(row.package_id)
+        if action is None or row.package_id not in current:
+            continue  # not assigned there any more: whatever it last said is history
+        state = effective_state(action, row, current[row.package_id])
+        if state in FAILED:
+            failed += 1
+        elif state in IN_PROGRESS and seen is not None and seen >= since:
+            in_progress += 1
+    return failed, in_progress
 
 
 # --------------------------------------------------------------------------- uploads and packages
+
+
+async def _locked_package(ctx: Ctx, package_id: uuid.UUID, update: bool = False) -> SoftwarePackage:
+    """The package, locked until the commit: `update` for changing or deleting it, else shared (an assignment being
+    made or changed: it reads whether the package can be removed, and must not lose the race with a delete)."""
+    stmt = ctx.select(SoftwarePackage).where(SoftwarePackage.id == package_id).execution_options(populate_existing=True)
+    p = (await ctx.db.execute(stmt.with_for_update(of=SoftwarePackage, read=not update))).unique().scalar_one_or_none()
+    if p is None:
+        raise AppError(status.HTTP_404_NOT_FOUND, "not_found", "SoftwarePackage not found", entity="SoftwarePackage")
+    return p
 
 
 @router.post("/uploads", response_model=SoftwareUploadOut, status_code=201)
@@ -350,20 +441,28 @@ async def upload(
     ctx: Ctx = Depends(require(PACKAGES_WRITE)),
 ):
     """The installer file as the raw request body (not a form). Stored once per content."""
+    # What the school's installers use already (each file once), for its quota (SMP_SOFTWARE_UNIT_QUOTA_BYTES).
+    files = (select(func.max(SoftwareUpload.size).label("size")).where(SoftwareUpload.org_id == ctx.org_id)
+             .group_by(SoftwareUpload.sha256).subquery())
+    stored = await ctx.db.scalar(select(func.coalesce(func.sum(files.c.size), 0))) or 0
     # Don't keep a database connection (and transaction) open while gigabytes arrive.
     await ctx.db.rollback()
-    got = await storage.receive(request, filename, ctx.org_id)
+    got = await storage.receive(request, filename, ctx.org_id, stored=int(stored))
+    # Read once here, the computers get it with the package: none has to download the installer just for it.
+    code = await run_in_threadpool(msi.product_code, storage.file_path(ctx.org_id, got.sha256)) if got.kind == "msi" else None
     u = SoftwareUpload(org_id=ctx.org_id, sha256=got.sha256, size=got.size, kind=got.kind,
-                       file_name=got.file_name, created_by=ctx.principal.id)
+                       file_name=got.file_name, product_code=code, created_by=ctx.principal.id)
     ctx.db.add(u)
     await ctx.db.flush()
-    ctx.audit("software.upload.create", u, {"file_name": u.file_name, "size": u.size, "sha256": u.sha256, "kind": u.kind})
+    ctx.audit("software.upload.create", u, {"file_name": u.file_name, "size": u.size, "sha256": u.sha256, "kind": u.kind,
+                                             "product_code": u.product_code})
     await ctx.commit()
     try:
         await storage.collect_garbage(ctx.db)
     except Exception:  # noqa: BLE001 - the upload itself worked
         log.exception("software: clean-up after an upload failed")
-    return SoftwareUploadOut(id=u.id, file_name=u.file_name, size=u.size, sha256=u.sha256, kind=u.kind, created_at=u.created_at)
+    return SoftwareUploadOut(id=u.id, file_name=u.file_name, size=u.size, sha256=u.sha256, kind=u.kind,
+                             product_code=u.product_code, created_at=u.created_at)
 
 
 @router.get("/packages", response_model=list[SoftwarePackageOut])
@@ -379,13 +478,15 @@ async def list_packages(ctx: Ctx = Depends(require(READ, any_room=True))):
         select(SoftwareAssignment.package_id, func.count())
         .where(SoftwareAssignment.org_id == ctx.org_id).group_by(SoftwareAssignment.package_id)
     )).all())
-    return [_out(p, counts.get(p.id), assigned.get(p.id, 0)) for p in packages]
+    full, missing = _sees_arguments(ctx), await _files_missing(ctx.org_id, packages)
+    return [_out(p, counts.get(p.id), assigned.get(p.id, 0), full=full, file_missing=p.id in missing) for p in packages]
 
 
 @router.post("/packages", response_model=SoftwarePackageOut, status_code=201)
 async def create_package(body: SoftwarePackageIn, ctx: Ctx = Depends(require(PACKAGES_WRITE))):
     upload_row = await ctx.get(SoftwareUpload, body.upload_id)
     detection = _settle_detection(upload_row.kind, body.detection)
+    _check_uninstall(upload_row.kind, body.uninstall_command)
     fields = body.model_dump(exclude={"upload_id", "detection"})
     p = SoftwarePackage(org_id=ctx.org_id, upload=upload_row, detection=detection, created_by=ctx.principal.id, **fields)
     ctx.db.add(p)
@@ -394,7 +495,7 @@ async def create_package(body: SoftwarePackageIn, ctx: Ctx = Depends(require(PAC
         **fields, "detection": detection, "file_name": upload_row.file_name, "sha256": upload_row.sha256,
     })
     await ctx.commit()
-    return _out(p)
+    return _out(p, file_missing=bool(await _files_missing(ctx.org_id, [p])))
 
 
 @router.get("/packages/{package_id}", response_model=SoftwarePackageOut)
@@ -405,12 +506,13 @@ async def get_package(package_id: uuid.UUID, ctx: Ctx = Depends(require(READ, an
     states = await _states(ctx, [d.id for d in devices], package_id=p.id)
     counts = _tally({p.id: p.upload.sha256}, devices, desired, states)
     n = await ctx.db.scalar(select(func.count()).where(SoftwareAssignment.package_id == p.id))
-    return _out(p, counts.get(p.id), n or 0)
+    return _out(p, counts.get(p.id), n or 0, full=_sees_arguments(ctx),
+                file_missing=bool(await _files_missing(ctx.org_id, [p])))
 
 
 @router.patch("/packages/{package_id}", response_model=SoftwarePackageOut)
 async def update_package(package_id: uuid.UUID, body: SoftwarePackageUpdate, ctx: Ctx = Depends(require(PACKAGES_WRITE))):
-    p = await ctx.get(SoftwarePackage, package_id)
+    p = await _locked_package(ctx, package_id, update=True)  # a "remove" assignment made meanwhile waits, then sees this
     changes = body.model_dump(exclude_unset=True, mode="json")
     for required in ("upload_id", "name", "version", "publisher", "notes", "install_args", "uninstall_command",
                      "reboot", "success_codes", "timeout_s"):
@@ -422,6 +524,8 @@ async def update_package(package_id: uuid.UUID, body: SoftwarePackageUpdate, ctx
     detection_in = body.detection if "detection" in changes else _detection.validate_python(p.detection)
     detection = _settle_detection(new_upload.kind, detection_in)
     uninstall = body.uninstall_command if body.uninstall_command is not None else p.uninstall_command
+    if "uninstall_command" in changes or new_upload.kind != p.upload.kind:  # (an old package is left as it was)
+        _check_uninstall(new_upload.kind, uninstall)
     if not removable(new_upload.kind, uninstall):
         removals = await ctx.db.scalar(select(func.count()).where(
             SoftwareAssignment.package_id == p.id, SoftwareAssignment.action == "remove"))
@@ -447,7 +551,9 @@ async def update_package(package_id: uuid.UUID, body: SoftwarePackageUpdate, ctx
 
 @router.delete("/packages/{package_id}", status_code=204)
 async def delete_package(package_id: uuid.UUID, ctx: Ctx = Depends(require(PACKAGES_WRITE))):
-    p = await ctx.get(SoftwarePackage, package_id)
+    # Locked before counting: an assignment made meanwhile waits for this to finish (then fails: the package is gone),
+    # or this waits for it and counts it. Never deleted along with the package unseen.
+    p = await _locked_package(ctx, package_id, update=True)
     n = await ctx.db.scalar(select(func.count()).where(SoftwareAssignment.package_id == p.id))
     if n:
         # Removing it with assignments would leave computers with a program SMP can no
@@ -566,7 +672,7 @@ async def list_assignments(package_id: uuid.UUID, ctx: Ctx = Depends(require(REA
 
 @router.post("/assignments", response_model=SoftwareAssignmentOut, status_code=201)
 async def create_assignment(body: SoftwareAssignmentIn, ctx: Ctx = Depends(require(ASSIGN, any_room=True))):
-    p = await ctx.get(SoftwarePackage, body.package_id)
+    p = await _locked_package(ctx, body.package_id)
     t = await _target(ctx, body.target_type, body.target_id)
     _check_assign(ctx, t)  # managers: only inside their buildings
     if body.action == "remove" and not removable(p.upload.kind, p.uninstall_command):
@@ -601,7 +707,7 @@ async def update_assignment(assignment_id: uuid.UUID, body: SoftwareAssignmentUp
     a = await ctx.get(SoftwareAssignment, assignment_id)
     t = await _target(ctx, a.target_type, a.building_id or a.room_id or a.device_id)
     _check_assign(ctx, t)  # only the action changes, the target stays
-    p = await ctx.get(SoftwarePackage, a.package_id)
+    p = await _locked_package(ctx, a.package_id)
     if body.action == "remove" and not removable(p.upload.kind, p.uninstall_command):
         raise AppError(status.HTTP_409_CONFLICT, "software.not_removable",
                        "this package can't be removed by SMP: give it an uninstall command first")
@@ -715,14 +821,17 @@ async def agent_download(package_id: uuid.UUID, request: Request):
         settings = await settings_for(s, device.org_id)
     path = storage.file_path(device.org_id, sha256)
     if not await run_in_threadpool(path.is_file):
-        log.error("software: the file of package %s (%s) is missing from %s", package_id, sha256, path.parent)
+        if _MISSING_LOGGED.get(sha256, -_MISSING_LOG_EVERY_S) + _MISSING_LOG_EVERY_S <= time.monotonic():
+            _MISSING_LOGGED[sha256] = time.monotonic()  # every computer asks for it: say it now and then, not each time
+            log.error("software: the file of package %s (%s) is missing from %s; upload it again (the Software page "
+                      "marks the package)", package_id, sha256, path.parent)
         raise AppError(status.HTTP_404_NOT_FOUND, "software.file_missing", "the installer file is missing on the server")
     try:
         wanted_range = storage.parse_range(request.headers.get("range"), size)
     except storage.RangeNotSatisfiable:
         raise AppError(status.HTTP_416_RANGE_NOT_SATISFIABLE, "software.bad_range", "range not satisfiable",
                        headers={"Content-Range": f"bytes */{size}"}) from None
-    lease = _mod(request).slots.try_acquire(settings.max_parallel_downloads)
+    lease = _mod(request).slots.try_acquire(settings.max_parallel_downloads, device.org_id)  # the school's own slots
     if lease is None:
         # Spread the retries a little, so the waiting computers don't all come back at once.
         raise AppError(status.HTTP_503_SERVICE_UNAVAILABLE, "software.busy",

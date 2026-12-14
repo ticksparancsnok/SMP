@@ -3,3 +3,4 @@
 * text=auto eol=lf
 # cmd.exe needs CRLF: kept byte for byte, so the raw download and the release archive have CRLF too.
 *.cmd -text
+graphify-out/graph.json merge=graphify

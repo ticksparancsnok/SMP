@@ -55,8 +55,13 @@ smp/
     agent/          PC agents: join requests, approval, signed heartbeats (long poll)
     classroom/      monitoring: who watches which room, screen frames (memory only), seating plans
     software/       software deployment: installer uploads, packages, assignments, PCs' install states
+    tunnel/         device tunnel: the WireGuard gateway's peers, endpoints and allow list
+    agentdns/       Agent DNS: the PC's own resolver sends lookups to the sinkhole (LAN, tunnel or DoH)
+    directory/      directory sync: users, groups and rooms -> the school's Windows domain (Samba AD)
+    domainjoin/     offline domain join of approved PCs through the agent
   migrations/       Alembic (one history for all modules)
-  cli.py            smp preflight | status | migrate | bootstrap | dns-sync | create-token | reencrypt-otps | backup | openapi | serve
+  cli.py            smp preflight | status | migrate | bootstrap | unit | modules | dns-sync | policies-seed
+                    | directory-sync | create-token | reencrypt-otps | backup | openapi | serve (`smp --help`)
 ```
 
 See `../docs/architecture.md` and `../docs/writing-a-module.md`.
@@ -114,8 +119,11 @@ SMP_DNS_SYNC_TOKEN=<shared secret>
 
 In Docker Compose the sinkhole is available as `http://dns-sinkhole:8080`.
 Set the same `SMP_DNS_SYNC_TOKEN` value in the server and
-`DNS_SYNC_TOKEN` environment of the Go service (Compose does this from `.env`
-and refuses to start without it). Every `/api/blocklist/*` endpoint of the Go
+`DNS_SYNC_TOKEN` environment of the Go service. The Docker stack hands both the
+`SMP_DNS_SYNC_TOKEN` of `.env` as a file instead (the `dns_sync_token` secret:
+`secrets/dns_sync_token`, written by `install.sh`, read through
+`SMP_DNS_SYNC_TOKEN_FILE` and `DNS_SYNC_TOKEN_FILE`), so it is not in `docker inspect`;
+after changing it in `.env`, run `./install.sh --local`. Every `/api/blocklist/*` endpoint of the Go
 service requires this token; without one configured its API is disabled.
 `GET /api/v1/dns/status` reports `sync_configured: true` only when the sinkhole
 is reachable **and** accepts the token.
@@ -128,28 +136,39 @@ smp migrate
 
 ## Configuration (environment)
 
+In the Docker stack these come from `.env`: `docker-compose.yml` passes each one listed there to the server
+container (with the defaults below), and the rows that say **not in Docker** are not passed (setting them in
+`.env` does nothing). The others are set by the image or by `docker-compose.yml` itself.
+
 | Variable | Default | |
 |---|---|---|
 | `SMP_VERSION_FILE` | the nearest `Version.toml` above the package | where the versions are read from (`smp/version.py`); the Docker image sets `/app/Version.toml` |
 | `SMP_BACKUP_KEY` / `SMP_BACKUP_KEY_FILE` | none | only for `smp backup` (database backups of `upgrade.sh`); see `docs/security.md` |
-| `SMP_DATABASE_URL` | `postgresql+asyncpg://smp:smp@localhost:5432/smp` | |
-| `SMP_DB_ECHO` | `false` | log every SQL statement (debugging) |
-| `SMP_DEFAULT_ORG` | `default` | org slug used when login names none |
+| `SMP_DATABASE_URL` / `SMP_DATABASE_PASSWORD_FILE` | `postgresql+asyncpg://smp:smp@localhost:5432/smp` / none | the file holds the password of the URL's user and replaces the one in the URL (the Docker stack: the `smp_db_password` secret, from `SMP_DB_PASSWORD` in `.env`) |
+| `SMP_DB_ECHO` | `false` | log every SQL statement (debugging; not in Docker: it would log the values too) |
+| `SMP_DEFAULT_ORG` | `default` | the unit (school) slug the `smp` commands use while the database has no unit yet (e.g. `smp bootstrap`); requests are matched to a unit by their host name (`smp/core/orgs.py`); not in Docker (`smp bootstrap --org-slug` names it there) |
 | `SMP_COOKIE_SECURE` | `true` | set `false` only for http dev |
-| `SMP_SESSION_TTL_HOURS` | `12` | |
-| `SMP_SESSION_COOKIE_NAME` | `smp_session` | |
+| `SMP_SESSION_TTL_HOURS` | `12` | a session ends this long after it began, used or not |
+| `SMP_SESSION_IDLE_MINUTES` | `60` | a session nobody used for this long ends (background refreshes of an open page don't count); `0` = only `SMP_SESSION_TTL_HOURS` |
+| `SMP_SESSION_COOKIE_NAME` | `smp_session` | not in Docker; with `SMP_COOKIE_SECURE=true` the browser gets it as `__Host-smp_session` |
 | `SMP_SECRET_KEY` / `SMP_SECRET_KEY_FILE` | none | **required** (the server won't start without it): ≥32 random chars; prefer the file variant. See `docs/security.md` |
 | `SMP_SECRET_KEY_PREVIOUS` | none | old key(s) during a rotation; then run `smp reencrypt-otps` |
 | `SMP_LOGIN_MAX_FAILURES` / `SMP_LOGIN_LOCKOUT_SECONDS` | `5` / `60` | failed logins for one account (any IP) before it's locked, and for how long |
 | `SMP_LOGIN_IP_ATTEMPTS_PER_MINUTE` | `20` | all login attempts from one IP |
-| `SMP_FORWARDED_ALLOW_IPS` | `127.0.0.1` | reverse proxies trusted for the client IP (IPs or CIDRs; must include yours). Compose sets it to SMP's docker network, where the bundled nginx runs |
-| `SMP_HASH_CONCURRENCY` | half the CPUs | argon2 hashes running at once (64 MiB each) |
+| `SMP_AD_LOCKOUT_THRESHOLD` / `SMP_AD_LOCKOUT_MINUTES` | `20` / `2` | the domain's own lockout (the Samba DC applies the same `.env` values; for an external DC set that domain's policy). With the directory module the per-account limit above is kept below the threshold and the lockout above the minutes (`docs/security.md`, "Login throttling") |
+| `SMP_FORWARDED_ALLOW_IPS` | `127.0.0.1` | reverse proxies trusted for the client IP (IPs or CIDRs; must include yours). Compose sets it to the bundled nginx's fixed address (`SMP_NGINX_IP`), or to SMP's docker network when that is unset |
+| `SMP_HASH_CONCURRENCY` | half the CPUs (`0`) | argon2 hashes running at once (64 MiB each) |
 | `SMP_ENABLED_MODULES` | all | comma separated; core is always on |
 | `SMP_AGENT_LONGPOLL_SECONDS` | `25` | how long a PC's heartbeat waits for a config change before the server answers anyway |
 | `SMP_AGENT_DOWNLOAD_DIR` | none | folder with `smp-agent.exe` (+ `smp-agent.version`) offered at `/downloads/smp-agent.exe`; the Docker image builds it and sets this |
 | `SMP_SOFTWARE_DIR` | none | where uploaded installers are kept (the `softwaredata` volume in the Docker stack); unset = uploads are refused (503) |
 | `SMP_SOFTWARE_MAX_UPLOAD_BYTES` | `8589934592` (8 GiB) | largest installer that can be uploaded; nginx passes that endpoint through without its own limit |
-| `SMP_CORS_ORIGINS` | none | only if the UI is served from another origin |
+| `SMP_SOFTWARE_UNIT_QUOTA_BYTES` | `0` (no limit) | the most one unit's installers may use together |
+| `SMP_PUBLIC_HOSTNAME` / `SMP_PUBLIC_PORT` | none / `443` | the public name (and its HTTPS port) the install command enrols agents with (hybrid / online installs; `install.sh` writes them) |
+| `SMP_CORS_ORIGINS` | none | only if the UI is served from another origin (not in Docker: nginx serves both from one) |
 | `SMP_UI_DIR` | none | serve the built web UI (`WEBUI/dist`) at `/`; set in the Docker image |
 | `SMP_DNS_SINKHOLE_URL` | `http://127.0.0.1:8080` | Go DNS sinkhole; `http://dns-sinkhole:8080` inside Compose |
-| `SMP_DNS_SYNC_TOKEN` | none | **required for DNS sync**: shared secret, same value as the sinkhole's `DNS_SYNC_TOKEN` |
+| `SMP_DNS_SYNC_TOKEN` / `SMP_DNS_SYNC_TOKEN_FILE` | none | **required for DNS sync**: shared secret, same value as the sinkhole's `DNS_SYNC_TOKEN`; the file variant is what the Docker stack uses (the `dns_sync_token` secret, `secrets/dns_sync_token` written from `.env` by `install.sh`) |
+| `SMP_SINKHOLE_IP` / `SMP_DNS_PORT` | none / `53` | the sinkhole's LAN address and port, which agents are told |
+| `SMP_AD_DOMAIN` / `SMP_DC_IP` / `SMP_DC2_IP` | none | the Windows domain and its domain controller(s) (`install.sh` writes them; docs/domain-controller.md) |
+| `SMP_DC_MODE`, `SMP_EXT_DC_*` | none | an external domain controller (docs/domain-controller.md; `install.sh` writes them) |

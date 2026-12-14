@@ -10,7 +10,7 @@
 //!     `.invalid` (NXDOMAIN, at once: also what the start-up self-test asks).
 //!  2. A **rule zone** (`rules` in the config: "names under ad.example.org go to these
 //!     servers"; the longest matching zone, label by label): asked of the rule's servers
-//!     one after the other (1.5 s each), cached without a TTL floor, never failure-cached;
+//!     one after the other (3 s each), cached without a TTL floor, never failure-cached;
 //!     when none answers, SERVFAIL at once (and a server that failed is skipped for 2 s,
 //!     so a name in the zone fails fast while the tunnel to the domain controller is down).
 //!  3. The **block list** (`browser_blocklist` in the config: the unit's blocked names plus the
@@ -22,6 +22,16 @@
 //!     that name only. The list is empty when the server sends none (old server, a teacher's
 //!     unfiltered session): then nothing happens here. (The resolver is rebuilt, with an empty
 //!     cache, whenever the config changes, `lists_version` included.)
+//!     An alias of a blocked name is blocked too: an answer from a route whose CNAME or DNAME
+//!     record leads to a name on `place_blocklist` (the extras of this PC's building, room or
+//!     device, which the sinkhole doesn't know) gets the same answer as a blocked name, of
+//!     whatever query type, and is not cached. For the school's own list the sinkhole does
+//!     this itself (sparing a name the school's allowlist covers); a place's extras block a
+//!     name whatever the allowlist says, so their aliases do too.
+//!     **Allow only** (`allow_only` in the config, config.rs): the same answer for every name that
+//!     is not in the allowed set (a listed name or one of its parents; SMP's own name and the rule
+//!     zones are exempt), for the same query types, and a name that is both allowed and on the
+//!     block list stays blocked. An unusable `allow_only` is an empty set (fail closed).
 //!  4. The **cache** (cache.rs), TTLs counted down.
 //!  5. The **routes**, in the order LAN, tunnel, DNS over HTTPS (those the config has):
 //!     * sticky: the route that last answered goes first; if it fails (timeout, error, a
@@ -29,13 +39,23 @@
 //!       or REFUSED is not an answer: the next route is asked, and if none does better that
 //!       answer is what the client gets. A route that failed is skipped for 5 s; with every
 //!       route skipped the query fails at once.
+//!     * a timeout is about one name first: some names' own servers never answer, and the
+//!       sinkhole then gives up on them itself. A route that timed out is skipped only when it
+//!       hasn't replied to anything in the last 5 s and doesn't reply to the probe query
+//!       (below) at once either; otherwise only that name fails (SERVFAIL, kept 5 s), and the
+//!       route stays in use for every other name.
 //!     * re-probing (`probe`, run from the control thread): when the sticky route is not the
 //!       best one, every 5 minutes (30 s after a switch caused by a failure) and when the
 //!       network changed, the better routes are tried with a probe query (a name under
 //!       `.test`: NOERROR or NXDOMAIN means the route works); the first that answers
-//!       becomes sticky.
-//!     * timeouts: 1.5 s per LAN/tunnel route, 3 s for DoH (its first connection includes a
-//!       TLS handshake through the frp relay): at most 6 s for a name no route answers.
+//!       becomes sticky. When the route in use failed and no route replied since, every
+//!       route is probed (at once, then every 30 s); while none replies, not even with
+//!       SERVFAIL, `unreachable_for` says for how long (the control thread's `fail_open`
+//!       fallback, worker.rs).
+//!     * timeouts: 3 s per LAN/tunnel route (longer than the sinkhole's own 2 s per upstream
+//!       server, so a name whose servers don't answer gets the sinkhole's SERVFAIL rather than
+//!       a timeout), 4 s for DoH (its first connection includes a TLS handshake through the
+//!       frp relay): at most 10 s for a name no route answers.
 //!  6. All routes failed: SERVFAIL, kept 5 s (so a dead network costs one wait per name
 //!     per 5 s). The name of the SMP server itself is the exception: DoH is not asked for
 //!     it (it would need that very name), and when no route answers it is answered from the
@@ -50,7 +70,7 @@
 //! the whole cache is also cleared when the sticky route changes kind and when the
 //! network changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -59,7 +79,7 @@ use std::time::{Duration, Instant};
 use rand_core::{OsRng, RngCore};
 
 use super::cache::{self, Cache, Clock, Key};
-use super::config::DnsConfig;
+use super::config::{AllowOnly, DnsConfig};
 use super::packet::{
     self, Name, Query, QueryError, CLASS_IN, FLAG_RA, FLAG_RD, RCODE_FORMERR, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED,
     RCODE_SERVFAIL, TYPE_A, TYPE_AAAA, TYPE_AXFR, TYPE_IXFR,
@@ -83,8 +103,8 @@ pub struct Timing {
 impl Default for Timing {
     fn default() -> Self {
         Self {
-            route_timeout: Duration::from_millis(1500),
-            doh_timeout: Duration::from_secs(3),
+            route_timeout: Duration::from_secs(3),
+            doh_timeout: Duration::from_secs(4),
             route_down: Duration::from_secs(5),
             rule_down: Duration::from_secs(2),
             reprobe_every: Duration::from_secs(300),
@@ -106,6 +126,8 @@ pub enum Transport {
     Tcp,
 }
 
+const TYPE_CNAME: u16 = 5;
+const TYPE_DNAME: u16 = 39;
 const TYPE_SVCB: u16 = 64;
 const TYPE_HTTPS: u16 = 65;
 /// TTL of the synthesized answers for the SMP server's name.
@@ -123,6 +145,12 @@ struct State {
     next_probe: Instant,
     down: HashMap<Route, Instant>,
     rule_down: HashMap<SocketAddr, Instant>,
+    /// When each route last replied (with anything, SERVFAIL too: the route is there).
+    replied: HashMap<Route, Instant>,
+    /// The route in use failed and no route has replied since: the probe looks at all of them.
+    suspect: bool,
+    /// Since when no route has replied, not even to a probe of all of them (None: one did).
+    unreachable_since: Option<Instant>,
 }
 
 pub struct Resolver {
@@ -132,6 +160,10 @@ pub struct Resolver {
     block_ttl: u32,
     /// The wire form of each blocked host -> true when only that exact name is blocked.
     blocked: HashMap<Vec<u8>, bool>,
+    /// The wire form of each allowed name; None: the allow-only mode is off.
+    allowed: Option<HashSet<Vec<u8>>>,
+    /// The same for the place's own blocked names, whose aliases are blocked here too.
+    alias_blocked: HashMap<Vec<u8>, bool>,
     public: Arc<dyn PublicHost>,
     clock: Clock,
     timing: Timing,
@@ -164,11 +196,23 @@ impl Resolver {
             .map(|rule| RuleEntry { zone: rule.zone.clone(), servers: rule.servers.iter().map(|s| (*s, (connector.dns)(*s))).collect() })
             .collect();
         // a teacher's unfiltered session gets no list from the server; this makes sure of it
-        let blocked = if config.unfiltered {
-            HashMap::new()
-        } else {
-            config.browser_blocklist.iter().filter_map(|b| Some((Name::from_text(&b.host)?.wire().to_vec(), b.exact))).collect()
+        let by_wire = |list: &[super::config::BrowserBlock]| -> HashMap<Vec<u8>, bool> {
+            if config.unfiltered {
+                return HashMap::new();
+            }
+            // blocked names only: not allow-only's block-all entry, its exceptions or the bookmarks
+            list.iter().filter(|b| b.is_school_block()).filter_map(|b| Some((Name::from_text(&b.host)?.wire().to_vec(), b.exact))).collect()
         };
+        let allowed = match &config.allow_only {
+            AllowOnly::Names(names) if !config.unfiltered => Some(names.iter().filter_map(|n| Some(Name::from_text(n)?.wire().to_vec())).collect()),
+            AllowOnly::FailClosed(why) if !config.unfiltered => {
+                log::warn!("dns: the allow-only list can't be used ({why}); only the SMP server and the rule zones resolve");
+                Some(HashSet::new())
+            }
+            _ => None,
+        };
+        let blocked = by_wire(&config.browser_blocklist);
+        let alias_blocked = by_wire(&config.place_blocklist);
         let now = clock();
         Self {
             routes,
@@ -176,10 +220,15 @@ impl Resolver {
             block_ip: config.block_ip,
             block_ttl: config.block_ttl,
             blocked,
+            allowed,
+            alias_blocked,
             public,
             clock,
             timing,
-            state: Mutex::new(State { sticky: None, next_probe: now, down: HashMap::new(), rule_down: HashMap::new() }),
+            state: Mutex::new(State {
+                sticky: None, next_probe: now, down: HashMap::new(), rule_down: HashMap::new(), replied: HashMap::new(), suspect: false,
+                unreachable_since: None,
+            }),
             cache: Mutex::new(Cache::new(cache::MAX_ENTRIES)),
         }
     }
@@ -229,6 +278,10 @@ impl Resolver {
         }
         let is_public_host = self.public.name().is_some_and(|public| public == *name);
         match self.forward(q, transport, abort, is_public_host) {
+            Forwarded::Answer(bytes, _) if !is_public_host && self.alias_of_blocked(&bytes) => {
+                log::debug!("dns: {} is an alias of a blocked name", name.to_text());
+                self.blocked_reply(q)
+            }
             Forwarded::Answer(bytes, route) => self.accept(key, bytes, route, q),
             Forwarded::Soft(bytes) => {
                 self.store(key, &bytes, false, None);
@@ -251,29 +304,49 @@ impl Resolver {
 
     // ---- the block list -------------------------------------------------------------------
 
-    /// Is `name` on the block list: an entry equal to it, or (not an `exact` one) to a parent.
-    fn is_blocked(&self, name: &Name) -> bool {
+    /// Allow-only mode on and `name` outside the allowed set: itself or a parent must be in it.
+    fn is_not_allowed(&self, name: &Name) -> bool {
+        let Some(allowed) = &self.allowed else { return false };
         let wire = name.wire();
         let mut pos = 0;
         while let Some(&len) = wire.get(pos).filter(|len| **len != 0) {
-            if self.blocked.get(&wire[pos..]).is_some_and(|exact| !exact || pos == 0) {
-                return true;
+            if allowed.contains(&wire[pos..]) {
+                return false;
             }
             pos += 1 + len as usize;
         }
-        false
+        true
     }
 
-    /// The sinkhole's answer for a blocked name (None: not on the list, or a query type the
-    /// sinkhole forwards: then the routes are asked as for any name).
+    /// The sinkhole's answer for a blocked name, or one outside the allow-only set (None: neither,
+    /// or a query type the sinkhole forwards: then the routes are asked as for any name).
     fn block_answer(&self, q: &Query) -> Option<Vec<u8>> {
-        if self.blocked.is_empty() || !matches!(q.question.qtype, TYPE_A | TYPE_AAAA | TYPE_HTTPS | TYPE_SVCB) || !self.is_blocked(&q.question.name) {
+        let name = &q.question.name;
+        let denied = (!self.blocked.is_empty() && listed(&self.blocked, name)) || self.is_not_allowed(name);
+        if !matches!(q.question.qtype, TYPE_A | TYPE_AAAA | TYPE_HTTPS | TYPE_SVCB) || !denied {
             return None;
         }
         // the SMP server's own name is never blocked here: the agent itself needs it
         if self.public.name().is_some_and(|public| public == q.question.name) {
             return None;
         }
+        Some(self.blocked_reply(q))
+    }
+
+    /// Does a CNAME or DNAME record of this answer lead to a name on the place's own list?
+    fn alias_of_blocked(&self, reply: &[u8]) -> bool {
+        if self.alias_blocked.is_empty() {
+            return false;
+        }
+        let Ok(parsed) = packet::parse_message(reply) else { return false };
+        parsed.rrs.iter().filter(|rr| rr.section == packet::Section::Answer && matches!(rr.rtype, TYPE_CNAME | TYPE_DNAME)).any(|rr| {
+            packet::read_name(reply, rr.rd_off).is_ok_and(|(target, _)| listed(&self.alias_blocked, &target))
+        })
+    }
+
+    /// What a blocked name gets: A = the block page (0.0.0.0 away from the LAN), AAAA = ::1
+    /// (:: away from the LAN), any other type an empty NOERROR.
+    fn blocked_reply(&self, q: &Query) -> Vec<u8> {
         // the block page only on the LAN; elsewhere it isn't reachable and 0.0.0.0 fails at once
         let lan = self.serving_lan();
         let answers = match q.question.qtype {
@@ -281,7 +354,7 @@ impl Resolver {
             TYPE_AAAA => vec![(TYPE_AAAA, self.block_ttl, if lan { std::net::Ipv6Addr::LOCALHOST } else { std::net::Ipv6Addr::UNSPECIFIED }.octets().to_vec())],
             _ => Vec::new(),
         };
-        Some(packet::reply_for(q, RCODE_NOERROR, &answers))
+        packet::reply_for(q, RCODE_NOERROR, &answers)
     }
 
     // ---- the cache ------------------------------------------------------------------------
@@ -378,13 +451,19 @@ impl Resolver {
         for (route, upstream) in self.plan(now, skip_doh) {
             match self.try_route(upstream.as_ref(), q, transport, self.timeout_for(route), abort) {
                 Ok(reply) if is_soft_failure(&reply) => {
+                    self.replied(route);
                     soft.get_or_insert(reply);
                 }
                 Ok(reply) => {
+                    self.replied(route);
                     self.succeeded(route, now);
                     return Forwarded::Answer(reply, route);
                 }
                 Err(UpstreamError::Aborted) => return Forwarded::Dead,
+                Err(UpstreamError::Timeout) if self.still_there(route, upstream.as_ref(), now, abort) => {
+                    // only this name: its own servers are slow; the route stays in use for the others
+                    log::debug!("dns: no answer for {} over the {} route in time", q.question.name.to_text(), route.label());
+                }
                 Err(e) => {
                     log::debug!("dns: {} route failed for {}: {e}", route.label(), q.question.name.to_text());
                     self.failed(route, now);
@@ -411,8 +490,49 @@ impl Resolver {
         }
     }
 
+    /// `route` timed out for one name (asked at `asked`): does it still answer others? It
+    /// does when it replied to anything in the `route_down` before that or since, or when it
+    /// replies to the probe query now. (One name whose servers never answer must not take the
+    /// route away from every other name.)
+    fn still_there(&self, route: Route, upstream: &dyn Upstream, asked: Instant, abort: &AtomicBool) -> bool {
+        let recent = self.state.lock().unwrap().replied.get(&route).is_some_and(|at| *at + self.timing.route_down >= asked);
+        if recent {
+            return true;
+        }
+        let Some(query) = probe_query() else { return false };
+        match self.try_route(upstream, &query, Transport::Udp, self.timeout_for(route), abort) {
+            Ok(_) => {
+                self.replied(route);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// `route` replied (an answer, SERVFAIL or REFUSED: it is there).
+    fn replied(&self, route: Route) {
+        let now = self.now();
+        let mut state = self.state.lock().unwrap();
+        state.replied.insert(route, now);
+        state.suspect = false;
+        state.unreachable_since = None;
+    }
+
     fn failed(&self, route: Route, now: Instant) {
-        self.state.lock().unwrap().down.insert(route, now + self.timing.route_down);
+        let mut state = self.state.lock().unwrap();
+        state.down.insert(route, now + self.timing.route_down);
+        // the route in use (or, before there is one, any): have every route probed at once
+        if state.sticky.is_none_or(|sticky| sticky == route) && !state.suspect {
+            state.suspect = true;
+            state.next_probe = state.next_probe.min(now);
+        }
+    }
+
+    /// How long no route has replied to anything, not even to a probe of every route (None:
+    /// one replied since, or that wasn't tried yet). The control thread's `fail_open` fallback.
+    pub fn unreachable_for(&self) -> Option<Duration> {
+        let since = self.state.lock().unwrap().unreachable_since?;
+        Some(self.now().saturating_duration_since(since))
     }
 
     /// `route` answered: it is the sticky one now. (A change of kind, LAN or not, empties
@@ -449,34 +569,49 @@ impl Resolver {
         state.sticky = None;
         state.down.clear();
         state.rule_down.clear();
+        state.suspect = false;
+        state.unreachable_since = None;
         state.next_probe = now;
     }
 
-    /// Is it time to look at the better routes? (Not while the best one is in use.)
+    /// Is it time to look at the routes? When the sticky route is not the best one, and when
+    /// the route in use failed and nothing replied since. (Not while the best one works.)
     pub fn probe_due(&self) -> bool {
         let state = self.state.lock().unwrap();
         let best = self.routes.first().map(|(r, _)| *r);
-        best.is_some() && state.sticky != best && self.now() >= state.next_probe
+        best.is_some() && (state.sticky != best || state.suspect) && self.now() >= state.next_probe
     }
 
-    /// Try the routes better than the sticky one (all of them when there is none yet);
-    /// the first that answers becomes sticky. Blocks for up to the routes' timeouts: run
-    /// it on a thread of its own.
+    /// Try the routes better than the sticky one (all of them when there is none yet, or when
+    /// the route in use failed and nothing replied since); the first that answers becomes
+    /// sticky. When every route was tried and none replied at all, they count as unreachable
+    /// (`unreachable_for`). Blocks for up to the routes' timeouts: run it on a thread of its own.
     pub fn probe(&self, abort: &AtomicBool) {
         let now = self.now();
-        let sticky = self.state.lock().unwrap().sticky;
-        let candidates: Vec<(Route, Arc<dyn Upstream>)> = self.routes.iter().take_while(|(r, _)| Some(*r) != sticky).cloned().collect();
-        let query = packet::simple_query(0, PROBE_NAME, TYPE_A).and_then(|wire| packet::parse_query(&wire).ok());
+        let (sticky, suspect) = {
+            let state = self.state.lock().unwrap();
+            (state.sticky, state.suspect)
+        };
+        let candidates: Vec<(Route, Arc<dyn Upstream>)> = if suspect {
+            self.routes.clone()
+        } else {
+            self.routes.iter().take_while(|(r, _)| Some(*r) != sticky).cloned().collect()
+        };
+        let every_route = candidates.len() == self.routes.len();
         let mut found = false;
-        if let Some(query) = query {
+        let mut any_reply = false;
+        if let Some(query) = probe_query() {
             for (route, upstream) in candidates {
                 match self.try_route(upstream.as_ref(), &query, Transport::Udp, self.timeout_for(route), abort) {
-                    Ok(reply) if !is_soft_failure(&reply) => {
-                        self.succeeded(route, now);
-                        found = true;
-                        break;
+                    Ok(reply) => {
+                        any_reply = true;
+                        self.replied(route);
+                        if !is_soft_failure(&reply) {
+                            self.succeeded(route, now);
+                            found = true;
+                            break;
+                        }
                     }
-                    Ok(_) => {}
                     Err(UpstreamError::Aborted) => return,
                     Err(e) => {
                         log::debug!("dns: probe of the {} route: {e}", route.label());
@@ -486,7 +621,12 @@ impl Resolver {
             }
         }
         if !found {
-            self.state.lock().unwrap().next_probe = now + self.timing.reprobe_every;
+            let mut state = self.state.lock().unwrap();
+            if every_route && !any_reply {
+                state.unreachable_since.get_or_insert(now);
+            }
+            let wait = if state.suspect { self.timing.failover_reprobe } else { self.timing.reprobe_every };
+            state.next_probe = now + wait;
         }
     }
 
@@ -508,6 +648,24 @@ impl Resolver {
         // other types (and a family it has no address of): an empty answer, not a failure
         Some(packet::reply_for(q, RCODE_NOERROR, &answers))
     }
+}
+
+/// Is `name` on `list` (wire form -> exact): an entry equal to it, or (not an `exact` one) to a parent.
+fn listed(list: &HashMap<Vec<u8>, bool>, name: &Name) -> bool {
+    let wire = name.wire();
+    let mut pos = 0;
+    while let Some(&len) = wire.get(pos).filter(|len| **len != 0) {
+        if list.get(&wire[pos..]).is_some_and(|exact| !exact || pos == 0) {
+            return true;
+        }
+        pos += 1 + len as usize;
+    }
+    false
+}
+
+/// The probe query: a name nobody can resolve, so any route that works answers it at once.
+fn probe_query() -> Option<Query> {
+    packet::simple_query(0, PROBE_NAME, TYPE_A).and_then(|wire| packet::parse_query(&wire).ok())
 }
 
 /// SERVFAIL and REFUSED: the server is there but won't answer this; another route may.

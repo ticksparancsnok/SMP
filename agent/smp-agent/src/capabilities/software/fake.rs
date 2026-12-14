@@ -9,9 +9,10 @@
 //! Nothing is run. Which programs are "installed" is kept in a small JSON file, so it
 //! survives restarts like real software, and an admin can watch a whole rollout on the
 //! Software page with a few containers. A file detection rule is also true when the
-//! file really exists.
+//! file really exists (and, with a minimum version, it has a version recorded here that
+//! is new enough: Linux files have no version resource).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::config::{Action, Detection, Package};
-use super::plan::Invocation;
+use super::plan::{file_rule_matches, Invocation};
 use super::Installer;
 use crate::core::identity::hex;
 
@@ -30,6 +31,13 @@ struct FakeState {
     /// detection rules (as JSON) or product codes that count as installed
     installed: BTreeSet<String>,
     exit_code: i32,
+    /// An .msi installation removes every other product code first, like a vendor's
+    /// "major upgrade" removes the old version (7-Zip, Chrome, VLC do).
+    major_upgrade: bool,
+    /// Bytes free on the "disk" (None: unknown, as before).
+    free_space: Option<u64>,
+    /// The version resource of files, by path (a file not listed has none).
+    file_versions: BTreeMap<String, String>,
 }
 
 pub struct FakeInstaller {
@@ -65,6 +73,37 @@ impl FakeInstaller {
         self.save(&state);
     }
 
+    /// The .msi products installed are now only this one (it upgraded the others away).
+    #[cfg(test)]
+    pub fn upgrade_msi_to(&self, product_code: &str) {
+        let mut state = self.load();
+        state.installed.retain(|k| !k.starts_with('{'));
+        state.installed.insert(product_code.to_string());
+        self.save(&state);
+    }
+
+    #[cfg(test)]
+    pub fn set_major_upgrade(&self, on: bool) {
+        let mut state = self.load();
+        state.major_upgrade = on;
+        self.save(&state);
+    }
+
+    #[cfg(test)]
+    pub fn set_free_space(&self, bytes: Option<u64>) {
+        let mut state = self.load();
+        state.free_space = bytes;
+        self.save(&state);
+    }
+
+    /// A file that is there with this version, as a program installed by hand leaves it.
+    #[cfg(test)]
+    pub fn set_file_version(&self, path: &str, version: &str) {
+        let mut state = self.load();
+        state.file_versions.insert(path.to_string(), version.to_string());
+        self.save(&state);
+    }
+
     #[cfg(test)]
     pub fn set_exit_code(&self, code: i32) {
         let mut state = self.load();
@@ -80,12 +119,15 @@ impl Installer for FakeInstaller {
                 bail!("no product code");
             }
         }
-        if let Detection::File { path } = detection {
-            if Path::new(path).exists() {
+        let state = self.load();
+        if let Detection::File { path, min_version } = detection {
+            let version = state.file_versions.get(path).map(String::as_str);
+            let exists = version.is_some() || Path::new(path).exists();
+            if file_rule_matches(exists, version, min_version.as_deref()) {
                 return Ok(true);
             }
         }
-        Ok(self.load().installed.contains(&Self::key(detection, product_code)))
+        Ok(state.installed.contains(&Self::key(detection, product_code)))
     }
 
     /// A made-up code from the file's content (stable, like a real one).
@@ -107,6 +149,9 @@ impl Installer for FakeInstaller {
                 _ => None,
             };
             let key = Self::key(&package.detection, code.as_deref());
+            if state.major_upgrade && invocation.args.first().is_some_and(|a| a == "/i") {
+                state.installed.retain(|k| !k.starts_with('{'));
+            }
             match package.action {
                 Action::Install => state.installed.insert(key),
                 Action::Remove => state.installed.remove(&key),
@@ -120,6 +165,10 @@ impl Installer for FakeInstaller {
         // Linux: "btime <unix seconds>" in /proc/stat
         let stat = std::fs::read_to_string("/proc/stat").ok()?;
         stat.lines().find_map(|l| l.strip_prefix("btime ")).and_then(|v| v.trim().parse().ok())
+    }
+
+    fn free_space(&self, _dir: &Path) -> Option<u64> {
+        self.load().free_space
     }
 
     fn schedule_restart(&self, after: Duration, programs: &[String]) -> Result<()> {

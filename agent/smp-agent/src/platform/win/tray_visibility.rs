@@ -42,23 +42,36 @@ fn is_windows_11() -> bool {
 /// Start a thread that keeps our icon promoted (Windows 11 only; does nothing on 10).
 /// Explorer creates our entry only after the icon first appeared, so the first
 /// minute it looks every 5 s, then every 30 s.
+///
+/// Whose registry is asked again every round: the helper often starts at the login
+/// screen (at boot, after a logoff) and keeps running when the user logs on in the same
+/// session, so the user known at the start may be nobody, or someone who logged off.
+/// A new user starts the fast first minute again.
 pub fn keep_promoted(tray: TrayNotifier) {
     if !is_windows_11() {
         return;
     }
     let Ok(exe) = std::env::current_exe() else { return };
     let _ = std::thread::Builder::new().name("tray-visibility".into()).spawn(move || {
-        let user = UserHive::of_this_session();
+        let session = wts::current_session();
+        let mut anchored: Option<String> = None; // the hive the rounds below are for
         let mut round = 0u32; // runs as long as the helper does
         loop {
-            match promote(&user, &exe) {
-                Ok(true) => {
-                    log::info!("tray icon set to always visible");
-                    tray.refresh(); // re-add the icon so Explorer shows it at once
+            // The login screen (nobody logged on): there is no taskbar to keep the icon on.
+            if let Some(user) = UserHive::of_session(session) {
+                if anchored.as_deref() != Some(user.prefix.as_str()) {
+                    anchored = Some(user.prefix.clone());
+                    round = 0;
                 }
-                Ok(false) => {}
-                Err(e) if round == 12 => log::warn!("couldn't make the tray icon always visible: {e}"),
-                Err(_) => {}
+                match promote(&user, &exe) {
+                    Ok(true) => {
+                        log::info!("tray icon set to always visible");
+                        tray.refresh(); // re-add the icon so Explorer shows it at once
+                    }
+                    Ok(false) => {}
+                    Err(e) if round == 12 => log::warn!("couldn't make the tray icon always visible: {e}"),
+                    Err(_) => {}
+                }
             }
             std::thread::sleep(Duration::from_secs(if round < 12 { 5 } else { 30 }));
             round = round.saturating_add(1);
@@ -68,18 +81,21 @@ pub fn keep_promoted(tray: TrayNotifier) {
 
 /// The registry of the user in front of the screen. The helper runs as SYSTEM, whose
 /// own HKEY_CURRENT_USER is not the user's: we go through HKEY_USERS\<user's SID>.
-struct UserHive {
-    root: HKEY,
-    prefix: String, // "<SID>\" under HKEY_USERS, or "" for HKEY_CURRENT_USER
+pub(super) struct UserHive {
+    pub(super) root: HKEY,
+    pub(super) prefix: String, // "<SID>\" under HKEY_USERS, or "" for HKEY_CURRENT_USER
 }
 
 impl UserHive {
-    fn of_this_session() -> Self {
-        match wts::session_user_sid(wts::current_session()) {
+    /// None: nobody is logged on to `session` (the login screen).
+    pub(super) fn of_session(session: u32) -> Option<Self> {
+        wts::session_user(session)?;
+        Some(match wts::session_user_sid(session) {
             Some(sid) => Self { root: HKEY_USERS, prefix: format!("{sid}\\") },
-            // `smp-agent run` by hand: the helper runs as the user, HKCU is right
+            // `smp-agent run` by hand: the helper runs as the user, HKCU is right (also for a
+            // round during a logon, before the user's token is ready: that round just fails)
             None => Self { root: HKEY_CURRENT_USER, prefix: String::new() },
-        }
+        })
     }
 }
 

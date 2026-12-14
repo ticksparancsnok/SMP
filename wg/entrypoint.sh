@@ -132,6 +132,17 @@ fi
 case $port in '' | *[!0-9]* | 0*) misconfigured "SMP_WG_PORT '$port' is not a port number" ;; esac
 [ "${#port}" -le 5 ] && [ "$port" -le 65535 ] || misconfigured "SMP_WG_PORT '$port' is out of range (1-65535)"
 
+# What the status.json tells the server about how this gateway is published (the server compares it with
+# the ports it hands to PCs): the LAN port, the public UDP port of the frp route (SMP_WG_PUBLIC_UDP_PORT,
+# which frpc forwards here; null = none, or not a port number: frpc reports that) and the route. Only
+# informative: a wrong value here never stops the gateway.
+public_udp=${SMP_WG_PUBLIC_UDP_PORT:-}
+case $public_udp in '' | *[!0-9]* | 0*) public_udp=null ;; *) [ "${#public_udp}" -le 5 ] && [ "$public_udp" -le 65535 ] || public_udp=null ;; esac
+case ${SMP_ACCESS_MODE:-local} in
+    hybrid | online) case ${SMP_PUBLIC_ROUTE:-frp} in direct) public_route=direct ;; *) public_route=frp ;; esac ;;
+    *) public_route=local ;; # no public route at all (docs: SMP_ACCESS_MODE)
+esac
+
 # net_check CIDR: sets net_int, net_len, net_mask; fails with net_err set
 net_check() {
     net_err=''
@@ -264,8 +275,15 @@ reason=''
 # load is always without DNS (a host without NAT support must not stop the gateway): the
 # DNS rules come with the first poll_dns, right after start.
 dns_cur=''
-load_rules "$cur_gw" "$run/peers.addr" "$run/allow.lst" \
-    || misconfigured "the firewall could not be loaded: ${reason:-nft-ruleset.sh failed}. The Docker host needs nf_tables ('sudo modprobe nf_tables')"
+if ! load_rules "$cur_gw" "$run/peers.addr" "$run/allow.lst"; then
+    # The nf_tables hint only when nft says the kernel can't do it; any other refusal is shown as nft wrote it.
+    case $(cat "$run/nft.err" 2> /dev/null) in
+        *"not supported"* | *"No such file or directory"*)
+            hint=". The Docker host needs nf_tables ('sudo modprobe nf_tables')" ;;
+        *) hint='' ;;
+    esac
+    misconfigured "the firewall could not be loaded: ${reason:-nft-ruleset.sh failed}$hint"
+fi
 # LAN destinations (an external DC, a school server): from now on every load masquerades peer
 # traffic whose next hop is the container's default gateway, i.e. that leaves the Docker host
 # (nft-ruleset.sh). Like DNS, not in the first load. No default route: no such rule.
@@ -275,9 +293,16 @@ export SMP_WG_LAN_VIA
 # ...and so they come from the Docker host's own address, which the host itself and the other
 # domain controllers trust (a replica DC accepts every port from it). Those addresses are never
 # reachable through the tunnel, whatever `allow` says (nft-ruleset.sh, SMP_WG_DENY): the host's
-# bridge address (the default gateway), its LAN address (SMP_SINKHOLE_IP) and SMP_DC_PEERS.
+# bridge address (the default gateway), its LAN address (SMP_SINKHOLE_IP) and SMP_DC_PEERS. So is
+# the host's address in every other Docker network this container is attached to (several units:
+# each unit's network), the first address of each network, which Docker gives the host (its gateway).
+host_gws=''
+for n in $(ip -4 route show scope link 2> /dev/null | awk -v dev="$dev" '$1 ~ /\// && $0 !~ (" dev " dev "( |$)") { print $1 }'); do
+    parse_cidr "$n" 8 30 || continue
+    host_gws="$host_gws $(int2ip $(($(ip2int "$cidr_ip") & $(prefix_mask "$cidr_len") | 1)))"
+done
 SMP_WG_DENY=''
-for a in $SMP_WG_LAN_VIA $(printf '%s' "${SMP_SINKHOLE_IP:-},${SMP_DC_PEERS:-}" | tr -d ' \t' | tr ',' ' '); do
+for a in $SMP_WG_LAN_VIA $host_gws $(printf '%s' "${SMP_SINKHOLE_IP:-},${SMP_DC_PEERS:-}" | tr -d ' \t' | tr ',' ' '); do
     if v4 "$a"; then
         SMP_WG_DENY="${SMP_WG_DENY:+$SMP_WG_DENY,}$a"
     else
@@ -289,8 +314,9 @@ export SMP_WG_DENY
 
 cleanup() {
     say "stopping"
-    nft delete table inet smp_wg 2> /dev/null || true
+    # wg0 first: while it exists the firewall must too (no moment of tunnel traffic without the rules)
     ip link del "$dev" 2> /dev/null || true
+    nft delete table inet smp_wg 2> /dev/null || true
     exit 0
 }
 trap cleanup TERM INT
@@ -303,17 +329,19 @@ ctx_id=''         # v2: the unit poll_dns/poll_dc work on right now (units.sh); 
 ulog=''           # log prefix of that unit ("[unit a] "); empty in v1
 mode=v1           # v1: one unit from the env (+ peers.json v1); v2: units from peers.json (units.sh)
 
-# write_status: {"gateway_public_key", "updated", "peers_version", "dc_route", "peers": {key: {last_handshake, rx, tx}}
-# [, "units": {id: {subnet, gateway_address, dc_route, dns}}  (peers.json v2 only)]}
-# peers_version and dc_route are additions to the contract: the version of the last peers.json
-# applied, and the address of the DC container the DC's /32 route points to (null: none).
+# write_status: {"gateway_public_key", "updated", "peers_version", "dc_route", "ports": {lan, public_udp, route},
+# "peers": {key: {last_handshake, rx, tx}} [, "units": {id: {subnet, gateway_address, dc_route, dns}}  (peers.json v2 only)]}
+# peers_version, dc_route and ports are additions to the contract: the version of the last peers.json
+# applied, the address of the DC container the DC's /32 route points to (null: none), and how the gateway is
+# published (lan: SMP_WG_PORT; public_udp: SMP_WG_PUBLIC_UDP_PORT or null; route: frp, direct or local).
 write_status() {
     dump=$(wg show "$dev" dump 2> /dev/null) || return 0
     tmp=$shared/.status.json.tmp
     if [ -n "$dc_route" ] && [ "$mode" = v1 ]; then dc_json="\"$dc_route\""; else dc_json=null; fi
     # shellcheck disable=SC2015  # the || part is the error path if any step fails: intended
     {
-        printf '{"gateway_public_key":"%s","updated":%s,"peers_version":%s,"dc_route":%s,"peers":{' "$pubkey" "$(date +%s)" "$applied_version" "$dc_json"
+        printf '{"gateway_public_key":"%s","updated":%s,"peers_version":%s,"dc_route":%s,"ports":{"lan":%s,"public_udp":%s,"route":"%s"},"peers":{' \
+            "$pubkey" "$(date +%s)" "$applied_version" "$dc_json" "$port" "$public_udp" "$public_route"
         # dump: first line is the interface; then per peer: key, psk, endpoint, allowed-ips,
         # latest-handshake, rx, tx, keepalive (tab separated)
         printf '%s\n' "$dump" | awk -F'\t' 'NR > 1 { printf "%s\"%s\":{\"last_handshake\":%.0f,\"rx\":%.0f,\"tx\":%.0f}", (n++ ? "," : ""), $1, $5, $6, $7 }'
@@ -445,6 +473,13 @@ poll_peers() {
     reason=''
     rc=0
     apply_peers "$run/peers.in" || rc=$?
+    # $run/apply-failed: the healthcheck (docker-compose.yml) reports the gateway unhealthy while the server's
+    # newest peers.json is not applied (the PCs' changes don't reach the gateway), until one is.
+    if [ "$rc" = 0 ]; then
+        rm -f "$run/apply-failed"
+    else
+        printf '%s\n' "$reason" > "$run/apply-failed" 2> /dev/null || true
+    fi
     case $rc in
         0) last_sum=$sum; return 0 ;;
         1) last_sum=$sum; warn "ignoring $src (sha256 $(printf %.8s "$sum")): $reason; keeping the last good state" ;;
@@ -510,13 +545,22 @@ poll_dns() {
 # seen at once. The /32 is more specific than wg0's connected route (and lives on eth0, so
 # re-addressing wg0 does not touch it). A failure is logged once per change and never stops
 # the gateway. Sets $dc_route to the address the route points to now (empty: none).
+# LAN mode (SMP_DC_IP outside the tunnel subnet: an address of the Docker host's LAN): while
+# the DC container can't be found (stopped, restoring, restarting), the /32 becomes a
+# blackhole instead of going away. Without it, packets to SMP_DC_IP would follow the default
+# route, be masqueraded and reach the Docker host itself, which owns that address: its sshd
+# and every port it listens on. (Inside the tunnel subnet no route is needed for that: wg0's
+# own route takes the packets, and no peer has the address.)
 dc_seen='-'      # the last outcome that was logged
 dc_failed='-'    # the target whose route the kernel refused (do not retry it every tick)
 poll_dc() {
     [ -n "$dc_ip" ] || return 0
     dc_want=''
     dc_via=''
+    dc_hole=0
     if dc_check; then
+        # LAN mode: outside the tunnel subnet (dc_check passed, so it lies in no attached network either)
+        [ $(($(ip2int "$dc_ip") & $(prefix_mask "$cur_len"))) -eq $(($(ip2int "$cur_gw") & $(prefix_mask "$cur_len"))) ] || dc_hole=1
         dc_via=$(resolve_v4 "$dc_host")
         dc_out=unresolved
         if [ -n "$dc_via" ] && v4 "$dc_via"; then
@@ -541,25 +585,33 @@ poll_dc() {
         esac
         dc_seen=$dc_out
     fi
-    dc_have=$(ip -4 route show exact "$dc_ip/32" 2> /dev/null | awk '$2 == "via" { print $3; exit }')
+    [ -n "$dc_want" ] || [ "$dc_hole" = 0 ] || dc_want=blackhole
+    # what is installed now: an address (via), "blackhole", or nothing
+    dc_have=$(ip -4 route show exact "$dc_ip/32" 2> /dev/null | awk '$1 == "blackhole" { print "blackhole"; exit } $2 == "via" { print $3; exit }')
     dc_route=$dc_have
+    [ "$dc_route" != blackhole ] || dc_route=''
     [ "$dc_want" != "$dc_have" ] || return 0
     [ "$dc_want" != "$dc_failed" ] || return 0
-    if [ -n "$dc_want" ]; then
-        dc_e=$(ip route replace "$dc_ip/32" via "$dc_want" 2>&1) && dc_ok=1 || dc_ok=0
-    else
-        dc_e=$(ip route del "$dc_ip/32" 2>&1) && dc_ok=1 || dc_ok=0
-    fi
+    case $dc_want in
+        '') dc_e=$(ip route del "$dc_ip/32" 2>&1) && dc_ok=1 || dc_ok=0 ;;
+        blackhole) dc_e=$(ip route replace blackhole "$dc_ip/32" 2>&1) && dc_ok=1 || dc_ok=0 ;;
+        *) dc_e=$(ip route replace "$dc_ip/32" via "$dc_want" 2>&1) && dc_ok=1 || dc_ok=0 ;;
+    esac
     if [ "$dc_ok" = 1 ]; then
         dc_route=$dc_want
+        [ "$dc_route" != blackhole ] || dc_route=''
         dc_failed='-'
-        if [ -n "$dc_want" ]; then
-            say "${ulog}DC: $dc_ip is routed via $dc_want ($dc_host)"
-        else
-            say "${ulog}DC: route to $dc_ip removed"
-        fi
+        case $dc_want in
+            '') say "${ulog}DC: route to $dc_ip removed" ;;
+            blackhole) say "${ulog}DC: $dc_ip is blocked (nothing reaches it) until $dc_host is back" ;;
+            *) say "${ulog}DC: $dc_ip is routed via $dc_want ($dc_host)" ;;
+        esac
     else
-        warn "${ulog}DC: could not ${dc_want:+route $dc_ip via $dc_want}${dc_want:-remove the route to $dc_ip}: $dc_e"
+        case $dc_want in
+            '') warn "${ulog}DC: could not remove the route to $dc_ip: $dc_e" ;;
+            blackhole) warn "${ulog}DC: could not block $dc_ip: $dc_e" ;;
+            *) warn "${ulog}DC: could not route $dc_ip via $dc_want: $dc_e" ;;
+        esac
         dc_failed=$dc_want
     fi
 }

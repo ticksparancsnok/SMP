@@ -136,3 +136,68 @@ async def test_import_accepts_a_64_character_name(admin):
     r = await post_import(admin, xlsx([("Hatar Eset", name, "")]))
     assert r.status_code == 200, r.text
     assert r.json()["created"] == [name]
+
+
+@pytest.mark.parametrize("name", [*GOOD, *(n for n in BAD if "\n" not in n), "Administrator", "guest", "KRBTGT", "defaultAccount"])
+def test_the_installer_asks_for_the_same_names(name):
+    """install.sh checks the admin's name before `smp bootstrap` does: with the same rule, or the first setup would
+    stop at its last step."""
+    import shutil
+    import subprocess
+
+    from tests.test_install_access import INSTALL_SH
+
+    try:
+        check_username(name)
+        valid = True
+    except ValueError:
+        valid = False
+    r = subprocess.run([shutil.which("bash") or "bash", "-c", f'source {INSTALL_SH}\nis_username "$1"', "-", name],
+                       capture_output=True, text=True, timeout=30)
+    assert (r.returncode == 0) == valid, name
+
+
+async def test_a_deleted_users_name_is_replaced_with_a_pseudonym_where_modules_kept_it(app, org, admin):
+    """Who added a DNS entry (also by import) and who locked a PC are kept as names: deleting the user replaces their
+    name there with "deleted user <start of the id>"; other people's names stay."""
+    from datetime import UTC, datetime
+
+    from sqlalchemy import select
+
+    from smp.core import db
+    from smp.core.models import Device, Room
+    from smp.core.usernames import deleted_user_name
+    from smp.modules.classroom.models import ClassroomLock
+    from smp.modules.dns.models import DnsAllowlistEntry, DnsBlocklistEntry
+
+    r = await admin.post("/api/v1/users", json={"username": "Kiss.Anna", "roles": [{"role": "teacher"}]})
+    assert r.status_code == 201, r.text
+    anna = r.json()["id"]
+    now = datetime.now(UTC)
+    async with db.sessionmaker()() as s:
+        room = Room(org_id=org.id, name="Lab")
+        s.add(room)
+        await s.flush()
+        dev1, dev2 = Device(org_id=org.id, hostname="PC-1"), Device(org_id=org.id, hostname="PC-2")
+        s.add_all([dev1, dev2])
+        await s.flush()
+        s.add_all([
+            DnsBlocklistEntry(org_id=org.id, domain="a.example", added_by="Kiss.Anna", added_at=now),
+            DnsBlocklistEntry(org_id=org.id, domain="b.example", added_by="imported by: Kiss.Anna", added_at=now),
+            DnsBlocklistEntry(org_id=org.id, domain="c.example", added_by="admin", added_at=now),
+            DnsAllowlistEntry(org_id=org.id, domain="d.example", added_by="Kiss.Anna", added_at=now),
+            ClassroomLock(org_id=org.id, room_id=room.id, device_id=dev1.id, locked_by="Kiss.Anna"),
+            ClassroomLock(org_id=org.id, room_id=room.id, device_id=dev2.id, locked_by="admin"),
+        ])
+        await s.commit()
+    assert (await admin.delete(f"/api/v1/users/{anna}")).status_code == 204
+    await app.state.bus.drain()
+    label = deleted_user_name(anna)
+    assert label == f"deleted user {anna[:8]}"
+    async with db.sessionmaker()() as s:
+        block = dict((await s.execute(select(DnsBlocklistEntry.domain, DnsBlocklistEntry.added_by))).all())
+        allow = dict((await s.execute(select(DnsAllowlistEntry.domain, DnsAllowlistEntry.added_by))).all())
+        locks = sorted((await s.execute(select(ClassroomLock.locked_by))).scalars())
+    assert block == {"a.example": label, "b.example": f"imported by: {label}", "c.example": "admin"}
+    assert allow == {"d.example": label}
+    assert locks == sorted(["admin", label])

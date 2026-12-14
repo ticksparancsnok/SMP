@@ -17,9 +17,9 @@ never be put on the blocklist or the allowlist, because one such entry would blo
 Suffix List bundled with `tldextract` (its offline snapshot, ICANN section only; the
 server never downloads it). Updating the `tldextract` package updates the list.
 
-TODO(evaluate, issue #3): total allowlist ("whitelist") control, i.e. step 3 becomes "blocked"
-for some rooms or schedules (exam mode, primary-school labs). The order above already
-supports it; it needs per-policy modes in the sinkhole (Site-blocker/readme.md, section 4).
+Total allowlist control ("allow only", issue #3) is not a step of this order: it is a mode of the `dns` policy
+(DnsListPolicy.mode), enforced by the agent's resolver and the server's DoH relay (allowed.py, agentdns/), because
+the sinkhole knows nothing per computer. PCs without an agent are not covered.
 """
 
 from __future__ import annotations
@@ -30,6 +30,8 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import cache
 from typing import Protocol
+
+import idna
 
 # One DNS label: letters, digits, hyphen (not at either end), underscore (seen in
 # real blocklists, e.g. "_dmarc" style names); 1-63 characters.
@@ -43,7 +45,9 @@ def normalize_domain(raw: str) -> str | None:
 
     Rejected: empty, IP addresses, single labels (localhost, ip6-localhost, local,
     broadcasthost: names that only mean something on the machine itself), wildcards,
-    empty or over-long labels, labels starting/ending with "-", anything over 253 chars.
+    empty or over-long labels, labels starting/ending with "-", a last label of digits
+    only (1.2.3.4.5, foo.123: no top-level domain is a number, and the agent refuses such
+    a name in the browsers' block list), anything over 253 chars.
     Public suffixes are a separate check (is_public_suffix)."""
     domain = raw.strip().lower().rstrip(".")
     if not domain or len(domain) > MAX_DOMAIN:
@@ -54,16 +58,27 @@ def normalize_domain(raw: str) -> str | None:
     except ValueError:
         pass
     if not domain.isascii():
-        try:
-            domain = domain.encode("idna").decode("ascii")  # ünnep.hu -> xn--nnep-1sa.hu
-        except UnicodeError:
+        mapped = _to_ascii(domain)
+        if mapped is None:
             return None
+        domain = mapped
     labels = domain.split(".")
     if len(labels) < 2 or len(domain) > MAX_DOMAIN:
         return None
-    if not all(_LABEL.match(label) for label in labels):
+    if not all(_LABEL.match(label) for label in labels) or labels[-1].isdigit():
         return None
     return domain
+
+
+def _to_ascii(domain: str) -> str | None:
+    """An internationalised name as browsers query it (UTS 46, non-transitional, as in the URL standard):
+    faß.de -> xn--fa-hia.de, not fass.de as the older IDNA 2003 rules (Python's "idna" codec) give. Only the
+    non-ASCII labels are converted, so an ASCII label keeps what DNS allows there (e.g. "_"). None if invalid."""
+    try:
+        mapped = idna.uts46_remap(domain, std3_rules=False, transitional=False)
+        return ".".join(label if label.isascii() else idna.alabel(label).decode("ascii") for label in mapped.split("."))
+    except (UnicodeError, ValueError):  # idna.IDNAError is a UnicodeError
+        return None
 
 
 @cache
@@ -116,15 +131,37 @@ BUILTIN_BLOCKLIST: tuple[str, ...] = (
     "cloudflare-dns.com",
     "dns.adguard-dns.com",
     "dns.adguard.com",
+    "dns.alidns.com",
+    "dns.controld.com",
     "dns.google",
+    "dns.google.com",
+    "dns.mullvad.net",
     "dns.nextdns.io",
+    "dns.pub",
     "dns.quad9.net",
+    "dns.switch.ch",
+    "dns0.eu",
+    "dns10.quad9.net",
+    "dns11.quad9.net",
+    "dns9.quad9.net",
     "doh.cleanbrowsing.org",
+    "doh.dns.sb",
+    "doh.familyshield.opendns.com",
+    "doh.libredns.gr",
+    "doh.mullvad.net",
     "doh.opendns.com",
+    "doh.pub",
+    "doh.xfinity.com",
+    "family.adguard-dns.com",
+    "family.canadianshield.cira.ca",
+    "freedns.controld.com",
     "mask-h2.icloud.com",
     "mask.icloud.com",
     "mozilla.cloudflare-dns.com",
     "one.one.one.one",
+    "private.canadianshield.cira.ca",
+    "protected.canadianshield.cira.ca",
+    "unfiltered.adguard-dns.com",
 )
 
 
@@ -188,7 +225,8 @@ def _is_badfilter(rule: str) -> bool:
 
 def parse_hosts(content: bytes, progress: Callable[[int, int], None] | None = None) -> list[str]:
     """Domains to block from hosts files and plain/adblock domain lists, in file order,
-    without duplicates. Hosts mappings must use a block or normal unicast address.
+    without duplicates. Hosts mappings must use a block address (0.0.0.0, ::, 127.0.0.0/8, ::1) or a normal
+    unicast one.
     Comments, allow rules (@@), withdrawn rules ($badfilter), element-hiding rules
     (example.com##...), system entries and malformed names are skipped.
 
@@ -213,9 +251,9 @@ def parse_hosts(content: bytes, progress: Callable[[int, int], None] | None = No
                 continue
             last_domain = 1
         else:
-            if str(ip) not in {"0.0.0.0", "127.0.0.1"} and (
-                ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_reserved or ip.is_link_local
-            ):
+            # Block lists point names at an address nobody serves: 0.0.0.0, ::, or a loopback one (127.0.0.0/8, ::1).
+            # Other special addresses (multicast, link-local, reserved) are system entries, not blocks.
+            if not (ip.is_unspecified or ip.is_loopback) and (ip.is_multicast or ip.is_reserved or ip.is_link_local):
                 continue
             first_domain = 1
         for token in tokens[first_domain:last_domain]:

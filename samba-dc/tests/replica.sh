@@ -260,6 +260,10 @@ expect_fails "dc-restore refuses a volume whose domain has two DCs" "the domain 
     restore dc1-samba <"$work/dc.tar.bz2"
 expect_fails "dc-restore refuses a backup that knows two DCs (USN rollback)" "the backup's domain knows 2 domain controllers" \
     restore empty <"$work/dc.tar.bz2"
+expect_fails "dc-restore --check says so too, before anything is stopped" "the domain in the volume knows 2 domain controllers" \
+    restore dc1-samba --check <"$work/dc.tar.bz2"
+expect_fails "...for the backup's domain as well" "the backup's domain knows 2 domain controllers" \
+    restore empty --check <"$work/dc.tar.bz2"
 if out=$(restore rebuilt-samba --rebuild <"$work/dc.tar.bz2" 2>&1); then
     ok "dc-restore --rebuild into an empty volume (every controller lost)"
 else

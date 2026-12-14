@@ -166,12 +166,14 @@ async def test_missing_secret_key_is_503_not_silent(admin):
 
 async def test_account_lockout_across_ips_and_reveals_nothing(app, admin):
     """5 failed logins for one account (defaults) lock it for 60 s, whichever IPs they
-    come from: rotating addresses (e.g. inside an IPv6 /64) doesn't help an attacker."""
+    come from: rotating addresses (e.g. inside an IPv6 /64) doesn't help an attacker.
+    With the directory module (as here) the lockout outlasts the domain's count of wrong
+    passwords (2 minutes by default): 125 s."""
     throttle = app.state.login_throttle
     now = [10_000.0]
     saved_clock, throttle._clock = throttle._clock, lambda: now[0]
     try:
-        assert (throttle.max_failures, throttle.lockout) == (5, 60)
+        assert (throttle.max_failures, throttle.lockout) == (5, 125)
         for name in ("admin", "nobody-here"):
             for i in range(5):
                 async with client_from(app, f"2001:db8::{name[0]}{i}") as c:
@@ -183,9 +185,9 @@ async def test_account_lockout_across_ips_and_reveals_nothing(app, admin):
         # ... and even the right password is refused while the lockout lasts
         async with client_from(app, "10.2.2.2") as real_admin:
             assert (await login(real_admin, "admin", ADMIN_PW)).status_code == 429
-            now[0] += 59
+            now[0] += 124
             assert (await login(real_admin, "admin", ADMIN_PW)).status_code == 429
-            now[0] += 2  # 61 s later: the lockout is over
+            now[0] += 2  # 126 s later: the lockout is over
             assert (await login(real_admin, "admin", ADMIN_PW)).status_code == 200
     finally:
         throttle._clock = saved_clock
@@ -277,6 +279,35 @@ async def test_password_change_rotates_session(app, admin):
         assert old_cookie is not None
         stale.cookies.set("smp_session", old_cookie)
         assert (await stale.get("/api/v1/auth/me")).status_code == 401
+
+
+async def test_a_login_with_the_old_password_during_a_change_gets_no_session(app, admin, monkeypatch):
+    """The password is changed while a login is still checking the old one: that login fails, rather than
+    starting a session after the change ended them all."""
+    from smp.core.models import AuthSource
+    from tests.conftest import OWN_PW
+
+    local = app.state.identity_providers[AuthSource.LOCAL]
+    async with login_as(app, admin, "race.u", [{"role": "teacher"}]) as c:
+
+        class ChangedMeanwhile:
+            source = local.source
+
+            async def verify_password(self, user, password):
+                ok = await local.verify_password(user, password)
+                r = await c.post("/api/v1/auth/password", json={"current_password": OWN_PW, "new_password": "Masik-Jelszo-55"})
+                assert r.status_code == 204, r.text
+                return ok
+
+        monkeypatch.setitem(app.state.identity_providers, AuthSource.LOCAL, ChangedMeanwhile())
+        async with make_client(app) as late:
+            r = await login(late, "race.u", OWN_PW)
+            assert r.status_code == 401, r.text
+            assert (await late.get("/api/v1/auth/me")).status_code == 401
+        monkeypatch.setitem(app.state.identity_providers, AuthSource.LOCAL, local)
+        assert (await c.get("/api/v1/auth/me")).status_code == 200  # the change's own new session
+        async with make_client(app) as fresh:
+            assert (await login(fresh, "race.u", "Masik-Jelszo-55")).status_code == 200
 
 
 # --------------------------------------------------------------------------- SEC-05: streamed upload limit

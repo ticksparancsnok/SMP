@@ -7,9 +7,10 @@ agentdns.unfiltered, the PC's config, the proxy's choice of upstream and the aud
 
 import socket
 import time
+import uuid
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from smp.core import db
 from smp.core.models import AuditLog, Organization
@@ -363,27 +364,80 @@ async def test_migration_0027_renames_the_permission_in_tokens(app, admin):
 
 
 async def test_migration_0028_turns_the_switch_on_where_a_policy_had_the_flag(app, admin):
+    """On only where the flag counted for every PC (a flagged policy for the whole school, no unflagged one in use);
+    a flag on some places only leaves it off, with an audit notice."""
     import importlib
 
-    from smp.core.models import ModuleSetting, Organization, Policy
+    from smp.core.models import ModuleSetting, Policy, PolicyAssignment, TargetType
 
     mig = importlib.import_module("smp.migrations.versions.20261206_0028_dns_staff_switch")
     async with db.sessionmaker()() as s:
         org_id = (await s.execute(select(Organization.id))).scalars().first()
-        s.add(Policy(org_id=org_id, kind="agentdns", name="old", data={"enabled": True, "staff_unfiltered": True}))
+        flagged = Policy(org_id=org_id, kind="agentdns", name="old", data={"enabled": True, "staff_unfiltered": True})
+        plain = Policy(org_id=org_id, kind="agentdns", name="plain", data={"enabled": True})
+        s.add_all([flagged, plain])
         await s.commit()
+        flagged_id, plain_id = flagged.id, plain.id  # the rows expire below
 
-        async def migrate() -> dict:
+        async def migrate() -> dict | None:
             await s.run_sync(lambda ss: mig.switch_on_where_a_policy_had_it(ss.connection()))
             await s.commit()
             s.expire_all()
             row = await s.get(ModuleSetting, (org_id, "dns"))
-            assert row is not None
-            return row.data
+            return row.data if row is not None else None
 
-        assert await migrate() == {"staff_unfiltered": True}  # no settings yet: a row of its own
+        async def notices() -> int:
+            return len((await s.execute(select(AuditLog).where(AuditLog.action == "core.upgrade.notice"))).scalars().all())
+
+        assert await migrate() is None  # the flagged policy is assigned nowhere: off, and said so
+        assert await notices() == 1
+        s.add(PolicyAssignment(org_id=org_id, policy_id=flagged_id, target_type=TargetType.ORG))
+        s.add(PolicyAssignment(org_id=org_id, policy_id=plain_id, target_type=TargetType.ROOM, target_id=uuid.uuid4()))
+        await s.commit()
+        assert await migrate() is None  # the room's unflagged policy won there: still off
+        assert await notices() == 2
+        await s.execute(delete(PolicyAssignment).where(PolicyAssignment.policy_id == plain_id))
+        await s.commit()
+        assert await migrate() == {"staff_unfiltered": True}  # the whole school had it: on, a row of its own
         setting = await s.get(ModuleSetting, (org_id, "dns"))
         assert setting is not None
         setting.data = {"block_page_language": "en"}
         await s.commit()
         assert await migrate() == {"block_page_language": "en", "staff_unfiltered": True}  # the other settings stay
+
+
+async def test_old_unfiltered_periods_are_deleted_after_the_audit_retention(app, admin):
+    from datetime import UTC, datetime, timedelta
+
+    from smp.core.models import ModuleSetting
+    from smp.modules.agentdns import purge_unfiltered_history
+
+    org_id = await _org_id()
+    now = datetime.now(UTC)
+
+    async def add(action: str, days: int) -> None:
+        async with db.sessionmaker()() as s:
+            s.add(AuditLog(org_id=org_id, actor_type="system", actor_name="agentdns", action=action,
+                           target_type="device", target_id=f"purge-{action}-{days}", at=now - timedelta(days=days)))
+            await s.commit()
+
+    async def left() -> list[str]:
+        async with db.sessionmaker()() as s:
+            return sorted(str(t) for t in (await s.execute(select(AuditLog.target_id).where(
+                AuditLog.target_id.like("purge-%")))).scalars())
+
+    await add("agentdns.unfiltered.start", 400)
+    await add("agentdns.unfiltered.stop", 40)
+    await add("core.user.created", 400)  # other entries are not this module's to delete
+    await purge_unfiltered_history()
+    assert await left() == ["purge-agentdns.unfiltered.stop-40", "purge-core.user.created-400"]
+
+    async with db.sessionmaker()() as s:  # a shorter retention set for the unit
+        row = await s.scalar(select(ModuleSetting).where(ModuleSetting.org_id == org_id, ModuleSetting.module == "core"))
+        if row is None:
+            s.add(ModuleSetting(org_id=org_id, module="core", data={"audit_retention_days": 30}))
+        else:
+            row.data = {**(row.data or {}), "audit_retention_days": 30}
+        await s.commit()
+    assert await purge_unfiltered_history() == 1
+    assert await left() == ["purge-core.user.created-400"]

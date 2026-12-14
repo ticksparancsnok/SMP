@@ -1,0 +1,6 @@
+// The exe's resources (build.rs compiles this with windres). The icon is the SMP logo
+// (WEBUI/Assets/SMP-icon.png, made into a multi-size .ico once); resource id 1 is what
+// Explorer shows and what the window and the Start-menu shortcut use.
+1 ICON "smp.ico"
+// RT_MANIFEST (24), id 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID
+1 24 "smp.manifest"

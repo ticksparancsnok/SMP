@@ -34,6 +34,17 @@ def parse_subnet(value: str) -> ipaddress.IPv4Network:
     return net
 
 
+# Where a tunnel network may lie: the private ranges (RFC 1918) and shared address space (RFC 6598). Python's
+# is_private (parse_subnet) also takes ranges no tunnel can use, such as 127.0.0.0/8, 0.0.0.0/8, 169.254.0.0/16,
+# 198.18.0.0/15 and 240.0.0.0/4; settings saved with one still load, but a new one is refused (service.check_settings).
+ROUTABLE = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))
+
+
+def routable(net: ipaddress.IPv4Network) -> bool:
+    """Can a tunnel use this network (ROUTABLE)?"""
+    return any(net.subnet_of(r) for r in ROUTABLE)
+
+
 def gateway_address(net: ipaddress.IPv4Network) -> ipaddress.IPv4Address:
     return net.network_address + 1
 

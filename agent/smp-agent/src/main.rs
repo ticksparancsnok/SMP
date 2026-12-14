@@ -10,9 +10,12 @@
 //!   smp-agent status                               show identity and server
 //!
 //! Windows (as administrator):
-//!   smp-agent install [--server https://...] [--building <id or name>]
+//!   smp-agent                                      (no arguments) the window: install, logs, uninstall
+//!   smp-agent install [--server https://...] [--building <id or name>] [--silent]
 //!                                                  install the service, send the join request
-//!   smp-agent uninstall [--purge]                  remove it
+//!                                                  (--silent: no window; every command line is silent anyway)
+//!   smp-agent uninstall                            remove everything: the domain (if SMP's), DNS, the
+//!                                                  service, C:\ProgramData\SMP and C:\Program Files\SMP
 //! and, started by Windows / the service only: `service`, `session-helper`.
 
 mod capabilities;
@@ -67,21 +70,27 @@ enum Command {
     /// Install (or upgrade) the agent as a Windows service and ask to join SMP
     #[cfg(windows)]
     Install {
-        /// The SMP address (asked for when left out)
+        /// The SMP address (left out: the server this agent was built for, see `status`; an
+        /// agent built without one asks)
         #[arg(long)]
         server: Option<String>,
         /// The building this PC is in: its id or name as SMP shows it (asked for when
         /// left out and the PC isn't approved yet). Only a hint for SMP's managers.
         #[arg(long)]
         building: Option<String>,
+        /// No window and no questions to the window: a no-op, since any command line is
+        /// silent (started without arguments, smp-agent opens a window instead)
+        #[arg(long)]
+        silent: bool,
     },
-    /// Stop and remove the Windows service
+    /// Remove everything: leave SMP's domain (if the agent joined the PC to it), reset DNS,
+    /// remove the service, the identity and C:\ProgramData\SMP, C:\Program Files\SMP
     #[cfg(windows)]
     Uninstall {
-        /// Also delete this computer's identity and logs (C:\ProgramData\SMP)
-        #[arg(long)]
+        /// (always done; accepted because older docs and servers pass it)
+        #[arg(long, hide = true)]
         purge: bool,
-        /// (a remote uninstall, started by the service: afterwards delete C:\Program Files\SMP too)
+        /// (always done; accepted because older docs and servers pass it)
         #[arg(long, hide = true)]
         remove_files: bool,
     },
@@ -117,6 +126,16 @@ enum Command {
 
 fn main() -> ExitCode {
     platform::exe_path(); // remember where we were started from (an update renames the file)
+    #[cfg(windows)]
+    if platform::gui_core::starts_gui(&std::env::args_os().collect::<Vec<_>>()) {
+        return match platform::gui::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                platform::gui::show_error(&format!("{e:#}"));
+                ExitCode::FAILURE
+            }
+        };
+    }
     let cli = Cli::parse();
     init_logging(&cli.command);
     match real_main(cli) {
@@ -174,12 +193,13 @@ fn real_main(cli: Cli) -> Result<()> {
             }
             if no_wait {
                 let r = agent.client.join(&core::sysinfo::SysInfo::collect())?;
+                agent.remember_certificate(); // an admin is here: pin it now (core/tls.rs)
                 if r.status == "rejected" {
                     println!("{REJECTED_NOTE}");
                 } else if r.status == "retired" {
                     println!("{RETIRED_NOTE}");
                 } else {
-                    show_fingerprint(&r.fingerprint_display);
+                    show_fingerprint(&agent.client.identity().display_fingerprint());
                 }
                 return Ok(());
             }
@@ -198,15 +218,20 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("server:       {}", agent.state.server);
             println!("fingerprint:  {}", agent.client.identity().display_fingerprint());
             println!("device id:    {}", agent.state.device_id.as_deref().unwrap_or("(not approved yet)"));
+            match &agent.state.server_cert_sha256 {
+                Some(pin) => println!("server cert:  {} (SHA-256, pinned)", core::tls::display_fingerprint(pin)),
+                None => println!("server cert:  (none pinned: only a certificate this computer trusts is accepted)"),
+            }
             if let Some(building) = &agent.state.building {
                 println!("building:     {building}");
             }
             println!("state file:   {}", state_path.display());
+            println!("built for server: {}", core::api::built_for_server().unwrap_or("(none)"));
         }
         #[cfg(windows)]
-        Command::Install { server, building } => platform::service::install(server, building)?,
+        Command::Install { server, building, silent: _ } => platform::service::install(server, building, true)?,
         #[cfg(windows)]
-        Command::Uninstall { purge, remove_files } => platform::service::uninstall(purge, remove_files)?,
+        Command::Uninstall { .. } => platform::service::uninstall()?,
         #[cfg(windows)]
         Command::DnsRestore => {
             let dir = state_path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();

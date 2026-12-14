@@ -149,8 +149,11 @@ def _sweep(jobs: Path, keep: frozenset[str], older_than_s: float) -> int:
     return removed
 
 
-async def sweep_results(keep: set[str], older_than_s: float = 600.0, unit: Unit | None = None) -> int:
-    """`keep`: the ids being waited for (all units' ids are fine: they are uuids)."""
+async def sweep_results(keep: set[str], older_than_s: float = 10.0, unit: Unit | None = None) -> int:
+    """`keep`: the ids being waited for (all units' ids are fine: they are uuids). A result for one of them is taken
+    within a poll (POLL_S); any other one is an answer nobody will read (it came after the time-out, or before a
+    restart), with a join blob in it: deleted at the next pass once it is `older_than_s` old (a DC still writing it
+    gets that long)."""
     return await asyncio.to_thread(_sweep, jobs_dir(unit), frozenset(keep), older_than_s)
 
 

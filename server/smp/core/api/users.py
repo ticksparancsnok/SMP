@@ -3,22 +3,25 @@
 # Attribution required in modified versions: see NOTICE
 
 import asyncio
+import unicodedata
 import uuid
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel, EmailStr, Field, model_validator
-from sqlalchemy import ColumnElement, delete, false, func, or_, select
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
+from sqlalchemy import ColumnElement, and_, delete, false, func, or_, select
 
+from smp.core import group_names
 from smp.core import roles as role_table
 from smp.core.api import ORMModel, Page
 from smp.core.config import get_settings
 from smp.core.context import Ctx, Principal, get_ctx, require
 from smp.core.errors import AppError
 from smp.core.identity import LDAP_SOURCE, password_directory
+from smp.core.inputs import LIKE_ESCAPE, MAX_OFFSET, DisplayName, contains_pattern, name_key, not_null, zone_or_utc
 from smp.core.models import (
     AuthSession,
     AuthSource,
@@ -27,6 +30,7 @@ from smp.core.models import (
     GroupBuilding,
     GroupMember,
     GroupTeacher,
+    Organization,
     Role,
     RoleAssignment,
     Room,
@@ -37,9 +41,9 @@ from smp.core.otp import clear_otp, issue_otps, otp_state, readable_otp
 from smp.core.passwords import password_problem
 from smp.core.policy import emit_policy_changed, remove_assignments_for
 from smp.core.security import encrypt_secret, hash_password_async, require_secret_key
-from smp.core.tokens import delete_tokens_of
+from smp.core.tokens import delete_tokens_of, revoke_tokens_of
 from smp.core.uploads import read_limited
-from smp.core.usernames import check_username
+from smp.core.usernames import check_username, username_key
 from smp.core.xlsx_users import (
     DATETIME_FORMATS,
     FILE_NAMES,
@@ -127,7 +131,7 @@ class PasswordResetOut(BaseModel):
 
 class UserCreate(BaseModel):
     username: str  # the rule (smp/core/usernames.py) is checked in create_user, with a code the UI can translate
-    display_name: str = ""
+    display_name: DisplayName = ""
     email: EmailStr | None = None
     # Omitted: a one-time password is generated (returned once, exportable until used).
     password: str | None = Field(default=None, max_length=1024)
@@ -136,9 +140,13 @@ class UserCreate(BaseModel):
 
 
 class UserUpdate(BaseModel):
-    display_name: str | None = None
+    """Only what is sent changes; null only clears the e-mail address."""
+
+    display_name: DisplayName | None = None
     email: EmailStr | None = None
     disabled: bool | None = None
+
+    v_null = field_validator("display_name", "disabled", mode="before")(not_null)
 
 
 class PasswordSet(BaseModel):
@@ -229,14 +237,21 @@ def _token_managing_roles(ctx: Ctx) -> set[str]:
 
 
 def _grantable_roles(ctx: Ctx, p: Principal) -> frozenset[str]:
-    """The roles the caller may give to others (see roles.can_grant). A token acts for
-    nobody in particular: the wildcard token for everyone, any other one for every role
-    except those that can manage tokens (it must not mint staff above itself)."""
+    """The roles the caller may give to others (see roles.can_grant). This is also what
+    the caller may edit and reset (_Access.may_edit). A token acts for nobody in
+    particular: the wildcard token for everyone; any other one only roles whose every
+    permission it holds itself (a sign-in to such an account would otherwise reach
+    further than the token: a users-and-groups sync token may give and manage students
+    and guests, and teachers only if it also holds the teacher's permissions), and
+    never a role that can manage tokens (it must not mint staff above itself)."""
     if p.kind == "user":
         return frozenset(r for r in role_table.ROLE_DEFS if any(role_table.can_grant(sr.role, r) for sr in p.roles))
     if "*" in p.global_perms:
         return frozenset(role_table.ROLE_DEFS)
-    return frozenset(set(role_table.ROLE_DEFS) - _token_managing_roles(ctx))
+    managing = _token_managing_roles(ctx)
+    return frozenset(
+        r for r in role_table.ROLE_DEFS if r not in managing and p.holds_all(ctx.registry.role_permissions(r))
+    )
 
 
 @dataclass
@@ -328,8 +343,8 @@ class _Access:
         # outside them: group membership alone is no way into another building, since
         # a manager can fill a group and name its class teachers (also teachers the
         # manager made). The limit is the caller's own assignments (a room counts as its
-        # building), as a room teacher reads users school-wide; one school-wide
-        # assignment or a room in no building leaves the caller unlimited. A student's
+        # building), on top of read_b; one school-wide assignment or a room in no
+        # building leaves the caller unlimited. A student's
         # school-wide assignment is no other building's, so it doesn't count against
         # (unlike may_edit): students imported without a building stay resettable by
         # the class teachers of a school whose rooms are in buildings.
@@ -392,6 +407,57 @@ async def _load_user(ctx: Ctx, user_id: uuid.UUID, acc: _Access, *, edit: bool =
     return user
 
 
+def _is_admin(user: User) -> bool:
+    """Holds the school-wide admin role and can use it (not disabled)."""
+    return not user.disabled and any(ra.role == Role.ADMIN and ra.room_id is None and ra.building_id is None for ra in user.roles)
+
+
+async def _lock_admins(ctx: Ctx) -> None:
+    """For a change that can take an admin's powers away (roles replaced, disabled, deleted): such changes of one
+    school run one after the other (the unit's row is locked until the commit), and the caller's own roles are read
+    again first. Two admins removing each other at the same moment would otherwise both succeed, though each is
+    refused once the other is done; the school would be left without an admin."""
+    await ctx.db.execute(select(Organization.id).where(Organization.id == ctx.org_id).with_for_update())
+    p = ctx.principal
+    if p.kind != "user":
+        return
+    me = (await ctx.db.execute(select(User).where(User.id == p.id).execution_options(populate_existing=True))).scalar_one_or_none()
+    if me is not None:
+        await ctx.db.refresh(me, ["roles"])
+    if me is None or me.disabled or {(r.role, r.room_id, r.building_id) for r in me.roles} != {
+        (r.role, r.room_id, r.building_id) for r in p.roles
+    }:
+        raise AppError(status.HTTP_409_CONFLICT, "users.caller_changed", "your own account was changed meanwhile: reload and try again")
+
+
+async def _lock_user(ctx: Ctx, acc: _Access, user: User) -> None:
+    """Lock the user's row until the commit and read their roles again: two changes of the same user (each replaces a
+    whole list: roles, groups) run one after the other instead of merging, and whether the caller may edit the user
+    is decided on what is stored now."""
+    await ctx.db.execute(select(User.id).where(User.id == user.id).with_for_update())
+    await ctx.db.refresh(user, ["roles", "disabled"])
+    await acc.load_users([user])
+    if acc.has_write and not acc.may_edit(user):
+        raise AppError(
+            status.HTTP_403_FORBIDDEN, "users.not_editable", "you may not change this user (outside your buildings or above your level)"
+        )
+
+
+async def _check_not_last_admin(ctx: Ctx, user: User) -> None:
+    """Refuse a change that leaves the school without an admin who can sign in (only `smp bootstrap` on the
+    server would get one back). Call under _lock_admins, before the change."""
+    if not _is_admin(user):
+        return
+    org_admin = RoleAssignment.role == Role.ADMIN, RoleAssignment.room_id.is_(None), RoleAssignment.building_id.is_(None)
+    others = await ctx.db.scalar(
+        select(func.count()).select_from(User).where(
+            User.org_id == ctx.org_id, User.id != user.id, User.disabled.is_(False), User.roles.any(and_(*org_admin))
+        )
+    )
+    if not others:
+        raise AppError(status.HTTP_409_CONFLICT, "users.last_admin", "this is the school's last administrator")
+
+
 def _out(acc: _Access, user: User, model: type[UserOut] = UserOut, **extra) -> UserOut:
     out = model.model_validate(user).model_copy(update=extra)
     # A caller limited to buildings sees only the groups of their buildings.
@@ -407,6 +473,7 @@ def _out(acc: _Access, user: User, model: type[UserOut] = UserOut, **extra) -> U
     else:
         out.must_change_password = None
         out.otp_expires_at = None
+        out.last_login_at = None  # "never logged in" says the same as the activation state
     return out
 
 
@@ -419,6 +486,15 @@ async def _check_email_free(ctx: Ctx, email: str | None, except_user: uuid.UUID 
         stmt = stmt.where(User.id != except_user)
     if (await ctx.db.execute(stmt.limit(1))).first() is not None:
         raise AppError(status.HTTP_409_CONFLICT, "users.email_taken", "This e-mail address already belongs to another user.")
+
+
+async def _check_username_free(ctx: Ctx, username: str) -> None:
+    """Usernames are unique per school whatever the case, as in the domain (smp/core/usernames.py)."""
+    stmt = select(User.id).where(User.org_id == ctx.org_id, func.lower(User.username) == username_key(username))
+    if (await ctx.db.execute(stmt.limit(1))).first() is not None:
+        raise AppError(
+            status.HTTP_409_CONFLICT, "users.username_taken", "This username already belongs to another user.", username=username
+        )
 
 
 def guests_available(app, org) -> bool:
@@ -515,8 +591,21 @@ async def _drop_tokens(ctx: Ctx, user: User, action: str) -> None:
         ctx.audit(action, user, {"username": user.username, "count": len(tokens), "tokens": tokens})
 
 
+async def _revoke_tokens(ctx: Ctx, user: User, action: str) -> None:
+    """Revoke the API tokens `user` created (and their child tokens) and audit which ones,
+    like _drop_tokens, but they stay listed as revoked. For a user who is disabled or
+    whose password someone else resets: the account may be in the wrong hands, and its
+    tokens must not keep working without it."""
+    if tokens := await revoke_tokens_of(ctx, user.id):
+        ctx.audit(action, user, {"username": user.username, "count": len(tokens), "tokens": tokens})
+
+
 def _event(u: User) -> dict:
     return {"id": str(u.id), "username": u.username}
+
+
+def _str(v: uuid.UUID | None) -> str | None:
+    return str(v) if v is not None else None
 
 
 def _guest_event(u: User) -> dict:
@@ -534,8 +623,8 @@ def _filtered_users(
     if within is not None:
         stmt = stmt.where(users_in_buildings(within))
     if q:
-        like = f"%{q}%"
-        stmt = stmt.where(or_(User.username.ilike(like), User.display_name.ilike(like), User.email.ilike(like)))
+        like = contains_pattern(q)
+        stmt = stmt.where(or_(User.username.ilike(like, escape=LIKE_ESCAPE), User.display_name.ilike(like, escape=LIKE_ESCAPE), User.email.ilike(like, escape=LIKE_ESCAPE)))
     if role:
         stmt = stmt.where(User.roles.any(RoleAssignment.role.in_(role)))
     if group_id:
@@ -549,8 +638,8 @@ async def list_users(
     q: str | None = None,
     role: list[Role] | None = Query(None),
     group_id: uuid.UUID | None = None,
-    limit: int = Query(100, le=1000),
-    offset: int = 0,
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET),
 ):
     """Everyone for an org-wide reader; otherwise the users with an assignment in the
     caller's buildings."""
@@ -582,6 +671,7 @@ async def create_user(body: UserCreate, ctx: Ctx = Depends(require(USERS_WRITE, 
             status.HTTP_422_UNPROCESSABLE_CONTENT, "users.role_required", "give the new user at least one role (it decides their building)"
         )
     assignments = await _grant(ctx, acc, body.roles)
+    await _check_username_free(ctx, body.username)
     await _check_email_free(ctx, body.email)
     if body.group_ids:
         _check_groups_anywhere(ctx)
@@ -685,8 +775,39 @@ async def _set_groups(ctx: Ctx, user: User, wanted: set[uuid.UUID]) -> tuple[set
 MAX_IMPORT_BYTES = 5 * 1024 * 1024
 
 
-def _xlsx(data: bytes, filename: str) -> Response:
-    return Response(data, media_type=XLSX_MIME, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+EXPORT_MAX = 20000  # users in one export file
+CAPPED_HEADER = "X-SMP-Export-Capped"  # on an export that stopped at EXPORT_MAX users: its value is EXPORT_MAX
+
+
+def _xlsx(data: bytes, filename: str, capped: bool = False) -> Response:
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+    if capped:
+        headers[CAPPED_HEADER] = str(EXPORT_MAX)
+    return Response(data, media_type=XLSX_MIME, headers=headers)
+
+
+_exporting: set[uuid.UUID] = set()  # who has an export running in this process
+
+
+@asynccontextmanager
+async def _one_export(ctx: Ctx) -> AsyncIterator[None]:
+    """One export at a time per caller: a file of 20,000 users takes seconds to build (in a thread, off the event
+    loop), and a user who starts ten of them must not take the server's time from everyone else."""
+    who = ctx.principal.id
+    if who in _exporting:
+        raise AppError(
+            status.HTTP_429_TOO_MANY_REQUESTS, "users.export_busy", "an export of yours is still being made; try again when it is done"
+        )
+    _exporting.add(who)
+    try:
+        yield
+    finally:
+        _exporting.discard(who)
+
+
+def _class_names(acc: _Access, u: User) -> str:
+    """The user's classes as the Class column: those the caller may see (as GET /users lists them), comma separated."""
+    return ", ".join(sorted((g.name for g in u.groups if g.kind == "class" and group_visible(acc.p, g)), key=natural_key))
 
 
 @router.get("/export.xlsx", response_class=Response, responses={200: {"content": {XLSX_MIME: {}}}})
@@ -701,21 +822,22 @@ async def export_users(
     (the user's class-type groups, comma separated). `lang` picks the column headers
     (en: Name | Username | Class, hu: Név | Felhasználónév | Osztály)."""
     acc = await _access(ctx)
-    stmt = _filtered_users(ctx, q, role, group_id, acc.read_b).order_by(User.display_name, User.username).limit(20000)
-    users = list((await ctx.db.execute(stmt)).scalars())
-    rows = [
-        (u.display_name, u.username, ", ".join(sorted((g.name for g in u.groups if g.kind == "class"), key=natural_key)))
-        for u in users
-    ]
+    async with _one_export(ctx):
+        stmt = _filtered_users(ctx, q, role, group_id, acc.read_b).order_by(User.display_name, User.username).limit(EXPORT_MAX + 1)
+        users = list((await ctx.db.execute(stmt)).scalars())
+        capped = len(users) > EXPORT_MAX
+        users = users[:EXPORT_MAX]
+        rows = [(u.display_name, u.username, _class_names(acc, u)) for u in users]
+        data = await asyncio.to_thread(write_users, rows, lang)
     # Exporting personal data is worth an audit entry (GDPR: who took a copy of what).
     ctx.audit(
         "core.user.export",
         target_type="user",
-        details={"count": len(rows), "filter": {"q": q, "role": role, "group_id": str(group_id) if group_id else None}},
+        details={"count": len(rows), "capped": capped, "filter": {"q": q, "role": role, "group_id": str(group_id) if group_id else None}},
         building_ids=_building_ids(acc.read_b or set()),
     )
     await ctx.commit()
-    return _xlsx(write_users(rows, lang), f"{FILE_NAMES[lang][0]}-{date.today().isoformat()}.xlsx")
+    return _xlsx(data, f"{FILE_NAMES[lang][0]}-{date.today().isoformat()}.xlsx", capped)
 
 
 @router.get("/credentials.xlsx", response_class=Response, responses={200: {"content": {XLSX_MIME: {}}}})
@@ -739,25 +861,36 @@ async def export_credentials(
         )
     require_secret_key()
     org = await ctx.get_org()
-    tz = ZoneInfo(org.timezone)
+    tz = zone_or_utc(org.timezone)
+    # Narrowed in SQL to whom the caller may reset at all (may_reset below decides): a class teacher's students, a
+    # manager's buildings (and their students), so a teacher with no class doesn't wait for the whole school.
     stmt = _filtered_users(ctx, q, role, group_id).where(User.otp_secret.is_not(None))
-    users = list((await ctx.db.execute(stmt.order_by(User.display_name, User.username).limit(20000))).scalars())
-    await acc.load_users(users)
+    taught = User.id.in_(acc.taught) if acc.taught else false()
+    if not is_editor:
+        stmt = stmt.where(taught)
+    elif acc.write_b is not None:
+        stmt = stmt.where(or_(users_in_buildings(acc.write_b), taught))
     rows = []
-    for u in users:
-        if not acc.may_reset(u):
-            continue  # only users the caller may reset: editors' scope, class teachers' own students
-        otp = readable_otp(u)
-        if otp is None:  # expired, or SMP_SECRET_KEY changed since it was issued
-            continue
-        classes = ", ".join(sorted((g.name for g in u.groups if g.kind == "class"), key=natural_key))
-        until = u.otp_expires_at.astimezone(tz).strftime(DATETIME_FORMATS[lang]) if u.otp_expires_at else ""
-        rows.append((u.display_name, u.username, classes, otp, until))
+    async with _one_export(ctx):
+        users = list((await ctx.db.execute(stmt.order_by(User.display_name, User.username).limit(EXPORT_MAX + 1))).scalars())
+        capped = len(users) > EXPORT_MAX
+        users = users[:EXPORT_MAX]
+        await acc.load_users(users)
+        for u in users:
+            if not acc.may_reset(u):
+                continue  # only users the caller may reset: editors' scope, class teachers' own students
+            otp = readable_otp(u)
+            if otp is None:  # expired, or SMP_SECRET_KEY changed since it was issued
+                continue
+            until = u.otp_expires_at.astimezone(tz).strftime(DATETIME_FORMATS[lang]) if u.otp_expires_at else ""
+            rows.append((u.display_name, u.username, _class_names(acc, u), otp, until))
+        data = await asyncio.to_thread(write_users, rows, lang, True)
     ctx.audit(
         "core.user.credentials_export",
         target_type="user",
         details={
             "count": len(rows),
+            "capped": capped,
             "as": "admin" if is_editor else "class_teacher",
             "usernames": [r[1] for r in rows],
             "filter": {"q": q, "role": role, "group_id": str(group_id) if group_id else None},
@@ -765,7 +898,7 @@ async def export_credentials(
         building_ids=_building_ids(acc.write_b or set()),
     )
     await ctx.commit()
-    return _xlsx(write_users(rows, lang, credentials=True), f"{FILE_NAMES[lang][1]}-{date.today().isoformat()}.xlsx")
+    return _xlsx(data, f"{FILE_NAMES[lang][1]}-{date.today().isoformat()}.xlsx", capped)
 
 
 @router.get("/import-sample.xlsx", response_class=Response, responses={200: {"content": {XLSX_MIME: {}}}})
@@ -839,21 +972,77 @@ async def import_users(
         result = ImportResult(dry_run=dry_run, errors=[ImportIssue(row=r, error=p.message, code=p.code, params=p.params) for r, p in parsed.errors])
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, result.model_dump())
 
-    usernames = [r.username for r in parsed.rows]
+    # A name that exists whatever its case is that user (as in the domain): skipped
+    usernames = [username_key(r.username) for r in parsed.rows]
     existing = set(
-        (await ctx.db.execute(select(User.username).where(User.org_id == ctx.org_id, User.username.in_(usernames)))).scalars()
+        username_key(n) for n in (await ctx.db.execute(
+            select(User.username).where(User.org_id == ctx.org_id, func.lower(User.username).in_(usernames))
+        )).scalars()
     ) if usernames else set()
-    new_rows = [r for r in parsed.rows if r.username not in existing]
+    new_rows = [r for r in parsed.rows if username_key(r.username) not in existing]
+    if existing and (vis := visible_user_buildings(ctx.principal)) is not None:
+        # A name that belongs to someone the caller can't see (another building's user) is not "already there, left
+        # alone": it is taken, and the row needs another name.
+        seen = {
+            username_key(n) for n in (await ctx.db.execute(select(User.username).where(
+                User.org_id == ctx.org_id, func.lower(User.username).in_(existing), users_in_buildings(vis)
+            ))).scalars()
+        }
+        if taken := [r for r in parsed.rows if username_key(r.username) in existing - seen]:
+            result = ImportResult(dry_run=dry_run, errors=[
+                ImportIssue(row=r.row, error=f"the username {r.username!r} is taken", code="import.username_taken",
+                            params={"username": r.username})
+                for r in taken
+            ])
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, result.model_dump())
 
-    wanted_groups = {c for r in new_rows for c in r.classes}
-    groups: dict[str, Group] = {}
-    if wanted_groups:
-        rows = await ctx.db.execute(select(Group).where(Group.org_id == ctx.org_id, Group.name.in_(wanted_groups)))
-        groups = {g.name: g for g in rows.scalars()}
-    missing_groups = sorted(wanted_groups - set(groups), key=natural_key)
+    # Classes are matched whatever their case or accent form ("9.a" is the class 9.A, and a class the file spells in
+    # two ways is one class): an existing class keeps its name; a new one gets the file's first spelling. Two
+    # buildings may each have a class of the same name (smp/core/group_names.py), so a name is looked for only where
+    # the import goes: the classes that share a building with it, and the school-wide ones (or every class, for a
+    # school-wide import). More than one there (say 10.B of Main and 10.B of Annex, for an import into both): the rows
+    # that name it are refused, the file must not guess which one is meant.
+    spelled: dict[str, str] = {}
+    for r in new_rows:
+        for c in r.classes:
+            spelled.setdefault(name_key(c), unicodedata.normalize("NFC", c))
+    groups: dict[str, Group] = {}  # by name_key
+    if spelled:
+        if not dry_run and new_rows:
+            await group_names.lock(ctx.db, ctx.org_id)  # no other request makes one of these classes meanwhile
+        ids: dict[str, uuid.UUID] = {}
+        ambiguous: set[str] = set()
+        for k, same in (await group_names.same_named(ctx.db, ctx.org_id, set(spelled))).items():
+            here = [g for g in same if group_names.overlap(g.building_ids, chosen)]
+            if len(here) > 1:  # left over from before names were per building ("10.b" and "10.B"): the spelling decides
+                here = [g for g in here if g.name == spelled[k]] or here
+            if len(here) > 1:
+                ambiguous.add(k)
+            elif here:
+                ids[k] = here[0].id
+        if ambiguous:
+            result = ImportResult(
+                dry_run=dry_run,
+                errors=[
+                    ImportIssue(
+                        row=r.row,
+                        error=f"there is more than one class {c!r} in the buildings of the import: import into one building",
+                        code="users.import_group_ambiguous",
+                        params={"group": c},
+                    )
+                    for r in new_rows
+                    for c in dict.fromkeys(r.classes)
+                    if name_key(c) in ambiguous
+                ],
+            )
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, result.model_dump())
+        if ids:
+            by_id = {g.id: g for g in (await ctx.db.execute(select(Group).where(Group.id.in_(ids.values())))).scalars()}
+            groups = {k: by_id[i] for k, i in ids.items()}
+    missing_groups = sorted((spelled[k] for k in spelled.keys() - groups.keys()), key=natural_key)
     if limit is not None:
-        # A manager can't put students into a class of another building (or a school-wide one).
-        foreign = [n for n, g in groups.items() if not ({b.id for b in g.buildings} and {b.id for b in g.buildings} <= limit)]
+        # A manager can't put students into a class that reaches beyond their buildings (or a school-wide one).
+        foreign = [g.name for g in groups.values() if not ({b.id for b in g.buildings} and {b.id for b in g.buildings} <= limit)]
         if foreign:
             result = ImportResult(
                 dry_run=dry_run,
@@ -872,7 +1061,7 @@ async def import_users(
     result = ImportResult(
         dry_run=dry_run,
         created=[r.username for r in new_rows],
-        skipped=[r.username for r in parsed.rows if r.username in existing],
+        skipped=[r.username for r in parsed.rows if username_key(r.username) in existing],
         groups_created=missing_groups,
     )
     if dry_run or not new_rows:
@@ -881,17 +1070,18 @@ async def import_users(
     for name in missing_groups:
         g = Group(org_id=ctx.org_id, name=name, kind="class", description="Created by import")
         ctx.db.add(g)
-        groups[name] = g
+        groups[name_key(name)] = g
     await ctx.db.flush()
     ctx.db.add_all(
-        GroupBuilding(org_id=ctx.org_id, group_id=groups[name].id, building_id=b) for name in missing_groups for b in sorted(chosen)
+        GroupBuilding(org_id=ctx.org_id, group_id=groups[name_key(name)].id, building_id=b)
+        for name in missing_groups for b in sorted(chosen)
     )
     scopes: list[uuid.UUID | None] = [*sorted(chosen)] or [None]  # school-wide when no building
     users = [
         User(
             org_id=ctx.org_id,
             username=r.username,
-            display_name=r.name,
+            display_name=unicodedata.normalize("NFC", r.name),  # as the API stores names (smp/core/inputs.py)
             auth_source=AuthSource.LOCAL,
             roles=[RoleAssignment(org_id=ctx.org_id, role=Role.STUDENT, building_id=b) for b in scopes],
         )
@@ -903,12 +1093,12 @@ async def import_users(
     result.warnings = await _to_domain(ctx, list(zip(users, otps, strict=True)))
     touched_groups: set[uuid.UUID] = set()
     for r, u in zip(new_rows, users, strict=True):
-        for c in r.classes:
-            ctx.db.add(GroupMember(org_id=ctx.org_id, group_id=groups[c].id, user_id=u.id))
-            touched_groups.add(groups[c].id)
+        for k in dict.fromkeys(name_key(c) for c in r.classes):
+            ctx.db.add(GroupMember(org_id=ctx.org_id, group_id=groups[k].id, user_id=u.id))
+            touched_groups.add(groups[k].id)
         ctx.emit("core.user.created", _event(u))
     for gname in missing_groups:
-        ctx.emit("core.group.created", {"id": str(groups[gname].id), "name": gname})
+        ctx.emit("core.group.created", {"id": str(groups[name_key(gname)].id), "name": gname})
     for gid in touched_groups:
         ctx.emit("core.group.members_changed", {"id": str(gid)})
     if touched_groups:
@@ -942,12 +1132,17 @@ async def update_user(user_id: uuid.UUID, body: UserUpdate, ctx: Ctx = Depends(r
     changes = body.model_dump(exclude_unset=True)
     if changes.get("disabled") and user.id == ctx.principal.id:
         raise AppError(status.HTTP_400_BAD_REQUEST, "users.cannot_disable_self", "you cannot disable yourself")
+    if changes.get("disabled") and not user.disabled:
+        await _lock_admins(ctx)
+        await _lock_user(ctx, acc, user)
+        await _check_not_last_admin(ctx, user)
     if "email" in changes:
         await _check_email_free(ctx, changes["email"], except_user=user.id)
     for k, v in changes.items():
         setattr(user, k, v)
     if changes.get("disabled"):
         await ctx.db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
+        await _revoke_tokens(ctx, user, "core.token.revoke_with_user_disabled")
     ctx.audit("core.user.update", user, changes, building_ids=_building_ids(acc.user_buildings(user)))
     ctx.emit("core.user.updated", _event(user))
     await ctx.commit()
@@ -961,6 +1156,8 @@ async def set_roles(user_id: uuid.UUID, body: list[RoleIn], ctx: Ctx = Depends(r
     org-wide role."""
     acc = await _access(ctx)
     user = await _load_user(ctx, user_id, acc, edit=True)
+    await _lock_admins(ctx)
+    await _lock_user(ctx, acc, user)  # parallel replacements of the same roles: one after the other, not merged
     assignments = await _grant(ctx, acc, body)
     before = [(ra.role, ra.room_id, ra.building_id) for ra in user.roles]
     if role_table.is_guest(r for r, _, _ in before) != role_table.is_guest(r for r, _, _ in assignments):
@@ -977,6 +1174,8 @@ async def set_roles(user_id: uuid.UUID, body: list[RoleIn], ctx: Ctx = Depends(r
             raise AppError(
                 status.HTTP_400_BAD_REQUEST, "users.cannot_remove_own_admin", "you cannot remove your own highest role"
             )
+    if Role.ADMIN not in _org_scoped(assignments):
+        await _check_not_last_admin(ctx, user)
     if _org_scoped(before) & _token_managing_roles(ctx) and _org_perms_shrink(ctx, before, assignments):
         await _drop_tokens(ctx, user, "core.token.delete_with_admin_role")
     before_b = acc.user_buildings(user)
@@ -1009,6 +1208,7 @@ async def set_groups(
     # Whoever may edit users needs to be able to edit this one; a caller with only
     # the groups permission (no user rights at all) just needs to see them.
     user = await _load_user(ctx, user_id, acc, edit=acc.has_write)
+    await _lock_user(ctx, acc, user)  # a parallel replacement waits for this one
     added, removed = await _set_groups(ctx, user, set(group_ids))
     ctx.audit(
         "core.user.groups",
@@ -1025,7 +1225,7 @@ async def set_groups(
 async def set_password(user_id: uuid.UUID, body: PasswordSet, ctx: Ctx = Depends(get_ctx)):
     """Reset: a given password (whoever may edit the user), or (body without password) a
     new one-time password (the same, or class teachers for their students). Either way
-    all sessions end and the user must choose a new password."""
+    all sessions end, the API tokens they created are revoked, and the user must choose a new password."""
     p = ctx.principal
     assert p is not None
     acc = await _access(ctx)
@@ -1103,6 +1303,7 @@ async def set_password(user_id: uuid.UUID, body: PasswordSet, ctx: Ctx = Depends
             await ctx.db.commit()
         raise
     await ctx.db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
+    await _revoke_tokens(ctx, user, "core.token.revoke_with_password_reset")
     ctx.audit(
         "core.user.password_reset",
         user,
@@ -1123,12 +1324,24 @@ async def delete_user(user_id: uuid.UUID, ctx: Ctx = Depends(require(USERS_WRITE
     user = await _load_user(ctx, user_id, acc, edit=True)
     if user.id == ctx.principal.id:
         raise AppError(status.HTTP_400_BAD_REQUEST, "users.cannot_delete_self", "you cannot delete yourself")
+    await _lock_admins(ctx)
+    await _lock_user(ctx, acc, user)
+    await _check_not_last_admin(ctx, user)
     removed = await remove_assignments_for(ctx, TargetType.USER, user.id)
     await _drop_tokens(ctx, user, "core.token.delete_with_user")
+    # What goes with the account (ON DELETE CASCADE), so the entry says what the user was.
+    groups = (await ctx.db.execute(select(GroupMember.group_id).where(GroupMember.user_id == user.id))).scalars()
+    taught = (await ctx.db.execute(select(GroupTeacher.group_id).where(GroupTeacher.user_id == user.id))).scalars()
     ctx.audit(
         "core.user.delete",
         user,
-        {"username": user.username, "removed_assignments": removed},
+        {
+            "username": user.username,
+            "removed_assignments": removed,
+            "roles": [{"role": ra.role, "room_id": _str(ra.room_id), "building_id": _str(ra.building_id)} for ra in user.roles],
+            "group_ids": sorted(map(str, groups)),
+            "teacher_of_group_ids": sorted(map(str, taught)),
+        },
         building_ids=_building_ids(acc.user_buildings(user)),
     )
     ctx.emit("core.user.deleted", _guest_event(user))

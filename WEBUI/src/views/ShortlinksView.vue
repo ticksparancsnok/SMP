@@ -12,6 +12,7 @@ import Pager from '../components/Pager.vue'
 import { fmtDate, fromLocalInput } from '../format'
 import { t } from '../i18n'
 import { usePage } from '../paging'
+import { serverNow } from '../serverClock'
 import { can } from '../session'
 
 const links = shallowRef<ShortLink[]>([])
@@ -23,7 +24,7 @@ const formError = ref('')
 const copied = ref('')
 
 const shortUrl = (code: string) => `${window.location.origin}/s/${code}`
-const expired = (l: ShortLink) => !!l.expires_at && Date.parse(l.expires_at) <= Date.now()
+const expired = (l: ShortLink) => !!l.expires_at && Date.parse(l.expires_at) <= serverNow()
 
 async function load() {
   try {

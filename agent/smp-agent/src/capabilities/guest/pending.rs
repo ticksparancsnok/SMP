@@ -27,10 +27,11 @@ pub struct Guests {
     pub group_sid: Option<String>,
     /// The SIDs of all guest users of the school as the server last said them (`guest_sids`): a profile of
     /// one of them found on the PC is wiped even if the agent never saw the session. Kept like `group_sid`;
-    /// cleared when the server answers without it.
+    /// cleared when the server answers without it. A SID that leaves the list (the guest was deleted) goes
+    /// to `pending` first, so its profile is still wiped once.
     pub guest_sids: Vec<String>,
-    /// Users whose logon token held the guest group, and whose profile is not wiped yet. Only
-    /// `record` adds to it.
+    /// Users whose logon token held the guest group, or who left `guest_sids`, and whose profile is not
+    /// wiped yet. Only `record` and `set_config` add to it.
     pub pending: Vec<String>,
 }
 
@@ -62,9 +63,16 @@ impl Guests {
         std::fs::rename(&tmp, path).context("writing guest-profiles.json")
     }
 
-    /// Remember the group and the guest SIDs the server named. True: something changed (save).
+    /// Remember the group and the guest SIDs the server named. A SID the list had and doesn't have any
+    /// more (the guest was deleted, or the server sent no list) is kept as pending until its profile is
+    /// wiped: the server forgets a deleted guest at once, the PC may still have the profile. True:
+    /// something changed (save).
     pub fn set_config(&mut self, group_sid: Option<String>, guest_sids: Vec<String>) -> bool {
-        let changed = self.group_sid != group_sid || self.guest_sids != guest_sids;
+        let mut changed = self.group_sid != group_sid || self.guest_sids != guest_sids;
+        let dropped: Vec<String> = self.guest_sids.iter().filter(|sid| !guest_sids.contains(sid)).cloned().collect();
+        for sid in dropped {
+            changed |= self.record(&sid);
+        }
         self.group_sid = group_sid;
         self.guest_sids = guest_sids;
         changed
@@ -199,7 +207,24 @@ mod tests {
         assert!(g.set_config(Some(A.into()), vec![B.into()]));
         assert!(!g.set_config(Some(A.into()), vec![B.into()]));
         assert!(g.set_config(None, vec![]), "an answer without them clears them");
-        assert_eq!(g, Guests::default());
+        assert_eq!(g, guests(&[B]), "B left the list: pending until its profile is wiped");
+    }
+
+    #[test]
+    fn a_guest_who_leaves_the_list_is_still_wiped_once() {
+        const C: &str = "S-1-5-21-1-2-3-1003";
+        let mut g = Guests::default();
+        g.set_config(Some(A.into()), s(&[B, C]));
+        // the guest C is deleted on the server: the list no longer has them
+        assert!(g.set_config(Some(A.into()), s(&[B])));
+        assert_eq!((g.guest_sids.clone(), g.pending.clone()), (s(&[B]), s(&[C])));
+        // the next pass wipes C's profile, and then C is forgotten
+        let mut asked = vec![];
+        assert!(wipe_pass(&mut g, &[], |sid| { asked.push(sid.to_string()); Ok(()) }, &mut HashSet::new()));
+        assert_eq!(asked, [C]);
+        assert!(g.pending.is_empty());
+        // the same list again: nothing new
+        assert!(!g.set_config(Some(A.into()), s(&[B])));
     }
 
     #[test]

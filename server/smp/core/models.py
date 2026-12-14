@@ -72,6 +72,9 @@ class Organization(UUIDPk, Timestamps, Base):
     dc_ip: Mapped[str | None] = mapped_column(String(45))
     # Modules this unit switched off (names, e.g. ["dns", "agentdns"]); empty = all on. See orgs.module_on.
     disabled_modules: Mapped[list[str]] = mapped_column(JSONType, default=list, server_default=text("'[]'"))
+    # Which /28 of SMP_UNIT_NETWORK_BASE is the unit's docker network `unit-<slug>` (cli.py plan_units): fixed when the
+    # unit is made, so removing another unit moves no network. None until orgs.assign_unit_net_indexes gives it one.
+    unit_net_index: Mapped[int | None] = mapped_column(Integer, unique=True)
 
 
 # --------------------------------------------------------------------------- people
@@ -89,6 +92,10 @@ class User(UUIDPk, Timestamps, OrgScoped, Base):
     __tablename__ = "users"
     __table_args__ = (
         UniqueConstraint("org_id", "username"),
+        # One account per username within a school whatever the case, as in the domain (Kiss.Peter is
+        # kiss.peter there). Migration 0042 leaves it out of a database that already had two such names
+        # (it says which); the API refuses a new one either way (smp/core/usernames.py).
+        Index("uq_users_org_username_ci", "org_id", func.lower(text("username")), unique=True),
         # One account per e-mail address within a school (case-insensitive); e-mail is
         # optional. Directory sync will match accounts by it.
         Index(
@@ -98,6 +105,8 @@ class User(UUIDPk, Timestamps, OrgScoped, Base):
             unique=True,
             postgresql_where=text("email IS NOT NULL"),
         ),
+        # No password is NULL; an empty hash would be taken for one.
+        CheckConstraint("password_hash <> ''", name="password_hash_not_empty"),
     )
 
     username: Mapped[str] = mapped_column(String(128))
@@ -139,10 +148,13 @@ class User(UUIDPk, Timestamps, OrgScoped, Base):
 
 
 class Group(UUIDPk, Timestamps, OrgScoped, Base):
-    """A set of users: a class ("10.B"), a staff list, a club..."""
+    """A set of users: a class ("10.B"), a staff list, a club...
+
+    Two buildings may each have a class of the same name. No constraint here: a group may belong to several
+    buildings, so the rule (same name, and a shared building or either one school-wide) is checked by the API,
+    smp/core/group_names.py."""
 
     __tablename__ = "groups"
-    __table_args__ = (UniqueConstraint("org_id", "name"),)
 
     name: Mapped[str] = mapped_column(String(200))
     kind: Mapped[str] = mapped_column(String(32), default="custom")  # class | staff | custom
@@ -254,10 +266,11 @@ class Building(UUIDPk, Timestamps, OrgScoped, Base):
 
 class Room(UUIDPk, Timestamps, OrgScoped, Base):
     """A physical location. Subnets let the DNS module map a client IP to a room even
-    for machines that have no agent (phones, BYOD, unmanaged PCs)."""
+    for machines that have no agent (phones, BYOD, unmanaged PCs). The name is unique within its building (two
+    buildings may each have a "Lab 1"); the rooms in no building are unique among themselves."""
 
     __tablename__ = "rooms"
-    __table_args__ = (UniqueConstraint("org_id", "name"),)
+    __table_args__ = (UniqueConstraint("org_id", "building_id", "name", postgresql_nulls_not_distinct=True),)
 
     name: Mapped[str] = mapped_column(String(200))
     # None: not in any building (only org-wide roles reach such a room).
@@ -315,6 +328,10 @@ class Device(UUIDPk, Timestamps, OrgScoped, Base):
     # How the agent reaches the server, as it reports in each heartbeat: "lan" or "public"
     # (hybrid HTTPS). None: no LAN address is configured for it.
     route: Mapped[str | None] = mapped_column(String(8))
+    # The agent update that failed to come up on this PC, as its heartbeat reports it:
+    # {"version", "attempts", "gave_up", "reason"} (modules/agent/api.py, UpdateFailedIn). Kept
+    # only while SMP still offers that build; gave_up: the PC stopped trying it.
+    update_failed: Mapped[dict[str, Any] | None] = mapped_column(JSONType)
     cert_fingerprint: Mapped[str | None] = mapped_column(String(128))
     os_name: Mapped[str | None] = mapped_column(String(64))
     os_version: Mapped[str | None] = mapped_column(String(64))
@@ -424,6 +441,9 @@ class AuthSession(UUIDPk, OrgScoped, Base):
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     ip: Mapped[str | None] = mapped_column(String(45))
     user_agent: Mapped[str | None] = mapped_column(String(400))
+    # Started before the cookie got its __Host- prefix: its old unprefixed cookie is still taken (until it
+    # expires). Every newer session is only found by the prefixed one (smp/core/context.py session_token).
+    unprefixed_cookie: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
 
 
 class ApiToken(UUIDPk, OrgScoped, Base):

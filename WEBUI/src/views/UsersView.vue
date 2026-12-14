@@ -12,7 +12,7 @@ import Modal from '../components/Modal.vue'
 import OtpDisplay from '../components/OtpDisplay.vue'
 import Pager from '../components/Pager.vue'
 import UserDialog from '../components/UserDialog.vue'
-import { fmtDate, fmtRelative, roleLabel, roleScopeName, ROLES, warningText } from '../format'
+import { fmtDate, fmtRelative, groupLabels, roleLabel, roleScopeName, ROLES, warningText } from '../format'
 import { locale, t } from '../i18n'
 import { usePageSize } from '../paging'
 import { can, canAnywhere, session } from '../session'
@@ -29,6 +29,8 @@ const groupFilter = ref('')
 const rooms = ref<Room[]>([])
 const buildings = ref<Building[]>([])
 const groups = ref<Group[]>([])
+// Two buildings may each have a class of the same name: such classes are told apart by their buildings.
+const groupLabel = computed(() => groupLabels(groups.value, buildings.value))
 const error = ref('')
 const dialog = ref<{ user: User | null } | null>(null)
 // A manager writes users of their buildings only (permissions exist per building); the
@@ -57,6 +59,8 @@ async function teacherReset(u: User) {
 const exporting = ref(false)
 
 const exportMenu = ref<HTMLDetailsElement | null>(null)
+// An export holds at most this many users (the server's limit, smp/core/api/users.py): with more, say so.
+const EXPORT_MAX = 20_000
 
 /** Export exactly what the current filters show (all pages, not just this one).
  *  'list' = Név | Felhasználónév | Osztály; 'credentials' = the same plus each user's
@@ -85,7 +89,11 @@ function imported() {
 }
 
 
+// Only the newest request's answer is shown: an older one (slower, for the filter as it
+// was while typing) must not overwrite it.
+let loadSeq = 0
 async function load() {
+  const mine = ++loadSeq
   try {
     const page = await api.get<Page<User>>('/users', {
       q: q.value,
@@ -94,11 +102,12 @@ async function load() {
       limit: limit.value,
       offset: offset.value,
     })
+    if (mine !== loadSeq) return
     users.value = page.items
     total.value = page.total
     error.value = ''
   } catch (e) {
-    error.value = errorText(e)
+    if (mine === loadSeq) error.value = errorText(e)
   }
 }
 
@@ -166,13 +175,16 @@ function saved() {
       <label for="usr-f3">{{ t('common.class_or_group') }}</label>
       <select id="usr-f3" v-model="groupFilter">
         <option value="">{{ t('common.all') }}</option>
-        <option v-for="g in groups" :key="g.id" :value="g.id">{{ g.name }}</option>
+        <option v-for="g in groups" :key="g.id" :value="g.id">{{ groupLabel.get(g.id) ?? g.name }}</option>
       </select>
     </div>
     <span class="grow"></span>
     <details ref="exportMenu" class="menu">
       <summary class="button ghost" :aria-disabled="exporting">{{ t('users.export') }}</summary>
       <div class="menu-items card">
+        <p v-if="total > EXPORT_MAX" class="muted small" role="note">
+          {{ t('users.export_capped', { max: EXPORT_MAX.toLocaleString(), total: total.toLocaleString() }) }}
+        </p>
         <button type="button" class="ghost" @click="exportXlsx('list')">
           {{ t('users.export_list') }}
           <span class="muted small">{{ t('users.export_list_hint') }}</span>
@@ -218,7 +230,7 @@ function saved() {
             </span>
           </div></td>
           <td :data-label="t('common.class_or_group')"><div class="chips">
-            <span v-for="g in u.groups" :key="g.id" class="badge">{{ g.name }}</span>
+            <span v-for="g in u.groups" :key="g.id" class="badge">{{ groupLabel.get(g.id) ?? g.name }}</span>
           </div></td>
           <td :data-label="t('common.status')">
             <div class="chips">
@@ -253,7 +265,10 @@ function saved() {
               </span>
             </div>
           </td>
-          <td class="muted nowrap" :data-label="t('users.last_login')">{{ fmtRelative(u.last_login_at) }}</td>
+          <td class="muted nowrap" :data-label="t('users.last_login')">
+            <!-- shown only to who manages the account (as the activation state); null otherwise, not "never" -->
+            {{ u.can_reset_password ? fmtRelative(u.last_login_at) : '–' }}
+          </td>
           <td class="actions">
             <div v-if="!canWrite && u.can_reset_password" class="actions">
               <button class="ghost small" @click="teacherReset(u)">{{ t('users.new_otp') }}</button>

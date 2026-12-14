@@ -32,29 +32,46 @@ class DnsSettings(BaseModel):
 
 
 MAX_EXTRA_BLOCKED = 500  # per policy; the browsers take 1000 entries in all (browser.BROWSER_LIST_MAX), the unit's own list comes after
+MAX_ALLOWED = 5000  # the agent's cap on the names of an allow-only config (agent: capabilities/dns/config.rs); the sum with the school's
+# allowlist, the essentials and the quick adds is cut to it (allowed.py)
 
 
 class DnsListPolicy(BaseModel):
-    """Extra blocked domains for a building, room or device, on top of the unit's block list (which stays as it is).
-    Each domain blocks itself and its subdomains, like a unit list entry with "include subdomains". Applied on the
-    computers whose agent resolves through the server (agentdns: the policy of that kind must be on for them too).
-    Several assignments do not add up: the winning policy of a computer (core/policy.py) is the whole list, so a
-    room's list replaces the building's. Staff sessions resolving unfiltered skip it."""
+    """DNS lists of a building, room or device, in one of two modes. `block` (the default): extra blocked domains on
+    top of the unit's block list (which stays as it is). `allow_only`: only `allowed` resolves, plus the school's
+    allowlist, the essentials of Windows (essentials.py), the unit's own host name and AD domain, and the sites teachers
+    quick-added for the room (allowed.py); `blocked` is ignored. Each domain covers itself and its subdomains, like a
+    unit list entry with "include subdomains". Applied on the computers whose agent resolves through the server
+    (agentdns: the policy of that kind must be on for them too); allow_only reaches the agent's resolver only if it
+    reports the feature dns_allow_only, older agents get the normal filter on the LAN (the DoH relay enforces it for
+    everybody). Several assignments do not add up: the winning policy of a computer (core/policy.py) is the whole
+    list, so a room's list replaces the building's. Staff sessions resolving unfiltered skip it."""
 
+    mode: Literal["block", "allow_only"] = Field(
+        "block",
+        description="block: the domains in 'blocked' are blocked. allow_only: only 'allowed', the school's allowlist "
+        "and the essentials of Windows resolve (exam mode); 'blocked' is ignored",
+    )
     blocked: list[str] = Field(
         default_factory=list,
         max_length=MAX_EXTRA_BLOCKED,
         description="Domains blocked on top of the school's list (each with its subdomains)",
     )
+    allowed: list[str] = Field(
+        default_factory=list,
+        max_length=MAX_ALLOWED,
+        description="Domains that resolve in allow_only mode (each with its subdomains), besides the school's allowlist "
+        "and the essentials",
+    )
 
-    @field_validator("blocked")
+    @field_validator("blocked", "allowed")
     @classmethod
-    def _v_blocked(cls, v: list[str]) -> list[str]:
+    def _v_domains(cls, v: list[str]) -> list[str]:
         out: dict[str, None] = {}  # normalised, without duplicates, in the order given
         for raw in v:
             domain = normalize_domain(raw)
             if domain is None or is_public_suffix(domain):
-                raise PydanticCustomError("dns_domain", "'{domain}' is not a blockable domain name", {"domain": raw})
+                raise PydanticCustomError("dns_domain", "'{domain}' is not a usable domain name", {"domain": raw})
             out[domain] = None
         return list(out)
 
@@ -70,6 +87,7 @@ class DnsModule(Module):
         Permission("dns.blocklist.read", "View the DNS blocklist and allowlist", ("teacher",), org_wide=True),
         Permission("dns.blocklist.write", "Edit the DNS blocklist and allowlist", ("teacher",), org_wide=True),
         Permission("dns.settings.manage", "Change the DNS settings of the unit (block page language)", (UNIT_MANAGER,)),
+        Permission("dns.room_allow", "Allow a site for a room during an allow-only DNS window", ("teacher",), room_scoped=True),
     )
     settings_permission = "dns.settings.manage"
     ui_routes = (UiRoute("/dns", "Site blocker", "🌐", "dns.blocklist.read", "services"),)
@@ -135,6 +153,35 @@ class DnsModule(Module):
                 log.warning("DNS switched, but the sinkhole couldn't be updated yet: %s", e)
 
         bus.subscribe("core.modules.changed", modules_changed)
+
+        async def user_deleted(event) -> None:
+            payload = event.payload or {}
+            if event.org_id is not None and payload.get("id") and payload.get("username"):
+                await self.forget_user_name(event.org_id, payload["username"], payload["id"])
+
+        bus.subscribe("core.user.deleted", user_deleted)
+
+    @staticmethod
+    async def forget_user_name(org_id, username: str, user_id: str) -> None:
+        """A deleted user's name in "added by" (also "imported by: <name>") becomes a pseudonym (deleted_user_name):
+        the entries stay, an import stays one batch, and the person is no longer named."""
+        from sqlalchemy import func, update
+
+        from smp.core import db as database
+        from smp.core.usernames import deleted_user_name
+        from smp.modules.dns.imports import IMPORTED_BY
+        from smp.modules.dns.models import DnsAllowlistEntry, DnsBlocklistEntry
+
+        label, name = deleted_user_name(user_id), username.lower()
+        try:
+            async with database.sessionmaker()() as s:
+                for model in (DnsBlocklistEntry, DnsAllowlistEntry):
+                    for old, new in ((name, label), (IMPORTED_BY + name, IMPORTED_BY + label)):
+                        await s.execute(update(model).where(model.org_id == org_id, func.lower(model.added_by) == old)
+                                        .values(added_by=new).execution_options(synchronize_session=False))
+                await s.commit()
+        except Exception:  # noqa: BLE001 - a handler never raises; the names stay until the next deletion of that name
+            log.exception("dns: could not replace a deleted user's name in the lists")
 
     # A sinkhole that started with a blocklist.json it couldn't load filters nothing until it gets a sync.
     HEAL_INTERVAL = 60.0

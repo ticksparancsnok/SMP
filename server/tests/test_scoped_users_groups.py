@@ -376,6 +376,7 @@ async def test_tokens_die_when_an_admin_is_lowered_to_unit_manager(app, admin):
 async def test_manager_import_goes_to_own_building(app, admin):
     A, B, *_ = await school(admin)
     await admin.post(G, json={"name": "9.A", "kind": "class", "building_ids": [B]})
+    await admin.post(G, json={"name": "9.B", "kind": "class", "building_ids": [A, B]})
     async with login_scoped(app, "mgrA", [{"role": "manager", "building_id": A}]) as m:
         data = xlsx([("Kiss Péter", "kiss.peter", "10.A"), ("Nagy Anna", "nagy.anna", "10.A")])
         assert (await post_import(m, data, building_ids=B)).status_code == 403  # another building
@@ -385,12 +386,17 @@ async def test_manager_import_goes_to_own_building(app, admin):
         assert users["kiss.peter"]["roles"] == [{"role": "student", "room_id": None, "building_id": A}]
         assert users["kiss.peter"]["groups"][0]["name"] == "10.A"
         # the class the file created belongs to the manager's building ...
-        assert [g["building_ids"] for g in (await m.get(G)).json()] == [[A]]
-        # ... and one that lives elsewhere is refused (nothing written)
-        r = await post_import(m, xlsx([("Új Diák", "uj.diak", "9.A")]))
+        assert {g["name"]: g["building_ids"] for g in (await m.get(G)).json()}["10.A"] == [A]
+        # ... one that reaches beyond their buildings is refused (nothing written) ...
+        r = await post_import(m, xlsx([("Új Diák", "uj.diak", "9.B")]))
         assert r.status_code == 422 and r.json()["detail"]["errors"][0]["code"] == "users.import_group_out_of_scope"
         assert names(await admin.get(U, params={"q": "uj.diak"})) == set()
-    assert await audit_buildings("core.user.import") == [[A]]
+        # ... and another building's class of the same name is not theirs: A gets its own 9.A
+        r = await post_import(m, xlsx([("Régi Diák", "regi.diak", "9.A")]))
+        assert r.status_code == 200 and r.json()["groups_created"] == ["9.A"], r.text
+    nine_a = sorted(g["building_ids"] for g in (await admin.get(G)).json() if g["name"] == "9.A")
+    assert nine_a == sorted([[A], [B]])
+    assert await audit_buildings("core.user.import") == [[A], [A]]
 
 
 async def test_manager_import_may_pick_a_subset_of_their_buildings(app, admin):
@@ -524,9 +530,9 @@ async def test_limited_reader_sees_only_own_groups_of_a_user(app, admin):
         assert got(r) == ["ga", "gab"]
     async with login_scoped(app, "tchA", [{"role": "teacher", "building_id": A}]) as t:
         assert got(await t.get(f"{U}/{uid}")) == ["ga", "gab"]
-    # a room teacher reads school-wide (legacy): unchanged
+    # a room teacher reads as a teacher of the room's building
     async with login_scoped(app, "tchRoom", [{"role": "teacher", "room_id": a1}]) as t:
-        assert got(await t.get(f"{U}/{uid}")) == everything
+        assert got(await t.get(f"{U}/{uid}")) == ["ga", "gab"]
 
 
 async def test_limited_reader_sees_only_own_teachers_and_members_of_a_group(app, admin):
@@ -556,10 +562,82 @@ async def test_limited_reader_sees_only_own_teachers_and_members_of_a_group(app,
         r = await m.patch(f"{G}/{ga['id']}", json={"description": "d"})
         assert teachers(r.json()) == ["tA"] and r.json()["member_count"] == 1
     assert teachers((await admin.get(f"{G}/{ga['id']}")).json()) == ["tA", "tB", "tOrg"]
-    # a building teacher is limited the same way; a room teacher (org-wide reader) sees all
+    # a building teacher is limited the same way, and so is a teacher of a room of the building
     async with login_scoped(app, "tchA", [{"role": "teacher", "building_id": A}]) as t:
         one = (await t.get(f"{G}/{ga['id']}")).json()
         assert teachers(one) == ["tA"] and one["member_count"] == 1
     async with login_scoped(app, "tchRoom", [{"role": "teacher", "room_id": a1}]) as t:
         one = (await t.get(f"{G}/{ga['id']}")).json()
-        assert teachers(one) == ["tA", "tB", "tOrg"] and one["member_count"] == 3
+        assert teachers(one) == ["tA"] and one["member_count"] == 1
+
+
+async def test_a_room_teacher_made_by_a_manager_reads_only_that_building(app, admin):
+    """A manager may make teachers in the rooms of their building: signing in as one must not open the other
+    buildings' users, groups, policies and buildings."""
+    A, B, a1, b1, users = await school(admin)
+    gb = (await admin.post(G, json={"name": "gb", "building_ids": [B]})).json()
+    ga = (await admin.post(G, json={"name": "ga", "building_ids": [A]})).json()
+    pb = (await admin.post("/api/v1/policies", json={"kind": "classroom", "name": "pb", "data": {}, "building_id": B})).json()
+    async with login_scoped(app, "mgrA", [{"role": "manager", "building_id": A}]) as m:
+        r = await m.post(U, json={"username": "x", "password": "Mgr-Chosen-Pw-1", "roles": [{"role": "teacher", "room_id": a1}]})
+        assert r.status_code == 201, r.text
+    async with make_client(app) as x:
+        r = await x.post("/api/v1/auth/login", json={"username": "x", "password": "Mgr-Chosen-Pw-1"})
+        assert r.status_code == 200, r.text
+        r = await x.post("/api/v1/auth/password", json={"current_password": "Mgr-Chosen-Pw-1", "new_password": "Own-Pw-of-x-2"})
+        assert r.status_code == 204, r.text
+        seen = names(await x.get(U))
+        assert {"sA", "both", "tRoom", "x"} <= seen and not seen & {"sB", "org", "orphan"}
+        assert (await x.get(f"{U}/{users['sB']['id']}")).status_code == 404
+        assert [g["name"] for g in (await x.get(G)).json()] == ["ga"]
+        assert (await x.get(f"{G}/{gb['id']}")).status_code == 404 and (await x.get(f"{G}/{ga['id']}")).status_code == 200
+        assert [b["id"] for b in (await x.get("/api/v1/buildings")).json()] == [A]
+        assert pb["id"] not in {p["id"] for p in (await x.get("/api/v1/policies")).json()}
+        me = (await x.get("/api/v1/auth/me")).json()
+        assert "core.users.read" not in me["permissions"] and me["building_permissions"][A]
+        assert me["room_buildings"][a1] == A and b1 not in me["room_buildings"]
+
+
+async def test_a_token_gives_and_manages_only_roles_within_its_own_permissions(app, admin):
+    """A users-and-groups sync token may create and manage students and guests (they bring no permission), but
+    not staff: a sign-in to a manager or teacher it made, or whose password it reset, would reach further than the
+    token itself. A token that holds a role's permissions keeps giving it."""
+    A, B, a1, *_ = await school(admin)
+    manager = await mk(admin, "boss", [{"role": "manager", "building_id": A}])
+    teacher = await mk(admin, "teach", [{"role": "teacher"}])
+    student = await mk(admin, "stud", [{"role": "student"}])
+    sync = ["core.users.read", "core.users.write", "core.groups.read", "core.groups.write"]
+    narrow = (await admin.post("/api/v1/tokens", json={"name": "sis", "permissions": sync})).json()
+    async with make_client(app) as c:
+        c.headers["authorization"] = f"Bearer {narrow['token']}"
+        for roles in ([{"role": "manager", "building_id": A}], [{"role": "teacher"}], [{"role": "teacher", "room_id": a1}]):
+            r = await c.post(U, json={"username": "takeover", "password": "Token-Chosen-Pw-1", "roles": roles})
+            assert r.status_code == 403 and r.json()["code"] == "users.role_not_grantable", roles
+        r = await c.post(U, json={"username": "new.student", "roles": [{"role": "student", "building_id": B}]})
+        assert r.status_code == 201, r.text
+        # staff accounts are out of its reach: no password reset, no edit, no role change, no delete
+        for target in (manager, teacher):
+            r = await c.post(f"{U}/{target['id']}/password", json={"password": "Token-Chosen-Pw-2"})
+            assert r.status_code == 403 and r.json()["code"] == "users.typed_password_admin_only"
+            r = await c.post(f"{U}/{target['id']}/password", json={})
+            assert r.status_code == 403 and r.json()["code"] == "users.not_editable"
+            assert (await c.patch(f"{U}/{target['id']}", json={"display_name": "x"})).status_code == 403
+            assert (await c.delete(f"{U}/{target['id']}")).status_code == 403
+            assert (await c.get(f"{U}/{target['id']}")).json()["can_edit"] is False
+        r = await c.put(f"{U}/{student['id']}/roles", json=[{"role": "teacher"}])
+        assert r.status_code == 403 and r.json()["code"] == "users.role_not_grantable"
+        # students stay its own
+        assert (await c.post(f"{U}/{student['id']}/password", json={})).status_code == 200
+        assert (await c.patch(f"{U}/{student['id']}", json={"display_name": "Stu"})).status_code == 200
+    # A token that also holds every permission of the teacher role may still give it.
+    perms = app.state.registry.role_permissions("teacher")
+    assert "core.devices.read" in perms
+    wide = (await admin.post("/api/v1/tokens", json={"name": "sis-staff", "permissions": sorted({*sync, *perms})})).json()
+    async with make_client(app) as c:
+        c.headers["authorization"] = f"Bearer {wide['token']}"
+        r = await c.post(U, json={"username": "new.teacher", "roles": [{"role": "teacher"}]})
+        assert r.status_code == 201, r.text
+        assert (await c.post(f"{U}/{teacher['id']}/password", json={})).status_code == 200
+        r = await c.post(U, json={"username": "new.manager", "roles": [{"role": "manager", "building_id": A}]})
+        assert r.status_code == 403 and r.json()["code"] == "users.role_not_grantable"
+        assert (await c.post(f"{U}/{manager['id']}/password", json={})).status_code == 403

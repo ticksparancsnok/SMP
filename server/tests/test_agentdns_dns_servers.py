@@ -53,7 +53,8 @@ async def test_defaults_and_normalisation(admin):
     r = await put(admin, dns_primary="2001:DB8::1", dns_secondary="[2001:db8::2]:5353", unfiltered_upstream="[fd00::53]")
     assert (r.json()["dns_primary"], r.json()["dns_secondary"], r.json()["unfiltered_upstream"]) == (
         "[2001:db8::1]:53", "[2001:db8::2]:5353", "[fd00::53]:53")
-    assert (await put(admin)).json()["dns_primary"] == ""  # empty = default
+    assert (await put(admin)).json()["dns_primary"] == "[2001:db8::1]:53"  # left out: kept
+    assert (await put(admin, dns_primary="", dns_secondary="")).json()["dns_primary"] == ""  # empty = default
 
 
 def test_parse_dns_server():
@@ -115,12 +116,12 @@ async def test_the_sinkhole_gets_them_with_the_lists(app, admin, pushed):
     assert pushed and pushed[-1]["upstreams"] == ["10.0.0.5:53", "[2001:db8::2]:5353"]  # [v6]:port is what Go's SplitHostPort wants
     assert "entries" in pushed[-1] and "blockPageLanguage" in pushed[-1]
 
-    await put(admin, dns_primary="10.0.0.5")
+    await put(admin, dns_primary="10.0.0.5", dns_secondary="")
     await app.state.bus.drain()
     assert pushed[-1]["upstreams"] == ["10.0.0.5:53"]
 
     n = len(pushed)
-    await put(admin)
+    await put(admin, dns_primary="", dns_secondary="")
     await app.state.bus.drain()
     assert len(pushed) == n + 1 and "upstreams" not in pushed[-1]  # cleared: back to the sinkhole's default
 

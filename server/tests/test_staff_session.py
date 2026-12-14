@@ -213,11 +213,11 @@ async def test_lock_skips_staff_sessions(app, admin):
 
         r = await t.post(f"/api/v1/classroom/rooms/{room['id']}/lock", json={"message": "Quiet"})
         assert r.status_code == 200, r.text
-        assert r.json() == {"locked": [ids["LabA-PC2"]], "skipped": 1}
+        assert r.json() == {"locked": [ids["LabA-PC2"]], "skipped": 1, "unsupported": 0}
 
         # every chosen PC skipped: nothing locked, but the audit entry is written and says why
         r = await t.post(f"/api/v1/classroom/rooms/{room['id']}/lock", json={"device_ids": [ids["LabA-PC1"]]})
-        assert r.json() == {"locked": [ids["LabA-PC2"]], "skipped": 1}
+        assert r.json() == {"locked": [ids["LabA-PC2"]], "skipped": 1, "unsupported": 0}
 
     entries = (await admin.get("/api/v1/audit", params={"action": "classroom.lock"})).json()
     locks = sorted((e for e in entries if e["action"] == "classroom.lock"), key=lambda e: e["id"])
@@ -243,7 +243,7 @@ async def test_stored_lock_survives_a_staff_session_and_unlock_is_unchanged(app,
         assert row["staff_session"] is True and row["locked"] is True  # the lock is stored, just not in effect
         assert "lock" not in await config_of(app, pc)
         r = await t.post(f"/api/v1/classroom/rooms/{room['id']}/unlock", json={})
-        assert r.json() == {"locked": [], "skipped": 0}  # unlock works as before
+        assert r.json() == {"locked": [], "skipped": 0, "unsupported": 0}  # unlock works as before
         await set_flag(pc, False)
         assert "lock" not in await config_of(app, pc)
 
@@ -515,6 +515,28 @@ async def test_local_admin_is_staff_only_with_the_setting_on_and_the_agent_sayin
     await set_local_admins(admin, False)
     await app.state.bus.drain()
     await pc.heartbeat(user="pcadmin", user_sid=local, user_local_admin=True)
+    assert await staff_flag(pc) is False
+
+
+async def test_an_edit_of_some_user_keeps_a_local_admins_staff_flag(app, admin, monkeypatch):
+    """A local administrator's SID looks like a domain SID and belongs to nobody: the re-check after a user change keeps
+    what the PC's last heartbeat reported instead of clearing the flag until the next heartbeat."""
+    room, (pc,) = await setup_room(app, admin, n=1)
+    await set_exemption(admin, True)
+    await set_local_admins(admin, True)
+    await app.state.bus.drain()
+    FakeDirectory(monkeypatch, {})
+    await pc.heartbeat(user="pcadmin", user_sid="S-1-5-21-9-8-7-1001", user_local_admin=True)
+    assert await staff_flag(pc) is True
+    uid = await make_user(admin, "dom.someone", "student")
+    r = await admin.put(f"/api/v1/users/{uid}/roles", json=[{"role": "teacher"}])
+    assert r.status_code == 200, r.text
+    await app.state.bus.drain()
+    assert await staff_flag(pc) is True
+    # the setting switched off: the re-check (and the next heartbeat) clear it as before
+    await set_local_admins(admin, False)
+    await app.state.bus.drain()
+    await pc.heartbeat(user="pcadmin", user_sid="S-1-5-21-9-8-7-1001", user_local_admin=True)
     assert await staff_flag(pc) is False
 
 

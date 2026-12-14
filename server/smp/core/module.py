@@ -67,8 +67,8 @@ class Permission:
     # - neither ("building-level", the admin-type powers: users, groups, devices...):
     #   from a building-scoped role it applies only inside that building and the
     #   handler must check it per building/room; requiring it org-wide
-    #   (`require(perm)`) denies such holders (fail-closed). A room-scoped role keeps
-    #   granting it org-wide (the legacy teacher behaviour).
+    #   (`require(perm)`) denies such holders (fail-closed). A room-scoped role gives
+    #   it inside the room's building (org-wide only for a room in no building).
     room_scoped: bool = False
     org_wide: bool = False
 
@@ -152,7 +152,14 @@ class Module:
 
     async def validate_settings(self, db: AsyncSession, org_id: uuid.UUID, body: dict[str, Any]) -> None:  # noqa: B027
         """Checks on a raw settings body that need the database (e.g. other units), before the model
-        fills in defaults. Raise AppError(422, ...) to refuse. Default: nothing to check."""
+        fills in defaults. `body` is what was sent over the stored settings (a field left out keeps
+        its stored value). Raise AppError(422, ...) to refuse. Default: nothing to check."""
+
+    async def check_assignment(  # noqa: B027 - optional hook
+        self, db: AsyncSession, org_id: uuid.UUID, kind: str, *, schedule_id: uuid.UUID | None, ends_at: datetime | None
+    ) -> None:
+        """Called on every module before a policy of `kind` is assigned (with this schedule / end), so a module can
+        refuse an assignment that would break another feature: raise AppError(422, ...). Default: nothing."""
 
     async def agent_config(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:
         """This module's section of a device agent's config (see modules/agent). Return
@@ -172,6 +179,16 @@ class Module:
         the domain first); the device then stays ACTIVE with `retiring_at` set until the module finishes it.
         Only called while the module is on for the unit. May change the session; the caller commits.
         Default: nothing to wait for."""
+        return False
+
+    async def device_removing(self, db: AsyncSession, device: Device) -> None:  # noqa: B027
+        """The device is about to be deleted (every module is asked, on or off, before its rows go). Pick up what
+        you will need once it is gone. May change the session; the caller commits. Must not raise. Default: nothing."""
+
+    async def uninstall_blocked(self, db: AsyncSession, device: Device) -> bool:
+        """The admin asked this device's agent to uninstall (`uninstall_requested_at`). Return True while the module
+        needs the PC first (e.g. it still has to leave the domain): the agent is not told to uninstall yet.
+        Asked of every module, on or off. Default: no."""
         return False
 
     async def feature_available(self, db: AsyncSession, org: Organization) -> str | None:  # noqa: B027

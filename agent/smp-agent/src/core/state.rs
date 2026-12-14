@@ -7,9 +7,16 @@
 //! Windows: C:\ProgramData\SMP\agent.json, readable only by SYSTEM and administrators,
 //! the key encrypted with DPAPI for this Windows installation (platform/win/security.rs).
 //! Elsewhere (development): a 0600 file.
+//!
+//! `write_file` and `read_file` are how every state file of the agent is written and read
+//! back: flushed to the disk before it replaces the old one, with a copy (`.bak`) to fall
+//! back to if a power cut damages the file anyway. Losing agent.json would mean a new
+//! identity: the PC would have to be approved again.
 
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD;
@@ -110,25 +117,108 @@ impl State {
         Identity::from_secret(&secret)
     }
 
+    /// None: there is no agent.json (not set up yet, or deleted to move the PC). A damaged
+    /// one is replaced by its backup (`read_file`); without a usable backup it's an error.
     pub fn load(path: &Path) -> Result<Option<Self>> {
-        match std::fs::read(path) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))?)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-        }
+        read_file(path, |bytes| Ok(serde_json::from_slice(bytes)?))
     }
 
-    /// Write atomically (temp file + rename): a power cut can't leave half a file.
+    /// Written with `write_file`: a power cut leaves the old or the new state, and a backup.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        platform::restrict_file(&tmp)?;
-        std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
-        Ok(())
+        write_file(path, &serde_json::to_vec_pretty(self)?)
     }
+}
+
+/// Write a state file: into a temporary file of its own (two writers never share one),
+/// flushed to the disk, readable by SYSTEM/administrators only, then renamed over `path`.
+/// The same content goes to `<path>.bak` first, so one of the two is always whole.
+pub fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    replace(&backup_path(path), bytes)?;
+    replace(path, bytes)
+}
+
+/// Read a state file written by `write_file`. None: it doesn't exist (the backup isn't
+/// used then: deleting the file is how a state is thrown away). When `parse` refuses it
+/// (damaged, e.g. zeroed by a power cut), the backup is used instead: the damaged file is
+/// moved aside (`<path>.damaged`, never deleted) and the backup put in its place.
+pub fn read_file<T>(path: &Path, parse: impl Fn(&[u8]) -> Result<T>) -> Result<Option<T>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let damage = match parse(&bytes) {
+        Ok(value) => {
+            if !backup_path(path).exists() {
+                // a file from before backups were kept: start keeping one
+                if let Err(e) = replace(&backup_path(path), &bytes) {
+                    log::warn!("couldn't make a backup of {}: {e:#}", path.display());
+                }
+            }
+            return Ok(Some(value));
+        }
+        Err(e) => e,
+    };
+    let backup = backup_path(path);
+    let restored = std::fs::read(&backup).map_err(anyhow::Error::from).and_then(|b| parse(&b).map(|v| (v, b)));
+    let Ok((value, good)) = restored else {
+        return Err(damage).with_context(|| format!("reading {} (and it has no usable backup)", path.display()));
+    };
+    log::warn!("{} is damaged ({damage:#}); using its backup, the damaged file is kept as .damaged", path.display());
+    let _ = set_aside(path);
+    if let Err(e) = replace(path, &good) {
+        log::warn!("couldn't put the backup of {} back: {e:#}", path.display());
+    }
+    Ok(Some(value))
+}
+
+/// Throw a state file away (its backup with it). The error of removing the file itself is
+/// returned (NotFound included), the backup's is not.
+pub fn remove_file(path: &Path) -> std::io::Result<()> {
+    let removed = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(backup_path(path));
+    removed
+}
+
+/// Move a file `read_file` couldn't use at all (not even its backup) out of the way, as
+/// `<path>.damaged`: kept for someone to look at, never deleted.
+pub fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let damaged = with_suffix(path, ".damaged");
+    std::fs::rename(path, &damaged)?;
+    Ok(damaged)
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    with_suffix(path, ".bak")
+}
+
+/// `agent.json` -> `agent.json<suffix>`
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Temporary file (named after this process and a counter), flushed, renamed over `path`.
+fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = with_suffix(path, &format!(".{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let written = (|| -> Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?; // on the disk before the rename makes it the file
+        drop(file);
+        platform::restrict_file(&tmp)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("writing {}", path.display()))
 }
 
 pub fn default_path() -> PathBuf {
@@ -153,6 +243,48 @@ mod tests {
         assert_eq!(loaded.device_id.as_deref(), Some("abc"));
         assert_eq!(loaded.identity().unwrap().fingerprint(), id.fingerprint());
         assert!(State::load(&dir.path().join("missing.json")).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_damaged_state_file_is_replaced_by_its_backup_and_kept_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.json");
+        let id = Identity::generate();
+        let mut state = State::new("https://smp.example", &id).unwrap();
+        state.device_id = Some("abc".into());
+        state.save(&path).unwrap();
+        assert!(dir.path().join("agent.json.bak").exists());
+
+        std::fs::write(&path, vec![0u8; 300]).unwrap(); // what a power cut can leave
+        let loaded = State::load(&path).unwrap().unwrap();
+        assert_eq!((loaded.device_id.as_deref(), loaded.identity().unwrap().fingerprint()), (Some("abc"), id.fingerprint()));
+        assert_eq!(std::fs::read(dir.path().join("agent.json.damaged")).unwrap(), vec![0u8; 300], "kept, not deleted");
+        assert_eq!(State::load(&path).unwrap().unwrap().device_id.as_deref(), Some("abc"), "the file itself is good again");
+
+        // both damaged: an error, and nothing is thrown away
+        std::fs::write(&path, b"{").unwrap();
+        std::fs::write(dir.path().join("agent.json.bak"), b"").unwrap();
+        assert!(State::load(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+
+        // deleted on purpose (to move the PC to another server): the backup isn't brought back
+        state.save(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(State::load(&path).unwrap().is_none());
+        // no temporary files are left behind
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_state_file_from_before_backups_gets_one_when_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.json");
+        State::new("https://smp.example", &Identity::generate()).unwrap().save(&path).unwrap();
+        std::fs::remove_file(dir.path().join("agent.json.bak")).unwrap();
+        State::load(&path).unwrap().unwrap();
+        assert_eq!(std::fs::read(dir.path().join("agent.json.bak")).unwrap(), std::fs::read(&path).unwrap());
     }
 
     #[test]

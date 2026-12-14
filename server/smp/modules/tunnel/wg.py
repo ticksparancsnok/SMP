@@ -18,6 +18,7 @@ import binascii
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -93,10 +94,29 @@ class PeerStat:
 
 
 @dataclass(frozen=True)
+class GatewayPorts:
+    """How the gateway container is published (status.json "ports"; older gateways don't write it)."""
+
+    lan: int | None = None  # SMP_WG_PORT: the UDP port on the school network
+    public_udp: int | None = None  # SMP_WG_PUBLIC_UDP_PORT: the VPS port frpc forwards to the gateway, if any
+    route: str | None = None  # "frp" (public UDP goes through frpc), "direct" (the router forwards it) or "local" (no public route)
+
+
+@dataclass(frozen=True)
 class GatewayStatus:
     public_key: str | None = None
     updated: int = 0
     peers: dict[str, PeerStat] = field(default_factory=dict)
+    ports: GatewayPorts | None = None  # None: an older gateway that does not tell
+
+
+# The gateway rewrites status.json every 10 s; one that has not for this long is not running (or is stuck).
+STALE_AFTER_S = 60
+
+
+def is_running(status: GatewayStatus, now: float | None = None) -> bool:
+    """The gateway has told its key and kept its status.json fresh."""
+    return status.public_key is not None and (time.time() if now is None else now) - status.updated <= STALE_AFTER_S
 
 
 _cache: tuple[tuple[int, int, int], GatewayStatus] | None = None
@@ -105,6 +125,17 @@ _warned_for: tuple[int, int, int] | None = None
 
 def _int(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _port(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535 else None
+
+
+def _parse_ports(raw: object) -> GatewayPorts | None:
+    if not isinstance(raw, dict):
+        return None
+    route = raw.get("route")
+    return GatewayPorts(_port(raw.get("lan")), _port(raw.get("public_udp")), route if isinstance(route, str) else None)
 
 
 def _parse_status(doc: object) -> GatewayStatus:
@@ -116,7 +147,9 @@ def _parse_status(doc: object) -> GatewayStatus:
         for key, stat in raw_peers.items():
             if isinstance(stat, dict) and (norm := normalize_public_key(key)) is not None:
                 peers[norm] = PeerStat(_int(stat.get("last_handshake")), _int(stat.get("rx")), _int(stat.get("tx")))
-    return GatewayStatus(normalize_public_key(doc.get("gateway_public_key")), _int(doc.get("updated")), peers)
+    return GatewayStatus(
+        normalize_public_key(doc.get("gateway_public_key")), _int(doc.get("updated")), peers, _parse_ports(doc.get("ports"))
+    )
 
 
 def read_status() -> GatewayStatus:

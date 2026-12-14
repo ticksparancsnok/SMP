@@ -149,6 +149,11 @@ impl Capability for Dns {
         "agentdns"
     }
 
+    /// The server sends `allow_only` only to an agent that has this marker.
+    fn features(&self) -> &'static [&'static str] {
+        &["dns_allow_only"]
+    }
+
     /// The server's answer for this PC. Only an answer that really came from the server
     /// gets here (see `suspend` for the other case), so a missing or disabled section
     /// means "no resolver": dns.json is removed. A section we can't use leaves dns.json

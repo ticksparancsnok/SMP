@@ -170,18 +170,27 @@ async def test_teachers_and_students(school):
     async with db.sessionmaker()() as s:
         org_teacher = await school.user(s, "t_org", ("teacher", None, None))
         room_teacher = await school.user(s, "t_room", ("teacher", school.a1, None))
+        loose_teacher = await school.user(s, "t_loose", ("teacher", school.loose, None))
         bld_teacher = await school.user(s, "t_bld", ("teacher", None, A))
         student = await school.user(s, "s_org", ("student", None, None))
         bld_student = await school.user(s, "s_bld", ("student", None, A))
     assert org_teacher.can(USERS_READ)
     assert org_teacher.can(LOCK) and org_teacher.can(LOCK, room_id=school.b1.id)  # org-wide: every room
     assert org_teacher.rooms_with(LOCK) is None
-    # a room teacher: unchanged legacy behaviour (room-scoped perms for the room, the rest org-wide)
+    # a room teacher: room-scoped perms for the room, school-wide data org-wide, and the building-level reads
+    # (users, groups, policies, buildings) only in the room's building: no way to another building's data
     assert room_teacher.can(LOCK, room_id=school.a1.id) and not room_teacher.can(LOCK, room_id=school.a2.id)
     assert not room_teacher.can(LOCK)
-    assert room_teacher.can(USERS_READ) and room_teacher.can(DNS_WRITE)
+    assert not room_teacher.can(USERS_READ) and room_teacher.can(USERS_READ, building_id=A.id)
+    assert not room_teacher.can(USERS_READ, building_id=school.B.id)
+    assert room_teacher.can(USERS_READ, room_id=school.a2.id) and not room_teacher.can(USERS_READ, room_id=school.b1.id)
+    assert room_teacher.buildings_with(USERS_READ) == {A.id} and room_teacher.can(DNS_WRITE)
     assert room_teacher.rooms_with(LOCK) == {school.a1.id}
-    assert room_teacher.building_perms == {} and room_teacher.room_buildings == {}
+    assert set(room_teacher.building_perms) == {A.id} and not room_teacher.can_anywhere(DEVICES_WRITE)
+    assert room_teacher.scope_building_ids == set()
+    # ... a room in no building has no building to keep them in: they stay org-wide (as before)
+    assert loose_teacher.can(LOCK, room_id=school.loose.id) and not loose_teacher.can(LOCK, room_id=school.a1.id)
+    assert loose_teacher.can(USERS_READ) and loose_teacher.building_perms == {} and loose_teacher.room_buildings == {}
     # a building teacher: room-scoped perms for the building's rooms, school-wide data, no org-wide reads
     assert bld_teacher.can(LOCK, room_id=school.a2.id) and not bld_teacher.can(LOCK, room_id=school.b1.id)
     assert not bld_teacher.can(USERS_READ) and bld_teacher.can(USERS_READ, building_id=A.id)
@@ -322,7 +331,7 @@ def test_migration_0017_buildings_roundtrip():
     _alembic("upgrade", "0016_agent_capabilities")
 
     org1, org2 = uuid.uuid4(), uuid.uuid4()
-    rooms = {name: uuid.uuid4() for name in ("r_main1", "r_main2", "r_none", "r_annex", "r_other_org")}
+    rooms = {name: uuid.uuid4() for name in ("r_main1", "r_main2", "r_main3", "r_none", "r_annex", "r_other_org")}
     user = uuid.uuid4()
 
     async def seed(c):
@@ -331,6 +340,7 @@ def test_migration_0017_buildings_roundtrip():
         for name, building, org in (
             ("r_main1", " Main ", org1),
             ("r_main2", "Main", org1),
+            ("r_main3", "main", org1),  # the same building in another case: one building, spelled as most rooms do
             ("r_none", "", org1),
             ("r_annex", "Annex", org1),
             ("r_other_org", "Main", org2),
@@ -363,6 +373,7 @@ def test_migration_0017_buildings_roundtrip():
         assert linked == {
             "r_main1": by[(org1, "Main")],
             "r_main2": by[(org1, "Main")],
+            "r_main3": by[(org1, "Main")],
             "r_none": None,
             "r_annex": by[(org1, "Annex")],
             "r_other_org": by[(org2, "Main")],
@@ -387,7 +398,8 @@ def test_migration_0017_buildings_roundtrip():
 
     async def check_down(c):
         text_of = {r["name"]: r["building"] for r in await c.fetch("SELECT name, building FROM rooms")}
-        assert text_of == {"r_main1": "Main", "r_main2": "Main", "r_none": "", "r_annex": "Annex", "r_other_org": "Main"}
+        assert text_of == {"r_main1": "Main", "r_main2": "Main", "r_main3": "Main", "r_none": "", "r_annex": "Annex",
+                           "r_other_org": "Main"}
         assert await c.fetchval("SELECT count(*) FROM role_assignments") == 1  # the building-scoped one is gone
         assert not await c.fetchval("SELECT to_regclass('buildings')")
         names = sorted(r["name"] for r in await c.fetch("SELECT name FROM policies"))

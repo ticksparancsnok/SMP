@@ -47,6 +47,10 @@ pub const RESTART_GRACE: Duration = Duration::from_secs(30);
 pub const RESTART_MESSAGE: &str = "SMP: this computer restarts now to finish joining the school domain.";
 pub const LEAVE_RESTART_MESSAGE: &str = "SMP: this computer restarts now to finish leaving the school domain.";
 
+/// The server's states for a PC in our domain: a PC that is in a workgroup reports itself
+/// failed, without them it would wait for join data that never comes.
+const SERVER_HAS_IT_JOINED: [&str; 3] = ["joined", "joined_pending_reboot", "trust_broken"];
+
 /// The note of the waiting join, or (`leave`) of the waiting leave.
 fn waiting_slot(saved: &mut Saved, leave: bool) -> &mut Option<Pending> {
     if leave {
@@ -68,6 +72,19 @@ struct Status {
 /// An older server never sends the transition and nothing changes there.
 fn retry_requested(old: &DomainConfig, new: &DomainConfig) -> bool {
     new.leave && old.server_state.as_deref() == Some("leave_failed") && new.server_state.as_deref() == Some("leaving")
+}
+
+/// A join or leave that was just applied and waits for its restart.
+pub(super) fn pending_now(backend: &dyn DomainBackend, domain: &str) -> Pending {
+    let unix = backend.unix_now();
+    let uptime = backend.uptime().unwrap_or_default();
+    Pending {
+        domain: domain.to_string(),
+        uptime_s: uptime.as_secs(),
+        boot_unix: unix.saturating_sub(uptime.as_secs()),
+        joined_unix: unix,
+        restart_requested: false,
+    }
 }
 
 pub struct Engine {
@@ -166,7 +183,8 @@ impl Engine {
                 return FAIL_MIN;
             }
         };
-        let saved = self.store.load();
+        let mut saved = self.store.load();
+        self.remember_ours(config, &membership, &mut saved);
         let had_pending = saved.pending.is_some();
         let waiting = saved.pending.clone().filter(|p| !self.restarted(p));
         match membership {
@@ -192,7 +210,8 @@ impl Engine {
                     self.restart_step(now, saved, false)
                 }
                 (None, true) => {
-                    self.finish_pending(saved);
+                    // The join didn't take: this agent is not what joined the PC.
+                    self.finish_pending(Saved { joined_domain: None, joined_netbios: None, ..saved });
                     self.set(
                         State::Failed,
                         None,
@@ -213,7 +232,7 @@ impl Engine {
     fn finish_pending(&mut self, mut saved: Saved) {
         saved.pending = None;
         if let Err(e) = self.store.save(&saved) {
-            log::warn!("domain: can't update domainjoin.json: {e}");
+            log::warn!("domain: can't update domainjoin.json: {e:#}");
         }
     }
 
@@ -255,6 +274,14 @@ impl Engine {
             return SLOW;
         }
         if !config.blob {
+            if config.server_state.as_deref().is_some_and(|s| SERVER_HAS_IT_JOINED.contains(&s)) {
+                // Not in the domain, but the server has it there (the PC was reinstalled from an
+                // image and approved as the same device, or someone took it out by hand): say so.
+                // The server then makes new join data for it, with its account.
+                self.set(State::Failed, None, Some(
+                    "this computer is not in the domain, although SMP has it there (reinstalled, or taken out of the domain by hand?)".into()));
+                return SLOW;
+            }
             if self.status.as_ref().is_none_or(|s| s.state != State::Failed) {
                 self.status = None; // waiting for the server; nothing to report
             }
@@ -297,20 +324,19 @@ impl Engine {
         }
         log::info!("domain: joined {} (offline join applied); the computer needs a restart", config.domain);
         let unix = self.backend.unix_now();
-        let uptime = self.backend.uptime().unwrap_or_default();
-        let pending = Pending {
-            domain: config.domain.clone(),
-            uptime_s: uptime.as_secs(),
-            boot_unix: unix.saturating_sub(uptime.as_secs()),
-            joined_unix: unix,
-            restart_requested: false,
-        };
+        let pending = pending_now(self.backend.as_ref(), &config.domain);
         // A new join ends any leave that was waiting: its note must not outlive it.
-        let saved = Saved { pending: Some(pending), last_join_unix: Some(unix), leave_pending: None };
+        let saved = Saved {
+            pending: Some(pending),
+            last_join_unix: Some(unix),
+            leave_pending: None,
+            joined_domain: Some(config.domain.clone()),
+            joined_netbios: config.netbios.clone(),
+        };
         if let Err(e) = self.store.save(&saved) {
             // Without the note an agent restart before the PC restarts would not know it
             // still has to restart; Windows' own state (NetGetJoinInformation) mostly shows it.
-            log::warn!("domain: can't write domainjoin.json: {e}");
+            log::warn!("domain: can't write domainjoin.json: {e:#}");
         }
         if let Err(e) = self.backend.wait_for_network_at_logon() {
             log::warn!("domain: can't set 'always wait for the network at logon': {e:#}");
@@ -331,7 +357,8 @@ impl Engine {
                 return FAIL_MIN;
             }
         };
-        let saved = self.store.load();
+        let mut saved = self.store.load();
+        self.remember_ours(config, &membership, &mut saved);
         let waiting = saved.leave_pending.clone().filter(|p| !self.restarted(p));
         let ours = match &membership {
             Membership::Domain(joined) if !config.is_ours(joined) => {
@@ -358,8 +385,8 @@ impl Engine {
         if !ours {
             // A workgroup: done, whether it was always one or the restart just made it one.
             // The notes of a join or leave that is over are dropped (the join time stays).
-            if saved.pending.is_some() || saved.leave_pending.is_some() {
-                self.save_saved(&Saved { pending: None, leave_pending: None, ..saved });
+            if saved.pending.is_some() || saved.leave_pending.is_some() || saved.joined_domain.is_some() {
+                self.save_saved(&Saved { pending: None, leave_pending: None, joined_domain: None, joined_netbios: None, ..saved });
             }
             self.set(State::Left, None, None);
             return SLOW;
@@ -378,15 +405,7 @@ impl Engine {
             return self.back_off(now, State::LeaveFailed, format!("leaving the domain failed: {e:#}"));
         }
         log::info!("domain: left {} (unjoined locally); the computer needs a restart", config.domain);
-        let unix = self.backend.unix_now();
-        let uptime = self.backend.uptime().unwrap_or_default();
-        let pending = Pending {
-            domain: config.domain.clone(),
-            uptime_s: uptime.as_secs(),
-            boot_unix: unix.saturating_sub(uptime.as_secs()),
-            joined_unix: unix,
-            restart_requested: false,
-        };
+        let pending = pending_now(self.backend.as_ref(), &config.domain);
         // Written before anything else: an agent restart before the PC restarts must not
         // unjoin again, nor report "left" while Windows still says domain.
         self.save_saved(&Saved { leave_pending: Some(pending), ..saved });
@@ -396,9 +415,19 @@ impl Engine {
         SOON
     }
 
+    /// The server only sends the domain section for SMP's own DC, so a PC that is a member of
+    /// it is SMP's, whichever agent build joined it: remember that for a manual uninstall.
+    fn remember_ours(&self, config: &DomainConfig, membership: &Membership, saved: &mut Saved) {
+        if matches!(membership, Membership::Domain(d) if config.is_ours(d)) && saved.joined_domain.is_none() {
+            saved.joined_domain = Some(config.domain.clone());
+            saved.joined_netbios = config.netbios.clone();
+            self.save_saved(saved);
+        }
+    }
+
     fn save_saved(&self, saved: &Saved) {
         if let Err(e) = self.store.save(saved) {
-            log::warn!("domain: can't update domainjoin.json: {e}");
+            log::warn!("domain: can't update domainjoin.json: {e:#}");
         }
     }
 
@@ -443,7 +472,7 @@ impl Engine {
             p.restart_requested = true;
         }
         if let Err(e) = self.store.save(&with_flag) {
-            log::warn!("domain: can't write domainjoin.json: {e}");
+            log::warn!("domain: can't write domainjoin.json: {e:#}");
         }
         let message = if leave { LEAVE_RESTART_MESSAGE } else { RESTART_MESSAGE };
         match self.backend.restart(RESTART_GRACE, message) {

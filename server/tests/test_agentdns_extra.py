@@ -6,6 +6,7 @@
 path (agentdns/proxy.py blocked_answer, api.py query) and in the browsers' list of the agent config."""
 
 import uuid
+from datetime import UTC, datetime
 
 import dns.flags as dflags  # `dns` is also the fake resolver's fixture below
 import dns.message as dmsg
@@ -16,7 +17,7 @@ from sqlalchemy import select
 
 from smp.core import db
 from smp.core.models import Device, Organization
-from smp.modules.agentdns import BLOCK_TTL, extra_blocked
+from smp.modules.agentdns import BLOCK_TTL, extra_filter
 from smp.modules.agentdns.proxy import blocked_answer
 from smp.modules.dns.browser import BROWSER_LIST_MAX
 from tests.conftest import make_building
@@ -72,7 +73,7 @@ async def extra(admin, target_type: str, target_id: str | None, *domains: str, p
 async def test_the_policy_normalises_and_validates_the_domains(admin):
     r = await admin.post("/api/v1/policies", json={"kind": "dns", "name": "n", "data": {"blocked": [" Ads.Example.COM. ", "ads.example.com", "tiktok.com"]}})
     assert r.status_code == 201, r.text
-    assert r.json()["data"] == {"blocked": ["ads.example.com", "tiktok.com"]}
+    assert r.json()["data"] == {"mode": "block", "blocked": ["ads.example.com", "tiktok.com"], "allowed": []}
     for bad in (["com"], ["co.uk"], ["10.0.0.1"], ["*.example.com"], ["a b.example.com"], ["localhost"], [""]):
         r = await admin.post("/api/v1/policies", json={"kind": "dns", "name": "b", "data": {"blocked": bad}})
         assert r.status_code == 422, bad
@@ -90,17 +91,17 @@ def test_the_answer_is_the_sinkholes_block_answer():
         assert blocked_answer(q, blocked) == expected_block(q, "0.0.0.0")
     q = wire("example.com", "AAAA")
     assert blocked_answer(q, blocked) == expected_block(q, "::")
-    for rdtype in ("HTTPS", "SVCB"):  # an empty NOERROR, as the sinkhole does
+    for rdtype in ("HTTPS", "SVCB", "MX", "TXT", "NS", "CNAME", "ANY"):  # an empty NOERROR, as the sinkhole does
         q = wire("example.com", rdtype)
         assert blocked_answer(q, blocked) == expected_block(q, None)
     q = wire("example.com", rd=False)
     assert blocked_answer(q, blocked) == expected_block(q, "0.0.0.0")  # RD is copied
 
 
-def test_other_names_and_types_go_on_to_the_resolver():
+def test_other_names_go_on_to_the_resolver():
     blocked = frozenset({"example.com", "www.other.org"})
     for name, rdtype in (("example.org", "A"), ("notexample.com", "A"), ("com", "A"), ("other.org", "A"),
-                         ("example.com", "MX"), ("example.com", "TXT"), ("example.com", "NS")):
+                         ("example.org", "MX"), ("other.org", "TXT")):
         assert blocked_answer(wire(name, rdtype), blocked) is None, (name, rdtype)
     assert blocked_answer(wire("www.other.org"), blocked) is not None
     assert blocked_answer(b"\0" * 12, blocked) is None  # no question at all
@@ -208,11 +209,11 @@ async def test_a_switched_off_dns_module_ignores_the_lists(app, admin, dns):  # 
     assert await ask(agent) == expected_block(wire("example.com"), "0.0.0.0")
     async with db.sessionmaker()() as s:
         device = (await s.execute(select(Device).where(Device.agent_id == agent.fingerprint))).scalar_one()
-        assert await extra_blocked(s, device) == {"example.com"}
+        assert (await extra_filter(s, device)).blocked == {"example.com"}
         org = await s.get(Organization, device.org_id)
         assert org is not None
         org.disabled_modules = [*(org.disabled_modules or []), "dns"]  # the generic gate of effective_policies
-        assert await extra_blocked(s, device) == frozenset()
+        assert (await extra_filter(s, device)).blocked == frozenset()
         await s.rollback()
 
 
@@ -254,8 +255,64 @@ async def test_the_pcs_extra_domains_join_its_browser_list(app, admin):
     other_cfg = await config(app, in_other)
     assert cfg["agentdns"]["browser_blocklist"] == ["a-video.example", "z-games.example", "school.example"]
     assert other_cfg["agentdns"]["browser_blocklist"] == ["school.example"]
+    # the place's own names also on their own: the agent blocks aliases of them (the sinkhole doesn't know them)
+    assert cfg["agentdns"]["place_blocklist"] == ["a-video.example", "z-games.example"]
+    assert "place_blocklist" not in other_cfg["agentdns"]
     assert cfg["agentdns"]["lists_version"] != other_cfg["agentdns"]["lists_version"]
     assert len(cfg["agentdns"]["browser_blocklist"]) <= BROWSER_LIST_MAX
+
+
+@pytest.mark.usefixtures("no_sinkhole_sync")
+async def test_a_host_on_both_lists_is_sent_to_the_browsers_once(app, admin):
+    """The school blocks games.example without subdomains, the room with them: the agent refuses a list naming a host
+    twice ("x" and ".x"), so only the room's entry (the broader one) is sent."""
+    await configure(admin, lan_address="10.1.2.3")
+    await switch(admin, "org")
+    _, (lab,) = await make_building("B6", ["Lab"])
+    in_lab, _ = await pc(app, admin, lab)
+    for body in ({"domain": "games.example", "include_subdomains": False}, {"domain": "school.example"}):
+        assert (await admin.post("/api/v1/dns/blocklist", json=body)).status_code == 201
+    await extra(admin, "room", lab, "games.example")
+    await settle(app)
+    assert (await config(app, in_lab))["agentdns"]["browser_blocklist"] == ["games.example", "school.example"]
+
+
+def test_merge_extra_keeps_one_entry_per_host_and_the_agents_names():
+    from smp.modules.dns.browser import merge_extra
+
+    assert merge_extra({"b.example", "x.123"}, [".b.example", "a.example", "c.example"], 3) == (
+        ["b.example", "a.example", "c.example"], False)
+    assert merge_extra({"b.example"}, ["a.example", "c.example", "d.example"], 3) == (
+        ["b.example", "a.example", "c.example"], True)
+
+
+async def test_old_school_rows_the_agent_refuses_stay_out_of_the_browser_list(app, admin):
+    """A name with an all-digit last label is refused now; a row saved before that is left out of the browsers' list."""
+    from smp.modules.dns.browser import browser_blocklist
+    from smp.modules.dns.models import DnsBlocklistEntry
+
+    assert (await admin.post("/api/v1/dns/blocklist", json={"domain": "foo.123"})).status_code == 422
+    async with db.sessionmaker()() as s:
+        org_id = (await s.execute(select(Organization.id))).scalars().first()
+        assert org_id is not None
+        s.add(DnsBlocklistEntry(org_id=org_id, domain="1.2.3.4.5", added_by="old", added_at=datetime.now(UTC)))
+        s.add(DnsBlocklistEntry(org_id=org_id, domain="ok-old.example", added_by="old", added_at=datetime.now(UTC)))
+        await s.commit()
+        assert (await browser_blocklist(s, org_id)).entries == ("ok-old.example",)
+
+
+async def test_a_saved_list_with_a_now_refused_name_keeps_its_other_domains(app, admin):
+    from smp.core.models import Policy
+
+    agent, device_id = await pc(app, admin)
+    policy_id, _ = await extra(admin, "device", device_id, "keep.example")
+    async with db.sessionmaker()() as s:
+        policy = await s.get(Policy, uuid.UUID(policy_id))
+        assert policy is not None
+        policy.data = {"blocked": ["keep.example", "old.123"]}  # saved before the rule
+        await s.commit()
+        device = (await s.execute(select(Device).where(Device.agent_id == agent.fingerprint))).scalar_one()
+        assert (await extra_filter(s, device)).blocked == frozenset({"keep.example"})
 
 
 @pytest.mark.usefixtures("no_sinkhole_sync")

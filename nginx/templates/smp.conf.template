@@ -9,28 +9,50 @@
 
 server_tokens off;
 
-# Rate limits per client IP (also see the login throttle in server/smp/core/throttle.py).
-limit_req_zone $binary_remote_addr zone=smp_login:10m rate=10r/m;
-limit_req_zone $binary_remote_addr zone=smp_all:10m rate=20r/s;
+# Rate limits per client (also see the login throttle in server/smp/core/throttle.py). A client is an IPv4
+# address, or the IPv6 /64 an address is in: one machine usually gets a whole /64 and can use any address in it.
+# nginx writes IPv6 addresses shortened ("::"), so the /64 is cut out of the text: the first four groups, else
+# what stands before "::" and the groups after it that still belong to the first four (the last four groups
+# written out are always the host's). A /64 can be written in a few ways, which still leaves a handful of keys, not 2^64.
+map $remote_addr $smp_client {
+    "~^::ffff:(?<v4>[0-9.]+)$"                                                       $v4;
+    "~^(?<p64>[0-9a-f]+:[0-9a-f]+:[0-9a-f]+:[0-9a-f]+):"                             $p64;
+    "~^(?<p64>(?:[0-9a-f]+(?::[0-9a-f]+)*)?::(?:[0-9a-f]+:)*)(?:[0-9a-f]+:){3}[0-9a-f]+$"  $p64;
+    "~^(?<p64>(?:[0-9a-f]+(?::[0-9a-f]+)*)?::)"                                       $p64;
+    default                                                                          $binary_remote_addr;
+}
+limit_req_zone $smp_client zone=smp_login:10m rate=10r/m;
+limit_req_zone $smp_client zone=smp_all:10m rate=20r/s;
+# The classroom pictures (GET .../devices/<id>/frame, snippets/portal.conf): a teacher's view asks for every PC's at once.
+limit_req_zone $smp_client zone=smp_frames:10m rate=50r/s;
 # The agent download (/downloads/: ~4 MB, public). A few per minute per address is
 # plenty (PCs spread their updates over minutes, also 30 behind one lab router), and
 # nobody can fill the school's network with it (the general limit allowed ~600 Mbit/s).
-limit_req_zone $binary_remote_addr zone=smp_download:10m rate=10r/m;
-limit_conn_zone $binary_remote_addr zone=smp_download_conn:10m;
+limit_req_zone $smp_client zone=smp_download:10m rate=10r/m;
+limit_conn_zone $smp_client zone=smp_download_conn:10m;
 # Remote control: the one controlled PC sends ~5 pictures a second and fetches the
 # teacher's input as it comes (up to ~25 requests a second while the mouse moves).
-limit_req_zone $binary_remote_addr zone=smp_remote:10m rate=50r/s;
+limit_req_zone $smp_client zone=smp_remote:10m rate=50r/s;
 # Agent DNS over HTTPS (/api/v1/agentdns/agent/query, see snippets/portal.conf): a request per
 # lookup. Keyed by the agent's key fingerprint (X-SMP-Key, 64 hex characters), else by address;
 # the second zone limits one address whatever it puts in the header (a school's PCs may share one).
 map $http_x_smp_key $smp_dns_key {
     "~^[0-9a-f]{64}$"  $http_x_smp_key;
-    default            $binary_remote_addr;
+    default            $smp_client;
 }
 limit_req_zone $smp_dns_key zone=smp_dns:10m rate=200r/s;
-limit_req_zone $binary_remote_addr zone=smp_dns_ip:10m rate=2000r/s;
+limit_req_zone $smp_client zone=smp_dns_ip:10m rate=2000r/s;
 limit_req_status 429;
 limit_conn_status 429;
+
+# The access log (snippets/portal.conf) leaves out the successful requests every PC makes all the time: the
+# heartbeat long-poll, DNS over HTTPS and the classroom pictures. With a thousand PCs they would add gigabytes
+# a day (Docker keeps only the last 50 MB of a container's log, docker-compose.yml). Failures are still logged.
+map $status:$uri $smp_access_log {
+    "~^[23][0-9][0-9]:/api/v1/(agent/heartbeat|agentdns/agent/query|classroom/frames)$"  0;
+    "~^[23][0-9][0-9]:/api/v1/classroom/agent/remote/"                                   0;
+    default                                                                             1;
+}
 
 # The containers' names are resolved again through Docker's DNS (`resolve`), not only at nginx's start: a server
 # or sinkhole recreated on its own (an .env change, `up -d`) gets a new address, and a fixed one gives 502s.

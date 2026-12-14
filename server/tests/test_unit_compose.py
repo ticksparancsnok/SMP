@@ -2,16 +2,20 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""`smp unit compose`: docker-compose.units.yml for the units after the first (smp/cli.py)."""
+"""`smp unit compose`: docker-compose.units.yml for the units after the first (smp/cli.py), each unit's network by its number."""
 
 import ipaddress
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import yaml
+from sqlalchemy import select
 
 from smp.cli import UnitFacts, plan_units, render_units_compose
 from smp.core import db
 from smp.core.models import Organization
+from smp.core.orgs import fill_net_indexes
 from tests.test_cli import smp
 
 
@@ -69,6 +73,10 @@ def test_two_units_make_sinkholes_for_both_and_a_dc_for_the_second():
     assert {v["target"] for v in server["volumes"] if isinstance(v, dict)} == {"/units/a/dns-sync-token", "/units/b/dns-sync-token"}
     assert token["bind"] == {"create_host_path": False}
     assert doc["services"]["wg"] == {"environment": {"SMP_WG_DNS_UPSTREAM": ""}, "networks": ["default", "unit-a", "unit-b"]}
+    # the units' own services rotate their logs like the main file's (x-logging there)
+    main_logging = yaml.safe_load((Path(__file__).resolve().parents[2] / "docker-compose.yml").read_text())["x-logging"]
+    for name in ("dns-sinkhole-a", "dns-sinkhole-b", "samba-dc-b"):
+        assert doc["services"][name]["logging"] == main_logging, name
 
 
 def test_unit_without_domain_gets_only_a_sinkhole_and_one_without_tunnel_no_dc():
@@ -142,6 +150,7 @@ def test_cli_compose_and_list(org):
     # one unit: nothing to make
     r = smp("unit", "compose")
     assert r.returncode == 0 and yaml.safe_load(r.stdout) == {"services": {}} and smp("unit", "compose", "--list").stdout == ""
+    assert smp("unit", "set-hostname", "--slug", "default", "--hostname", "a.smp.tools").returncode == 0
     assert smp("unit", "add", "--slug", "b", "--name", "School B", "--hostname", "b.smp.tools", "--ad-domain", "ad.b.smp.tools",
                "--netbios", "bschool", "--tunnel-subnet", "10.77.1.0/24").returncode == 0
     assert smp("unit", "add", "--slug", "c", "--name", "School C", "--hostname", "c.smp.tools").returncode == 0
@@ -163,3 +172,46 @@ async def test_cli_compose_refuses_a_bad_slug_in_the_database(org):
         await s.commit()
     r = smp("unit", "compose")
     assert r.returncode != 0 and r.stdout == "" and "Bad_Slug" in r.stderr
+
+
+def test_fill_net_indexes_keeps_stored_numbers_and_fills_the_lowest_free():
+    assert fill_net_indexes([None, None, None]) == [0, 1, 2]  # never numbered: their position, as before
+    assert fill_net_indexes([0, 2, None, None]) == [0, 2, 1, 3]
+    assert fill_net_indexes([None, 0]) == [1, 0]
+    assert fill_net_indexes([]) == []
+
+
+def test_each_unit_keeps_its_numbered_network_whatever_its_position():
+    # b (number 1) was removed: a and c keep theirs, the gap stays until a new unit takes it
+    a, c, d = (replace(u, net_index=i) for u, i in ((UNITS[0], 0), (UNITS[2], 2), (UNITS[3], 3)))
+    plans, _ = plan_units([a, c, d])
+    assert [(p.slug, str(p.network)) for p in plans] == [("a", "172.30.0.0/28"), ("c", "172.30.0.32/28"), ("d", "172.30.0.48/28")]
+    full, _ = plan_units(UNITS)  # the same units numbered by position: identical networks
+    assert {p.slug: p.network for p in full if p.slug != "b"} == {p.slug: p.network for p in plans}
+    # a unit without a number takes the lowest free one (what the CLI stores for it)
+    plans, _ = plan_units([a, c, replace(UNITS[1], net_index=None)])
+    assert [str(p.network) for p in plans] == ["172.30.0.0/28", "172.30.0.32/28", "172.30.0.16/28"]
+    # the rendered compose file: each network where its number puts it
+    doc = render_units_compose(plan_units([a, c, d])[0])
+    assert doc["networks"]["unit-c"]["ipam"]["config"] == [{"subnet": "172.30.0.32/28"}]
+
+
+def test_a_number_outside_the_network_base_or_twice_is_refused():
+    with pytest.raises(ValueError, match="number 2 .* room for 2"):
+        plan_units([replace(UNITS[0], net_index=0), replace(UNITS[1], net_index=2)], "172.30.0.0/27")
+    with pytest.raises(ValueError, match="same network number"):
+        plan_units([replace(UNITS[0], net_index=1), replace(UNITS[1], net_index=1)])
+    assert len(plan_units([replace(UNITS[0], net_index=0), replace(UNITS[1], net_index=1)], "172.30.0.0/27")[0]) == 2
+
+
+async def test_cli_compose_numbers_a_unit_that_has_none(org):
+    assert smp("unit", "set-hostname", "--slug", "default", "--hostname", "a.smp.tools").returncode == 0
+    assert smp("unit", "add", "--slug", "b", "--name", "School B", "--hostname", "b.smp.tools").returncode == 0
+    async with db.sessionmaker()() as s:  # made by another path, which numbered nothing
+        s.add(Organization(slug="c", name="C", hostname="c.smp.tools"))
+        await s.commit()
+    r = smp("unit", "compose")
+    assert r.returncode == 0, r.stderr
+    assert yaml.safe_load(r.stdout)["networks"]["unit-c"]["ipam"]["config"] == [{"subnet": "172.30.0.32/28"}]
+    async with db.sessionmaker()() as s:  # stored, so it stays
+        assert (await s.execute(select(Organization.unit_net_index).where(Organization.slug == "c"))).scalar_one() == 2

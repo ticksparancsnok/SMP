@@ -4,7 +4,7 @@
   Attribution required in modified versions: see NOTICE
 -->
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { ApiError, api, errorText } from '../api/client'
 import type { components } from '../api/schema'
 import Modal from '../components/Modal.vue'
@@ -44,16 +44,20 @@ async function load() {
 }
 onMounted(load)
 
-// A switch made in another tab or by another admin reaches the session through App's refresh (focus / every
-// minute): the enabled modules change, so read the list again (quietly: a failed read keeps what is shown).
-const enabledModules = computed(() => session.modules.map((m) => m.name).join(','))
-watch(enabledModules, async () => {
-  try {
-    features.value = await api.get<Feature[]>('/modules/features')
-  } catch {
-    /* next refresh */
-  }
-})
+// Every session load (App's refresh on focus / every minute, and our own switch) replaces session.modules: read the
+// list again then. What it shows can change without the enabled modules changing (a feature becoming available when
+// the domain controller turns healthy; a switch made in another tab or by another admin). Quietly: a failed read
+// keeps what is shown.
+watch(
+  () => session.modules,
+  async () => {
+    try {
+      features.value = await api.get<Feature[]>('/modules/features')
+    } catch {
+      /* next refresh */
+    }
+  },
+)
 
 const put = (feature: string, enabled: boolean, dry_run: boolean) =>
   api.put<FeatureToggled>(`/modules/features/${feature}`, { enabled, dry_run })

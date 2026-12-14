@@ -5,6 +5,7 @@
 // Labels and formatting. Everything here follows the selected UI language, so these
 // are functions (called during render) rather than constant tables.
 import { intlLocale, locale, t, tOr, type Locale, type Params } from './i18n'
+import { serverNow } from './serverClock'
 
 /** Roles, most powerful first. */
 export const ROLES = ['admin', 'unit_manager', 'manager', 'teacher', 'student', 'guest'] as const
@@ -39,11 +40,52 @@ export const TEACHING_ROLES = ['teacher', 'manager', 'unit_manager'] as const
 export function roleScopeName(
   r: { room_id?: string | null; building_id?: string | null },
   buildings: { id: string; name: string }[],
-  rooms: { id: string; name: string }[],
+  rooms: { id: string; name: string; building?: string | null }[],
 ): string {
-  if (r.room_id) return rooms.find((x) => x.id === r.room_id)?.name ?? ''
+  if (r.room_id) return rooms.some((x) => x.id === r.room_id) ? (roomLabels(rooms).get(r.room_id) ?? '') : ''
   if (r.building_id) return buildings.find((x) => x.id === r.building_id)?.name ?? ''
   return ''
+}
+
+/** What two names are the same by, as the server compares class names (server/smp/core/inputs.py name_key): case and
+ *  accent form ignored. */
+export const nameKey = (name: string) => name.normalize('NFKC').toLowerCase().trim()
+
+/** Two buildings may each have a room or a class of the same name. The label of each item, by id: its name, and
+ *  where that name repeats among `items`, its place too ("Lab 1 (Main)"). `place`: the item's building(s), '' for
+ *  none (it keeps the plain name). */
+export function placeLabels<T extends { id: string; name: string }>(
+  items: readonly T[],
+  place: (item: T) => string,
+): Map<string, string> {
+  const seen = new Map<string, number>()
+  for (const x of items) seen.set(nameKey(x.name), (seen.get(nameKey(x.name)) ?? 0) + 1)
+  return new Map(
+    items.map((x) => {
+      const where = (seen.get(nameKey(x.name)) ?? 0) > 1 ? place(x) : ''
+      return [x.id, where ? `${x.name} (${where})` : x.name]
+    }),
+  )
+}
+
+/** Rooms (GET /rooms: `building` is the building's name, '' for none) labelled for a list or a picker. */
+export const roomLabels = (rooms: readonly { id: string; name: string; building?: string | null }[]) =>
+  placeLabels(rooms, (r) => r.building ?? '')
+
+/** Groups (GET /groups) labelled for a list or a picker, their buildings named from `buildings` (the ones the caller
+ *  may read; a school-wide group has none). */
+export function groupLabels(
+  groups: readonly { id: string; name: string; building_ids?: readonly string[] }[],
+  buildings: readonly { id: string; name: string }[],
+): Map<string, string> {
+  const names = new Map(buildings.map((b) => [b.id, b.name]))
+  return placeLabels(groups, (g) =>
+    (g.building_ids ?? [])
+      .map((id) => names.get(id))
+      .filter((n): n is string => !!n)
+      .sort((a, b) => a.localeCompare(b))
+      .join(', '),
+  )
 }
 
 const DEVICE_STATUS_CLASS: Record<string, string> = { pending: 'warning', active: 'ok', retired: 'closed' }
@@ -55,6 +97,12 @@ export const groupKindLabel = (kind: string) => tOr(`group_kind.${kind}`, kind)
 
 export const TARGET_TYPES = ['org', 'building', 'room', 'group', 'device', 'user'] as const
 export const targetTypeLabel = (type: string) => tOr(`target.${type}`, type)
+/** The modules' policies apply to computers (room, building), never to whoever is logged in: the server refuses
+ *  group and user targets for these kinds (core/api/policies.py COMPUTER_KINDS; keep them equal). */
+export const COMPUTER_KINDS: readonly string[] = ['dns', 'agentdns', 'classroom', 'tunnel', 'domainjoin']
+/** Does an assignment of this kind to this target type reach any computer? */
+export const targetApplies = (kind: string | undefined, type: string) =>
+  !(kind && COMPUTER_KINDS.includes(kind) && (type === 'group' || type === 'user'))
 
 /** Monday = 0 … Sunday = 6, as in schedule windows. */
 export const DAY_INDEXES = [0, 1, 2, 3, 4, 5, 6] as const
@@ -96,7 +144,7 @@ function rtf(): Intl.RelativeTimeFormat {
 
 export function fmtRelative(iso: string | null | undefined): string {
   if (!iso) return t('time.never')
-  const sec = (new Date(iso).getTime() - Date.now()) / 1000
+  const sec = (new Date(iso).getTime() - serverNow()) / 1000
   const abs = Math.abs(sec)
   if (abs < 60) return rtf().format(Math.round(sec), 'second')
   if (abs < 3600) return rtf().format(Math.round(sec / 60), 'minute')
@@ -104,9 +152,9 @@ export function fmtRelative(iso: string | null | undefined): string {
   return rtf().format(Math.round(sec / 86400), 'day')
 }
 
-/** Online = the agent reported within 90 s (same window as smp/core/dashboard.py). */
+/** Online = the agent reported within 90 s (same window as smp/core/dashboard.py), by the server's clock. */
 export function isOnline(lastSeen: string | null | undefined): boolean {
-  return !!lastSeen && Date.now() - new Date(lastSeen).getTime() < 90 * 1000
+  return !!lastSeen && serverNow() - new Date(lastSeen).getTime() < 90 * 1000
 }
 
 /** ISO string -> value for <input type="datetime-local"> (local time). */

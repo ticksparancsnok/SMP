@@ -11,28 +11,38 @@
 #                                   controller, + domain-<slug>.smpbackup for each running
 #                                   unit's domain controller when several schools share the stack,
 #                                   docs/hosting.md; a stopped one is warned about and left out): the same encrypted, read-back-checked files
-#                                   ./upgrade.sh makes (tools/db-backup.sh), plus the installed
+#                                   ./upgrade.sh makes (tools/db-backup.sh), plus certificate.smpbackup (nginx/certs/,
+#                                   encrypted the same way: the HTTPS certificate the PCs trust), a copy of
+#                                   docker-compose.units.yml when there is one, the installed
 #                                   version and the database revision. After a successful run it
 #                                   deletes scheduled backups older than SMP_BACKUP_KEEP_DAYS,
-#                                   but never the newest one, and never upgrade backups
-#                                   (backups/<time>-from-*). Exits non-zero, with the reason on
+#                                   but never the newest one, never upgrade backups
+#                                   (backups/<time>-from-*), and never backups of another database
+#                                   server (db-cluster: ones copied here after a rebuild keep their
+#                                   old dates; delete them by hand). Exits non-zero, with the reason on
 #                                   stderr (the journal), when anything failed.
 #                                   With SMP_BACKUP_REMOTE set it then copies them to that rclone remote
-#                                   and deletes the copies there older than SMP_BACKUP_REMOTE_KEEP_DAYS (below).
+#                                   and deletes the copies there older than SMP_BACKUP_REMOTE_KEEP_DAYS (below), but
+#                                   never the newest 3 there, never ones of another database server (db-cluster), and
+#                                   nothing at all at the first run of an install (one local backup) or without db-cluster.
 #                                   Every run (and --install-timer, for the interval) also tells the server how it went
 #                                   (smp backup report): the administrators' home page card. Best effort: that never
 #                                   changes the exit code.
 #   tools/backup.sh --list          the scheduled backups
 #   tools/backup.sh --restore DIR [--yes]
-#                                   puts one scheduled backup back (the database, and the domain
-#                                   controllers the backup has). Everything done since is lost;
-#                                   the replaced database stays as smp_before_restore. Only for a
-#                                   backup of the version that is installed now: for an older one
-#                                   use ./upgrade.sh --rollback.
+#                                   puts one scheduled backup back (the database, the domain
+#                                   controllers and nginx/certs/ as the backup has them). Everything done since is lost;
+#                                   the replaced database stays as smp_before_restore, the replaced nginx/certs/ as
+#                                   backups/certificate-before-restore.smpbackup. A domain
+#                                   controller dc-restore would refuse (a second one), or a unit's domain this stack
+#                                   has no domain controller for, is found before anything is stopped: it asks whether
+#                                   to go on without it (with --yes it stops). A backup of the installed
+#                                   version or an older one (SMP migrates the database forward when it starts); not one
+#                                   of a newer version or with database migrations this version doesn't have.
 #   tools/backup.sh --remote-config makes/edits the rclone config (secrets/rclone/rclone.conf: the remote's name
 #                                   and login) with rclone's own questions; --remote-test checks the remote works
 #                                   (writable); --remote-list lists the backups on it; --remote-fetch <time> copies
-#                                   one back into backups/scheduled/ for --restore.
+#                                   one back into backups/scheduled/ for --restore (holding the lock, like a run).
 #   tools/backup.sh --install-timer installs (or refreshes) the schedule from .env; --remove-timer
 #                                   removes it. Needs root. ./install.sh does the first, ./uninstall.sh
 #                                   the second.
@@ -43,13 +53,15 @@
 # The copy off the server (rclone, from the pinned rclone/rclone image: nothing is installed on the host):
 #   SMP_BACKUP_REMOTE=<rclone remote>:<folder>   e.g. b2:my-bucket/smp; empty (default): no copy
 #   SMP_BACKUP_REMOTE_KEEP_DAYS=<days, at least 1>   default: SMP_BACKUP_KEEP_DAYS
-# Only the encrypted *.smpbackup files and the two one-line files installed-version and db-revision (the SMP
-# version, the database revision: no secrets) leave the server, and only those are ever deleted there: use a
+# Only the encrypted *.smpbackup files, the one-line files installed-version, db-revision and db-cluster (the SMP
+# version, the database revision, the database server's identity: no secrets) and docker-compose.units.yml (the units'
+# containers, no secrets) leave the server, and only those are ever deleted there: use a
 # folder meant for SMP backups. A failed copy never touches the local backup: it is reported on stderr, the run
 # exits 1, and the next run copies what is missing (rclone copy is idempotent).
 #
-# One backup at a time: `run`, `--restore` and ./upgrade.sh share the lock backups/.lock. A scheduled
-# run that finds it taken (another backup, or an upgrade) says so and exits 0: the next run catches up.
+# One backup at a time: `run`, `--restore`, `--remote-fetch` and ./upgrade.sh share the lock backups/.lock (its holder writes
+# what it is into the file). A scheduled run that finds it taken (another backup, or an upgrade) says so and
+# exits 0: the next run catches up.
 # The schedule is a systemd timer (smp-backup-<folder>-<hash>.timer, Persistent: a run missed while
 # the server was off happens at the next boot), or, without systemd, a file in /etc/cron.d with the
 # same name; without either it says so. Several installs on one host get separate names.
@@ -61,7 +73,8 @@ if [ -t 1 ]; then B=$'\e[1m' R=$'\e[31m' Y=$'\e[33m' N=$'\e[0m'; else B="" R="" 
 say()  { printf '%s\n' "$*"; }
 step() { printf '\n%s==> %s%s\n' "$B" "$*" "$N"; }
 warn() { printf '%s%s%s\n' "$Y" "$*" "$N"; }
-die()  { LAST_ERROR=$*; printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+# A die inside $(...) runs in a subshell: its LAST_ERROR is lost, so a run also leaves the reason in ERR_FILE for the EXIT trap.
+die()  { LAST_ERROR=$*; [ -z "${ERR_FILE:-}" ] || printf '%s' "$*" >"$ERR_FILE"; printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
 yesno() {  # yesno "question" y|n   -> exit status 0 for yes
     local reply="" hint="y/N"
     [ "$2" = y ] && hint="Y/n"
@@ -73,7 +86,7 @@ env_get() { sed -n "s/^$1=//p" .env | tail -n 1; }  # never `source` .env
 
 # What a run did goes to the server (smp backup report, a one-off server container) for the administrators' home
 # page card: best effort, it never changes a run's exit code. SMP_BACKUP_NO_REPORT=1 (tests): not at all.
-LAST_ERROR="" BACKUP_DONE=no REMOTE_STATE=off
+LAST_ERROR="" BACKUP_DONE=no REMOTE_STATE=off SKIPPED=""
 report_to_server() {  # report_to_server ARGS...
     [ -z "${SMP_BACKUP_NO_REPORT:-}" ] || return 0
     docker compose run --rm --no-deps -T server smp backup report "$@" </dev/null >/dev/null ||
@@ -85,17 +98,43 @@ report_interval() {  # the configured interval only (--install-timer): "off" is 
     report_to_server --interval="$1" 2>/dev/null || true
 }
 report_outcome() {  # the EXIT trap of a run: report_outcome EXIT_STATUS
-    local rc=$1 interval args
+    local rc=$1 interval args result
+    if [ -n "${ERR_FILE:-}" ]; then  # read before backup_interval, whose own die would overwrite it
+        [ -n "$LAST_ERROR" ] || LAST_ERROR=$(cat -- "$ERR_FILE" 2>/dev/null) || true
+        rm -f -- "$ERR_FILE"
+        ERR_FILE=""
+    fi
     interval=$(backup_interval 2>/dev/null) || interval=""
     args=()
     [ -z "$interval" ] || args=(--interval="$interval")
     if [ "$BACKUP_DONE" = yes ]; then  # the backup itself is made and kept; what failed after it is the copy (or the pruning)
         [ "$REMOTE_STATE" != pending ] || REMOTE_STATE=failed
-        report_to_server ${args[@]+"${args[@]}"} --result=ok --remote="$REMOTE_STATE" --message="${LAST_ERROR:-}"
+        # (a domain controller left out: the card must show it, so not "ok" although the database's backup is kept)
+        if [ -n "$SKIPPED" ]; then result=failed; else result=ok; fi
+        write_last_run "$result"
+        report_to_server ${args[@]+"${args[@]}"} --result="$result" --remote="$REMOTE_STATE" --message="${LAST_ERROR:-}"
     elif [ "$rc" != 0 ]; then
-        report_to_server ${args[@]+"${args[@]}"} --result=failed --message="${LAST_ERROR:-stopped before it finished (see the journal: journalctl -u 'smp-backup-*')}"
+        LAST_ERROR=${LAST_ERROR:-stopped before it finished (see the journal: journalctl -u 'smp-backup-*')}
+        write_last_run failed
+        report_to_server ${args[@]+"${args[@]}"} --result=failed --message="$LAST_ERROR"
     fi
 }
+# The outcome of the last run, also on disk (backups/scheduled/.last-run, never copied off the server): tools/monitor.sh
+# reads it (a failed copy to the remote, domain controllers left out), and --restore tells the server again from it
+# (the restored database holds what was reported before the backup). One KEY=VALUE per line, times in UTC.
+LAST_RUN=backups/scheduled/.last-run
+write_last_run() {  # write_last_run ok|failed
+    local now ok_at
+    [ -d backups/scheduled ] || return 0
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    ok_at=$(last_run_get last_ok_at)
+    [ "$1" != ok ] || ok_at=$now
+    {
+        printf 'at=%s\nresult=%s\nremote=%s\nskipped=%s\nlast_ok_at=%s\n' "$now" "$1" "$REMOTE_STATE" "$SKIPPED" "$ok_at"
+        printf 'message=%s\n' "$(printf '%s' "${LAST_ERROR:-}" | tr '\n' ' ')"
+    } >"$LAST_RUN.new" 2>/dev/null && mv -f -- "$LAST_RUN.new" "$LAST_RUN" || true
+}
+last_run_get() { [ ! -f "$LAST_RUN" ] || sed -n "s/^$1=//p" "$LAST_RUN" | tail -n 1; }  # last_run_get KEY ("" without the file)
 
 # ------------------------------------------------------------------ settings and names
 backup_interval() {  # the SMP_BACKUP_INTERVAL setting (default daily); dies for an unknown value
@@ -117,6 +156,21 @@ backup_remote() {  # the SMP_BACKUP_REMOTE setting, "" when off; dies unless it 
     v=${v%/}
     [ -z "$v" ] || [[ $v =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*:.+$ ]] || die "SMP_BACKUP_REMOTE in .env is \"$v\": use <rclone remote>:<folder>, e.g. b2:my-bucket/smp (tools/backup.sh --remote-config makes the remote)"
     printf '%s' "$v"
+}
+backup_remote_prune() {  # SMP_BACKUP_REMOTE_PRUNE: yes (default) or no (append-only remote: never delete there)
+    local v
+    v=$(env_get SMP_BACKUP_REMOTE_PRUNE)
+    case ${v,,} in "" | yes | true | 1) printf yes ;; no | false | 0) printf no ;; *) die "SMP_BACKUP_REMOTE_PRUNE in .env is \"$v\": use yes or no" ;; esac
+}
+# keep_count DAYS: how many backups the interval makes in DAYS days (at least 2, at most 1000). Pruning never goes
+# below this many, whatever their age: a clock that jumps ahead makes every backup look old, and would otherwise
+# delete them all at once (here and on the remote, whose ages come from the same clock).
+keep_count() {
+    local n
+    case $(backup_interval 2>/dev/null || true) in hourly) n=$(($1 * 24)) ;; weekly) n=$((($1 + 6) / 7)) ;; *) n=$1 ;; esac
+    [ "$n" -ge 2 ] || n=2
+    [ "$n" -le 1000 ] || n=1000
+    printf '%s' "$n"
 }
 backup_remote_keep_days() {  # SMP_BACKUP_REMOTE_KEEP_DAYS, default: the local one
     local v
@@ -258,10 +312,11 @@ EOF
 }
 
 # ------------------------------------------------------------------ the copy off the server (rclone)
-RCLONE_IMAGE=rclone/rclone:1.76.0
+RCLONE_IMAGE=rclone/rclone:1.76.0@sha256:7cbeec24a44f206067597c0368be4de90ae19a64d5113c7d1938bd737a81e466
 RCLONE_CONF_DIR=secrets/rclone  # a folder: rclone replaces its config file when it refreshes a token. Not in the backups: keep a copy away from this server, or run --remote-config again after a disk failure
 # Only these leave the server (and only these are deleted there): the encrypted backups and two plain one-line files.
-RCLONE_FILTER=(--filter '- /.*/**' --filter '+ /*/*.smpbackup' --filter '+ /*/installed-version' --filter '+ /*/db-revision' --filter '- **')
+RCLONE_FILTER=(--filter '- /.*/**' --filter '+ /*/*.smpbackup' --filter '+ /*/installed-version' --filter '+ /*/db-revision' --filter '+ /*/db-cluster' --filter '+ /*/docker-compose.units.yml' --filter '- **')
+REMOTE_KEEP_NEWEST=3  # at least the newest 3 backups on the remote are never deleted there, however old they are (keep_count)
 
 rclone_run() {  # rclone_run ARGS...: rclone in its image, as the calling user; the config at /config/rclone, the backups at /data (read-only unless RCLONE_DATA_MODE=rw)
     local extra=() tty=()
@@ -282,20 +337,58 @@ remote_ready() {  # remote_ready -> sets $remote; dies unless a remote, its conf
     mkdir -p "$SCHEDULED"
 }
 
-remote_push() {  # the copy after a scheduled backup; returns 1 when it failed (the backup is not touched)
-    local remote keep
+# remote_kept REMOTE CLUSTER_FILE: sets REMOTE_KEPT to the backups on the remote that are never deleted there, one name
+# per line: the newest REMOTE_KEEP_NEWEST, and those of another database server than CLUSTER_FILE names (db-cluster: a
+# rebuilt server's first runs would otherwise delete the old server's backups, the ones a restore needs), and
+# REMOTE_OTHER to how many of those are another server's. Returns 1 when the remote can't be read.
+remote_kept() {
+    local own names hashes other newest_n
+    own=$(md5sum <"$2" | cut -d' ' -f1)
+    names=$(rclone_run lsf --dirs-only "$1" </dev/null) || return 1
+    # (the md5 of each db-cluster file, computed from what it holds: every remote type can do that)
+    hashes=$(rclone_run md5sum --download "$1" --include '/*/db-cluster' </dev/null) || return 1
+    other=$(awk -v own="$own" '$1 != own { sub("/db-cluster$", "", $2); print $2 }' <<<"$hashes" | grep -E '^[0-9]{8}-[0-9]{6}$' || true)
+    REMOTE_OTHER=$(grep -c . <<<"$other" || true)
+    newest_n=$(keep_count "$(backup_remote_keep_days)")
+    [ "$newest_n" -ge "$REMOTE_KEEP_NEWEST" ] || newest_n=$REMOTE_KEEP_NEWEST
+    REMOTE_KEPT=$({ sed -n 's|/$||p' <<<"$names" | grep -E '^[0-9]{8}-[0-9]{6}$' | sort | tail -n "$newest_n"; printf '%s\n' "$other"; } | grep . | sort -u || true)
+}
+
+remote_push() {  # remote_push NEWEST_DIR FIRST(yes|no): the copy after a scheduled backup; returns 1 when it failed (the backup is not touched)
+    local remote keep newest=$1 first=$2 n delete=yes filters=()
     remote=$(backup_remote)
     [ -n "$remote" ] || { REMOTE_STATE=off; return 0; }
     REMOTE_STATE=pending
     keep=$(backup_remote_keep_days)
     exec 9>&-  # an upload can take long: let an upgrade, which waits for the lock, go on
-    if (remote_ready) && rclone_run copy /data "$remote" "${RCLONE_FILTER[@]}" --max-age "${keep}d" -v --stats 0 \
-        && rclone_run delete "$remote" "${RCLONE_FILTER[@]}" --min-age "${keep}d" -v --stats 0 \
-        && rclone_run rmdirs "$remote" --leave-root </dev/null; then
-        say "copied to $remote (kept there $keep days)"
+    # What may be deleted there: nothing at the first run of an install (a rebuilt server before its restore: the remote
+    # holds the only good backups), nothing without this server's identity, and never what remote_kept names.
+    if [ "$(backup_remote_prune)" = no ]; then
+        delete=no  # SMP_BACKUP_REMOTE_PRUNE=no: an append-only remote; old copies go by its own rules
+    elif [ "$first" = yes ]; then
+        say "the first backup of this install: no backups are deleted on $remote this time"
+        delete=no
+    elif [ ! -s "$newest/db-cluster" ]; then
+        warn "this backup has no db-cluster (the database server's identity): no backups are deleted on $remote this time"
+        delete=no
+    fi
+    REMOTE_KEPT="" REMOTE_OTHER=0
+    if (remote_ready) && rclone_run copy /data "$remote" "${RCLONE_FILTER[@]}" --max-age "${keep}d" -v --stats 0 </dev/null \
+        && { [ $delete = no ] || remote_kept "$remote" "$newest/db-cluster"; } \
+        && { [ $delete = no ] || {
+            for n in $REMOTE_KEPT; do filters+=(--filter "- /$n/**"); done
+            rclone_run delete "$remote" ${filters[@]+"${filters[@]}"} "${RCLONE_FILTER[@]}" --min-age "${keep}d" -v --stats 0 </dev/null
+        }; } \
+        && { [ "$(backup_remote_prune)" = no ] || rclone_run rmdirs "$remote" --leave-root </dev/null; }; then
+        if [ "$(backup_remote_prune)" = no ]; then
+            say "copied to $remote (SMP_BACKUP_REMOTE_PRUNE=no: nothing is deleted there by this server)"
+        else
+            say "copied to $remote (kept there $keep days; at least the newest $REMOTE_KEEP_NEWEST are always kept)"
+        fi
+        [ "$REMOTE_OTHER" = 0 ] || say "$REMOTE_OTHER backup(s) of another database server on $remote are kept: delete them there by hand once they are not needed"
         REMOTE_STATE=ok
     else
-        LAST_ERROR="the copy to $remote failed"
+        LAST_ERROR="${LAST_ERROR:+$LAST_ERROR; }the copy to $remote failed"
         printf '%serror:%s the copy to %s failed (see above). The backup is kept here; the next run tries again. Check it with: tools/backup.sh --remote-test\n' "$R" "$N" "$remote" >&2
         return 1
     fi
@@ -309,7 +402,11 @@ remote_test() {
     printf 'smp remote test\n' | rclone_run rcat "$remote/.smp-remote-test" || die "can't write to $remote (see above)"
     got=$(rclone_run cat "$remote/.smp-remote-test" </dev/null) || die "wrote to $remote, but can't read it back (see above)"
     [ "$got" = "smp remote test" ] || die "read back something else from $remote"
-    rclone_run deletefile "$remote/.smp-remote-test" </dev/null || warn "can't delete the test file $remote/.smp-remote-test (see above): the scheduled copies would not delete old ones either"
+    if [ "$(backup_remote_prune)" = no ]; then
+        say "(SMP_BACKUP_REMOTE_PRUNE=no: the test file $remote/.smp-remote-test is left there; the scheduled copies delete nothing)"
+    else
+        rclone_run deletefile "$remote/.smp-remote-test" </dev/null || warn "can't delete the test file $remote/.smp-remote-test (see above): the scheduled copies would not delete old ones either (an append-only remote: set SMP_BACKUP_REMOTE_PRUNE=no)"
+    fi
     say "$remote works: it can be written, read and deleted from. Backups there: $(rclone_run lsf --dirs-only "$remote" </dev/null | wc -l), kept $keep days"
 }
 
@@ -323,10 +420,14 @@ remote_fetch() {  # remote_fetch TIME: <remote>/TIME -> backups/scheduled/TIME (
     local remote name=${1%/}
     is_backup_dir_name "$name" || die "$1 is not a backup name like 20260101-030000 (see: tools/backup.sh --remote-list)"
     remote_ready
+    # (a scheduled run meanwhile would prune the half-downloaded folder)
+    take_lock "remote fetch" || die "another backup, or an upgrade, is running ($(head -n 1 backups/.lock 2>/dev/null || true)): try again when it has finished"
     [ ! -e "$SCHEDULED/$name" ] || die "$SCHEDULED/$name exists already"
     rm -rf -- "${SCHEDULED:?}/.$name.part"
     RCLONE_DATA_MODE=rw rclone_run copy "$remote/$name" "/data/.$name.part" </dev/null || die "the download failed (see above)"
     [ -s "$SCHEDULED/.$name.part/database.smpbackup" ] || die "$remote/$name has no database.smpbackup"
+    # (--restore needs it too; a copy near its deletion date on the remote can have lost it)
+    [ -s "$SCHEDULED/.$name.part/installed-version" ] || die "$remote/$name has no installed-version: it is incomplete there, take another one"
     chmod -R go-rwx -- "$SCHEDULED/.$name.part"
     mv -- "$SCHEDULED/.$name.part" "$SCHEDULED/$name"
     say "fetched $SCHEDULED/$name; restore it with: tools/backup.sh --restore $SCHEDULED/$name"
@@ -357,48 +458,66 @@ complete_backups() {  # the finished scheduled backups, oldest first (a half-mad
     done
 }
 
-# The lock backups/.lock, kept on fd 9 until this script ends. upgrade.sh takes the same one.
-take_lock() {  # take_lock; returns 1 when someone else holds it
+# The lock backups/.lock, kept on fd 9 until this script ends. upgrade.sh takes the same one. Its holder writes
+# what it is into the file (upgrade.sh reads it: it waits for a backup, not for another upgrade).
+take_lock() {  # take_lock WHAT; returns 1 when someone else holds it
     command -v flock >/dev/null 2>&1 || die "flock is missing (util-linux)"
     mkdir -p backups
+    chmod 700 backups  # (mkdir -m doesn't change a folder that exists already)
     exec 9>>backups/.lock
-    flock -n 9
+    flock -n 9 || return 1
+    printf '%s, pid %s, since %s\n' "$1" "$$" "$(date '+%Y-%m-%d %H:%M:%S')" >backups/.lock
 }
 
-prune() {  # prune KEEP_DAYS: old scheduled backups, the newest finished one always kept
-    local keep=$1 d newest="" removed=0
+# prune KEEP_DAYS: old scheduled backups, the newest finished one always kept. Only backups of the database server the
+# newest one was made of (db-cluster): ones copied here from another server (a rebuilt one: their files keep their old
+# dates) would otherwise go at the first run of the new install, before anyone restored them. Those stay until deleted
+# by hand. A backup without db-cluster (made before it was recorded) goes by its age alone.
+prune() {
+    local keep=$1 d newest="" removed=0 cluster c other=0 kept
     for d in "$SCHEDULED"/.*.part; do  # (we hold the lock: none of these is being made)
         [ ! -d "$d" ] || rm -rf -- "$d"
     done
     newest=$(complete_backups | tail -n 1)
+    kept=$(complete_backups | tail -n "$(keep_count "$keep")")  # never fewer than this, whatever the clock says
+    cluster=$(cat "$newest/db-cluster" 2>/dev/null || true)
     while IFS= read -r d; do
         [ -n "$d" ] && [ "$d" != "$newest" ] || continue
+        ! grep -qxF -- "$d" <<<"$kept" || continue
+        c=$(cat "$d/db-cluster" 2>/dev/null || true)
+        if [ -n "$c" ] && [ "$c" != "$cluster" ]; then
+            other=$((other + 1))
+            continue
+        fi
         if [ -n "$(find "$d" -maxdepth 0 -mmin "+$((keep * 1440))")" ]; then
             rm -rf -- "$d"
             removed=$((removed + 1))
         fi
     done < <(complete_backups)
     [ $removed = 0 ] || say "$removed scheduled backup(s) older than $keep days removed"
+    [ $other = 0 ] || say "$other scheduled backup(s) of another database server (copied here, e.g. to a rebuilt server) are kept: delete them by hand once they are not needed"
 }
 
 run_backup() {
-    local keep ts dir installed dc_state=0 db_size dc_size="" unit_n="" start=$SECONDS  # (part is global: the EXIT trap reads it)
+    local keep ts dir installed dc_state=0 db_size dc_size="" unit_n="" first=no start=$SECONDS  # (part is global: the EXIT trap reads it)
+    ERR_FILE=$(mktemp)
     trap 'rc=$?; [ -z "${part:-}" ] || rm -rf -- "$part"; report_outcome "$rc"' EXIT  # (a run that finds the lock taken exits 0 and reports nothing)
     [ -f .env ] || die "no .env in $here"
     keep=$(backup_keep_days)
     [ -n "$(env_get SMP_BACKUP_KEY)" ] || die "SMP_BACKUP_KEY is missing in .env (./install.sh --local creates one)"
     command -v docker >/dev/null || die "docker is not installed"
     docker info </dev/null >/dev/null 2>&1 || die "can't talk to the docker daemon (is it running?)"
-    if ! take_lock; then
-        say "another backup, or an upgrade, is running: no backup this time (the next scheduled run tries again)"
+    if ! take_lock "backup"; then
+        say "another backup, or an upgrade, is running ($(head -n 1 backups/.lock 2>/dev/null || true)): no backup this time (the next scheduled run tries again)"
         return 0
     fi
     installed=$(sh tools/version.sh release) || die "can't read the installed version from Version.toml"
     mkdir -p "$SCHEDULED"
     ts=$(date +%Y%m%d-%H%M%S)
+    # (local time: when the clock goes back an hour in autumn, a name can come round again)
+    while [ -e "$SCHEDULED/$ts" ]; do sleep 1; ts=$(date +%Y%m%d-%H%M%S); done
     part=$SCHEDULED/.$ts.part
     dir=$SCHEDULED/$ts
-    [ ! -e "$dir" ] || die "$dir exists already"
     rm -rf -- "$part"
     mkdir "$part"
     # Whatever goes wrong, no half-made backup stays (the EXIT trap above; a killed run leaves a hidden .part folder: the next prune removes it).
@@ -408,23 +527,41 @@ run_backup() {
     source tools/db-backup.sh
     printf '%s\n' "$installed" >"$part/installed-version"
     smp_db_revision >"$part/db-revision" 2>/dev/null || rm -f "$part/db-revision"
+    if ! smp_db_cluster >"$part/db-cluster" 2>/dev/null || [ ! -s "$part/db-cluster" ]; then rm -f "$part/db-cluster"; fi
     smp_db_backup "$part/database.smpbackup" || die "the database backup failed (see above); nothing was kept"
     db_size=$(du -h "$part/database.smpbackup" | cut -f1)
     smp_dc_enabled || dc_state=$?
     [ $dc_state != 2 ] || die "can't tell whether the domain controller is set up (see above); nothing was kept"
-    if [ $dc_state = 0 ]; then
+    if [ $dc_state = 0 ] && [ -z "$(docker compose ps -q --status running samba-dc </dev/null 2>/dev/null)" ]; then
+        # A stopped domain controller (stopped by hand, or broken) is no reason to lose the database's backup too:
+        # it is kept, the run is reported as incomplete and exits 1.
+        printf '%swarning:%s the domain controller samba-dc isn'"'"'t running: its domain is NOT in this backup (docker compose logs samba-dc)\n' "$Y" "$N" >&2
+        SKIPPED=samba-dc
+    elif [ $dc_state = 0 ]; then
         smp_dc_backup "$part/domain.smpbackup" || die "the domain controller backup failed (see above); nothing was kept"
         dc_size=$(du -h "$part/domain.smpbackup" | cut -f1)
     fi
     # the units' domain controllers (several schools on one stack): one file each, named with the slug
+    SMP_DC_SKIPPED=""
     smp_dc_units_backup "$part" || die "a unit's domain controller backup failed (see above); nothing was kept"
+    SKIPPED=$(printf '%s %s' "$SKIPPED" "$SMP_DC_SKIPPED" | xargs)
     unit_n=$(find "$part" -maxdepth 1 -name 'domain-*.smpbackup' | wc -l)
     [ "$unit_n" != 0 ] || unit_n=""
+    # The HTTPS certificate: the PC agents trust exactly this one, so a rebuilt server needs it back. And the units'
+    # compose file (made from the database by tools/units.sh; .env names it, so docker compose fails without it).
+    smp_certs_backup "$part/certificate.smpbackup" || die "the certificate backup failed (see above); nothing was kept"
+    if [ -f docker-compose.units.yml ]; then cp -- docker-compose.units.yml "$part/" || die "can't copy docker-compose.units.yml; nothing was kept"; fi
+    [ -n "$(complete_backups)" ] || first=yes  # (the remote copy deletes nothing at an install's first backup)
     mv -- "$part" "$dir" || die "can't finish $dir"
     BACKUP_DONE=yes REMOTE_STATE=pending  # (until remote_push says otherwise)
-    say "backup $dir: database $db_size${dc_size:+, domain $dc_size}${unit_n:+, $unit_n unit domain(s)}, SMP $installed, $((SECONDS - start)) s"
+    say "backup $dir: database $db_size${dc_size:+, domain $dc_size}${unit_n:+, $unit_n unit domain(s)}, certificate, SMP $installed, $((SECONDS - start)) s"
     prune "$keep"
-    remote_push
+    [ -z "$SKIPPED" ] || LAST_ERROR="the database is backed up, but these domain controllers weren't running and are NOT in the backup: $SKIPPED"
+    remote_push "$dir" "$first" || return 1
+    if [ -n "$SKIPPED" ]; then
+        printf '%serror:%s %s\n' "$R" "$N" "$LAST_ERROR" >&2
+        return 1
+    fi
 }
 
 unit_domain_note() {  # " + N unit domain(s)" when the backup in $1 has units' domain controllers, else nothing
@@ -441,40 +578,75 @@ list_backups() {
         n=${d##*/}
         printf '%s  %s %s:%s  %6s  SMP %-8s %s\n' "$d" "${n:0:4}-${n:4:2}-${n:6:2}" "${n:9:2}" "${n:11:2}" \
             "$(du -sh "$d" | cut -f1)" "$(cat "$d/installed-version" 2>/dev/null || echo '?')" \
-            "database$([ ! -f "$d/domain.smpbackup" ] || echo ' + domain')$(unit_domain_note "$d")"
+            "database$([ ! -f "$d/domain.smpbackup" ] || echo ' + domain')$(unit_domain_note "$d")$([ ! -f "$d/certificate.smpbackup" ] || echo ' + certificate')"
     done < <(complete_backups)
     [ $any = yes ] || say "no scheduled backups in $SCHEDULED yet"
     return 0
 }
 
+# unknown_revisions DIR: the database revisions in DIR/db-revision (Alembic's, comma separated) that this install's
+# migrations don't have, one per line: the backup is of a newer SMP, or of a development build. Nothing when the backup
+# has no db-revision or the migrations aren't here to compare with.
+unknown_revisions() {
+    local rev v=server/smp/migrations/versions
+    [ -s "$1/db-revision" ] && [ -d "$v" ] || return 0
+    for rev in $(tr ',' ' ' <"$1/db-revision"); do
+        if ! [[ $rev =~ ^[A-Za-z0-9_]+$ ]] || ! grep -rqsE "^revision(: *str)? *= *['\"]${rev}['\"]" "$v"; then printf '%s\n' "$rev"; fi
+    done
+}
+
 restore_backup() {  # restore_backup DIR ASSUME_YES START_DIR
     local arg=$1 assume_yes=$2 start=$3 dir="" c installed current have_dc=no dc_here=no dc_state=0 unit_n units_failed=no
+    local unknown missing="" have_certs=no certs_failed=no units_file=docker-compose.units.yml
     for c in "$arg" "$start/$arg" "$here/$arg" "$SCHEDULED/$arg"; do
         if [ -d "$c" ]; then dir=$(cd "$c" && pwd -P); break; fi
     done
     [ -n "$dir" ] || die "no backup folder $arg (see: tools/backup.sh --list)"
-    [ "$(dirname "$dir")" = "$here/$SCHEDULED" ] || die "$dir is not in $SCHEDULED (for an upgrade backup use ./upgrade.sh --rollback)"
+    # (both resolved: backups/ or backups/scheduled may be a symlink to another disk)
+    [ "$(dirname "$dir")" = "$(cd "$here/$SCHEDULED" 2>/dev/null && pwd -P)" ] || die "$dir is not in $SCHEDULED (for an upgrade backup use ./upgrade.sh --rollback)"
     [ -s "$dir/database.smpbackup" ] && [ -s "$dir/installed-version" ] || die "$dir is not a complete scheduled backup"
     [ -f .env ] || die "no .env in $here"
     [ -n "$(env_get SMP_BACKUP_KEY)" ] || die "SMP_BACKUP_KEY is missing in .env: a backup only opens with the key it was made with"
+    [ ! -e backups/.upgrade-in-progress ] || die "an upgrade did not finish ($(cat backups/.upgrade-in-progress)): run ./upgrade.sh --rollback first"
     command -v docker >/dev/null || die "docker is not installed"
     docker info </dev/null >/dev/null 2>&1 || die "can't talk to the docker daemon (is it running?)"
     installed=$(cat "$dir/installed-version")
     current=$(sh tools/version.sh release) || die "can't read the installed version from Version.toml"
-    [ "$installed" = "$current" ] || die "this backup is from SMP $installed, but SMP $current is installed. A restore only works within one version: for an older one, ./upgrade.sh --rollback goes back to the version before the last upgrade (files and database), and a newer one needs ./upgrade.sh first"
-    take_lock || die "another backup, or an upgrade, is running: try again when it has finished"
+    # An older version's backup goes back too: SMP brings the database up to this version when it starts (as after an
+    # upgrade). A newer one's can't: this version doesn't know its database's layout.
+    case $(sh tools/version.sh --compare "$installed" "$current" 2>/dev/null) in
+        eq | lt) ;;
+        gt) die "this backup is from SMP $installed, newer than the installed SMP $current: upgrade to it first (./upgrade.sh, or ./upgrade.sh --ref <the branch or tag of SMP $installed>), then restore it" ;;
+        *) die "can't compare this backup's version ($installed) with the installed SMP $current" ;;
+    esac
+    unknown=$(unknown_revisions "$dir")
+    [ -z "$unknown" ] || die "this backup's database has migrations SMP $current doesn't have ($(paste -sd' ' - <<<"$unknown")): it is from a newer or a development build of SMP $installed. Install that build first (./upgrade.sh --ref <its branch or tag> --force), then restore it"
+    take_lock "restore" || die "another backup, or an upgrade, is running ($(head -n 1 backups/.lock 2>/dev/null || true)): try again when it has finished"
+
+    # .env names the units' compose file (several schools on one stack), but a rebuilt server doesn't have it yet: without
+    # it no docker compose command works. It is made from the database, so the backup's copy is the one that fits.
+    if [ ! -f "$units_file" ] && grep -qx "$units_file" < <(env_get COMPOSE_FILE | tr ':' '\n'); then
+        [ -f "$dir/$units_file" ] || die "COMPOSE_FILE in .env names $units_file, which is neither here nor in this backup: take it out of COMPOSE_FILE, then run this again (the units' domains can't go back then)"
+        { cp -- "$dir/$units_file" "$units_file" && chmod 644 "$units_file"; } || die "can't put $units_file back"
+        say "put $units_file back from the backup (COMPOSE_FILE in .env names it)"
+    fi
 
     # shellcheck source=tools/db-backup.sh
     source tools/db-backup.sh
     [ ! -f "$dir/domain.smpbackup" ] || have_dc=yes
+    [ ! -f "$dir/certificate.smpbackup" ] || have_certs=yes
     unit_n=$(find "$dir" -maxdepth 1 -name 'domain-*.smpbackup' | wc -l)
     smp_dc_enabled || dc_state=$?
     [ $dc_state != 2 ] || die "can't read the docker compose configuration"
     [ $dc_state != 0 ] || dc_here=yes
     [ $have_dc = no ] || [ $dc_here = yes ] || die "the backup has a domain controller, but this install has none (SMP_AD_DOMAIN, COMPOSE_PROFILES in .env)"
+    if [ "$unit_n" != 0 ]; then missing=$(smp_dc_units_missing "$dir") || die "can't read the docker compose configuration"; fi
 
     step "Restoring $dir"
     say "from:      $(sed -n 's/^\([0-9]\{4\}\)\([0-9]\{2\}\)\([0-9]\{2\}\)-\([0-9]\{2\}\)\([0-9]\{2\}\).*/\1-\2-\3 \4:\5/p' <<<"${dir##*/}"), SMP $installed"
+    if [ "$installed" != "$current" ]; then
+        say "           an older version: the database is brought up to SMP $current when SMP starts (as after an upgrade)"
+    fi
     say "database:  back to the backup (the current one is kept as smp_before_restore until the next restore)"
     if [ $have_dc = yes ]; then
         say "domain:    the domain controller goes back to the backup too (what it replaces is kept inside its volume, see docs/domain-controller.md)"
@@ -483,6 +655,19 @@ restore_backup() {  # restore_backup DIR ASSUME_YES START_DIR
     fi
     if [ "$unit_n" != 0 ]; then
         say "units:     the domain controllers of $unit_n unit(s) go back too, each from its own file (domain-<slug>.smpbackup into samba-dc-<slug>); one that can't be restored is reported and the rest go on"
+    fi
+    if [ $have_certs = yes ]; then
+        say "certificate: nginx/certs/ goes back to the backup's (the HTTPS certificate the PCs trust); the current one is kept as backups/certificate-before-restore.smpbackup"
+    else
+        say "certificate: this backup has none (made before certificates were backed up): nginx/certs/ is left as it is"
+    fi
+    if [ -n "$missing" ]; then
+        warn "This stack has no domain controller for these units of the backup: $(paste -sd' ' - <<<"$missing"). Their domains would NOT go back."
+        if [ -f "$dir/$units_file" ] && ! grep -qx "$units_file" < <(env_get COMPOSE_FILE | tr ':' '\n'); then
+            warn "The backup has the units' compose file: copy it here (cp $dir/$units_file .), add $units_file to COMPOSE_FILE in .env, then run this again."
+        fi
+        [ "$assume_yes" = no ] || die "stopped; nothing was changed (without --yes it asks whether to restore without them)"
+        yesno "Restore without these units' domains (they stay as they are)?" n || die "stopped; nothing was changed"
     fi
     warn "Everything done in SMP since then is lost: users, devices, settings, blocklist entries, the audit log."
     if [ "$assume_yes" = no ]; then
@@ -493,12 +678,22 @@ restore_backup() {  # restore_backup DIR ASSUME_YES START_DIR
     smp_db_verify "$dir/database.smpbackup" || die "nothing was changed"
     if [ $have_dc = yes ]; then smp_dc_verify "$dir/domain.smpbackup" || die "nothing was changed"; fi
     smp_dc_units_verify "$dir" || die "nothing was changed"
+    if [ $have_certs = yes ]; then smp_certs_verify "$dir/certificate.smpbackup" || die "nothing was changed"; fi
     say "it opens with this SMP_BACKUP_KEY"
+    # What dc-restore would refuse (a second domain controller) is found now, while everything still runs.
+    if [ $have_dc = yes ] && ! smp_dc_check "$dir/domain.smpbackup"; then
+        warn "The domain controller can't go back to this backup (see above; with a second domain controller it never does:"
+        warn "docs/domain-controller.md, \"Restore with two controllers\")."
+        [ "$assume_yes" = no ] || die "stopped; nothing was changed (without --yes it asks whether to restore only the database)"
+        yesno "Restore only the database, and leave the domain controller as it is?" n || die "stopped; nothing was changed"
+        have_dc=no
+    fi
 
     step "Restoring the database (SMP is offline until it is back up)"
     docker compose stop server </dev/null
     smp_db_restore "$dir/database.smpbackup" || die "restoring failed (see above); the server is stopped. Fix it and run this again"
     say "database restored"
+    smp_software_hold || warn "can't tell SMP to keep the uploaded installers for now (see above): installers uploaded after this backup are deleted when SMP starts"
     if [ $have_dc = yes ]; then
         step "Restoring the domain controller (it is offline until it is back up)"
         docker compose stop samba-dc </dev/null
@@ -507,12 +702,39 @@ restore_backup() {  # restore_backup DIR ASSUME_YES START_DIR
     fi
     if [ "$unit_n" != 0 ]; then
         step "Restoring the units' domain controllers (each is offline until it is back up)"
-        smp_dc_units_restore "$dir" || units_failed=yes  # reported above; the others went on
+        # (the units the stack has no domain controller for were agreed to above: left out)
+        # shellcheck disable=SC2086  # one service per word
+        smp_dc_units_restore "$dir" $missing || units_failed=yes  # reported above; the others went on
+    fi
+    if [ $have_certs = yes ]; then
+        # nginx reads the certificate when it starts (install.sh --local below starts it again)
+        step "Restoring the HTTPS certificate (nginx/certs)"
+        docker compose stop nginx </dev/null
+        if smp_certs_backup backups/certificate-before-restore.smpbackup && smp_certs_restore "$dir/certificate.smpbackup"; then :; else certs_failed=yes; fi
     fi
     step "Starting SMP"
     bash ./install.sh --local || die "SMP did not start (see above)"
+    report_last_run
+    if [ $units_failed = yes ] || [ $certs_failed = yes ]; then
+        warn "Restored, but not all of it (see above). The database from before is kept as smp_before_restore (until the next restore)."
+        [ $units_failed = no ] || warn "Not every unit's domain controller was restored: those are running as they were before this restore."
+        [ $certs_failed = no ] || warn "nginx/certs was not put back: PCs that trust the backup's certificate refuse this server until it is (tools/backup.sh --restore again, or by hand from $dir/certificate.smpbackup)."
+        return 1
+    fi
     say "Restored. The database from before is kept as smp_before_restore (until the next restore)."
-    [ $units_failed = no ] || { warn "Not every unit's domain controller was restored (see above): those are running as they were before this restore."; return 1; }
+}
+
+# report_last_run: the last run (LAST_RUN) told to the server again, with its own times: the restored database still
+# holds what was reported before the backup was made (the home page card would show that).
+report_last_run() {
+    local result interval args=()
+    result=$(last_run_get result)
+    case $result in ok | failed) ;; *) return 0 ;; esac
+    interval=$(backup_interval 2>/dev/null) || interval=""
+    [ -z "$interval" ] || args+=(--interval="$interval")
+    case $(last_run_get remote) in ok | failed | off) args+=(--remote="$(last_run_get remote)") ;; esac
+    [ -z "$(last_run_get last_ok_at)" ] || args+=(--last-ok-at="$(last_run_get last_ok_at)")
+    report_to_server ${args[@]+"${args[@]}"} --result="$result" --at="$(last_run_get at)" --message="$(last_run_get message)"
 }
 
 usage() {
@@ -531,7 +753,8 @@ Backups go to backups/scheduled/<time>/, encrypted with SMP_BACKUP_KEY. Settings
 SMP_BACKUP_INTERVAL (off, hourly, daily, weekly; default daily) and SMP_BACKUP_KEEP_DAYS
 (default 14). The newest backup is always kept, and upgrade backups are never removed.
 With SMP_BACKUP_REMOTE (an rclone remote like b2:my-bucket/smp) each backup is copied there too,
-and SMP_BACKUP_REMOTE_KEEP_DAYS (default: the same as SMP_BACKUP_KEEP_DAYS) is how long it is kept there.
+and SMP_BACKUP_REMOTE_KEEP_DAYS (default: the same as SMP_BACKUP_KEEP_DAYS) is how long it is kept there
+(SMP_BACKUP_REMOTE_PRUNE=no: nothing is deleted there, for an append-only remote).
 EOF
 }
 

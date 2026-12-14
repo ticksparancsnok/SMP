@@ -134,6 +134,10 @@ async function saveTeachers() {
 // ---------------------------------------------------------------- members
 const membersOf = ref<Group | null>(null)
 const selected = ref(new Set<string>())
+// Saving replaces the whole membership, so it is only offered once the current
+// members of the open group have loaded.
+const membersLoaded = ref(false)
+let membersRequest = 0 // bumped on every open: only the newest load counts
 const memberFilter = ref('')
 const memberError = ref('')
 // Every user of the school can be picked, so this is paged and searched on the server.
@@ -143,7 +147,10 @@ const memberPage = useServerPage(
 )
 
 async function openMembers(g: Group) {
+  const mine = ++membersRequest
   membersOf.value = g
+  selected.value = new Set()
+  membersLoaded.value = false
   memberFilter.value = ''
   memberError.value = ''
   if (memberPage.offset) memberPage.offset = 0 // the page watcher loads
@@ -151,9 +158,11 @@ async function openMembers(g: Group) {
   try {
     // the current members (a class: dozens) mark the checkboxes on every page
     const members = await api.get<Member[]>(`/groups/${g.id}/members`)
+    if (mine !== membersRequest || !membersOf.value) return // closed, or another group opened meanwhile
     selected.value = new Set(members.map((m) => m.id))
+    membersLoaded.value = true
   } catch (e) {
-    memberError.value = errorText(e)
+    if (mine === membersRequest) memberError.value = errorText(e)
   }
 }
 
@@ -165,6 +174,7 @@ function toggle(id: string) {
 }
 
 async function saveMembers() {
+  if (!membersLoaded.value) return
   try {
     await api.put(`/groups/${membersOf.value!.id}/members`, [...selected.value])
     membersOf.value = null
@@ -307,7 +317,7 @@ async function saveMembers() {
       </div>
       <div class="check-list">
         <label v-for="u in memberPage.rows" :key="u.id" class="check" style="padding: 3px 0">
-          <input type="checkbox" :checked="selected.has(u.id)" :disabled="!canWrite" @change="toggle(u.id)" />
+          <input type="checkbox" :checked="selected.has(u.id)" :disabled="!canWrite || !membersLoaded" @change="toggle(u.id)" />
           {{ u.display_name || u.username }} <span class="muted small mono">{{ u.username }}</span>
         </label>
         <p v-if="!memberPage.rows.length && !memberPage.loading" class="empty">{{ t('common.no_matches') }}</p>
@@ -316,7 +326,7 @@ async function saveMembers() {
       <div class="modal-foot">
         <span class="muted small" style="margin-right: auto">{{ t('groups.selected', { count: selected.size }) }}</span>
         <button class="ghost" @click="membersOf = null">{{ t('common.close') }}</button>
-        <button v-if="canWrite" @click="saveMembers">{{ t('common.save') }}</button>
+        <button v-if="canWrite" :disabled="!membersLoaded" @click="saveMembers">{{ t('common.save') }}</button>
       </div>
     </div>
   </Modal>

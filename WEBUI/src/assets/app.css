@@ -123,6 +123,9 @@ a.card-link:hover {
 .modal.wide {
   max-width: 820px;
 }
+.modal:focus {
+  outline: none; /* focused only to keep Tab inside the dialog */
+}
 .modal-head {
   margin-bottom: 12px;
 }

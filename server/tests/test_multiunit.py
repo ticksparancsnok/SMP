@@ -349,6 +349,10 @@ async def test_unit_of_uses_the_units_own_columns(org, monkeypatch):
 
 
 def test_cli_unit_add_and_list(org):
+    # the first school (made by bootstrap) has no host name: a second unit would leave it answering nothing
+    r = smp("unit", "add", "--slug", "b", "--name", "School B", "--hostname", "b.smp.tools", SMP_PUBLIC_HOSTNAME="a.smp.tools")
+    assert r.returncode != 0 and "smp unit set-hostname --slug default --hostname a.smp.tools" in r.stderr
+    assert smp("unit", "set-hostname", "--slug", "default", "--hostname", "A.SMP.Tools.").returncode == 0
     r = smp("unit", "add", "--slug", "b", "--name", "School B", "--hostname", "B.SMP.Tools",
             "--ad-domain", "ad.b.smp.tools", "--netbios", "bschool", "--dc-ip", "10.78.0.2")
     assert r.returncode == 0, r.stderr
@@ -358,7 +362,7 @@ def test_cli_unit_add_and_list(org):
     rows = [line.split("\t") for line in listing.stdout.splitlines()]
     assert ["b", "b.smp.tools", "ad.b.smp.tools", "10.78.0.2", "-", "School B"] in rows
     assert ["t", "t.smp.tools", "-", "10.78.1.2", "10.78.1.0/24", "School T"] in rows  # the tunnel subnet column
-    assert ["default", "-", "-", "-", "-", "Test School"] in rows
+    assert ["default", "a.smp.tools", "-", "-", "-", "Test School"] in rows
 
     # slug and host name are unique, and checked
     assert "already exists" in smp("unit", "add", "--slug", "b", "--name", "X", "--hostname", "x.smp.tools").stderr
@@ -378,6 +382,79 @@ def test_cli_unit_add_and_list(org):
     r = smp("bootstrap", "--otp", "--machine", "--org-name", "Z", "--admin-username", "zed")
     assert r.returncode != 0 and "--org-slug is required" in r.stderr
     r = smp("bootstrap", "--otp", "--machine", "--org-slug", "b", "--org-name", "School B", "--admin-username", "bossz")
+    assert r.returncode == 0, r.stderr
+
+
+async def test_cli_unit_set_hostname(org):
+    async def hostname(slug: str) -> str | None:
+        async with db.sessionmaker()() as s:
+            return (await s.execute(text("SELECT hostname FROM organizations WHERE slug = :s"), {"s": slug})).scalar_one()
+
+    r = smp("unit", "set-hostname", "--slug", "default", "--hostname", "smp.school.hu")
+    assert r.returncode == 0 and "- -> smp.school.hu" in r.stdout and await hostname("default") == "smp.school.hu"
+    # one unit: the name can be cleared again (it then follows SMP_PUBLIC_HOSTNAME, as on a fresh install)
+    assert smp("unit", "set-hostname", "--slug", "default", "--clear").returncode == 0 and await hostname("default") is None
+    for bad in (["--slug", "nope", "--hostname", "x.smp.tools"], ["--slug", "default", "--hostname", "x.smp.tools:443"],
+                ["--slug", "default"], ["--slug", "default", "--hostname", "x.smp.tools", "--clear"]):
+        assert smp("unit", "set-hostname", *bad).returncode != 0, bad
+    assert smp("unit", "set-hostname", "--slug", "default", "--hostname", "a.smp.tools").returncode == 0
+    assert smp("unit", "add", "--slug", "b", "--name", "B", "--hostname", "b.smp.tools").returncode == 0
+    r = smp("unit", "set-hostname", "--slug", "default", "--hostname", "b.smp.tools")
+    assert r.returncode != 0 and "already belongs to unit 'b'" in r.stderr
+    r = smp("unit", "set-hostname", "--slug", "default", "--clear")
+    assert r.returncode != 0 and "one unit" in r.stderr and await hostname("default") == "a.smp.tools"
+    async with db.sessionmaker()() as s:
+        rows = (await s.execute(text("SELECT details FROM audit_log WHERE action = 'core.unit.update' ORDER BY id"))).scalars().all()
+    assert [d["hostname"] for d in rows] == ["smp.school.hu", None, "a.smp.tools"] and rows[1]["old_hostname"] == "smp.school.hu"
+
+
+GOOD_SLUGS = ["b", "b2", "school-b", "a" * 32]
+BAD_SLUGS = ["", "-b", "b-", "B", "b_c", "b.c", "a" * 33]
+
+
+def test_one_slug_rule_for_the_server_the_compose_file_and_the_gateway():
+    """A new unit's slug fits everything it becomes: the gateway's unit id (wg/units.sh), the compose names and
+    tools/units.sh's folder check."""
+    import subprocess
+
+    from smp.cli import _COMPOSE_SLUG_RE
+    from smp.core.orgs import UNIT_SLUG_RE
+
+    root = Path(__file__).resolve().parents[2]
+    gateway = UNIT_SLUG_RE.pattern.replace("(?:", "(")  # jq's test() in wg/units.sh: the same pattern
+    assert f'.id | type == "string" and test("{gateway}")' in (root / "wg" / "units.sh").read_text()
+    case = "case $1 in '' | *[!a-z0-9-]* | -* | *-) exit 1 ;; esac"
+    assert case.split(" in ", 1)[1].split(")")[0] in (root / "tools" / "units.sh").read_text()
+    for slug in GOOD_SLUGS:
+        assert UNIT_SLUG_RE.fullmatch(slug) and _COMPOSE_SLUG_RE.fullmatch(slug), slug
+        assert subprocess.run(["sh", "-c", case, "-", slug]).returncode == 0, slug
+    for slug in BAD_SLUGS:
+        assert not UNIT_SLUG_RE.fullmatch(slug), slug
+
+
+def test_cli_unit_add_and_bootstrap_take_only_slugs_that_fit_everywhere(org):
+    assert smp("unit", "set-hostname", "--slug", "default", "--hostname", "a.smp.tools").returncode == 0
+    for slug in ("b-", "a" * 33):
+        r = smp("unit", "add", "--slug", slug, "--name", "B", "--hostname", "b.smp.tools")
+        assert r.returncode != 0 and "1 to 32 lower-case letters" in r.stderr, slug
+    assert smp("unit", "add", "--slug", "a" * 32, "--name", "B", "--hostname", "b.smp.tools").returncode == 0
+    r = smp("bootstrap", "--otp", "--machine", "--org-slug", "c-", "--org-name", "C", "--admin-username", "cee")
+    assert r.returncode != 0 and "1 to 32 lower-case letters" in r.stderr
+
+
+def test_cli_unit_add_refuses_a_second_unit_in_the_same_domain(org):
+    assert smp("unit", "set-hostname", "--slug", "default", "--hostname", "a.smp.tools").returncode == 0
+    # the first school uses the install's domain: a unit without one of its own would share it (its accounts, its DC's share)
+    r = smp("unit", "add", "--slug", "b", "--name", "B", "--hostname", "b.smp.tools", SMP_AD_DOMAIN="ad.school.hu")
+    assert r.returncode != 0 and "ad.school.hu" in r.stderr and "--ad-domain" in r.stderr
+    r = smp("unit", "add", "--slug", "b", "--name", "B", "--hostname", "b.smp.tools", "--ad-domain", "AD.School.hu",
+            SMP_AD_DOMAIN="ad.school.hu")
+    assert r.returncode != 0 and "used by unit 'default'" in r.stderr
+    # without the directory sync there are no accounts to share
+    assert smp("unit", "add", "--slug", "b", "--name", "B", "--hostname", "b.smp.tools", SMP_AD_DOMAIN="ad.school.hu",
+               SMP_ENABLED_MODULES="dns").returncode == 0
+    r = smp("unit", "add", "--slug", "c", "--name", "C", "--hostname", "c.smp.tools", "--ad-domain", "ad.c.school.hu",
+            SMP_AD_DOMAIN="ad.school.hu")
     assert r.returncode == 0, r.stderr
 
 

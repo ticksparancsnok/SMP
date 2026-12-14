@@ -147,8 +147,8 @@ Setting up the VPS, in short (full instructions in
    it to **"DNS only"** (grey cloud), never "Proxied". A proxy would decrypt the
    traffic at Cloudflare, and SMP is built so that only the school's server can.
 7. **For Let's Encrypt:** create a Cloudflare API token (My Profile → API Tokens) with
-   one permission, **Zone → DNS → Edit**, limited to that one zone. The installer
-   asks for it.
+   two permissions, **Zone → Zone → Read** and **Zone → DNS → Edit**, limited to that
+   one zone. The installer asks for it.
 
 > [!NOTE]
 > The VPS never sees your data. HTTPS is decrypted only on the school's SMP server.
@@ -253,11 +253,25 @@ Later runs keep what is in `.env`. Answers marked **must answer** have no defaul
 
 | Question | What to answer |
 |---|---|
-| Set up the Windows domain controller? | `y` if you want domain logons and PCs that join the domain by themselves. Default `n`. |
-| AD domain name | **must answer** in local mode: a name under a domain the school owns, like `ad.iskola.hu`. Never `.local`, and not the name people use to open SMP. It **can't be renamed** later. |
+| Windows domain controller (1, 2 or 3) | `1`: SMP runs its own domain controller (Samba AD), for domain logons and PCs that join the domain by themselves. `2`: SMP connects to a domain controller the school already has (Windows Server AD or compatible; local and hybrid only, not online or several schools), questions below. `3` (default): no domain controller. |
+| AD domain name | with `1`, **must answer** in local mode: a name under a domain the school owns, like `ad.iskola.hu`. Never `.local`, and not the name people use to open SMP. It **can't be renamed** later. |
 | NetBIOS name | The short domain name, up to 15 characters. The suggestion is usually fine. |
 | LAN access to the DC | `on`: everything on the school network may reach it (default in local mode; the LAN must be trusted). `allowlist`: only addresses you list. `off`: only through the device tunnel (default in hybrid and online). |
 | The domain controller's own LAN address | with `on` or `allowlist`, **must answer**: the second free address from section 2.2, e.g. `192.168.1.11`. If it isn't on the server's network card yet, the installer warns you; add it as described in section 4.5. |
+
+With `2` (an external domain controller) the installer asks instead:
+
+| Question | What to answer |
+|---|---|
+| AD domain name of that domain | The existing domain's name, e.g. `school.lan` (`.local` is accepted, with a warning). |
+| The external domain controller's IPv4 address | Its LAN address; not this server's own. The PCs use it as the DNS server of the domain. |
+| Encryption of the LDAP connection | `ldaps` (port 636, default) or `starttls` (port 389). |
+| The DC's DNS host name | The name in the DC's certificate, e.g. `dc1.school.lan` (not an IP address). |
+| CA certificate file | The PEM file of the CA that signed the DC's certificate, or Enter for the system's trusted CAs. |
+| Read-only bind account, its password | An account that may only read the directory, e.g. `smp-read@school.lan`. The password is kept in `secrets/ext_dc/bind_password`. |
+
+SMP never changes that domain: its users come from the AD groups you choose in
+**Settings → Directory**. Domain join and group policies are not available with it.
 
 > [!IMPORTANT]
 > Decide about the domain now. The installer asks these questions only once, and
@@ -282,8 +296,9 @@ Later runs keep what is in `.env`. Answers marked **must answer** have no defaul
 
 | Question | What to answer |
 |---|---|
-| School name | **Must answer.** Shown in the portal. This creates your first *unit*. |
+| School name | **Must answer.** Shown in the portal. This creates your first *unit*. You can change it later under **Settings → Core**. |
 | Administrator username | Default `admin`. Letters, digits and `. _ @ -` only. |
+| Join the PCs to the domain automatically? | Only asked when SMP runs its own domain controller. Default **yes**: the installer creates the **Agent DNS** and **Domain join** policies for the whole school once the domain controller is healthy (and a **Tunnel** policy too, when the domain controller has no LAN access). Answer `n` to create them yourself later (section 4.5). |
 
 ### 3.4 Unattended install
 
@@ -329,7 +344,9 @@ The summary lists everything you need next. Copy it somewhere safe:
 > Copy **`.env`** and the **`secrets/`** folder somewhere away from this server, for
 > example an encrypted USB stick or a password manager. Without `.env` the database
 > and every backup are unreadable. `secrets/` holds the domain Administrator's
-> password.
+> password. The PCs trust exactly the HTTPS certificate in **`nginx/certs/`** (the
+> folder is created when SMP first starts): keep a copy of it with them. The scheduled
+> backups hold it too, encrypted, and a restore puts it back.
 
 ### 3.6 Check that it works
 
@@ -470,12 +487,15 @@ nothing is downloaded from outside the school.
    and the exact install command.
 2. On the PC, download `smp-agent.exe` from
    `https://<SMP address>/downloads/smp-agent.exe`.
-3. Open a command prompt **as administrator** and run:
+3. Double-click `smp-agent.exe` and accept the administrator prompt. The **Server**
+   field already holds your SMP address (the agent is built for it); pick a
+   **Building** if you want that building's manager to get the request, then click
+   **Install**. From a command prompt **as administrator** the same is:
    ```bat
-   smp-agent.exe install --server 192.168.1.10
+   smp-agent.exe install
    ```
-   Use the public hostname instead (`--server smp.iskola.hu`) in hybrid and online
-   mode. Add `--building <name>` to send the request to that building's manager.
+   Add `--server <address>` to use another address, and `--building <name>` to send
+   the request to that building's manager.
 4. The PC prints a **fingerprint**. In SMP, under **Devices → Waiting for approval**,
    find the PC and compare the fingerprint. If it matches, approve it.
 5. Choose its room: **fixed**, or **by network** for laptops that move (this uses the
@@ -487,13 +507,19 @@ screen. Open **Monitoring**, pick the room and you should see its screen.
 From now on the agents **update themselves** whenever you upgrade SMP. Switch that off
 under **Settings → Device agents** if you want to control it.
 
+To see the agent's state and log on a PC, open **SMP Agent** from the Start menu (as
+administrator). Its **Uninstall** button, `smp-agent.exe uninstall`, and **Delete** on
+the PC's row in **Devices** all do the same: the PC leaves SMP's domain, gets its own
+DNS back, the agent and all its files go, and SMP removes the device. Use **Retire**
+instead to keep the agent on the PC.
+
 > [!TIP]
 > To enrol many PCs, run the same install command through your usual software
 > deployment tool, or a startup script. Every PC still needs approving once.
 
 ### 4.5 The Windows domain
 
-Skip this section if you answered `n` to the domain controller.
+Skip this section unless you answered `1` (SMP's own domain controller).
 
 #### Give the domain controller its own IP address
 
@@ -536,13 +562,22 @@ tunnel's network, and PCs reach it only through the tunnel (section 4.6).
 
 #### Let the PCs join
 
-SMP copies your users, classes and rooms into the domain by itself. To make the
-PCs join it, create two **policies** under **Policies** and assign both to the
-whole school (or to the buildings or rooms you want):
+SMP copies your users, classes and rooms into the domain by itself. If you answered
+yes to "Join the PCs to the domain automatically?" during the install, the two
+policies below already exist ("Whole school: Agent DNS" and "Whole school: Domain
+join", assigned to the whole school), and there is nothing to do. With LAN access `off`
+the installer also makes "Whole school: Tunnel", whatever you answered. The installer only makes them at the first-time setup,
+and never a kind you already have. If you answered no, or want other targets, create
+two **policies** under **Policies** and assign both to the whole school (or to the
+buildings or rooms you want):
 
 1. **Agent DNS**: the agent then sends the domain's names to the domain controller.
    Without it, no domain user can log on.
 2. **Domain join**: turns the automatic join on, and sets the nightly restart time.
+
+To make the same policies later from the command line (they are skipped for a kind
+that already exists): `docker compose exec server smp policies-seed --domain-join`
+(add `--tunnel` when the domain controller has no LAN access).
 
 Each approved PC then joins by itself and restarts at that time. **Devices** shows the
 state of each one; after the restart it says "In the domain". Students and staff can
@@ -576,7 +611,7 @@ network, through the tunnel, or as DNS over HTTPS through the public route.
 **The device tunnel (for domain logons outside the school).** A PC at home reaches
 the domain controller only through the tunnel. With the **direct** route, forward the
 WireGuard UDP port (51820) on the router, put `tunnel` into `COMPOSE_PROFILES` as in
-step 2 below, and fill in **Settings → Device tunnel** as in step 3 with port 51820.
+step 2 below; **Settings → Device tunnel** needs nothing (step 3).
 Through **frp**, to offer it:
 
 1. Pick a free UDP port on the VPS, e.g. `7002`. Add it to `allowPorts` in
@@ -585,9 +620,12 @@ Through **frp**, to offer it:
    `COMPOSE_PROFILES` line contains `tunnel` (e.g. `COMPOSE_PROFILES=frp,acme,tunnel`).
    The installer adds `tunnel` by itself only when the domain controller's LAN access
    is `off`. Then run `./install.sh --local` (it keeps your settings and rebuilds).
-3. Under **Settings → Device tunnel**, fill in **Gateway address on the school
-   network** (the server's LAN address), **Public gateway host name** (the public
-   hostname) and **Public port (UDP)** (`7002`, the same port as in step 1).
+3. **Settings → Device tunnel** needs nothing: with its fields empty, the gateway
+   address on the school network is the server's LAN address (`SMP_SINKHOLE_IP`),
+   the public host name is the public hostname, and the ports are the ones the
+   gateway reports (`SMP_WG_PORT`, and `SMP_WG_PUBLIC_UDP_PORT` through frp). Each
+   field shows its automatic value; fill one in only to override it. The page warns
+   when a value can't work (for example a port the gateway isn't published on).
 4. Create a **Device tunnel** policy and assign it to the PCs that need it.
 
 Details and the server's requirements are in
@@ -623,7 +661,10 @@ To set it up:
    the base of several schools?". Give the base domain, e.g. `smp.tools`.
 2. At your DNS provider, add `*.smp.tools  A  <VPS IP>` (DNS only), plus `smp.tools`
    itself if you use it.
-3. For each extra school, in the install folder:
+3. Once, before the first extra school, give the first school its own host name (with
+   several schools each one answers only on its own name; `smp unit list` shows its slug):
+   `docker compose exec server smp unit set-hostname --slug <first> --hostname a.smp.tools`.
+   Then for each extra school, in the install folder (every school needs a domain of its own):
    ```sh
    # the school: its name, host name, domain and tunnel network (one /24 each, never overlapping)
    docker compose exec server smp unit add --slug b --name "School B" --hostname b.smp.tools \

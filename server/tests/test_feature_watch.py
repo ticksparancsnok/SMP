@@ -50,5 +50,23 @@ async def test_scan_skips_a_switch_the_web_route_announced(app, org):
     registry, bus = app.state.registry, Bus()
     await features.scan(registry, bus, first=True)
     await cli_switch(registry, org.id, "shortlinks", False)
-    features.note_switch(org.id, "shortlinks", False)  # what platform.py does after its own event
+    features.note_switch(org.id, "shortlinks", False)  # what platform.py does for its own switch
     assert await features.scan(registry, bus) == 0
+
+
+async def test_scan_during_the_web_routes_own_announcement_stays_quiet(app, org, admin):
+    registry, watcher_bus, sent = app.state.registry, Bus(), []
+    await features.scan(registry, watcher_bus, first=True)
+    real_publish = app.state.bus.publish
+
+    async def publish(event):  # the commit is done, the route is still announcing: a watcher pass runs now
+        sent.append(await features.scan(registry, watcher_bus))
+        await real_publish(event)
+
+    app.state.bus.publish = publish
+    try:
+        assert (await toggle(admin, "shortlinks", False)).status_code == 200
+    finally:
+        app.state.bus.publish = real_publish
+    assert sent and sent[0] == 0 and watcher_bus.events == []
+    assert await features.scan(registry, watcher_bus) == 0

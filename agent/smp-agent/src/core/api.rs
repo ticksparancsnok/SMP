@@ -11,7 +11,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,14 +19,28 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::core::identity::{hex, Identity};
+use crate::core::identity::{display_fingerprint, hex, Identity};
 use crate::core::presence::PresenceProbe;
 use crate::core::route::{self, Route, RouteResolver, Routes, Why};
 use crate::core::sysinfo::SysInfo;
 use crate::core::tls::{client_config, PinningVerifier};
+use crate::core::update::UpdateFailedReport;
 
 /// [agent] version of Version.toml in the repository root, compiled in by build.rs.
 pub const AGENT_VERSION: &str = env!("SMP_AGENT_VERSION");
+
+/// The server this agent was built for (install.sh's address for the PCs: the LAN address, or the
+/// public name on hybrid/online), compiled in by build.rs from SMP_AGENT_SERVER. None for a
+/// build that wasn't given one (a development build, or a server image built by hand).
+/// shortcut: several schools on one machine (tools/new-school.sh units) get the base
+/// install's address, as the build is shared; a unit's PCs pass `--server`.
+pub fn built_for_server() -> Option<&'static str> {
+    non_empty(env!("SMP_DEFAULT_SERVER"))
+}
+
+fn non_empty(value: &str) -> Option<&str> {
+    Some(value.trim()).filter(|v| !v.is_empty())
+}
 
 /// Only answers that came back within this tell us the server's time (see `clock_offset`).
 const CLOCK_ANSWER_WITHIN: Duration = Duration::from_secs(3);
@@ -48,6 +62,8 @@ pub enum ApiError {
     Http { status: u16, code: Option<String>, message: String, retry_after: Option<u64> },
     /// Couldn't reach the server (network down, DNS, TLS, timeout, ...).
     Transport(String),
+    /// A join answer is about another key than this computer's own (both as shown to people).
+    OtherKey { mine: String, theirs: String },
 }
 
 impl fmt::Display for ApiError {
@@ -56,6 +72,11 @@ impl fmt::Display for ApiError {
             ApiError::Unauthorized => write!(f, "the server doesn't accept this device"),
             ApiError::Http { status, message, .. } => write!(f, "server error {status}: {message}"),
             ApiError::Transport(e) => write!(f, "can't reach the server: {e}"),
+            ApiError::OtherKey { mine, theirs } => write!(
+                f,
+                "the server's answer is about the key {theirs}, not this computer's own ({mine}); \
+                 something between this computer and SMP changed the request: don't approve {theirs} in SMP"
+            ),
         }
     }
 }
@@ -109,7 +130,10 @@ pub struct JoinOut {
     /// "pending" | "approved" | "retired" | "unknown" (rejected/expired: join again). Older
     /// servers never say "retired".
     pub status: String,
-    pub fingerprint_display: String,
+    /// The fingerprint of the key the server saw (hex). The fingerprint shown to the admin is
+    /// always this computer's own; an answer about another key is refused (`own_key`).
+    #[serde(default)]
+    fingerprint: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -145,6 +169,11 @@ pub struct HeartbeatIn {
     /// Left out when there is no hybrid (the server named no LAN address): unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<&'static str>,
+    /// The last update that didn't come up (core/update.rs, `failed`): the Devices page shows
+    /// a PC that stopped trying a build. Left out when there is none, which also tells the
+    /// server to forget an earlier report; older servers ignore it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_failed: Option<UpdateFailedReport>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,6 +213,8 @@ pub struct Client {
     /// Sent with every join request (State::building); set once the state is loaded,
     /// or when the installer answers the question after the first request.
     building: RwLock<Option<String>>,
+    /// The server said this computer's device is retired (see `set_retired`).
+    retired: AtomicBool,
 }
 
 impl Client {
@@ -206,7 +237,15 @@ impl Client {
             request_counter: AtomicU64::new(0),
             net_epoch: AtomicU64::new(0),
             building: RwLock::new(None),
+            retired: AtomicBool::new(false),
         }
+    }
+
+    /// Set while the server answers "retired" to this computer's join questions (core/runner.rs):
+    /// every signed request would be refused with 401 then, so `post_no_answer` (the periodic
+    /// state reports) doesn't send one. Cleared by any other answer, so a reactivation resumes them.
+    pub fn set_retired(&self, retired: bool) {
+        self.retired.store(retired, Ordering::Relaxed);
     }
 
     pub fn set_building(&self, building: Option<String>) {
@@ -327,6 +366,11 @@ impl Client {
         self.verifier.pin(fingerprint);
     }
 
+    /// May a certificate be trusted on first use while nothing is pinned (tls.rs, rule 3)?
+    pub fn set_trust_on_first_use(&self, allowed: bool) {
+        self.verifier.set_first_use(allowed);
+    }
+
     pub fn join(&self, info: &SysInfo) -> Result<JoinOut, ApiError> {
         let body = JoinIn {
             public_key: self.identity.public_key_b64(),
@@ -338,11 +382,22 @@ impl Client {
             address: PresenceProbe::with_routes(&self.server, self.routes.clone()).local_address().map(|a| a.to_string()),
             building: self.building.read().unwrap().clone(),
         };
-        self.post("/api/v1/agent/join", &body, Duration::from_secs(30))
+        self.own_key(self.post("/api/v1/agent/join", &body, Duration::from_secs(30))?)
     }
 
     pub fn join_status(&self) -> Result<JoinOut, ApiError> {
-        self.post("/api/v1/agent/join/status", &serde_json::json!({}), Duration::from_secs(30))
+        self.own_key(self.post("/api/v1/agent/join/status", &serde_json::json!({}), Duration::from_secs(30))?)
+    }
+
+    /// A join answer must be about this computer's key: the admin approves the key the server
+    /// saw, after comparing it with the fingerprint this computer shows (its own).
+    fn own_key(&self, out: JoinOut) -> Result<JoinOut, ApiError> {
+        match &out.fingerprint {
+            Some(theirs) if !theirs.eq_ignore_ascii_case(&self.identity.fingerprint()) => {
+                Err(ApiError::OtherKey { mine: self.identity.display_fingerprint(), theirs: display_fingerprint(theirs) })
+            }
+            _ => Ok(out),
+        }
     }
 
     /// `smp-agent uninstall` telling the server this PC no longer runs the agent (signed like
@@ -487,9 +542,9 @@ impl Client {
                 return Err(ApiError::Transport(format!("{path} is larger than the {max_bytes} bytes expected")));
             }
             hasher.update(&buf[..n]);
-            file.write_all(&buf[..n]).map_err(|e| io("writing", e))?;
+            file.write_all(&buf[..n]).map_err(|e| io("writing", full_disk(dest, e)))?;
         }
-        file.sync_all().map_err(|e| io("writing", e))?;
+        file.sync_all().map_err(|e| io("writing", full_disk(dest, e)))?;
         Ok((have, hex(&hasher.finalize())))
     }
 
@@ -547,6 +602,9 @@ impl Client {
 
     /// A signed JSON POST the server answers without a body (204), e.g. status reports.
     pub fn post_no_answer<B: Serialize>(&self, path: &str, body: &B) -> Result<(), ApiError> {
+        if self.retired.load(Ordering::Relaxed) {
+            return Err(ApiError::Unauthorized); // what the server would answer; spares it (and the log) the request
+        }
         let raw = serde_json::to_vec(body).map_err(|e| ApiError::Transport(e.to_string()))?;
         self.send("POST", path, "application/json", &[], &raw, Duration::from_secs(30))?;
         Ok(())
@@ -715,6 +773,15 @@ fn new_http(routes: &Arc<Routes>, verifier: &Arc<PinningVerifier>, strict: &Arc<
     Pool { agent: builder.max_idle_connections_per_host(4).build(), route }
 }
 
+/// A download that filled the disk: its partial file goes (it would keep the disk full until the
+/// next try, and break whatever else needs room meanwhile); the next try starts over.
+fn full_disk(dest: &Path, error: std::io::Error) -> std::io::Error {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        let _ = std::fs::remove_file(dest);
+    }
+    error
+}
+
 /// The server's clock minus ours (seconds), from an answer's Date header, or None when
 /// the answer can't tell. Only quick answers count: the server (uvicorn) dates an
 /// answer when the request *arrived*, so a long-poll heartbeat held for 25 s says the
@@ -772,7 +839,46 @@ mod tests {
             r#"{"status": "retired", "fingerprint": "ab", "fingerprint_display": "AB:CD", "server_time": "t", "more": 1}"#,
         )
         .unwrap();
-        assert_eq!((out.status.as_str(), out.fingerprint_display.as_str()), ("retired", "AB:CD"));
+        assert_eq!((out.status.as_str(), out.fingerprint.as_deref()), ("retired", Some("ab")));
+    }
+
+    #[test]
+    fn a_join_answer_about_another_key_is_refused() {
+        use crate::core::tls::{testpki, PinningVerifier};
+        let server = testpki::serve(testpki::GOOD_CERT, testpki::GOOD_KEY, r#"{"status":"pending"}"#);
+        let verifier = PinningVerifier::with_roots(None, testpki::roots());
+        let identity = Identity::generate();
+        let (mine, mine_shown) = (identity.fingerprint(), identity.display_fingerprint());
+        let client = Client::test_with_verifier(&format!("https://localhost:{}", server.addr.port()), identity, verifier);
+        let answer = |fingerprint: &str| {
+            *server.body.lock().unwrap() =
+                format!(r#"{{"status":"pending","fingerprint":"{fingerprint}","fingerprint_display":"{mine_shown}"}}"#);
+        };
+        let other = Identity::generate();
+        answer(&other.fingerprint());
+        for result in [client.join_status(), client.join(&SysInfo::collect())] {
+            match result {
+                Err(ApiError::OtherKey { mine: m, theirs }) => {
+                    assert_eq!((m.as_str(), theirs), (mine_shown.as_str(), other.display_fingerprint()));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        answer(&mine.to_uppercase());
+        assert_eq!(client.join_status().unwrap().status, "pending");
+        // an answer that names no key (not from SMP's server) can't be compared: taken as it is
+        *server.body.lock().unwrap() = r#"{"status":"pending"}"#.into();
+        assert!(client.join(&SysInfo::collect()).is_ok());
+    }
+
+    #[test]
+    fn a_retired_computer_sends_no_reports_until_the_flag_is_cleared() {
+        // nothing listens on port 1: a request that is really sent fails as a transport error
+        let client = Client::new("https://127.0.0.1:1", Identity::generate(), None);
+        client.set_retired(true);
+        assert!(matches!(client.post_no_answer("/api/v1/agent/x", &serde_json::json!({})), Err(ApiError::Unauthorized)));
+        client.set_retired(false);
+        assert!(matches!(client.post_no_answer("/api/v1/agent/x", &serde_json::json!({})), Err(ApiError::Transport(_))));
     }
 
     fn heartbeat(user_sid: Option<&str>) -> HeartbeatIn {
@@ -790,6 +896,7 @@ mod tests {
             user_sid: user_sid.map(str::to_string),
             user_local_admin: None,
             route: None,
+            update_failed: None,
         }
     }
 
@@ -824,6 +931,25 @@ mod tests {
         assert_eq!(serde_json::to_value(&body).unwrap()["route"], "lan");
         body.route = Some(Route::Public.label());
         assert_eq!(serde_json::to_value(&body).unwrap()["route"], "public");
+    }
+
+    #[test]
+    fn the_heartbeat_carries_a_failed_update_only_when_there_is_one() {
+        let json = serde_json::to_value(heartbeat(None)).unwrap();
+        assert!(json.get("update_failed").is_none(), "none: the field is omitted, not null");
+
+        let mut body = heartbeat(None);
+        body.update_failed = Some(UpdateFailedReport {
+            version: "1.2.0".into(),
+            sha256: Some("ab".into()),
+            attempts: 5,
+            gave_up: true,
+            reason: "didn't reach the server".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(&body).unwrap()["update_failed"],
+            serde_json::json!({"version": "1.2.0", "sha256": "ab", "attempts": 5, "gave_up": true, "reason": "didn't reach the server"})
+        );
     }
 
     // ---- hybrid HTTPS, with real TLS on loopback (the public name is "localhost") ----
@@ -937,6 +1063,14 @@ mod tests {
         assert_eq!(server.answered(), 1);
         let raw: serde_json::Value = client.post_json("/x", &serde_json::json!({}), Duration::from_secs(10)).unwrap();
         assert_eq!(raw["address"], "10.77.0.20");
+    }
+
+    #[test]
+    fn an_empty_built_in_server_is_none() {
+        assert_eq!(non_empty(""), None);
+        assert_eq!(non_empty("  "), None);
+        assert_eq!(non_empty("192.168.1.10"), Some("192.168.1.10"));
+        assert_eq!(non_empty("smp.school.example:8443"), Some("smp.school.example:8443"));
     }
 
     #[test]

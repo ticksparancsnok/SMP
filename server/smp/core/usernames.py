@@ -13,6 +13,10 @@ short Windows logon name.
 
 The rule applies only where a username is created. Users that exist already keep
 their name, and logging in never checks it.
+
+Usernames don't differ by case, as in the domain (Kiss.Peter and kiss.peter are one
+account there): a new name may not match an existing one whatever the case, and the
+login finds the account whatever case it is typed in (see `username_key`).
 """
 
 import re
@@ -37,3 +41,17 @@ def check_username(name: str) -> None:
         raise ValueError("must not contain two dots in a row")
     if name.lower() in BUILTIN_ACCOUNTS:
         raise ValueError("reserved: it is a built-in Windows domain account")
+
+
+def username_key(name: str) -> str:
+    """What usernames are compared by: without surrounding spaces, whatever the case (in SQL:
+    `func.lower(User.username) == username_key(name)`; usernames are ASCII, so Python's and
+    Postgres's lower() agree)."""
+    return name.strip().lower()
+
+
+def deleted_user_name(user_id: object) -> str:
+    """What stands for a deleted user where a module kept their name as text (who added a DNS entry, who locked a PC):
+    a pseudonym made from the start of the user's id, which only the audit log's `core.user.delete` entry maps back to
+    the person. It has a space, so no username can ever be the same."""
+    return f"deleted user {str(user_id)[:8]}"

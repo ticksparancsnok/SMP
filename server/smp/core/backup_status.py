@@ -6,27 +6,30 @@
 
 The server can't see backups/ (not mounted), so tools/backup.sh tells it: `smp backup report` runs in a
 one-off server container at the end of every run and stores the outcome here, in the ModuleSetting row
-BACKUP_KEY of every unit (the backups are the install's, so each unit's admins see the same facts)."""
+BACKUP_KEY of every unit (the backups are the install's, so each unit's admins see the same outcome; why a run failed
+only the install's own unit's, see cli.py _backup_report)."""
 
 from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from smp.core.models import ModuleSetting
+from smp.core.models import AuditLog, ModuleSetting
 from smp.core.module import Widget
 
 BACKUP_KEY = "backup_status"  # ModuleSetting key (not a module: no generic settings endpoint)
 PERIODS = {"hourly": timedelta(hours=1), "daily": timedelta(days=1), "weekly": timedelta(days=7)}
+EVERY = {"hourly": "hour", "daily": "day", "weekly": "week"}  # "expected every day"
 STALE_AFTER = 2  # a warning once the last good backup is older than this many intervals
 MESSAGE_MAX = 300
 
 
 async def record(
     db: AsyncSession, org_id, now: datetime, *, interval: str | None, result: str | None = None,
-    remote: str | None = None, message: str = "",
+    remote: str | None = None, message: str = "", ok_at: datetime | None = None,
 ) -> None:
-    """Store one report. `result` None: only the configured interval (install / --install-timer)."""
+    """Store one report. `result` None: only the configured interval (install / --install-timer). `ok_at`: the
+    last successful run, when it isn't this one (a run told again after a restore)."""
     row = await db.get(ModuleSetting, (org_id, BACKUP_KEY))
     if row is None:
         row = ModuleSetting(org_id=org_id, module=BACKUP_KEY)
@@ -38,9 +41,14 @@ async def record(
         d["last_run"] = {"at": now.isoformat(), "result": result, "message": message[:MESSAGE_MAX]}
         if result == "ok":
             d["last_ok_at"] = now.isoformat()
+        elif ok_at is not None:
+            d["last_ok_at"] = ok_at.isoformat()
         if remote:
             d["remote"] = remote
     row.data = d  # (a new dict: the JSON column notices it)
+    # The report in the unit's audit log (not the message: it can name the remote and other units' controllers)
+    details = {k: v for k, v in (("interval", interval), ("result", result), ("remote", remote)) if v}
+    db.add(AuditLog(org_id=org_id, actor_type="system", actor_name="cli", action="core.backup.report", details=details))
 
 
 def _ago(delta: timedelta) -> tuple[int, int, str]:
@@ -62,12 +70,12 @@ def card(d: dict[str, Any], now: datetime) -> Widget | None:
     run = d.get("last_run") or {}
     ago = _ago(now - ok_at) if ok_at else None
     state = "ok"
-    if run.get("result") == "failed":
+    if interval == "off":  # switched off: nothing runs, so no earlier result (and no growing age) is news any more
+        state = "off"
+    elif run.get("result") == "failed":
         state = "failed"
     elif ok_at is None:
-        if interval == "off":
-            state = "off"
-        elif conf_at is not None and period is not None and now - conf_at <= STALE_AFTER * period:
+        if conf_at is not None and period is not None and now - conf_at <= STALE_AFTER * period:
             return None
         else:
             state = "never"
@@ -89,9 +97,9 @@ def card(d: dict[str, Any], now: datetime) -> Widget | None:
         "ok": last + (", copied off the server" if d.get("remote") == "ok" else ""),
         "remote_failed": f"{last}; the copy off the server failed",
         "failed": f"the last run failed: {run.get('message') or 'see the journal'}" + (f" ({last})" if last else ""),
-        "stale": f"{last} (expected every {interval}): check the schedule",
+        "stale": f"{last} (expected every {EVERY.get(interval, interval)}): check the schedule",
         "never": "no backup recorded: see docs/operations.md",
-        "off": "scheduled backups are off: see docs/operations.md",
+        "off": "scheduled backups are off: see docs/operations.md" + (f" ({last})" if last else ""),
     }[state]
     good = state in ("ok", "off")
     return Widget(id="core.backup", title="Backups", value="OK" if state == "ok" else "–" if state == "off" else "!",

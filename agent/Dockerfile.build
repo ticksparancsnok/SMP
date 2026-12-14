@@ -4,9 +4,13 @@
 # Build environment for the agent: the pinned Rust toolchain plus the MinGW linker,
 # so the Windows .exe is cross-compiled on Linux (no Windows or Visual Studio needed).
 #   docker build -t smp-agent-build -f agent/Dockerfile.build agent
-FROM rust:1.100.0-slim-trixie
+FROM rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 \
  && rm -rf /var/lib/apt/lists/* \
  && rustup target add x86_64-pc-windows-gnu \
  && rustup component add clippy
+# The server address a build of the agent is made for (build.rs, empty = none). The server image takes it from
+# install.sh's .env (SMP_AGENT_SERVER); here it is only a default for `docker run`: -e SMP_AGENT_SERVER=... also works.
+ARG SMP_AGENT_SERVER=
+ENV SMP_AGENT_SERVER=$SMP_AGENT_SERVER

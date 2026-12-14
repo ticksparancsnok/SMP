@@ -117,12 +117,35 @@ def test_dns_domain_rules():
 
     assert nd(" WWW.Example.COM. ") == "www.example.com"
     for bad in ("", ".", "com", "localhost", "a..b", "-x.com", "x-.com", "*.ads.com", "1.2.3.4", "::1",
-                "x" * 64 + ".com", ("a" * 60 + ".") * 5 + "com", "with space.com", "slash/x.com"):
+                "x" * 64 + ".com", ("a" * 60 + ".") * 5 + "com", "with space.com", "slash/x.com",
+                "1.2.3.4.5", "foo.123"):
         assert nd(bad) is None, bad
     for suffix in ("com", "hu", "co.uk", "co.hu", "org.hu"):
         assert is_public_suffix(suffix), suffix
     for name in ("google.com", "bbc.co.uk", "iskola.hu", "github.io", "blogspot.com"):
         assert not is_public_suffix(name), name
+
+
+def test_dns_hosts_files_in_ipv6_and_loopback_form_import():
+    """Block lists point names at 0.0.0.0, ::, ::1 or any 127.x address: all of them are blocks."""
+    from smp.modules.dns.domains import parse_hosts
+
+    content = b":: ads.example\n::1 v6.example\n127.0.0.2 lo.example\n::1 localhost ip6-localhost ip6-loopback\n" \
+              b"ff02::1 ip6-allnodes\nfe80::1 link.example\n"
+    assert parse_hosts(content) == ["ads.example", "v6.example", "lo.example"]
+
+
+def test_dns_international_names_are_stored_as_browsers_query_them():
+    """UTS 46 (what browsers use), not IDNA 2003: faß.de is not fass.de."""
+    from smp.modules.dns.domains import normalize_domain as nd
+
+    assert nd("faß.de") == "xn--fa-hia.de"
+    assert nd("ς.gr") == "xn--3xa.gr"
+    assert nd("ÜNNEP.hu") == "xn--nnep-zra.hu"
+    assert nd("a\u3002b.com") == "a.b.com"  # the ideographic full stop separates labels too
+    assert nd("_dmarc.ünnep.hu") == "_dmarc.xn--nnep-zra.hu"
+    for bad in ("x\u200dy.de", "\u2603.com", "-ü.de"):
+        assert nd(bad) is None, bad
 
 
 def test_dns_hosts_parser_on_real_list():
@@ -190,6 +213,8 @@ def test_dns_builtin_blocklist():
     hit = blocked_by("chrome.cloudflare-dns.com", {}, {})
     assert hit is not None and hit.domain == "cloudflare-dns.com"  # with subdomains
     assert blocked_by("google.com", {}, {}) is None
+    for doh in ("dns.mullvad.net", "adblock.dns.mullvad.net", "doh.dns.sb", "dns.alidns.com", "zero.dns0.eu"):
+        assert isinstance(blocked_by(doh, {}, {}), BuiltinBlock), doh
     allow = by_domain([E(domain="mask.icloud.com", include_subdomains=True)])
     assert blocked_by("mask.icloud.com", allow, {}) is None  # an allowlist entry overrides it
 

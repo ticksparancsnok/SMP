@@ -620,8 +620,9 @@ async def test_blob_endpoint(app, admin, dc):
         assert r.status_code == 200, r.text
         assert r.json() == {"machine_name": "BLOBPC", "savefile_b64": dc.blob_of("BLOBPC")}
         assert r.headers["cache-control"] == "no-store"
-    delivered = await audits("domainjoin.delivered")
-    assert len(delivered) == 1 and delivered[0].actor_type == "agent" and delivered[0].target_id == device_id  # once
+    delivered = await audits("domainjoin.delivered")  # every fetch: the blob holds the account's password
+    assert len(delivered) == 2 and all(e.actor_type == "agent" and e.target_id == device_id for e in delivered)
+    assert sorted(bool(e.details.get("again")) for e in delivered) == [False, True]
     assert (await stored_row(device_id)).delivered_at is not None
     assert (await stored_row(device_id)).blob_enc is not None  # kept: a crash needs it again
 
@@ -803,6 +804,35 @@ async def test_status_is_scoped_like_the_devices_list(app, admin):
         assert (await student.get(STATUS)).status_code == 403
 
 
+async def test_status_for_the_computers_asked_for(app, admin):
+    """The Devices page asks for the rows it shows: only those come back (never one the caller can't read); a
+    retired computer is not looked up, but still shows the state it was left in."""
+    await switch(admin, "org")
+    ba, (a1,) = await make_building("A", ["A1"])
+    bb, (b1,) = await make_building("B", ["B1"])
+    _, in_a = await pc(app, admin, a1)
+    _, in_b = await pc(app, admin, b1)
+    _, gone = await pc(app, admin, a1)
+    await settle(app)
+
+    async def asked(client, *ids):
+        r = await client.get(STATUS, params={"device_id": list(ids)})
+        assert r.status_code == 200, r.text
+        return {e["device_id"]: e for e in r.json()}
+
+    assert set(await asked(admin, in_a, in_b)) == {in_a, in_b}
+    assert set(await asked(admin)) == {in_a, in_b, gone}  # none named: every one, as before
+    async with login_scoped(app, "mgr-asked", [{"role": "manager", "building_id": ba}]) as mgr:
+        assert set(await asked(mgr, in_a, in_b)) == {in_a}
+    assert (await admin.get(STATUS, params={"device_id": [str(uuid.uuid4()) for _ in range(201)]})).status_code == 422
+    before = (await asked(admin, gone))[gone]
+    assert before["enabled"] is True and before["state"] == "ready"
+    assert (await admin.post(f"/api/v1/devices/{gone}/retire", params={"force": "true"})).status_code == 200
+    await settle(app)
+    after = (await asked(admin, gone))[gone]
+    assert after["enabled"] is False and after["state"] == (await stored_row(gone)).state
+
+
 async def test_retry_permission_and_scope(app, admin, dc):
     dc.mode = "fail"
     await switch(admin, "org")
@@ -867,6 +897,34 @@ async def test_retry_states(app, admin, dc):
     assert (await admin.delete(f"/api/v1/policy-assignments/{assignment}")).status_code == 204
     r = await admin.post(url)
     assert r.status_code == 409 and r.json()["code"] == "domainjoin.not_enabled"
+
+
+async def test_a_reimaged_pc_approved_as_the_same_device_joins_again_with_its_account(app, admin, dc):
+    old, device_id = await joined_pc_after_policy(app, admin, hostname="DJ-REIMAGE")
+    assert (await old.post(REPORT, {"state": "joined", "domain": "ad.test"})).status_code == 200
+    # Reinstalled from the lab's image: a new agent (key), approved as the existing device to keep its history.
+    new = FakeAgent(app, hostname="DJ-REIMAGE", mac="aa:bb:cc:0e:ff:01", ip="10.21.0.251")
+    await new.join()
+    assert await approve(admin, new, room_mode="fixed", device_id=device_id, replace_online=True) == device_id
+    assert (await new.heartbeat(capabilities=["domain"])).status_code == 200
+    assert (await section_of(app, new))["state"] == "joined"  # what the server still believes
+
+    # The agent sees a workgroup PC that the server has as joined, and says so.
+    error = "this computer is not in the domain, although SMP has it there (reinstalled, or taken out of the domain by hand?)"
+    r = await new.post(REPORT, {"state": "failed", "error": error, "edition": "Professional"})
+    assert r.status_code == 200 and r.json() == {"state": "failed"}
+    await settle(app)
+    # New join data, made by reusing the PC's own account (its SID), not a refusal or a wait for a person.
+    assert dc.seen[-1] == {"machine_name": "DJ-REIMAGE", "ou_dn": OU, "reuse": True, "expect_sid": "S-1-5-21-1-2-3-1105"}
+    row = await stored_row(device_id)
+    assert row.state == "ready" and row.blob_enc is not None
+    assert (await section_of(app, new))["blob"] is True
+
+    # A failure with the blob in hand is not that: the server does not ask the DC again for it.
+    assert (await new.post(REPORT, {"state": "failed", "error": "ERROR_ACCESS_DENIED"})).status_code == 200
+    seen = len(dc.seen)
+    await settle(app)
+    assert len(dc.seen) == seen
 
 
 async def test_external_dc_shows_external_dc_instead_of_pending(app, admin, dc, monkeypatch):

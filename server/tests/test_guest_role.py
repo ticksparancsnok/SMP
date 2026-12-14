@@ -225,8 +225,8 @@ async def test_a_password_set_during_a_reconcile_is_not_restored_away(app, admin
     loop = asyncio.get_running_loop()
     pending: list[concurrent.futures.Future] = []
 
-    def reset_with_a_real_stamp(unit, dn, password, **kw):  # the fake always answers -1: give the reset a stamp that differs
-        real_reset(unit, dn, password, **kw)
+    def reset_with_a_real_stamp(unit, dn, guid, password, **kw):  # the fake always answers -1: give the reset a stamp that differs
+        real_reset(unit, dn, guid, password, **kw)
         dc.raw(dn)["pwdLastSet"] = [b"134200000000000000"]
         return 134200000000000000
 
@@ -266,6 +266,34 @@ async def test_guest_sids_are_in_the_classroom_config_only_for_guests(app, admin
     after = await config_of(app, pc)
     assert "guest_sids" not in after
     await settle()
+
+
+async def test_guest_keys_still_come_while_monitoring_is_off(app, admin, dc):  # noqa: F811
+    from tests.test_agentdns_staff import switch
+
+    room, (pc,) = await setup_room(app, admin, n=1)
+    await mk_guest(admin)
+    await settle()
+    on = await config_of(app, pc)
+    assert on["guest_sids"]
+    await switch(admin, "monitoring", False)
+    off = await config_of(app, pc)  # nothing watched, locked or controlled, but the PC still wipes guests' profiles
+    assert off == {"active": False, "guest_group_sid": on["guest_group_sid"], "guest_sids": on["guest_sids"]}
+    await switch(admin, "monitoring", True)
+    await settle()
+
+
+async def test_no_guests_no_classroom_section_while_monitoring_is_off(app, admin):
+    from smp.modules.agent.api import agent_config
+    from tests.test_agentdns_staff import switch
+
+    room, (pc,) = await setup_room(app, admin, n=1)
+    lookup._guest_group_sids.clear()
+    await switch(admin, "monitoring", False)
+    async with db.sessionmaker()() as s:
+        device = (await s.execute(select(Device).where(Device.agent_id == pc.fingerprint))).scalar_one()
+        assert "classroom" not in (await agent_config(app.state.registry, s, device))[0]
+    await switch(admin, "monitoring", True)
 
 
 async def test_creating_a_guest_wakes_the_agents(app, admin, dc):  # noqa: F811

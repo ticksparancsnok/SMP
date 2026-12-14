@@ -4,7 +4,7 @@
   Attribution required in modified versions: see NOTICE
 -->
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { api, errorText } from '../api/client'
 import type { Assignment, Building, Device, Group, Page, Policy, Room, Schedule, TargetType, User } from '../api/types'
@@ -12,10 +12,24 @@ import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
 import RemotePicker from '../components/RemotePicker.vue'
 import SchemaForm from '../components/SchemaForm.vue'
-import { DAY_INDEXES, dayLabel, describeWindows, fmtDate, fromLocalInput, moduleTitle, TARGET_TYPES, targetTypeLabel } from '../format'
+import {
+  DAY_INDEXES,
+  dayLabel,
+  describeWindows,
+  fmtDate,
+  fromLocalInput,
+  groupLabels,
+  moduleTitle,
+  roomLabels,
+  TARGET_TYPES,
+  targetApplies,
+  targetTypeLabel,
+} from '../format'
 import { t, tOr } from '../i18n'
 import { usePage } from '../paging'
 import { dataFitsSchema, extraKeys, isSimpleSchema, schemaDefaults } from '../policySchema'
+import { scheduleActive } from '../schedule'
+import { serverNow } from '../serverClock'
 import { can, canAnywhere, canInBuilding, session } from '../session'
 
 const route = useRoute()
@@ -31,6 +45,9 @@ const assignments = shallowRef<Assignment[]>([])
 const rooms = shallowRef<Room[]>([])
 const groups = shallowRef<Group[]>([])
 const buildings = shallowRef<Building[]>([])
+// Two buildings may each have a room or a class of the same name: such ones are told apart by their buildings.
+const roomLabel = computed(() => roomLabels(rooms.value))
+const groupLabel = computed(() => groupLabels(groups.value, buildings.value))
 let targetsLoaded = false
 const error = ref('')
 
@@ -116,31 +133,44 @@ async function loadAssignments() {
   try {
     assignments.value = await api.get<Assignment[]>('/policy-assignments')
     assignmentsLoaded = true
+    now.value = serverNow()
   } catch (e) {
     error.value = errorText(e)
   }
 }
 watch(tab, (v) => v === 'assignments' && !assignmentsLoaded && loadAssignments())
 
+// "In effect" follows the clock (the server's): a lesson-time schedule turns it on and off,
+// an exam override's end turns it off, while the page stays open.
+const now = ref(serverNow())
+let clock: number | undefined
 onMounted(() => {
   load()
   // Names of the owner buildings (small list, scoped by the server).
   api.get<Building[]>('/buildings').then((b) => (buildings.value = b)).catch(() => {})
+  clock = window.setInterval(() => (now.value = serverNow()), 15_000)
 })
+onBeforeUnmount(() => window.clearInterval(clock))
 
 /** Target names come with the assignments (server-side, limited to what we may read). */
 function targetName(a: Assignment): string {
   if (a.target_type === 'org') return targetTypeLabel('org')
-  return a.target_name ?? a.target_id ?? ''
+  // A room or class of a name another building has too: with its building, once the pickers' lists are loaded.
+  const labels = a.target_type === 'room' ? roomLabel.value : a.target_type === 'group' ? groupLabel.value : null
+  return (a.target_id && labels?.get(a.target_id)) || (a.target_name ?? a.target_id ?? '')
 }
 const policyById = computed(() => new Map(policies.value.map((p) => [p.id, p])))
 const scheduleById = computed(() => new Map(schedules.value.map((s) => [s.id, s])))
 const policyOf = (id: string) => policyById.value.get(id)
 const scheduleName = (id: string | null | undefined) => (id ? scheduleById.value.get(id)?.name : undefined)
 
+/** The same rule as the server (smp/core/policy.py): enabled, within its period, and inside a window of its schedule. */
 function isActiveNow(a: Assignment): boolean {
-  const now = Date.now()
-  return a.enabled && (!a.starts_at || Date.parse(a.starts_at) <= now) && (!a.ends_at || Date.parse(a.ends_at) > now)
+  const at = now.value
+  if (!a.enabled || (a.starts_at && Date.parse(a.starts_at) > at) || (a.ends_at && Date.parse(a.ends_at) <= at)) return false
+  if (!a.schedule_id) return true
+  const s = scheduleById.value.get(a.schedule_id)
+  return !!s && scheduleActive(s, at)
 }
 
 async function del(path: string, what: string) {
@@ -277,13 +307,25 @@ interface WindowForm {
   end: string
 }
 const scheduleDlg = ref<{ schedule: Schedule | null } | null>(null)
-const sForm = reactive({ name: '', timezone: 'Europe/Budapest', windows: [] as WindowForm[], building_id: '' })
+const sForm = reactive({ name: '', timezone: '', windows: [] as WindowForm[], building_id: '' })
+/** A new schedule's timezone: the one the school's schedules use, else this browser's. */
+function defaultTimezone(): string {
+  const counts = new Map<string, number>()
+  for (const s of schedules.value) counts.set(s.timezone, (counts.get(s.timezone) ?? 0) + 1)
+  const common = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0]
+  if (common) return common
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Budapest'
+  } catch {
+    return 'Europe/Budapest'
+  }
+}
 const sError = ref('')
 
 function openSchedule(s: Schedule | null) {
   Object.assign(sForm, {
     name: s?.name ?? '',
-    timezone: s?.timezone ?? 'Europe/Budapest',
+    timezone: s?.timezone ?? defaultTimezone(),
     building_id: s ? (s.building_id ?? '') : defaultOwner(),
     windows: (s?.windows as WindowForm[] | undefined)?.map((w) => ({ ...w, days: [...w.days] })) ?? [
       { days: [0, 1, 2, 3, 4], start: '08:00', end: '08:45' },
@@ -333,16 +375,26 @@ const targetOptions = computed<{ id: string; name: string }[]>(() => {
     case 'building':
       return buildings.value.map((b) => ({ id: b.id, name: b.name }))
     case 'room':
-      return rooms.value.map((r) => ({ id: r.id, name: r.name }))
+      return rooms.value.map((r) => ({ id: r.id, name: roomLabel.value.get(r.id) ?? r.name }))
     case 'group':
-      return groups.value.map((g) => ({ id: g.id, name: g.name }))
+      return groups.value.map((g) => ({ id: g.id, name: groupLabel.value.get(g.id) ?? g.name }))
   }
   return []
 })
 // "Whole school" is for school-wide assigners; "building" needs at least one visible building.
+// Groups and users only for kinds that act on them (targetApplies): the modules' policies act on computers.
 const targetTypes = computed(() =>
-  TARGET_TYPES.filter((tt) => (tt !== 'org' || can('core.policies.assign')) && (tt !== 'building' || buildings.value.length)),
+  TARGET_TYPES.filter(
+    (tt) =>
+      (tt !== 'org' || can('core.policies.assign')) &&
+      (tt !== 'building' || buildings.value.length) &&
+      targetApplies(policyOf(aForm.policy_id)?.kind, tt),
+  ),
 )
+// Another policy chosen: a target type it can't take falls back to the first one it can.
+watch(targetTypes, (types) => {
+  if (types.length && !types.includes(aForm.target_type)) aForm.target_type = types[0]!
+})
 const searchDevices = (q: string, limit: number) => api.get<Page<Device>>('/devices', { q, limit })
 const deviceLabel = (d: Device) => (d.display_name ? `${d.hostname} – ${d.display_name}` : d.hostname)
 const searchUsers = (q: string, limit: number) => api.get<Page<User>>('/users', { q, limit })
@@ -392,7 +444,7 @@ function examPreset(minutes: number) {
   aForm.priority = 100
   aForm.label = t('policies.exam_label')
   aForm.starts_at = ''
-  const end = new Date(Date.now() + minutes * 60_000)
+  const end = new Date(serverNow() + minutes * 60_000)
   const pad = (n: number) => String(n).padStart(2, '0')
   aForm.ends_at = `${end.getFullYear()}-${pad(end.getMonth() + 1)}-${pad(end.getDate())}T${pad(end.getHours())}:${pad(end.getMinutes())}`
 }
@@ -464,7 +516,15 @@ async function saveAssign() {
               <span class="badge" style="margin-left: 6px">{{ policyOf(a.policy_id)?.kind }}</span>
               <br v-if="a.label" /><span class="muted small">{{ a.label }}</span>
             </td>
-            <td :data-label="t('policies.target')">{{ a.target_type === 'org' ? targetName(a) : `${targetTypeLabel(a.target_type)}: ${targetName(a)}` }}</td>
+            <td :data-label="t('policies.target')">
+              {{ a.target_type === 'org' ? targetName(a) : `${targetTypeLabel(a.target_type)}: ${targetName(a)}` }}
+              <span
+                v-if="!targetApplies(policyOf(a.policy_id)?.kind, a.target_type)"
+                class="badge warning"
+                style="margin-left: 6px"
+                :title="t('policies.target_not_applied_hint')"
+              >{{ t('policies.target_not_applied') }}</span>
+            </td>
             <td :data-label="t('policies.schedule')">{{ scheduleName(a.schedule_id) ?? '–' }}</td>
             <td :data-label="t('policies.priority')">{{ a.priority }}</td>
             <td class="small nowrap" :data-label="t('policies.period')">{{ fmtDate(a.starts_at) }} → {{ fmtDate(a.ends_at) }}</td>

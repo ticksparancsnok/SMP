@@ -21,7 +21,9 @@ Schools often have 100 Mbps: DownloadSlots caps how many computers download at o
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import itertools
 import logging
 import os
 import re
@@ -49,12 +51,18 @@ MSI_MAGIC = bytes.fromhex("d0cf11e0a1b11ae1")
 EXE_MAGIC = b"MZ"
 KINDS = {".msi": ("msi", MSI_MAGIC), ".exe": ("exe", EXE_MAGIC)}
 # Keep this much disk free after an upload: a full disk would stop the database too.
+# Checked before the upload starts and again while it arrives (a body without a length,
+# or several uploads at once, would otherwise pass a check made once).
 FREE_MARGIN = 1024**3
 # An upload no package uses is kept this long (time to fill in the package form).
 ORPHAN_TTL = timedelta(days=1)
 # Files and partial uploads younger than this are never removed (an upload may be
 # between "file stored" and "row committed").
 FILE_GRACE_S = 3600
+# After a database restore (tools/backup.sh --restore, upgrade.sh --rollback) the restored database doesn't know
+# the installers uploaded since its backup. Until the time (Unix seconds) in this file of the software folder
+# they are kept (going back to the database from before the restore needs them); tools/db-backup.sh writes it.
+HOLD_FILE = ".keep-unused-until"
 WRITE_CHUNK = 1024 * 1024
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -124,24 +132,83 @@ class Upload(Protocol):
     def stream(self) -> AsyncIterator[bytes]: ...
 
 
-async def receive(request: Upload, file_name: str, org_id: uuid.UUID) -> Received:
+def _disk_full() -> AppError:
+    return AppError(status.HTTP_507_INSUFFICIENT_STORAGE, "software.disk_full",
+                    "not enough free disk space on the SMP server for this file")
+
+
+def _over_quota(quota: int) -> AppError:
+    return AppError(status.HTTP_507_INSUFFICIENT_STORAGE, "software.quota_exceeded",
+                    f"this school's installers would use more than {quota // 1024**2} MB",
+                    quota_mb=quota // 1024**2)
+
+
+@dataclass
+class _Incoming:
+    """An upload arriving right now."""
+
+    org_id: uuid.UUID
+    declared: int  # its Content-Length (0: none given)
+    written: int = 0
+
+    @property
+    def still_coming(self) -> int:
+        return max(self.declared - self.written, 0)
+
+
+# The uploads arriving right now (one server process): each check counts the others too, so two uploads that each
+# fit alone can't fill the disk (or a school's quota) together.
+_incoming: dict[int, _Incoming] = {}
+_upload_ids = itertools.count()
+
+
+def _others(me: int, org_id: uuid.UUID | None = None) -> tuple[int, int]:
+    """(bytes the other uploads still announce, bytes those of `org_id` hold or announce)."""
+    others = [u for k, u in _incoming.items() if k != me]
+    return (sum(u.still_coming for u in others),
+            sum(max(u.declared, u.written) for u in others if u.org_id == org_id))
+
+
+def _check_room(base: Path, me: int, quota: int, stored: int, writing: int = 0) -> None:
+    """Room for what upload `me` is about to write (`writing` bytes) and what it still announces, next to the others:
+    on the disk (keeping FREE_MARGIN free) and in the school's quota (`quota` bytes, 0: none; `stored`: what its
+    installers use already)."""
+    upload = _incoming[me]
+    still_coming, org_in_flight = _others(me, upload.org_id)
+    if shutil.disk_usage(base).free < writing + upload.still_coming + still_coming + FREE_MARGIN:
+        raise _disk_full()
+    if quota and stored + org_in_flight + max(upload.declared, upload.written) > quota:
+        raise _over_quota(quota)
+
+
+async def receive(request: Upload, file_name: str, org_id: uuid.UUID, stored: int = 0) -> Received:
     """Store the request body as an installer in the school's folder. Raises AppError for anything that isn't
-    one (checked by extension AND content), too large, or no room on the disk."""
+    one (checked by extension AND content), too large, no room on the disk, or more than the school's quota
+    (SMP_SOFTWARE_UNIT_QUOTA_BYTES; `stored`: the bytes its installers use already)."""
     base = org_root(org_id)
     name = clean_file_name(file_name)
     kind, magic = KINDS.get(Path(name).suffix.lower(), (None, b""))
     if not name or kind is None:
         raise _bad_file()
     limit = get_settings().software_max_upload_bytes
+    quota = get_settings().software_unit_quota_bytes
     declared = int(request.headers.get("content-length") or 0)
     if declared > limit:
         raise _too_large(limit)
     for sub in ("files", "incoming"):
         (base / sub).mkdir(parents=True, exist_ok=True)
-    if shutil.disk_usage(base).free < declared + FREE_MARGIN:
-        raise AppError(status.HTTP_507_INSUFFICIENT_STORAGE, "software.disk_full",
-                       "not enough free disk space on the SMP server for this file")
+    me = next(_upload_ids)
+    _incoming[me] = _Incoming(org_id, declared)
+    try:
+        _check_room(base, me, quota, stored)
+        return await _receive(request, base, name, kind, magic, limit, me, quota, stored)
+    finally:
+        del _incoming[me]
 
+
+async def _receive(request: Upload, base: Path, name: str, kind: str, magic: bytes, limit: int, me: int, quota: int,
+                   stored: int) -> Received:
+    upload = _incoming[me]
     part = base / "incoming" / f"{uuid.uuid4().hex}.part"
     hasher = hashlib.sha256()
     size, head, buf = 0, b"", bytearray()
@@ -157,9 +224,13 @@ async def receive(request: Upload, file_name: str, org_id: uuid.UUID) -> Receive
                     raise _bad_file()  # say so at once, not after 2 GB
             buf += chunk
             if len(buf) >= WRITE_CHUNK:
+                upload.written = size
+                _check_room(base, me, quota, stored, len(buf))  # before each write: the disk is shared with the database
                 await run_in_threadpool(_write, f, hasher, bytes(buf))
                 buf.clear()
         if buf:
+            upload.written = size
+            _check_room(base, me, quota, stored, len(buf))
             await run_in_threadpool(_write, f, hasher, bytes(buf))
         await run_in_threadpool(_finish, f)
         if size == 0 or not head.startswith(magic):
@@ -198,25 +269,46 @@ async def collect_garbage(db: AsyncSession) -> int:
     return await run_in_threadpool(_remove_unused_files, Path(folder), keep)
 
 
-def _remove_unused_files(base: Path, keep: dict[str, set[str]]) -> int:
+def _remove_unused_files(base: Path, keep: dict[str, set[str]] | None) -> int:
     """Per school folder (<org_id>); a folder of a school without uploads keeps nothing.
     Anything else in the software folder (e.g. a pre-1.1 `files/`) is left alone."""
     removed = 0
     if not base.is_dir():
         return 0
+    if _held(base):
+        keep = None  # every installer stays; only abandoned partial uploads go
     for org_dir in base.iterdir():
         try:
             uuid.UUID(org_dir.name)
         except ValueError:
             continue
         if org_dir.is_dir():
-            removed += _remove_unused_in(org_dir, keep.get(org_dir.name, set()))
+            removed += _remove_unused_in(org_dir, None if keep is None else keep.get(org_dir.name, set()))
     return removed
 
 
-def _remove_unused_in(base: Path, keep: set[str]) -> int:
+def _held(base: Path) -> bool:
+    """Whether HOLD_FILE says to keep unused installers for now (a file that has run out is removed)."""
+    hold = base / HOLD_FILE
+    try:
+        until = int(hold.read_text(encoding="ascii").strip())
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        log.warning("software: can't read %s (%s): keeping every installer", hold, e)
+        return True
+    if time.time() < until:
+        log.info("software: a restore asked to keep installers the database doesn't know until %s", time.ctime(until))
+        return True
+    with contextlib.suppress(OSError):
+        hold.unlink(missing_ok=True)
+    return False
+
+
+def _remove_unused_in(base: Path, keep: set[str] | None) -> int:
+    """`keep` None: no installer is removed (HOLD_FILE)."""
     now, removed = time.time(), 0
-    for sub, wanted in (("files", lambda p: p.name in keep), ("incoming", lambda p: False)):
+    for sub, wanted in (("files", lambda p: keep is None or p.name in keep), ("incoming", lambda p: False)):
         folder = base / sub
         if not folder.is_dir():
             continue
@@ -237,30 +329,35 @@ def _remove_unused_in(base: Path, keep: set[str]) -> int:
 
 
 class DownloadSlots:
-    """How many computers download installers right now (one server process).
+    """How many computers download installers right now (one server process), counted
+    per `key`: per school (unit), so that one school's downloads never use up another's
+    slots (each school's limit is its own setting, for its own network).
 
     Everything here runs on the event loop thread, so no lock is needed. A lease that
     was never released (a response that never started streaming) expires after
     `stale_after` seconds, so a slot can't stay taken forever."""
 
     def __init__(self, stale_after: float = 6 * 3600, clock=time.monotonic) -> None:
-        self._leases: dict[int, float] = {}
+        self._leases: dict[int, tuple[object, float]] = {}  # lease id -> (key, when it was taken)
         self._next = 0
         self._stale_after = stale_after
         self._clock = clock
 
-    def try_acquire(self, limit: int) -> Lease | None:
+    def try_acquire(self, limit: int, key: object = None) -> Lease | None:
         now = self._clock()
-        self._leases = {k: t for k, t in self._leases.items() if now - t < self._stale_after}
-        if len(self._leases) >= limit:
+        self._leases = {i: (k, t) for i, (k, t) in self._leases.items() if now - t < self._stale_after}
+        if self.active_for(key) >= limit:
             return None
         self._next += 1
-        self._leases[self._next] = now
+        self._leases[self._next] = (key, now)
         return Lease(self, self._next)
 
     @property
     def active(self) -> int:
         return len(self._leases)
+
+    def active_for(self, key: object) -> int:
+        return sum(1 for k, _ in self._leases.values() if k == key)
 
     def _release(self, lease_id: int) -> None:
         self._leases.pop(lease_id, None)

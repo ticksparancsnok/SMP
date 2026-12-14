@@ -13,6 +13,7 @@ from sqlalchemy import ColumnElement, case, func, or_, select
 from smp.core.api import ORMModel
 from smp.core.context import Ctx, get_ctx, require
 from smp.core.errors import AppError
+from smp.core.inputs import FreeText, Name, UtcDatetime, check_timezone, not_null, zone_name
 from smp.core.models import (
     Building,
     Device,
@@ -38,23 +39,29 @@ from smp.core.policy import (
 
 router = APIRouter(tags=["policies"])
 
+MAX_WINDOWS = 200  # time windows of one schedule (a week of lessons is about 50)
+
 
 # --------------------------------------------------------------------------- schemas
 
 
 class PolicyIn(BaseModel):
-    kind: str
-    name: str = Field(min_length=1, max_length=200)
-    description: str = ""
+    kind: str = Field(max_length=64)
+    name: Name
+    description: FreeText = ""
     data: dict[str, Any] = {}
     building_id: uuid.UUID | None = None  # owner; None = school-wide (unit level edits it)
 
 
 class PolicyUpdate(BaseModel):
-    name: str | None = Field(None, min_length=1, max_length=200)
-    description: str | None = None
+    """Only what is sent changes; null only for building_id."""
+
+    name: Name | None = None
+    description: FreeText | None = None
     data: dict[str, Any] | None = None
     building_id: uuid.UUID | None = None  # owner; send null to make it school-wide
+
+    v_null = field_validator("name", "description", "data", mode="before")(not_null)
 
 
 class PolicyOut(ORMModel):
@@ -68,9 +75,9 @@ class PolicyOut(ORMModel):
 
 
 class ScheduleIn(BaseModel):
-    name: str = Field(min_length=1, max_length=200)
-    timezone: str = "Europe/Budapest"
-    windows: list[dict[str, Any]] = []
+    name: Name
+    timezone: str | None = None  # left out: the unit's time zone (new), or the schedule's own (replace)
+    windows: list[dict[str, Any]] = Field([], max_length=MAX_WINDOWS)
     building_id: uuid.UUID | None = None  # owner; None = school-wide (unit level edits it)
 
     @field_validator("windows")
@@ -82,10 +89,7 @@ class ScheduleIn(BaseModel):
     @field_validator("timezone")
     @classmethod
     def _tz(cls, v):
-        from zoneinfo import ZoneInfo
-
-        ZoneInfo(v)  # raises for unknown zones
-        return v
+        return v if v is None else check_timezone(v)  # ValueError (422) for an unknown zone
 
 
 class ScheduleOut(ORMModel):
@@ -102,10 +106,10 @@ class AssignmentIn(BaseModel):
     target_id: uuid.UUID | None = None
     schedule_id: uuid.UUID | None = None
     priority: int = Field(0, ge=-1000, le=1000)
-    starts_at: datetime | None = None
-    ends_at: datetime | None = None
+    starts_at: UtcDatetime | None = None
+    ends_at: UtcDatetime | None = None
     enabled: bool = True
-    label: str = ""
+    label: str = Field("", max_length=100)  # PolicyAssignment.label is a String(100)
 
     @model_validator(mode="after")
     def _target(self):
@@ -248,6 +252,7 @@ async def update_policy(
         await _check_owner(ctx, changes["building_id"])  # moving it needs both ends
     if changes.get("data") is not None:
         changes["data"] = _validate_policy_data(ctx, p.kind, changes["data"])
+    old = {k: (_str_or_none(getattr(p, k)) if k == "building_id" else getattr(p, k)) for k in changes}
     for k, v in changes.items():
         if v is not None or k == "building_id":
             setattr(p, k, v)
@@ -255,7 +260,7 @@ async def update_policy(
     ctx.audit(
         "core.policy.update",
         p,
-        {k: (_str_or_none(v) if k == "building_id" else v) for k, v in changes.items()},
+        {**{k: (_str_or_none(v) if k == "building_id" else v) for k, v in changes.items()}, "old": old},
         building_ids=owners or None,
     )
     emit_policy_changed(ctx, policy_id=p.id, kind=p.kind)
@@ -267,7 +272,27 @@ async def update_policy(
 async def delete_policy(policy_id: uuid.UUID, ctx: Ctx = Depends(require("core.policies.write", any_room=True))):
     p = await ctx.get(Policy, policy_id)
     await _check_owner(ctx, p.building_id)
-    ctx.audit("core.policy.delete", p, {"kind": p.kind, "name": p.name})
+    # Its assignments go with it. Each is removed and audited here (not left to the database's cascade),
+    # with the buildings of its target, so the managers of the rooms it applied to see that it is gone.
+    assignments = (
+        await ctx.db.execute(select(PolicyAssignment).where(PolicyAssignment.org_id == ctx.org_id,
+                                                            PolicyAssignment.policy_id == p.id))
+    ).scalars().all()
+    for a in assignments:
+        target: Any = None
+        if a.target_type != TargetType.ORG and a.target_id is not None:
+            target = await ctx.db.get(_TARGET_MODELS[TargetType(a.target_type)], a.target_id)
+            if target is not None and target.org_id != ctx.org_id:
+                target = None
+        ctx.audit(
+            "core.policy.unassign",
+            a,
+            {"policy_id": str(p.id), "policy_name": p.name, "kind": p.kind, "target_type": a.target_type,
+             "target_id": _str_or_none(a.target_id), "reason": "policy deleted"},
+            building_ids=await _audit_buildings(ctx, TargetType(a.target_type), target),
+        )
+        await ctx.db.delete(a)
+    ctx.audit("core.policy.delete", p, {"kind": p.kind, "name": p.name, "removed_assignments": len(assignments)})
     emit_policy_changed(ctx, policy_id=p.id, kind=p.kind)
     await ctx.db.delete(p)
     await ctx.commit()
@@ -291,10 +316,11 @@ async def list_schedules(ctx: Ctx = Depends(require("core.policies.read", any_ro
 @router.post("/schedules", response_model=ScheduleOut, status_code=201)
 async def create_schedule(body: ScheduleIn, ctx: Ctx = Depends(require("core.policies.write", any_room=True))):
     await _check_owner(ctx, body.building_id)
-    s = Schedule(org_id=ctx.org_id, **body.model_dump())
+    s = Schedule(org_id=ctx.org_id, **body.model_dump(exclude={"timezone"}),
+                 timezone=body.timezone or zone_name((await ctx.get_org()).timezone))
     ctx.db.add(s)
     await ctx.db.flush()
-    ctx.audit("core.schedule.create", s, body.model_dump(mode="json"))
+    ctx.audit("core.schedule.create", s, {**body.model_dump(mode="json"), "timezone": s.timezone})
     await ctx.commit()
     return s
 
@@ -308,6 +334,8 @@ async def replace_schedule(
     # A body without building_id keeps the current owner (an old client must not turn a
     # building's schedule into a school-wide one by accident); an explicit null does.
     values = body.model_dump(exclude={"building_id"} if "building_id" not in body.model_fields_set else set())
+    if values.get("timezone") is None:
+        values.pop("timezone", None)  # left out: it keeps its own
     new_owner = values.get("building_id", old_owner)
     await _check_owner(ctx, old_owner)
     if new_owner != old_owner:
@@ -315,7 +343,7 @@ async def replace_schedule(
     for k, v in values.items():
         setattr(s, k, v)
     owners = [b for b in {old_owner, new_owner} if b is not None]
-    ctx.audit("core.schedule.update", s, body.model_dump(mode="json"), building_ids=owners or None)
+    ctx.audit("core.schedule.update", s, {**body.model_dump(mode="json"), "timezone": s.timezone}, building_ids=owners or None)
     emit_policy_changed(ctx, schedule_id=s.id)
     await ctx.commit()
     return s
@@ -530,12 +558,28 @@ async def _target_names(ctx: Ctx, rows: list[PolicyAssignment]) -> dict[tuple[st
     return names
 
 
+# The modules' policies are applied per computer, from its room and building: nothing looks up who is logged in. An
+# assignment of these kinds to a group or a user would be shown, and win in /policies-resolve for that user, without
+# ever reaching a computer, so it is refused. Assignments saved before stay (listed, and removable) but do nothing.
+# A new module whose policy is read per computer belongs here too.
+COMPUTER_KINDS = frozenset({"dns", "agentdns", "classroom", "tunnel", "domainjoin"})
+_NOT_APPLIED_TARGETS = (TargetType.GROUP, TargetType.USER)
+
+
 @router.post("/policy-assignments", response_model=AssignmentOut, status_code=201)
 async def create_assignment(body: AssignmentIn, ctx: Ctx = Depends(_assigner)):
     target = await _check_assign(ctx, body.target_type, body.target_id)
     policy = await ctx.get(Policy, body.policy_id)
     schedule = await ctx.get(Schedule, body.schedule_id) if body.schedule_id else None
     _check_usable(ctx, policy, schedule)
+    if body.target_type in _NOT_APPLIED_TARGETS and policy.kind in COMPUTER_KINDS:
+        raise AppError(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "core.policy.target_not_applied",
+            f"{policy.kind} policies apply to computers: assign them to the school, a building, a room or a computer, "
+            f"not to a {body.target_type.value}", kind=policy.kind, target_type=body.target_type.value,
+        )
+    for module in ctx.registry:  # e.g. agentdns refuses a schedule while computers join the domain
+        await module.check_assignment(ctx.db, ctx.org_id, policy.kind, schedule_id=body.schedule_id, ends_at=body.ends_at)
     assert ctx.principal is not None
     a = PolicyAssignment(org_id=ctx.org_id, created_by=ctx.principal.id, **body.model_dump())
     ctx.db.add(a)
@@ -560,7 +604,8 @@ async def delete_assignment(assignment_id: uuid.UUID, ctx: Ctx = Depends(_assign
     ctx.audit(
         "core.policy.unassign",
         a,
-        {"policy_id": str(a.policy_id), "target_type": a.target_type},
+        {"policy_id": str(a.policy_id), "policy_name": a.policy.name, "kind": a.policy.kind, "target_type": a.target_type,
+         "target_id": _str_or_none(a.target_id), "label": a.label},
         building_ids=await _audit_buildings(ctx, TargetType(a.target_type), target),
     )
     emit_policy_changed(ctx, assignment_id=a.id, kind=a.policy.kind, target_type=a.target_type, target_id=a.target_id)
@@ -578,7 +623,7 @@ async def resolve(
     device_id: uuid.UUID | None = None,
     user_id: uuid.UUID | None = None,
     kind: list[str] | None = Query(None),
-    at: datetime | None = None,
+    at: UtcDatetime | None = None,
 ) -> dict[str, Any]:
     """Debug/inspection endpoint: what applies to this IP / device / user at `at` (default now).
     A building- or room-scoped reader may ask about devices/IPs in their rooms and users

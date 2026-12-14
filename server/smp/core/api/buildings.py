@@ -11,26 +11,34 @@ needs the org-wide core.buildings.write (unit managers and admins)."""
 import uuid
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from pydantic import BaseModel, field_validator
+from sqlalchemy import column, func, select, table
 
 from smp.core.api import ORMModel
 from smp.core.context import Ctx, require
 from smp.core.errors import AppError
-from smp.core.models import Building, Policy, Room, Schedule, TargetType
+from smp.core.inputs import FreeText, Name, not_null
+from smp.core.models import Building, GroupBuilding, Policy, RoleAssignment, Room, Schedule, TargetType
 from smp.core.policy import emit_policy_changed, remove_assignments_for
 
 router = APIRouter(prefix="/buildings", tags=["buildings"])
 
+# The software module's table, counted without importing the module (as in rooms.py).
+_SOFTWARE_ASSIGNMENTS = table("software_assignments", column("building_id"))
+
 
 class BuildingIn(BaseModel):
-    name: str = Field(min_length=1, max_length=200)
-    description: str = ""
+    name: Name
+    description: FreeText = ""
 
 
 class BuildingUpdate(BaseModel):
-    name: str | None = Field(None, min_length=1, max_length=200)
-    description: str | None = None
+    """Only what is sent changes."""
+
+    name: Name | None = None
+    description: FreeText | None = None
+
+    v_null = field_validator("name", "description", mode="before")(not_null)
 
 
 class BuildingOut(ORMModel):
@@ -129,6 +137,9 @@ async def update_building(
 @router.delete("/{building_id}", status_code=204)
 async def delete_building(building_id: uuid.UUID, ctx: Ctx = Depends(require("core.buildings.write"))):
     building = await ctx.get(Building, building_id)
+    # Locked before anything is counted: a room, role, group or software put into the building meanwhile (each one
+    # refers to its row) either was stored first and is counted, or waits and then finds the building gone (409).
+    await ctx.db.execute(select(Building.id).where(Building.id == building.id).with_for_update())
     rooms = await _room_count(ctx, building.id)
     policies = (await ctx.db.scalar(select(func.count()).where(Policy.building_id == building.id))) or 0
     schedules = (await ctx.db.scalar(select(func.count()).where(Schedule.building_id == building.id))) or 0
@@ -140,6 +151,21 @@ async def delete_building(building_id: uuid.UUID, ctx: Ctx = Depends(require("co
             rooms=rooms,
             policies=policies,
             schedules=schedules,
+        )
+    # Roles, group links and software given for this building would go with it (ON DELETE CASCADE) without a trace:
+    # its managers and teachers would be left without a role (and, with the domain, lose their domain account), and
+    # its classes would become school-wide. So the delete is refused until they are removed or moved.
+    roles = (await ctx.db.scalar(select(func.count()).where(RoleAssignment.building_id == building.id))) or 0
+    groups = (await ctx.db.scalar(select(func.count()).where(GroupBuilding.building_id == building.id))) or 0
+    software = (await ctx.db.scalar(select(func.count()).where(_SOFTWARE_ASSIGNMENTS.c.building_id == building.id))) or 0
+    if roles or groups or software:
+        raise AppError(
+            409,
+            "buildings.in_use",
+            "roles, groups or software are still assigned to this building: remove them first",
+            roles=roles,
+            groups=groups,
+            software=software,
         )
     removed = await remove_assignments_for(ctx, TargetType.BUILDING, building.id)
     ctx.audit("core.building.delete", building, {"name": building.name, "removed_assignments": removed})

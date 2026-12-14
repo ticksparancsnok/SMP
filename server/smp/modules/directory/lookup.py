@@ -66,6 +66,16 @@ async def dn_of_user(db: AsyncSession, user: User) -> str | None:
     ))).scalar_one_or_none()
 
 
+async def account_of_user(db: AsyncSession, user: User) -> tuple[str, str] | None:
+    """(DN, objectGUID) of the user's account as the last sync knew them, or None (see dn_of_user). The GUID is what
+    names the account for sure: the DN of a moved account can belong to another one by now."""
+    row = (await db.execute(select(DirectoryObject.dn, DirectoryObject.object_guid).where(
+        DirectoryObject.org_id == user.org_id, DirectoryObject.kind == KIND_USER,
+        DirectoryObject.smp_key == str(user.id), DirectoryObject.state == STATE_ACTIVE,
+    ))).one_or_none()
+    return (row[0], row[1]) if row is not None else None
+
+
 async def user_by_sid(db: AsyncSession, org_id: uuid.UUID, sid: str) -> User | None:
     """The SMP user whose domain account has this objectSid ("S-1-5-21-...-<rid>"), roles loaded; None if
     nobody does (a local account, a deleted user, a SID we have not synced)."""

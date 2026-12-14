@@ -1,6 +1,7 @@
 # Development / single-host deployment. Install or upgrade with:
 #   ./install.sh          (creates .env, starts everything, sets up the school once)
-# Manual equivalent: fill .env from .env.example, then
+# Manual equivalent: fill .env from .env.example, write the secrets read-only containers get as files
+# (install.sh env_secrets: secrets/dns_sync_token, frp_token, cloudflare_api_token from .env), then
 #   docker compose up -d --build
 #   docker compose exec server smp bootstrap --otp --org-name "My School"
 #
@@ -11,6 +12,15 @@
 # Later services (kerberos, ldap, smb) will be added here. The DNS container needs
 # `network_mode: host` (or macvlan) to own port 53, and must keep working when
 # `server` is down, so it will cache policies locally.
+
+# Every service's log (`docker logs`): rotated at 10 MB, five files kept. Docker's default json-file log never
+# rotates, so a busy stack (an access log line per heartbeat) or a failing one would fill the disk.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   nginx:
     build: ./nginx
@@ -25,8 +35,10 @@ services:
       SMP_ACCESS_MODE: ${SMP_ACCESS_MODE:-local}
       SMP_PUBLIC_ROUTE: ${SMP_PUBLIC_ROUTE:-frp}
       SMP_PROXY_PORT: ${SMP_PROXY_PORT:-8443}
-      # Where the PROXY protocol header is trusted from (frpc runs in this network).
+      # Where the PROXY protocol header is trusted from: frpc's fixed address (SMP_FRPC_IP, set by install.sh),
+      # else the whole docker network (an .env from before it).
       SMP_DOCKER_SUBNET: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}
+      SMP_FRPC_IP: ${SMP_FRPC_IP:-}
       SMP_PUBLIC_HOSTNAME: ${SMP_PUBLIC_HOSTNAME:-}
       # 1: reload nginx when nginx/certs/fullchain.pem changes (a renewed certificate).
       SMP_CERT_RELOAD: ${SMP_CERT_RELOAD:-0}
@@ -38,6 +50,15 @@ services:
     volumes:
       # fullchain.pem + privkey.pem; a self-signed pair is created if empty
       - ./nginx/certs:/etc/nginx/certs
+    # nginx's temporary files (request and response bodies too big for its memory buffers: classroom pictures,
+    # imported lists) stay in memory and are gone when the container stops; the size is only a ceiling.
+    tmpfs:
+      - /var/cache/nginx:size=512m
+    networks:
+      default:
+        # A fixed address (install.sh sets SMP_NGINX_IP: the last one below SMP_DOCKER_SUBNET's broadcast
+        # address), the only one the server takes X-Forwarded-For from. Empty: any address, as before.
+        ipv4_address: ${SMP_NGINX_IP:-}
     depends_on:
       server:
         condition: service_started
@@ -48,14 +69,19 @@ services:
       interval: 30s
       timeout: 5s
       start_period: 20s
+    logging: *logging
     restart: unless-stopped
 
   db:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
     environment:
       POSTGRES_USER: smp
-      POSTGRES_PASSWORD: ${SMP_DB_PASSWORD:-smp}
+      # Only read when the volume is first created: SMP_DB_PASSWORD from .env, as the smp_db_password secret (a file,
+      # not in `docker inspect`).
+      POSTGRES_PASSWORD_FILE: /run/secrets/smp_db_password
       POSTGRES_DB: smp
+    secrets:
+      - smp_db_password
     volumes:
       - pgdata:/var/lib/postgresql/data
     # Not published on the host: only the server (and the backup tools, through compose)
@@ -64,6 +90,7 @@ services:
       test: ["CMD-SHELL", "pg_isready -U smp"]
       interval: 5s
       retries: 10
+    logging: *logging
     restart: unless-stopped
 
   server:
@@ -73,13 +100,36 @@ services:
       args:
         # compile jobs at once for the Windows agent; empty: sized to the free memory (tools/build-jobs.sh)
         SMP_BUILD_JOBS: ${SMP_BUILD_JOBS:-}
+        # 1: build the agent without the device tunnel when wintun.dll can't be downloaded (else the build fails)
+        SMP_AGENT_NO_TUNNEL: ${SMP_AGENT_NO_TUNNEL:-}
+        # the address the Windows agent is built for (./install.sh writes it; agent/smp-agent/build.rs)
+        SMP_AGENT_SERVER: ${SMP_AGENT_SERVER:-}
     environment:
-      SMP_DATABASE_URL: postgresql+asyncpg://smp:${SMP_DB_PASSWORD:-smp}@db:5432/smp
+      # The password (SMP_DB_PASSWORD in .env) is not in the URL: it comes from the smp_db_password secret.
+      SMP_DATABASE_URL: postgresql+asyncpg://smp@db:5432/smp
+      SMP_DATABASE_PASSWORD_FILE: /run/secrets/smp_db_password
       # nginx terminates TLS, so cookies are always HTTPS-only.
       SMP_COOKIE_SECURE: ${SMP_COOKIE_SECURE:-true}
-      # Client IPs (audit log, login throttle) come from nginx's X-Forwarded-For;
-      # trust it only from SMP's own docker network.
-      SMP_FORWARDED_ALLOW_IPS: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}
+      # Optional settings (server/README.md, "Configuration"); the fallbacks are the server's own defaults
+      # (server/tests/test_compose_settings.py keeps them in step).
+      SMP_SESSION_TTL_HOURS: ${SMP_SESSION_TTL_HOURS:-12}
+      SMP_SESSION_IDLE_MINUTES: ${SMP_SESSION_IDLE_MINUTES:-60}
+      SMP_LOGIN_MAX_FAILURES: ${SMP_LOGIN_MAX_FAILURES:-5}
+      SMP_LOGIN_LOCKOUT_SECONDS: ${SMP_LOGIN_LOCKOUT_SECONDS:-60}
+      SMP_LOGIN_IP_ATTEMPTS_PER_MINUTE: ${SMP_LOGIN_IP_ATTEMPTS_PER_MINUTE:-20}
+      # The domain's lockout (the same values samba-dc applies): SMP's per-account limit is kept tighter.
+      SMP_AD_LOCKOUT_THRESHOLD: ${SMP_AD_LOCKOUT_THRESHOLD:-20}
+      SMP_AD_LOCKOUT_MINUTES: ${SMP_AD_LOCKOUT_MINUTES:-2}
+      SMP_HASH_CONCURRENCY: ${SMP_HASH_CONCURRENCY:-0}
+      SMP_AGENT_LONGPOLL_SECONDS: ${SMP_AGENT_LONGPOLL_SECONDS:-25}
+      SMP_ENABLED_MODULES: ${SMP_ENABLED_MODULES:-}
+      # Client IPs (audit log, login throttle) come from nginx's X-Forwarded-For; trust it only from nginx's
+      # fixed address (SMP_NGINX_IP, set by install.sh), never from the rest of the network, which includes the
+      # Docker host itself. Without it (an .env from before it) the whole docker network, as before.
+      SMP_FORWARDED_ALLOW_IPS: ${SMP_NGINX_IP:-${SMP_DOCKER_SUBNET:-172.31.255.0/24}}
+      # The docker networks no tunnel subnet may overlap (the tunnel settings refuse such a subnet).
+      SMP_DOCKER_SUBNET: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}
+      SMP_UNIT_NETWORK_BASE: ${SMP_UNIT_NETWORK_BASE:-172.30.0.0/16}
       # Encrypts one-time passwords at rest. Required; see .env.example. It reaches the server
       # as a file (the smp_secret_key secret below), not as an environment variable, so it isn't
       # in `docker inspect` or in the environment of every process in the container.
@@ -95,14 +145,21 @@ services:
       # SMP_DNS_UPSTREAM (default dns-sinkhole:1053, set in code).
       SMP_SINKHOLE_IP: ${SMP_SINKHOLE_IP:-}
       SMP_DNS_PORT: ${SMP_DNS_PORT:-53}
-      SMP_DNS_SYNC_TOKEN: ${SMP_DNS_SYNC_TOKEN:?set SMP_DNS_SYNC_TOKEN in .env (see .env.example)}
+      # SMP_DNS_SYNC_TOKEN from .env, as the dns_sync_token secret (shared with the sinkhole below)
+      SMP_DNS_SYNC_TOKEN_FILE: /run/secrets/dns_sync_token
       # Software deployment: uploaded installers live on their own volume (not in the
       # database, so database backups stay small; upgrade.sh doesn't back them up).
       SMP_SOFTWARE_DIR: /app/data/software
       SMP_SOFTWARE_MAX_UPLOAD_BYTES: ${SMP_SOFTWARE_MAX_UPLOAD_BYTES:-8589934592}
+      SMP_SOFTWARE_UNIT_QUOTA_BYTES: ${SMP_SOFTWARE_UNIT_QUOTA_BYTES:-0}
       # Device tunnel (compose profile "tunnel"): the server hands the `wg` gateway its peer
       # list through this shared volume (peers.json) and reads its status (status.json).
       SMP_WG_SHARED_DIR: /wg-shared
+      # The tunnel's endpoints and ports in Settings are overrides of these (docs/tunnel-gateway.md):
+      # empty there = the server's LAN address (SMP_SINKHOLE_IP above), the public name (SMP_PUBLIC_HOSTNAME,
+      # when SMP_ACCESS_MODE is hybrid or online) and the gateway's reported port (SMP_WG_PORT as the fallback).
+      SMP_ACCESS_MODE: ${SMP_ACCESS_MODE:-local}
+      SMP_WG_PORT: ${SMP_WG_PORT:-51820}
       # Windows domain (compose profile "domain"): the AD domain's DNS name and the one
       # address PCs use for the domain controller. Empty = no domain.
       SMP_AD_DOMAIN: ${SMP_AD_DOMAIN:-}
@@ -128,6 +185,10 @@ services:
       - source: smp_secret_key
         uid: "10001"  # the image's `smp` user
         mode: 0400
+      - source: smp_db_password
+        uid: "10001"
+        mode: 0400
+      - dns_sync_token
     volumes:
       - softwaredata:/app/data/software
       - wgshared:/wg-shared
@@ -138,6 +199,7 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    logging: *logging
     restart: unless-stopped
 
   dns-sinkhole:
@@ -149,14 +211,17 @@ services:
         SMP_BUILD_JOBS: ${SMP_BUILD_JOBS:-}  # as the server's
     environment:
       # Shared secret for every /api/blocklist/* endpoint; the server sends it as a
-      # Bearer token. Without a token the API is disabled rather than open.
-      DNS_SYNC_TOKEN: ${SMP_DNS_SYNC_TOKEN:?set SMP_DNS_SYNC_TOKEN in .env (see .env.example)}
+      # Bearer token. Without a token the API is disabled rather than open. The dns_sync_token
+      # secret (SMP_DNS_SYNC_TOKEN in .env), a file: not in `docker inspect`.
+      DNS_SYNC_TOKEN_FILE: /run/secrets/dns_sync_token
       # Blocked names resolve to this address: the server's LAN IP, where nginx serves
       # the block page. ./install.sh fills it.
       SINKHOLE_IP: ${SMP_SINKHOLE_IP:?set SMP_SINKHOLE_IP (this server's LAN address) in .env}
       # The last lists synced from the server live on a volume: DNS keeps filtering
       # after a rebuild/restart even while the server is down (install.sh re-syncs too).
       BLOCKLIST_PATH: /app/data/blocklist.json
+    secrets:
+      - dns_sync_token
     volumes:
       - dnsdata:/app/data
     expose:
@@ -180,6 +245,7 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    logging: *logging
     restart: unless-stopped
 
   # ---- opt-in services: nothing below starts with a plain `docker compose up -d`.
@@ -191,16 +257,17 @@ services:
   # PROXY-protocol listener, selected by the TLS name (SNI). TLS stays end to end between
   # the PC and nginx; the VPS only sees encrypted bytes. The config is rendered from
   # .env into a tmpfs at start (frpc/entrypoint.sh): the token is never in the image.
-  # No admin/dashboard port. (No fixed IP: the address would have to be derived from
-  # SMP_DOCKER_SUBNET; nginx trusts the whole subnet instead.)
+  # No admin/dashboard port. A fixed address (SMP_FRPC_IP, set by install.sh), the only one
+  # nginx takes a PROXY-protocol header from.
   frpc:
     profiles: ["frp"]
-    image: fatedier/frpc:v0.72.0
+    image: fatedier/frpc:v0.72.0@sha256:c447f0c3572a02bd3da5677f249db3b62cb02d7367d1d5bb420678ce092d65c8
     entrypoint: ["/bin/sh", "/smp/entrypoint.sh"]
     environment:
       SMP_FRP_SERVER_ADDR: ${SMP_FRP_SERVER_ADDR:-}
       SMP_FRP_SERVER_PORT: ${SMP_FRP_SERVER_PORT:-7000}
-      SMP_FRP_TOKEN: ${SMP_FRP_TOKEN:-}
+      # SMP_FRP_TOKEN from .env, as the frp_token secret (a file: not in `docker inspect`)
+      SMP_FRP_TOKEN_FILE: /run/secrets/frp_token
       SMP_FRP_TLS: ${SMP_FRP_TLS:-true}
       # Check frps's certificate (default false: encrypted but not authenticated). true: against
       # the CA in SMP_FRP_CA_B64 (base64 of a PEM CA certificate, one line), or the system's CAs
@@ -214,8 +281,13 @@ services:
       # Empty: only the HTTPS route. A port: also forward that UDP port of the VPS to the
       # `wg` gateway (profile "tunnel"), so PCs outside the school can reach the tunnel.
       SMP_WG_PUBLIC_UDP_PORT: ${SMP_WG_PUBLIC_UDP_PORT:-}
+    secrets:
+      - frp_token
     volumes:
       - ./frpc/entrypoint.sh:/smp/entrypoint.sh:ro
+    networks:
+      default:
+        ipv4_address: ${SMP_FRPC_IP:-}  # empty: any address (nginx then trusts the whole docker network)
     tmpfs:
       - /run/frpc:mode=0700
     read_only: true
@@ -233,10 +305,13 @@ services:
         required: false
         restart: true
     healthcheck:
-      test: ["CMD", "pidof", "frpc"]  # fails while the entrypoint reports a configuration error
+      # frpc runs (not while the entrypoint reports a configuration error) and is connected to frps: logged in,
+      # without the admin API (frpc/entrypoint.sh --health). Whether frps accepted the route: its log, install.sh.
+      test: ["CMD", "/bin/sh", "/smp/entrypoint.sh", "--health"]
       interval: 30s
       timeout: 5s
       start_period: 20s
+    logging: *logging
     restart: unless-stopped
 
   # Let's Encrypt certificate for SMP_PUBLIC_HOSTNAME through Cloudflare DNS-01 (needs no
@@ -246,7 +321,7 @@ services:
   # SMP_CERT_MODE=letsencrypt-cloudflare. See acme/entrypoint.sh.
   acme:
     profiles: ["acme"]
-    image: goacme/lego:v4.35.2
+    image: goacme/lego:v4.35.2@sha256:ae124a405844759b201b31efbd7a0ba302dbd16e86f2fb177c4b6db8bdc782c8
     entrypoint: ["/bin/sh", "/smp/entrypoint.sh"]
     environment:
       SMP_CERT_MODE: ${SMP_CERT_MODE:-manual}
@@ -254,8 +329,11 @@ services:
       SMP_CERT_NAMES: ${SMP_CERT_NAMES:-}  # several units: e.g. *.smp.tools,smp.tools (empty = SMP_PUBLIC_HOSTNAME)
       SMP_ACME_EMAIL: ${SMP_ACME_EMAIL:-}
       SMP_ACME_STAGING: ${SMP_ACME_STAGING:-0}
-      # lego's name for the Cloudflare API token
-      CF_DNS_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+      # lego reads the Cloudflare API token (CLOUDFLARE_API_TOKEN in .env) from this file: a secret, so it isn't
+      # in `docker inspect`
+      CF_DNS_API_TOKEN_FILE: /run/secrets/cloudflare_api_token
+    secrets:
+      - cloudflare_api_token
     volumes:
       - ./acme/entrypoint.sh:/smp/entrypoint.sh:ro
       - ./nginx/certs:/etc/nginx/certs
@@ -277,6 +355,7 @@ services:
       interval: 5m
       timeout: 5s
       start_period: 10m
+    logging: *logging
     restart: unless-stopped
 
   # Device tunnel gateway: ends the WireGuard tunnel (kernel WireGuard, interface wg0) of
@@ -291,6 +370,11 @@ services:
     entrypoint: ["/bin/sh", "/smp/entrypoint.sh"]
     environment:
       SMP_WG_PORT: ${SMP_WG_PORT:-51820}
+      # Only reported in status.json (Settings compares them with the ports PCs are told): the VPS's
+      # UDP port frpc forwards here, and whether the public route is frp (SMP_PUBLIC_ROUTE, hybrid/online).
+      SMP_WG_PUBLIC_UDP_PORT: ${SMP_WG_PUBLIC_UDP_PORT:-}
+      SMP_ACCESS_MODE: ${SMP_ACCESS_MODE:-local}
+      SMP_PUBLIC_ROUTE: ${SMP_PUBLIC_ROUTE:-frp}
       # only the gateway's address until the server's peers.json arrives; then the file wins
       SMP_WG_SUBNET: ${SMP_WG_SUBNET:-10.77.0.0/16}
       # DNS for the tunnel PCs: their queries to the gateway's address (UDP/TCP 53) go to this
@@ -331,11 +415,13 @@ services:
       # (uid 10001) owns. Only the three mounted volumes are writable (read_only otherwise).
       - DAC_OVERRIDE
     healthcheck:
-      # wg0 exists and the gateway wrote status.json within the last 40 seconds
-      test: ["CMD-SHELL", "test -d /sys/class/net/wg0 && test $$(( $$(date +%s) - $$(stat -c %Y /shared/status.json) )) -lt 40"]
+      # wg0 exists, the gateway wrote status.json within the last 40 seconds, and the server's newest
+      # peers.json is applied (while it isn't, /run/wg/apply-failed says why: docker compose logs wg)
+      test: ["CMD-SHELL", "test -d /sys/class/net/wg0 && test $$(( $$(date +%s) - $$(stat -c %Y /shared/status.json) )) -lt 40 && test ! -e /run/wg/apply-failed"]
       interval: 30s
       timeout: 5s
       start_period: 20s
+    logging: *logging
     restart: unless-stopped
 
   # Samba Active Directory domain controller for the school's Windows domain: Kerberos, LDAP
@@ -430,14 +516,15 @@ services:
       timeout: 15s
       retries: 3
       start_period: 180s   # the first start provisions the domain
+    logging: *logging
     restart: unless-stopped
 
 networks:
   default:
     ipam:
       config:
-        # Fixed so the server can trust nginx's forwarded client IPs from it. Change
-        # SMP_DOCKER_SUBNET in .env if it clashes with the school's network.
+        # Fixed so nginx and frpc can have fixed addresses in it (SMP_NGINX_IP, SMP_FRPC_IP). Change
+        # SMP_DOCKER_SUBNET in .env if it clashes with the school's network (then run ./install.sh --local).
         - subnet: ${SMP_DOCKER_SUBNET:-172.31.255.0/24}
 
 volumes:
@@ -473,6 +560,21 @@ secrets:
   # Compose refuses to start the server when it isn't set.
   smp_secret_key:
     environment: SMP_SECRET_KEY
+  # The database password (SMP_DB_PASSWORD in .env) for the db and the server, the same way.
+  smp_db_password:
+    environment: SMP_DB_PASSWORD
+  # Secrets of read-only containers: Compose can't copy a value from .env into those, only mount a file. install.sh
+  # writes these files from .env at every run (env_secrets; mode 644 inside the 700 folder secrets/), so .env stays
+  # where they are set: after changing one there, run ./install.sh --local.
+  # SMP_DNS_SYNC_TOKEN: the server and the DNS sinkhole.
+  dns_sync_token:
+    file: ./secrets/dns_sync_token
+  # SMP_FRP_TOKEN: frpc (profile "frp").
+  frp_token:
+    file: ./secrets/frp_token
+  # CLOUDFLARE_API_TOKEN: the acme service (profile "acme").
+  cloudflare_api_token:
+    file: ./secrets/cloudflare_api_token
   # Domain controller (profile "domain"): the Administrator's initial password, a file next to
   # .env (owner root, mode 600), written by install.sh when the domain is set up and never
   # touched by upgrade.sh. Compose only checks the file for services that are started.

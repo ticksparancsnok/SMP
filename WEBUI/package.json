@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run",
     "gen:api": "openapi-typescript openapi.json -o src/api/schema.d.ts"
   },
   "dependencies": {
@@ -15,9 +16,12 @@
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^6.0.11",
+    "@vue/test-utils": "^2.6.0",
+    "jsdom": "^31.3.0",
     "openapi-typescript": "^7.13.0",
     "typescript": "^6.0.3",
     "vite": "^8.3.8",
+    "vitest": "^5.1.2",
     "vue-tsc": "^3.3.14"
   },
   "overrides": {

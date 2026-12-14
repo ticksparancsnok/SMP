@@ -6,7 +6,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, errorText } from '../api/client'
+import { agentUpdateBadge, agentUpdateLabel, agentUpdateTitle, type AgentUpdateBadge } from '../agentUpdate'
+import { ApiError, api, errorText } from '../api/client'
 import type { components } from '../api/schema'
 import type { AgentDownload, ApproveIn, Building, Device, DeviceJoin, DeviceStatus, DeviceTunnel, InstallCommand, JoinRequest, Page, Room } from '../api/types'
 import { copyText } from '../clipboard'
@@ -15,9 +16,10 @@ import ColumnPicker, { savedColumns } from '../components/ColumnPicker.vue'
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
 import RemotePicker from '../components/RemotePicker.vue'
-import { deviceStatusClass, deviceStatusLabel, fmtDate, fmtFingerprint, fmtRelative, isOnline } from '../format'
+import { deviceStatusClass, deviceStatusLabel, fmtDate, fmtFingerprint, fmtRelative, isOnline, roomLabels } from '../format'
 import { t, tOr } from '../i18n'
 import { usePage, usePageSize } from '../paging'
+import { serverNow } from '../serverClock'
 import { can, canAnywhere, hasModule } from '../session'
 
 const limit = usePageSize('devices')
@@ -58,7 +60,9 @@ const canWriteDevice = (d: Device) => can('core.devices.write', d.room_id)
 const orgWide = computed(() => can('core.devices.write'))
 const writableRooms = computed(() => rooms.value.filter((r) => can('core.devices.write', r.id)))
 
-const roomName = (id: string | null | undefined) => (id ? (rooms.value.find((r) => r.id === id)?.name ?? '?') : '–')
+// Two buildings may each have a room of the same name: such rooms are told apart by their building.
+const roomLabel = computed(() => roomLabels(rooms.value))
+const roomName = (id: string | null | undefined) => (id ? (roomLabel.value.get(id) ?? '?') : '–')
 
 async function load() {
   try {
@@ -82,6 +86,18 @@ async function load() {
   loadDns()
 }
 
+// The status lists below are asked for the rows on screen only (not for every computer of the school), a
+// hundred ids per request: the server takes up to 200, and the URL stays short.
+const STATUS_CHUNK = 100
+async function statusOfShown<T extends { device_id: string }>(path: string): Promise<Map<string, T>> {
+  const ids = devices.value.map((d) => d.id)
+  const out = new Map<string, T>()
+  for (let i = 0; i < ids.length; i += STATUS_CHUNK) {
+    for (const s of await api.get<T[]>(path, { device_id: ids.slice(i, i + STATUS_CHUNK) })) out.set(s.device_id, s)
+  }
+  return out
+}
+
 // ---------------------------------------------------------------- device tunnel (optional extra)
 // Extra info on the same refresh as the list: if the module is absent or the request fails,
 // the page just shows no tunnel info.
@@ -89,7 +105,7 @@ const tunnels = shallowRef<Map<string, DeviceTunnel>>(new Map())
 async function loadTunnel() {
   if (!hasModule('tunnel')) return
   try {
-    tunnels.value = new Map((await api.get<DeviceTunnel[]>('/tunnel/status')).map((s) => [s.device_id, s]))
+    tunnels.value = await statusOfShown<DeviceTunnel>('/tunnel/status')
   } catch {
     tunnels.value = new Map()
   }
@@ -103,35 +119,59 @@ function routeOf(d: Device): { label: string; title: string } | null {
   return null
 }
 
-// A handshake is repeated about every 2 minutes while the tunnel carries traffic, and the
-// keep-alive makes the PC send something every 25 s.
-const HANDSHAKE_FRESH_MS = 3 * 60 * 1000
-type TunnelState = 'unregistered' | 'registered' | 'connected' | 'stale'
+// The server decides the state (api.py tunnel_state): a healthy tunnel handshakes about every 2 minutes
+// (more rarely with a slow keep-alive), so it only warns after 10 minutes without one, and only while
+// the PC is online.
+type TunnelState = 'gateway_down' | 'unregistered' | 'registered' | 'connected' | 'no_handshake' | 'offline'
 /** The tunnel as the Devices page shows it; null = the tunnel is not on for this PC. */
 function tunnelOf(d: Device): { state: TunnelState; info: DeviceTunnel } | null {
   const info = tunnels.value.get(d.id)
   if (!info?.enabled) return null
-  if (!info.registered) return { state: 'unregistered', info }
-  if (!info.last_handshake_at) return { state: 'registered', info }
-  const fresh = Date.now() - new Date(info.last_handshake_at).getTime() < HANDSHAKE_FRESH_MS
-  return { state: fresh ? 'connected' : 'stale', info }
+  return { state: info.state as TunnelState, info }
 }
-const TUNNEL_BADGE: Record<TunnelState, string> = { unregistered: 'warning', registered: 'info', connected: 'ok', stale: 'warning' }
+const TUNNEL_BADGE: Record<TunnelState, string> = {
+  gateway_down: 'warning',
+  unregistered: 'warning',
+  registered: 'info',
+  connected: 'ok',
+  no_handshake: 'warning',
+  offline: 'info',
+}
 function tunnelText(d: Device): string {
   const tu = tunnelOf(d)
   if (!tu) return ''
   const since = fmtRelative(tu.info.last_handshake_at)
-  if (tu.state === 'unregistered') return t('devices.tunnel_unregistered')
-  if (tu.state === 'registered') return t('devices.tunnel_registered')
-  return t(tu.state === 'connected' ? 'devices.tunnel_connected' : 'devices.tunnel_stale', { since })
+  switch (tu.state) {
+    case 'gateway_down':
+      return t('devices.tunnel_gateway_down')
+    case 'unregistered':
+      return t('devices.tunnel_unregistered')
+    case 'registered':
+      return t('devices.tunnel_registered')
+    case 'connected':
+      return t('devices.tunnel_connected', { since })
+    case 'offline':
+      return t('devices.tunnel_offline', { since })
+    default:
+      return tu.info.last_handshake_at ? t('devices.tunnel_stale', { since }) : t('devices.tunnel_never')
+  }
 }
 /** Compact form for the table row (the full sentence is the tooltip). */
 function tunnelShort(d: Device): string {
-  const state = tunnelOf(d)?.state
-  if (state === 'connected') return t('devices.tunnel_short_connected')
-  if (state === 'stale') return t('devices.tunnel_short_stale')
-  if (state === 'registered') return t('devices.tunnel_short_registered')
-  return t('devices.tunnel_short_unregistered')
+  switch (tunnelOf(d)?.state) {
+    case 'gateway_down':
+      return t('devices.tunnel_short_gateway_down')
+    case 'connected':
+      return t('devices.tunnel_short_connected')
+    case 'no_handshake':
+      return t('devices.tunnel_short_stale')
+    case 'offline':
+      return t('devices.tunnel_short_offline')
+    case 'registered':
+      return t('devices.tunnel_short_registered')
+    default:
+      return t('devices.tunnel_short_unregistered')
+  }
 }
 
 // ---------------------------------------------------------------- domain join (optional extra)
@@ -141,7 +181,7 @@ const joins = shallowRef<Map<string, DeviceJoin>>(new Map())
 async function loadJoin() {
   if (!hasModule('domainjoin')) return
   try {
-    joins.value = new Map((await api.get<DeviceJoin[]>('/domainjoin/status')).map((s) => [s.device_id, s]))
+    joins.value = await statusOfShown<DeviceJoin>('/domainjoin/status')
   } catch {
     joins.value = new Map()
   }
@@ -154,7 +194,7 @@ const dnss = shallowRef<Map<string, DeviceDns>>(new Map())
 async function loadDns() {
   if (!hasModule('agentdns')) return
   try {
-    dnss.value = new Map((await api.get<DeviceDns[]>('/agentdns/status')).map((s) => [s.device_id, s]))
+    dnss.value = await statusOfShown<DeviceDns>('/agentdns/status')
   } catch {
     dnss.value = new Map()
   }
@@ -167,6 +207,9 @@ function dnsLabel(i: DeviceDns): string {
   return t('devices.dns_state', { state: tOr(`devices.dns.${state}`, state), route: route ? ` · ${route}` : '' })
 }
 const dnsBadge = (i: DeviceDns) => (i.reported ? (DNS_BADGE[i.reported.state] ?? 'warning') : 'closed')
+/** Browser block list entries the agent dropped (newer agents; it keeps the rest of the list). */
+const dnsBrowserProblem = (i: DeviceDns): string =>
+  (i.reported as { browser_list_problem?: string | null } | null | undefined)?.browser_list_problem ?? ''
 
 // What a retry may start over from (the server decides too: 409 domainjoin.not_retryable).
 const JOIN_RETRYABLE = ['requested', 'ready', 'failed', 'invalid_name', 'name_taken', 'unsupported_edition', 'joined_other_domain']
@@ -267,7 +310,7 @@ async function repairTrust() {
 const JOIN_GUARD_MS = 30 * 60 * 1000
 function waitsForGuard(d: Device): boolean {
   const j = joinOf(d)
-  return j?.key === 'ready' && !!j.info.reported_at && Date.now() - new Date(j.info.reported_at).getTime() < JOIN_GUARD_MS
+  return j?.key === 'ready' && !!j.info.reported_at && serverNow() - new Date(j.info.reported_at).getTime() < JOIN_GUARD_MS
 }
 
 // A PC whose leave failed: ask it to try again (the agent also retries by itself, with a growing pause).
@@ -315,13 +358,14 @@ watch(statusFilter, firstPage)
 watch([limit, offset], load)
 
 onMounted(async () => {
+  // Started before anything is awaited: leaving the page meanwhile must still stop them.
+  document.addEventListener('visibilitychange', onVisibility)
+  refresher = window.setInterval(refresh, REFRESH_MS)
   load()
   loadJoinRequests()
   // the agent version SMP offers: PCs on another one are about to update themselves
   if (canWrite.value) download.value = await api.get<AgentDownload>('/agent/download').catch(() => null)
   rooms.value = await api.get<Room[]>('/rooms').catch(() => [])
-  document.addEventListener('visibilitychange', onVisibility)
-  refresher = window.setInterval(refresh, REFRESH_MS)
 })
 onBeforeUnmount(() => {
   window.clearInterval(refresher)
@@ -428,10 +472,11 @@ async function loadInstallCommand() {
 watch(installBuilding, loadInstallCommand)
 const verifyCommand = 'Get-FileHash .\\smp-agent.exe'
 
-/** The agent version SMP offers, if it differs from what `d` runs (it updates itself). */
-function updatingTo(d: Device): string | null {
-  const offered = download.value?.available ? download.value.version : null
-  return offered && d.agent_version && d.agent_version !== offered ? offered : null
+/** `d`'s agent-update badge, as a list of none or one (for v-for): about to update to the version SMP
+ *  offers, or stopped trying it after it kept failing to come up (agentUpdate.ts). */
+function updateBadges(d: Device): AgentUpdateBadge[] {
+  const b = agentUpdateBadge(d, download.value?.available ? download.value.version : null)
+  return b ? [b] : []
 }
 
 async function openDownload() {
@@ -504,20 +549,27 @@ async function allowAgain(r: JoinRequest) {
 // is online right now: then this request is more likely another machine pretending to
 // be it (same hostname/MAC) than a reinstall, and replacing it needs a clear yes.
 const chosen = shallowRef<Device | null>(null)
+// The server found the chosen PC online (409 agent.device_online) although it looked offline here
+// (its own clock decides): ask for the same yes.
+const serverSaysOnline = ref(false)
 watch(
   () => approveForm.device_id,
   async (id) => {
     chosen.value = !id ? null : id === suggested.value?.id ? suggested.value : await api.get<Device>(`/devices/${id}`).catch(() => null)
     approveForm.replace_online = false
+    serverSaysOnline.value = false
   },
 )
 const chosenOnline = computed(
-  () => approveForm.as === 'existing' && !!chosen.value?.agent_id && isOnline(chosen.value.last_seen_at),
+  () =>
+    approveForm.as === 'existing' &&
+    (serverSaysOnline.value || (!!chosen.value?.agent_id && isOnline(chosen.value.last_seen_at))),
 )
 
 async function openApprove(r: JoinRequest) {
   approving.value = r
   approveError.value = ''
+  serverSaysOnline.value = false
   suggested.value = null
   if (r.suggested_device_id)
     suggested.value = await api.get<Device>(`/devices/${r.suggested_device_id}`).catch(() => null)
@@ -546,6 +598,7 @@ async function approve() {
     load()
   } catch (e) {
     approveError.value = errorText(e)
+    if (e instanceof ApiError && e.code === 'agent.device_online') serverSaysOnline.value = true
   }
 }
 
@@ -583,21 +636,28 @@ async function confirmLifecycle() {
   load() // also refreshes the domain state
 }
 
-// Remove asks first (a Modal, not confirm()): the admin may also have the PC's agent uninstall itself, which keeps the
-// device, "Uninstalling…", until the agent confirms. Without it the device is deleted at once.
+// Delete asks first (a Modal, not confirm()). An active device whose agent can uninstall is wiped: the PC leaves the
+// domain, resets its DNS and removes its agent and files, and the device stays, "Uninstalling…", until the agent
+// confirms. Any other device is deleted at once, and so is one whose wipe is already pending ("Remove now").
 const removing = ref<Device | null>(null)
-const alsoUninstall = ref(false)
 const canUninstall = (d: Device) => d.status === 'active' && !!d.agent_capabilities?.includes('uninstall')
+const removeText = (d: Device) =>
+  d.uninstall_requested_at
+    ? 'devices.confirm_remove_now'
+    : d.status !== 'active'
+      ? 'devices.confirm_delete'
+      : canUninstall(d)
+        ? 'devices.confirm_delete_wipe'
+        : 'devices.confirm_delete_old'
 function remove(d: Device) {
   removing.value = d
-  alsoUninstall.value = false
 }
 async function confirmRemove() {
   if (!removing.value) return
   const d = removing.value
   removing.value = null
   try {
-    await api.del(`/devices/${d.id}${alsoUninstall.value ? '?uninstall_agent=true' : ''}`)
+    await api.del(`/devices/${d.id}`)
     open.value = false
     load()
   } catch (e) {
@@ -638,7 +698,7 @@ async function showPolicies(d: Device) {
       <select id="dev-filter-room" v-model="roomFilter">
         <option value="">{{ t('common.all_rooms') }}</option>
         <option value="__none">{{ t('devices.no_room') }}</option>
-        <option v-for="r in rooms" :key="r.id" :value="r.id">{{ r.name }}</option>
+        <option v-for="r in rooms" :key="r.id" :value="r.id">{{ roomName(r.id) }}</option>
       </select>
     </div>
     <div class="field">
@@ -753,7 +813,7 @@ async function showPolicies(d: Device) {
             <br v-if="d.display_name" /><span class="muted small">{{ d.display_name }}</span>
             <template v-if="d.logged_in_user && isOnline(d.last_seen_at)">
               <br /><span class="muted small">👤 {{ d.logged_in_user }}</span>
-              <span v-if="d.staff_session" class="badge info" :title="t('classroom.staff_session_hint')">{{ t('classroom.staff_session') }}</span>
+              <span v-if="d.staff_session" class="badge info" :title="t('devices.staff_session_hint')">{{ t('classroom.staff_session') }}</span>
             </template>
           </td>
           <td v-if="cols.includes('room')" :data-label="t('common.room')">
@@ -772,8 +832,8 @@ async function showPolicies(d: Device) {
           <td v-if="cols.includes('status')" :data-label="t('common.status')">
             <div class="badges">
               <span class="badge" :class="deviceStatusClass(d.status)">{{ deviceStatusLabel(d.status) }}</span>
-              <span v-if="d.retiring_at" class="badge warning" :title="t('devices.retiring')">{{ t('devices.retiring_short') }}</span>
-              <span v-if="d.uninstall_requested_at" class="badge warning" :title="t('devices.uninstalling_title')">{{ t('devices.uninstalling') }}</span>
+              <span v-if="d.retiring_at && !d.uninstall_requested_at" class="badge warning" :title="t('devices.retiring')">{{ t('devices.retiring_short') }}</span>
+              <span v-if="d.uninstall_requested_at" class="badge warning" :title="t(d.retiring_at ? 'devices.leaving_uninstalling_title' : 'devices.uninstalling_title')">{{ t(d.retiring_at ? 'devices.leaving_uninstalling' : 'devices.uninstalling') }}</span>
               <template v-if="joinOf(d)">
                 <span class="badge" :class="d.status === 'retired' ? 'closed' : (JOIN_BADGE[joinOf(d)!.key] ?? '')" :title="joinTitle(d)">{{ joinLabel(joinOf(d)!.key) }}<template v-if="joinOf(d)!.info.repairing"> {{ t('devices.join_repairing') }}</template></span>
                 <span v-if="joinOf(d)!.info.leave_unsupported" class="badge danger" :title="t('devices.join_leave_unsupported_title')">{{ t('devices.join_leave_unsupported') }}</span>
@@ -796,8 +856,8 @@ async function showPolicies(d: Device) {
           <td v-if="cols.includes('agent')" class="muted small" :data-label="t('devices.agent')">
             <template v-if="d.agent_version">
               <span class="nowrap">{{ t('devices.agent_version', { version: d.agent_version }) }}</span>
-              <span v-if="updatingTo(d)" class="badge info" :title="t('devices.agent_updating_title', { version: updatingTo(d) ?? '' })">
-                {{ t('devices.agent_updating', { version: updatingTo(d) ?? '' }) }}
+              <span v-for="b in updateBadges(d)" :key="b.kind" class="badge" :class="b.kind === 'stopped' ? 'warning' : 'info'" :title="agentUpdateTitle(b)">
+                {{ agentUpdateLabel(b) }}
               </span>
             </template>
             <template v-else>–</template>
@@ -819,7 +879,7 @@ async function showPolicies(d: Device) {
               <button v-if="d.status === 'active' && !d.retiring_at && canForce(d)" class="danger small" @click="lifecycle(d, 'force')">{{ t('devices.retire_force') }}</button>
               <template v-if="d.status === 'active' && d.retiring_at">
                 <button class="ghost small" @click="lifecycle(d, 'cancel')">{{ t('devices.retire_cancel') }}</button>
-                <button class="danger small" @click="lifecycle(d, 'force')">{{ t('devices.retire_force') }}</button>
+                <button v-if="!d.uninstall_requested_at" class="danger small" @click="lifecycle(d, 'force')">{{ t('devices.retire_force') }}</button>
               </template>
               <button v-if="d.status === 'retired'" class="ghost small" @click="lifecycle(d, 'reactivate')">{{ t('devices.reactivate') }}</button>
             </template>
@@ -856,7 +916,7 @@ async function showPolicies(d: Device) {
           <select id="dev-room" v-model="form.room_id" :disabled="form.room_mode === 'network'" :required="!orgWide && form.room_mode !== 'network'">
             <option v-if="orgWide" value="">{{ t('devices.none') }}</option>
             <option v-else value="" disabled>{{ t('policies.choose') }}</option>
-            <option v-for="r in writableRooms" :key="r.id" :value="r.id">{{ r.name }}</option>
+            <option v-for="r in writableRooms" :key="r.id" :value="r.id">{{ roomName(r.id) }}</option>
           </select>
         </div>
       </div>
@@ -871,11 +931,11 @@ async function showPolicies(d: Device) {
         <label>{{ t('devices.agent') }}</label>
         <span class="small">
           <span class="mono">{{ fmtFingerprint(edit.agent_id) }}</span> · v{{ edit.agent_version ?? '?' }}
-          <span v-if="updatingTo(edit)" class="badge info" :title="t('devices.agent_updating_title', { version: updatingTo(edit) ?? '' })">
-            {{ t('devices.agent_updating', { version: updatingTo(edit) ?? '' }) }}
+          <span v-for="b in updateBadges(edit)" :key="b.kind" class="badge" :class="b.kind === 'stopped' ? 'warning' : 'info'" :title="agentUpdateTitle(b)">
+            {{ agentUpdateLabel(b) }}
           </span>
           <template v-if="edit.logged_in_user && isOnline(edit.last_seen_at)"> · 👤 {{ edit.logged_in_user }}
-            <span v-if="edit.staff_session" class="badge info" :title="t('classroom.staff_session_hint')">{{ t('classroom.staff_session') }}</span></template>
+            <span v-if="edit.staff_session" class="badge info" :title="t('devices.staff_session_hint')">{{ t('classroom.staff_session') }}</span></template>
         </span>
         <div><button type="button" class="danger small" @click="resetIdentity(edit)">{{ t('devices.reset_identity') }}</button></div>
       </div>
@@ -892,6 +952,8 @@ async function showPolicies(d: Device) {
           <span class="badge" :class="dnsBadge(dnsOf(edit)!)">{{ dnsLabel(dnsOf(edit)!) }}</span>
           <span v-if="dnsOf(edit)!.unfiltered" class="badge warning" :title="t('devices.dns_unfiltered_hint')">{{ t('devices.dns_unfiltered') }}</span>
           <template v-if="dnsOf(edit)!.reported?.error"> · {{ dnsOf(edit)!.reported!.error }}</template>
+          <template v-if="dnsBrowserProblem(dnsOf(edit)!)">
+            · {{ t('devices.dns_browser_list_problem', { problem: dnsBrowserProblem(dnsOf(edit)!) }) }}</template>
         </span>
       </div>
       <div v-if="edit" class="field">
@@ -911,7 +973,7 @@ async function showPolicies(d: Device) {
         <textarea id="dev-notes" v-model="form.notes" style="min-height: 60px"></textarea>
       </div>
       <div class="modal-foot">
-        <button v-if="edit && canWriteDevice(edit)" type="button" class="danger delete-device" @click="remove(edit)">{{ t('common.delete') }}</button>
+        <button v-if="edit && canWriteDevice(edit)" type="button" class="danger delete-device" @click="remove(edit)">{{ edit.uninstall_requested_at ? t('devices.remove_now') : t('common.delete') }}</button>
         <button type="button" class="ghost" @click="open = false">{{ t('common.cancel') }}</button>
         <button>{{ t('common.save') }}</button>
       </div>
@@ -932,16 +994,10 @@ async function showPolicies(d: Device) {
 
   <Modal v-if="removing" :title="t('common.delete')" @close="removing = null">
     <div class="stack">
-      <p>{{ t('devices.confirm_delete', { hostname: removing.hostname }) }}</p>
-      <div v-if="removing.status === 'active'" class="field">
-        <label class="check">
-          <input v-model="alsoUninstall" type="checkbox" :disabled="!canUninstall(removing)" /> {{ t('devices.remove_uninstall') }}
-        </label>
-        <span class="muted small">{{ canUninstall(removing) ? t('devices.remove_uninstall_hint') : t('devices.remove_uninstall_old') }}</span>
-      </div>
+      <p>{{ t(removeText(removing), { hostname: removing.hostname }) }}</p>
       <div class="modal-foot">
         <button type="button" class="ghost" @click="removing = null">{{ t('common.cancel') }}</button>
-        <button type="button" class="danger" @click="confirmRemove">{{ t('common.delete') }}</button>
+        <button type="button" class="danger" @click="confirmRemove">{{ removing.uninstall_requested_at ? t('devices.remove_now') : t('common.delete') }}</button>
       </div>
     </div>
   </Modal>
@@ -997,7 +1053,7 @@ async function showPolicies(d: Device) {
         <select v-if="approveForm.room_mode === 'fixed'" v-model="approveForm.room_id" :required="!orgWide">
           <option v-if="orgWide" value="">{{ approveForm.as === 'existing' ? t('devices.room_keep') : t('devices.none') }}</option>
           <option v-else value="" disabled>{{ t('policies.choose') }}</option>
-          <option v-for="r in writableRooms" :key="r.id" :value="r.id">{{ r.name }}</option>
+          <option v-for="r in writableRooms" :key="r.id" :value="r.id">{{ roomName(r.id) }}</option>
         </select>
         <label class="check"><input v-model="approveForm.room_mode" type="radio" value="network" /> {{ t('devices.room_network') }}</label>
       </div>

@@ -43,6 +43,9 @@ class SoftwareUpload(UUIDPk, OrgScoped, Base):
     size: Mapped[int] = mapped_column(BigInteger)
     kind: Mapped[str] = mapped_column(String(8))  # "msi" | "exe" (from the file's content)
     file_name: Mapped[str] = mapped_column(String(255))
+    # .msi: its ProductCode, read at upload (msi.py); None for .exe, for an .msi it couldn't be
+    # read from, and for uploads from before it was read. The computers get it with the package.
+    product_code: Mapped[str | None] = mapped_column(String(38))
     created_by: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 

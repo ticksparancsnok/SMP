@@ -119,7 +119,7 @@ async def test_computers_get_the_most_specific_target_org_building_room_device(a
     assert set(config["software"]) == {"packages", "status_path", "spread_s", "reboot_warning_s"}
     assert set(config["software"]["packages"][0]) == {
         "id", "name", "version", "action", "kind", "file_name", "size", "sha256", "url", "install_args",
-        "uninstall_command", "detection", "reboot", "success_codes", "timeout_s"}
+        "uninstall_command", "detection", "file_product_code", "reboot", "success_codes", "timeout_s"}
 
 
 async def test_a_room_moving_between_buildings_changes_what_its_computers_get(app, admin, software_dir):

@@ -71,7 +71,8 @@ class FakeAgent:
 
     async def heartbeat(self, user: str | None = "diak01", wait: bool = False, platform: str | None = None,
                         capabilities: list[str] | None = None, user_sid: str | None = None,
-                        route: str | None = None, user_local_admin: bool | None = None) -> httpx.Response:
+                        route: str | None = None, user_local_admin: bool | None = None,
+                        update_failed: dict | None = None) -> httpx.Response:
         r = await self.post("/api/v1/agent/heartbeat", {
             "hostname": self.hostname, "user": user, "agent_version": "0.1.0",
             "config_version": self.config_version, "wait": wait, "platform": platform,
@@ -80,6 +81,7 @@ class FakeAgent:
             **({"user_sid": user_sid} if user_sid is not None else {}),  # absent from agents before Phase S
             **({"user_local_admin": user_local_admin} if user_local_admin is not None else {}),  # absent from older agents
             **({"route": route} if route is not None else {}),  # absent while the agent has no LAN address
+            **({"update_failed": update_failed} if update_failed is not None else {}),  # absent: no failed update
         })
         if r.status_code == 200:
             self.config_version = r.json()["config_version"]
@@ -139,13 +141,12 @@ async def test_a_rejected_machine_stays_rejected_until_allowed_again(app, admin)
     (req,) = await pending(admin)
     assert (await admin.post(f"/api/v1/agent/join-requests/{req['id']}/reject")).status_code == 204
     assert await agent.status() == "rejected" and await pending(admin) == []
-    # Asking again changes nothing: not with the same key, not after an IP change...
+    # Asking again changes nothing: not with the same key, not after an IP change.
     agent.ip = "10.20.0.77"
     assert (await agent.join()).json()["status"] == "rejected"
-    # ...and not reinstalled with a new key on the same machine (same MAC).
-    reinstalled = FakeAgent(app, ip="10.20.0.78", mac="aa:bb:cc:00:00:01")
-    assert (await reinstalled.join()).json()["status"] == "rejected"
     assert await pending(admin) == []
+    # Rejecting again (a colleague a moment later) changes nothing either.
+    assert (await admin.post(f"/api/v1/agent/join-requests/{req['id']}/reject")).status_code == 204
     (gone,) = (await admin.get("/api/v1/agent/join-requests/rejected")).json()
     assert gone["hostname"] == agent.hostname and gone["rejected_at"]
 
@@ -157,12 +158,47 @@ async def test_a_rejected_machine_stays_rejected_until_allowed_again(app, admin)
     assert {"agent.join.reject", "agent.join.allow_again"} <= set(actions)
 
 
-async def test_a_reinstalled_pc_replaces_its_own_request(app, admin):
-    first = FakeAgent(app, mac="aa:bb:cc:00:00:31")
-    await first.join()
-    again = FakeAgent(app, mac="aa:bb:cc:00:00:31")  # new key, same machine
-    await again.join()
-    assert [r["fingerprint"] for r in await pending(admin)] == [again.fingerprint]
+async def test_a_request_with_another_pcs_mac_neither_replaces_nor_blocks_it(app, admin):
+    """A MAC is only what the agent says: a second request with the same MAC (a reinstall, or someone else's laptop
+    claiming it) is listed next to the first, and rejecting it rejects that key, not the MAC."""
+    real = FakeAgent(app, mac="aa:bb:cc:00:00:31")
+    await real.join()
+    impostor = FakeAgent(app, ip="10.20.0.99", mac="AA-BB-CC-00-00-31")  # new key, same MAC
+    await impostor.join()
+    listed = {r["fingerprint"]: r for r in await pending(admin)}
+    assert set(listed) == {real.fingerprint, impostor.fingerprint}
+
+    assert (await admin.post(f"/api/v1/agent/join-requests/{listed[impostor.fingerprint]['id']}/reject")).status_code == 204
+    assert await impostor.status() == "rejected"
+    assert await real.status() == "pending" and (await real.join()).json()["status"] == "pending"
+    assert [r["fingerprint"] for r in await pending(admin)] == [real.fingerprint]
+    # A new key from the impostor's machine is a new request, not a rejected one (it is counted by its network).
+    assert (await FakeAgent(app, ip="10.20.0.99", mac="aa:bb:cc:00:00:31").join()).json()["status"] == "pending"
+
+
+async def test_parallel_joins_dont_pass_the_pending_limit(app, admin, monkeypatch):
+    monkeypatch.setattr("smp.modules.agent.api.MAX_PENDING_PER_NETWORK", 3)
+    agents = [FakeAgent(app, ip="10.30.5.9", mac=f"aa:bb:cc:35:00:{i:02x}") for i in range(8)]
+    codes = sorted([r.status_code for r in await asyncio.gather(*(a.join() for a in agents))])
+    assert codes == [200] * 3 + [429] * 5
+    assert len(await pending(admin)) == 3
+
+
+async def test_approve_and_reject_of_one_request_dont_both_happen(app, admin):
+    agent = FakeAgent(app)
+    await agent.join()
+    (req,) = await pending(admin)
+    approved, rejected = await asyncio.gather(
+        admin.post(f"/api/v1/agent/join-requests/{req['id']}/approve", json={}),
+        admin.post(f"/api/v1/agent/join-requests/{req['id']}/reject"),
+    )
+    # One of them wins; the other finds the request gone (404) or rejected (409), or does nothing (a reject after a
+    # reject). Never a joined PC whose request also counts as rejected.
+    if approved.status_code == 200:
+        assert rejected.status_code == 404 and await agent.status() == "approved"
+    else:
+        assert approved.status_code == 409 and approved.json()["code"] == "agent.request_rejected"
+        assert rejected.status_code == 204 and await agent.status() == "rejected"
 
 
 async def test_join_requests_are_rate_limited(app, admin, monkeypatch):
@@ -316,6 +352,44 @@ async def test_a_retired_devices_agent_is_told_so_and_an_active_one_is_not(app, 
     assert (await agent.status()) == "retired"
     assert (await agent.heartbeat()).status_code == 401
     assert await pending(admin) == [], "a retired device's agent makes no join request"
+
+
+async def test_a_device_set_back_to_pending_is_refused_until_active_again(app, admin):
+    agent = FakeAgent(app, hostname="LAB1-PC08", mac="aa:bb:cc:00:00:08")
+    await agent.join()
+    device_id = await approve(admin, agent)
+    assert (await agent.heartbeat()).status_code == 200
+    assert (await admin.patch(f"/api/v1/devices/{device_id}", json={"status": "pending"})).status_code == 200
+    assert (await agent.heartbeat()).status_code == 401
+    assert (await agent.status()) == "pending" and (await agent.join()).json()["status"] == "pending"
+    assert await pending(admin) == [], "its key is still the device's: no new join request"
+    assert (await admin.patch(f"/api/v1/devices/{device_id}", json={"status": "active"})).status_code == 200
+    assert (await agent.heartbeat()).status_code == 200
+
+
+async def test_a_pc_renaming_itself_or_moving_network_is_in_the_audit_log(app, admin):
+    lab = (await admin.post("/api/v1/rooms", json={"name": "Lab", "subnets": ["10.41.1.0/24"]})).json()
+    library = (await admin.post("/api/v1/rooms", json={"name": "Library", "subnets": ["10.41.2.0/24"]})).json()
+    laptop = FakeAgent(app, ip="10.41.1.20", hostname="LAPTOP-09", mac="aa:bb:cc:00:00:09")
+    await laptop.join()
+    device_id = await approve(admin, laptop, room_mode="network")
+    assert (await laptop.heartbeat()).status_code == 200
+
+    def updates(entries: list[dict]) -> list[dict]:
+        return [e["details"] for e in entries if e["action"] == "agent.device.update"]
+
+    log = "/api/v1/audit"
+    assert updates((await admin.get(log, params={"action": "agent."})).json()) == []
+    laptop.hostname = "PRINCIPAL-PC"
+    assert (await laptop.heartbeat()).status_code == 200
+    (renamed,) = updates((await admin.get(log, params={"action": "agent."})).json())
+    assert renamed == {"hostname": "PRINCIPAL-PC", "old_hostname": "LAPTOP-09", "by": "heartbeat"}
+
+    laptop.ip = "10.41.2.5"
+    assert (await laptop.heartbeat()).status_code == 200
+    moved = updates((await admin.get(log, params={"action": "agent."})).json())
+    assert len(moved) == 2 and {"old_room_id": lab["id"], "room_id": library["id"]}.items() <= moved[0].items()
+    assert (await admin.get(f"/api/v1/devices/{device_id}")).json()["room_id"] == library["id"]
 
 
 async def test_a_key_belongs_to_one_device(app, admin):

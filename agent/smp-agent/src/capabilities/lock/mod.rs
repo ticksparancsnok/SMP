@@ -29,7 +29,8 @@
 //! Whenever the agent stops (service stopped, crashed, restarted by the watchdog after
 //! 15 minutes without the server, uninstalled), the lock goes with it; a school's PCs
 //! can never stay locked because SMP is away. See platform/win/lock_window.rs for what
-//! the lock does and doesn't stop on Windows (Ctrl+Alt+Del always works).
+//! the lock does and doesn't stop on Windows, and platform/win/cad_lock.rs for what it does about
+//! Ctrl+Alt+Del (blocked by the Keyboard Filter where Windows has it; its screen is trimmed everywhere).
 //!
 //! The session guard (core/session_guard.rs): the config may also say which user it was
 //! decided for, `"session_user": "anna"`. The lock is applied only while nobody else is
@@ -43,17 +44,33 @@
 //! `staff_group_sid`: once somebody logs on whose token holds that group, the lock is held
 //! off too (the offline staff check, core/session_guard.rs).
 //!
+//! What the screen really shows is reported back (POST /api/v1/classroom/agent/screen-state,
+//! `ScreenReport`), so the teacher sees a PC the lock didn't reach instead of a padlock that
+//! isn't there: while a lock is wanted or the room is watched (`"active": true`), the worker
+//! asks the platform every 2 s (`LockTarget::status`) and sends the report when it changes,
+//! and again every minute while it says something (the server keeps it in memory only, for a
+//! few minutes). `lock`: null (no lock wanted), "applied", "not_applied" (wanted, but the lock
+//! screen or the keyboard and mouse block isn't up), "held" (the session guard holds it off),
+//! "unknown" (nobody to ask yet, e.g. the login screen). `foreign_desktop`: the screen is on
+//! a desktop of a program's own, which the lock, the input block and the pictures don't
+//! reach (platform/win/input_block.rs switches back from it while input is blocked). A server
+//! without the endpoint answers 404: nothing else happens.
+//!
 //! Threads: like the screen capability, `apply_config` only hands the config to a
-//! worker thread, which downloads the logo and talks to the platform.
+//! worker thread, which downloads the logo and talks to the platform; the reports go out
+//! from a thread of their own, so a slow server never delays a lock or an unlock.
 
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))] // only Windows uses it outside the tests
+pub mod ctrl_alt_del;
 pub mod picture;
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -79,6 +96,14 @@ fn default_text(language: &str) -> &'static str {
 /// checked this often (so a new user is noticed without waiting for a new config).
 const GUARD_EVERY: Duration = Duration::from_secs(1);
 
+/// While a lock is wanted or the room is watched, what the screen shows is looked at this often.
+const STATUS_EVERY: Duration = Duration::from_secs(2);
+/// A report that says something (a lock, another desktop) is sent again after this: the
+/// server forgets reports that aren't renewed.
+const REPORT_AGAIN: Duration = Duration::from_secs(60);
+/// Where the reports go (the server's classroom module).
+const REPORT_PATH: &str = "/api/v1/classroom/agent/screen-state";
+
 /// A logo that couldn't be downloaded is tried again after this (the built-in one is
 /// shown meanwhile: the lock itself never waits for the logo).
 const LOGO_RETRY: Duration = Duration::from_secs(60);
@@ -101,6 +126,23 @@ impl LockScreen {
     }
 }
 
+/// What the screen really shows, as far as the platform can tell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScreenStatus {
+    /// The lock screen is up and keyboard and mouse are blocked.
+    pub locked: bool,
+    /// The screen is on a desktop of a program's own (not one of Windows' own): the lock,
+    /// the input block and the pictures only reach the user's usual desktop.
+    pub foreign_desktop: bool,
+}
+
+/// What the agent tells the server about the lock and the screen (see the top of this file).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ScreenReport {
+    pub lock: Option<&'static str>,
+    pub foreign_desktop: bool,
+}
+
 /// Where locking happens. The capability decides *what* to show; the platform how:
 ///
 ///   Windows   the session helper (in the user's session) opens a full-screen window
@@ -115,6 +157,11 @@ pub trait LockTarget: Send {
     /// `set_lock` with every config. Only the Windows service needs them: it checks the guard
     /// itself when it replays the lock to a new session helper.
     fn set_session_user(&mut self, _user: Option<&str>, _staff_group_sid: Option<&str>) {}
+
+    /// What the screen shows now. None: the platform can't tell (no user session to ask).
+    fn status(&mut self) -> Option<ScreenStatus> {
+        None
+    }
 }
 
 /// The school's logo as the config describes it.
@@ -183,7 +230,7 @@ fn clean_message(text: &str) -> String {
 }
 
 enum Message {
-    Config { lock: Option<LockConfig>, session_user: Option<String>, staff_group_sid: Option<String> },
+    Config { lock: Option<LockConfig>, session_user: Option<String>, staff_group_sid: Option<String>, monitoring: bool },
     Stop,
 }
 
@@ -198,8 +245,18 @@ impl Lock {
         let worker = std::thread::Builder::new()
             .name("lock".into())
             .spawn(move || {
+                let (reports, outbox) = mpsc::channel::<ScreenReport>();
+                let reporter = client.clone();
+                let sender = std::thread::Builder::new().name("lock-report".into()).spawn(move || send_reports(&reporter, &outbox));
+                if let Err(e) = sender {
+                    log::warn!("not reporting the lock's state: {e}");
+                }
                 let fetch = move |r: &LogoRef| download_logo(&client, r);
-                Worker::new(target, fetch, SessionGuard::real(Duration::ZERO)).run(inbox)
+                let mut worker = Worker::new(target, fetch, SessionGuard::real(Duration::ZERO));
+                worker.report = Box::new(move |report: &ScreenReport| {
+                    let _ = reports.send(report.clone());
+                });
+                worker.run(inbox) // dropping the worker ends the report thread
             })
             .expect("starting the lock thread");
         Self { to_worker, worker: Some(worker) }
@@ -221,6 +278,7 @@ impl Capability for Lock {
             lock: LockConfig::from_section(section),
             session_user: session_guard::session_user_of(section),
             staff_group_sid: session_guard::staff_group_sid_of(section),
+            monitoring: section.and_then(|s| s.get("active")).and_then(Value::as_bool) == Some(true),
         });
     }
 
@@ -228,6 +286,19 @@ impl Capability for Lock {
         let _ = self.to_worker.send(Message::Stop);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+    }
+}
+
+/// The report thread: sends the latest report (older ones still waiting are skipped). A
+/// failure is only logged: the worker sends again when something changes, or after a minute.
+fn send_reports(client: &Client, reports: &Receiver<ScreenReport>) {
+    while let Ok(mut report) = reports.recv() {
+        while let Ok(newer) = reports.try_recv() {
+            report = newer;
+        }
+        if let Err(e) = client.post_no_answer(REPORT_PATH, &report) {
+            log::debug!("couldn't report the screen's state: {e}");
         }
     }
 }
@@ -262,11 +333,19 @@ struct Worker<F> {
     logo: Option<(String, Arc<Vec<u8>>)>,
     /// The last logo download failed: try again later, not at every config.
     logo_error: Option<String>,
+    /// The room is watched (the section's `active`): what the screen shows is reported too.
+    monitoring: bool,
+    /// Where reports go (see the top of this file); the last one sent, and when.
+    report: Box<dyn FnMut(&ScreenReport) + Send>,
+    sent: Option<(ScreenReport, Instant)>,
 }
 
 impl<F: FnMut(&LogoRef) -> Result<Vec<u8>, String>> Worker<F> {
     fn new(target: Box<dyn LockTarget>, fetch: F, guard: SessionGuard) -> Self {
-        Self { target, fetch, wanted: None, session_user: None, staff_group_sid: None, guard, held: false, shown: None, logo: None, logo_error: None }
+        Self {
+            target, fetch, wanted: None, session_user: None, staff_group_sid: None, guard, held: false, shown: None, logo: None, logo_error: None,
+            monitoring: false, report: Box::new(|_: &ScreenReport| {}), sent: None,
+        }
     }
 
     fn run(mut self, inbox: Receiver<Message>) {
@@ -280,21 +359,26 @@ impl<F: FnMut(&LogoRef) -> Result<Vec<u8>, String>> Worker<F> {
                 (false, true) => Some(GUARD_EVERY),
                 (false, false) => None,
             };
+            // and while there is something to report on, to look at the screen
+            let looking = self.wanted.is_some() || self.monitoring || self.sent.as_ref().is_some_and(|(r, _)| *r != ScreenReport::default());
+            let wait = if looking { Some(wait.map_or(STATUS_EVERY, |w| w.min(STATUS_EVERY))) } else { wait };
             let message = match wait {
                 Some(wait) => inbox.recv_timeout(wait),
                 None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match message {
-                Ok(Message::Config { lock, session_user, staff_group_sid }) => {
+                Ok(Message::Config { lock, session_user, staff_group_sid, monitoring }) => {
                     self.target.set_session_user(session_user.as_deref(), staff_group_sid.as_deref()); // before any set_lock
                     self.wanted = lock;
                     self.session_user = session_user;
                     self.staff_group_sid = staff_group_sid;
+                    self.monitoring = monitoring;
                 }
                 Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
             }
             self.update();
+            self.report_status();
         }
         if self.shown.is_some() {
             log::info!("the agent stops: unlocking the screen");
@@ -360,6 +444,45 @@ impl<F: FnMut(&LogoRef) -> Result<Vec<u8>, String>> Worker<F> {
     }
 }
 
+impl<F> Worker<F> {
+    /// Tell the server what the screen really shows, when that changed (or again after
+    /// REPORT_AGAIN while it says something). The platform is only asked while a lock is
+    /// wanted or the room is watched.
+    fn report_status(&mut self) {
+        let status = if self.wanted.is_some() || self.monitoring { self.target.status() } else { None };
+        let report = ScreenReport {
+            lock: self.wanted.as_ref().map(|_| match status {
+                _ if self.held => "held",
+                None => "unknown",
+                Some(s) if s.locked => "applied",
+                Some(_) => "not_applied",
+            }),
+            foreign_desktop: status.is_some_and(|s| s.foreign_desktop),
+        };
+        let now = Instant::now();
+        let due = match &self.sent {
+            None => report != ScreenReport::default(), // nothing to say yet: nothing sent
+            Some((last, at)) => *last != report || (report != ScreenReport::default() && now >= *at + REPORT_AGAIN),
+        };
+        if !due {
+            return;
+        }
+        let before = self.sent.as_ref().map(|(r, _)| r.clone()).unwrap_or_default();
+        if report.lock == Some("not_applied") && before.lock != report.lock {
+            log::warn!("the screen should be locked, but the lock isn't up");
+        }
+        if report.foreign_desktop != before.foreign_desktop {
+            if report.foreign_desktop {
+                log::warn!("the screen is on another desktop than the user's own: the lock and the pictures don't reach it");
+            } else {
+                log::info!("the screen is back on the user's own desktop");
+            }
+        }
+        (self.report)(&report);
+        self.sent = Some((report, now));
+    }
+}
+
 /// For platforms without a real lock: the log says what would happen, and test PCs'
 /// fake screens (SMP_AGENT_FAKE_SCREEN) show the lock picture through `shared`.
 #[cfg_attr(windows, allow(dead_code))]
@@ -374,6 +497,10 @@ impl LockTarget for LogLock {
             None => log::info!("UNLOCKED"),
         }
         *self.shared.lock().unwrap() = lock.cloned();
+    }
+
+    fn status(&mut self) -> Option<ScreenStatus> {
+        Some(ScreenStatus { locked: self.shared.lock().unwrap().is_some(), foreign_desktop: false })
     }
 }
 
@@ -550,7 +677,7 @@ mod tests {
         let w = Worker::new(Box::new(calls.clone()), |_: &LogoRef| Err("unused".to_string()), guard_for(&console));
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::spawn(move || w.run(rx));
-        tx.send(Message::Config { lock: simple_lock(), session_user: Some("anna".into()), staff_group_sid: None }).unwrap();
+        tx.send(Message::Config { lock: simple_lock(), session_user: Some("anna".into()), staff_group_sid: None, monitoring: false }).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(*calls.0.lock().unwrap(), ["user:anna"], "told the platform whom the lock is for, not locked");
 
@@ -566,13 +693,70 @@ mod tests {
         assert_eq!(*calls.0.lock().unwrap(), ["user:anna", "lock:Hi", "unlock"]);
     }
 
+    /// A platform whose status the test sets.
+    #[derive(Clone, Default)]
+    struct Screen(Arc<Mutex<Option<ScreenStatus>>>);
+    impl LockTarget for Screen {
+        fn set_lock(&mut self, _: Option<&LockScreen>) {}
+        fn status(&mut self) -> Option<ScreenStatus> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    #[test]
+    fn what_the_screen_shows_is_reported_when_it_changes() {
+        let screen = Screen::default();
+        let reports = Arc::new(Mutex::new(Vec::<ScreenReport>::new()));
+        let mut w = Worker::new(Box::new(screen.clone()), |_: &LogoRef| Err("unused".to_string()), no_guard());
+        w.report = Box::new({
+            let reports = reports.clone();
+            move |r: &ScreenReport| reports.lock().unwrap().push(r.clone())
+        });
+        let sent = |n: usize| reports.lock().unwrap()[n].clone();
+        let report = |lock: Option<&'static str>, foreign_desktop: bool| ScreenReport { lock, foreign_desktop };
+
+        w.report_status();
+        assert!(reports.lock().unwrap().is_empty(), "nothing to say: nothing sent");
+
+        // a lock, and no user session to ask yet; then the helper says it is up
+        w.wanted = simple_lock();
+        w.report_status();
+        *screen.0.lock().unwrap() = Some(ScreenStatus { locked: true, foreign_desktop: false });
+        w.report_status();
+        w.report_status(); // unchanged: not sent again (until REPORT_AGAIN)
+        assert_eq!(reports.lock().unwrap().len(), 2);
+        assert_eq!((sent(0), sent(1)), (report(Some("unknown"), false), report(Some("applied"), false)));
+
+        // the lock screen couldn't start, and the screen went to a desktop of a program's own
+        *screen.0.lock().unwrap() = Some(ScreenStatus { locked: false, foreign_desktop: true });
+        w.report_status();
+        assert_eq!(sent(2), report(Some("not_applied"), true));
+
+        // unlocked, nobody watches: the platform isn't asked, and that is said once
+        w.wanted = None;
+        w.report_status();
+        w.report_status();
+        assert_eq!(reports.lock().unwrap().len(), 4);
+        assert_eq!(sent(3), report(None, false));
+
+        // watched without a lock: only the desktop
+        w.monitoring = true;
+        w.report_status();
+        assert_eq!(sent(4), report(None, true));
+
+        // said something a minute ago: said again (the server forgets old reports)
+        w.sent.as_mut().unwrap().1 = Instant::now().checked_sub(REPORT_AGAIN).unwrap();
+        w.report_status();
+        assert_eq!(sent(5), report(None, true));
+    }
+
     #[test]
     fn stopping_unlocks() {
         let shown = Arc::new(Mutex::new(vec![]));
         let (tx, rx) = mpsc::channel();
         let w = Worker::new(Box::new(Recorder(shown.clone())), |_: &LogoRef| Err("unused".to_string()), no_guard());
         let lock = Some(LockConfig { message: "x".into(), language: "hu".into(), logo: None });
-        tx.send(Message::Config { lock, session_user: None, staff_group_sid: None }).unwrap();
+        tx.send(Message::Config { lock, session_user: None, staff_group_sid: None, monitoring: false }).unwrap();
         tx.send(Message::Stop).unwrap();
         w.run(rx);
         let shown = shown.lock().unwrap();

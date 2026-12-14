@@ -241,7 +241,7 @@ def test_verify_declined_writes_no_tls_settings(fresh: Path, answer: str) -> Non
 def test_verify_with_a_ca_file(fresh: Path) -> None:
     ca = fresh / "ca.crt"
     ca.write_text(CA_PEM)
-    r = fresh_flow(fresh, [*FLOW, "tok", "y", str(ca), "manual"])  # a host name: the name is not asked
+    r = fresh_flow(fresh, [*FLOW, "tok", "y", str(ca), "", "manual"])  # empty name: the address
     assert r.returncode == 0, r.stderr
     env = env_of(fresh)
     assert env["SMP_FRP_TLS_VERIFY"] == "true"
@@ -253,7 +253,7 @@ def test_verify_with_a_ca_file(fresh: Path) -> None:
 
 
 def test_verify_with_the_system_cas_when_the_path_is_empty(fresh: Path) -> None:
-    r = fresh_flow(fresh, [*FLOW, "tok", "Y", "", "manual"])
+    r = fresh_flow(fresh, [*FLOW, "tok", "Y", "", "", "manual"])
     assert r.returncode == 0, r.stderr
     env = env_of(fresh)
     assert env["SMP_FRP_TLS_VERIFY"] == "true"
@@ -263,7 +263,7 @@ def test_verify_with_the_system_cas_when_the_path_is_empty(fresh: Path) -> None:
 def test_ca_path_with_a_tilde_and_padding(fresh: Path) -> None:
     (fresh / "ca.crt").write_text(CA_PEM)
     r = run(
-        fresh, "access_ask && access_save", [*FLOW, "tok", "yes", "  ~/ca.crt ", "manual"], env={**os.environ, "HOME": str(fresh)}
+        fresh, "access_ask && access_save", [*FLOW, "tok", "yes", "  ~/ca.crt ", "", "manual"], env={**os.environ, "HOME": str(fresh)}
     )
     assert r.returncode == 0, r.stderr
     assert env_of(fresh)["SMP_FRP_CA_B64"] == CA_B64
@@ -276,7 +276,7 @@ def test_bad_ca_answers_are_asked_again(fresh: Path) -> None:
     (fresh / "both.pem").write_text(CA_PEM + "-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n")
     (fresh / "ca.crt").write_text(CA_PEM)
     bad = ["missing.crt", str(fresh), "empty.crt", "text.txt", "key.pem", "both.pem"]
-    r = fresh_flow(fresh, [*FLOW, "tok", "y", *bad, "ca.crt", "manual"])
+    r = fresh_flow(fresh, [*FLOW, "tok", "y", *bad, "ca.crt", "", "manual"])
     assert r.returncode == 0, r.stderr
     assert r.stdout.count("cannot read the file") == 2  # missing, and a folder
     assert r.stdout.count("holds a private key") == 2
@@ -291,7 +291,7 @@ def test_bad_ca_answers_are_asked_again(fresh: Path) -> None:
 def test_pem_lookalike_is_refused_when_openssl_can_check(fresh: Path) -> None:
     (fresh / "fake.crt").write_text(FAKE_PEM)
     (fresh / "ca.crt").write_text(CA_PEM)
-    r = fresh_flow(fresh, [*FLOW, "tok", "y", "fake.crt", "ca.crt", "manual"])
+    r = fresh_flow(fresh, [*FLOW, "tok", "y", "fake.crt", "ca.crt", "", "manual"])
     assert r.returncode == 0, r.stderr
     assert "not a PEM certificate: fake.crt" in r.stdout
     assert env_of(fresh)["SMP_FRP_CA_B64"] == CA_B64
@@ -309,7 +309,7 @@ def test_without_openssl_the_pem_header_is_checked(fresh: Path, tmp_path_factory
     r = run(
         fresh,
         "! command -v openssl >/dev/null && access_ask && access_save",
-        [*FLOW, "tok", "y", "text.txt", "ca.crt", "manual"],
+        [*FLOW, "tok", "y", "text.txt", "ca.crt", "", "manual"],
         env={"PATH": str(bindir), "HOME": str(fresh)},
     )
     assert r.returncode == 0, r.stderr
@@ -326,6 +326,13 @@ def test_ip_address_asks_for_the_certificate_name(fresh: Path) -> None:
     assert env["SMP_FRP_SERVER_ADDR"] == "203.0.113.7"
     assert env["SMP_FRP_TLS_SERVER_NAME"] == "Frps.Iskola.hu"
     assert env["SMP_FRP_TLS_VERIFY"] == "true"
+
+
+def test_host_name_address_is_asked_for_the_certificate_name_too(fresh: Path) -> None:
+    # frps's certificate may be for another name than the address frpc dials
+    r = fresh_flow(fresh, [*FLOW, "tok", "y", "", "frps.iskola.hu", "manual"])
+    assert r.returncode == 0, r.stderr
+    assert env_of(fresh)["SMP_FRP_TLS_SERVER_NAME"] == "frps.iskola.hu"
 
 
 def test_ip_address_may_leave_the_name_empty(fresh: Path) -> None:
@@ -345,7 +352,7 @@ def test_ip_address_without_verify_asks_no_name(fresh: Path) -> None:
 
 def test_verify_with_letsencrypt_and_ca(fresh: Path) -> None:
     (fresh / "ca.crt").write_text(CA_PEM)
-    r = fresh_flow(fresh, [*FLOW, "tok", "y", "ca.crt", "letsencrypt", "a@iskola.hu", "cf-token"])
+    r = fresh_flow(fresh, [*FLOW, "tok", "y", "ca.crt", "", "letsencrypt", "a@iskola.hu", "cf-token"])
     assert r.returncode == 0, r.stderr
     env = env_of(fresh)
     assert env["SMP_FRP_CA_B64"] == CA_B64 and env["COMPOSE_PROFILES"] == "frp,acme"
@@ -574,34 +581,90 @@ def test_pc_server_is_the_public_name_on_hybrid_and_online(tmp_path: Path, env: 
     assert r.stdout == want
 
 
+@pytest.mark.parametrize(("env", "names", "want"), [
+    ("SMP_ACCESS_MODE=local\n", "localhost,127.0.0.1,lan.school,192.168.1.10", "lan.school"),
+    ("SMP_ACCESS_MODE=local\nSMP_HTTPS_PORT=8443\n", "localhost,192.168.1.10", "192.168.1.10:8443"),
+    ("SMP_ACCESS_MODE=local\nSMP_PUBLIC_HOSTNAME=smp.iskola.hu\n", "localhost,smp.iskola.hu,192.168.1.10", "smp.iskola.hu"),  # local mode: a name of SMP is a name
+    ("SMP_ACCESS_MODE=hybrid\nSMP_PUBLIC_HOSTNAME=smp.iskola.hu\n", "localhost,192.168.1.10,smp.iskola.hu", "smp.iskola.hu"),
+    ("SMP_ACCESS_MODE=online\nSMP_PUBLIC_HOSTNAME=smp.iskola.hu\nSMP_PUBLIC_PORT=8443\nSMP_AGENT_SERVER=old\n", "localhost,192.168.1.10", "smp.iskola.hu:8443"),
+    ("SMP_ACCESS_MODE=local\n", "localhost,*.base.hu,lan.school", "lan.school"),  # a wildcard is no address
+    ("SMP_ACCESS_MODE=local\nSMP_BIND_ADDR=127.0.0.1\n", "localhost,lan.school", "localhost"),  # a stack on 127.x answers here only
+])
+def test_the_agent_is_built_for_the_address_the_summary_shows(tmp_path: Path, env: str, names: str, want: str) -> None:
+    """install.sh writes SMP_AGENT_SERVER (the build argument of the agent) the way it shows PCs the address:
+    the public name on hybrid/online, else the first LAN name, with its port; every run, so a mode change counts."""
+    (tmp_path / ".env").write_text(env)
+    script = f'names="{names}"\nenv_set SMP_AGENT_SERVER "$(pc_server "$(first_lan_name)")"'
+    r = run(tmp_path, script, [])
+    assert r.returncode == 0, r.stderr
+    assert env_of(tmp_path)["SMP_AGENT_SERVER"] == want
+
+
+def test_install_writes_the_agent_server_before_it_builds() -> None:
+    text = INSTALL_SH.read_text()
+    assert 0 < text.index('env_set SMP_AGENT_SERVER') < text.index("dc build server")
+    compose = (ROOT / "docker-compose.yml").read_text()
+    assert "SMP_AGENT_SERVER: ${SMP_AGENT_SERVER:-}" in compose
+    assert "ARG SMP_AGENT_SERVER" in (ROOT / "server" / "Dockerfile").read_text()
+
+
 def test_answers_public_port_must_be_a_port(fresh: Path) -> None:
     r = answers_flow(fresh, ["SMP_PUBLIC_PORT=https"])
     assert r.returncode != 0 and "SMP_PUBLIC_PORT is not a port number" in r.stderr
 
 
-@pytest.mark.parametrize(("env", "expected"), [
-    # hybrid over frp with the WireGuard UDP port forwarded: both routes, the public one on that port
-    ({"SMP_ACCESS_MODE": "hybrid", "SMP_PUBLIC_ROUTE": "frp", "SMP_PUBLIC_HOSTNAME": "smp.iskola.hu",
-      "SMP_SINKHOLE_IP": "192.168.1.10", "SMP_WG_PUBLIC_UDP_PORT": "7001"},
-     ["--lan", "192.168.1.10", "--public", "smp.iskola.hu", "--public-port", "7001"]),
-    # frp without a UDP port forwards no tunnel: the school network only
-    ({"SMP_ACCESS_MODE": "hybrid", "SMP_PUBLIC_ROUTE": "frp", "SMP_PUBLIC_HOSTNAME": "smp.iskola.hu",
-      "SMP_SINKHOLE_IP": "192.168.1.10"}, ["--lan", "192.168.1.10"]),
-    # direct: the router forwards the gateway's own port; online has no school network route
-    ({"SMP_ACCESS_MODE": "online", "SMP_PUBLIC_ROUTE": "direct", "SMP_PUBLIC_HOSTNAME": "smp.iskola.hu",
-      "SMP_SINKHOLE_IP": "192.168.1.10", "SMP_WG_PORT": "51999"}, ["--public", "smp.iskola.hu", "--port", "51999"]),
-    ({"SMP_ACCESS_MODE": "local", "SMP_SINKHOLE_IP": "10.0.0.2"}, ["--lan", "10.0.0.2"]),
-    ({"SMP_ACCESS_MODE": "online", "SMP_PUBLIC_ROUTE": "frp", "SMP_PUBLIC_HOSTNAME": "smp.iskola.hu"}, []),
-    # several schools: each sets its own
-    ({"SMP_ACCESS_MODE": "online", "SMP_PUBLIC_ROUTE": "direct", "SMP_PUBLIC_HOSTNAME": "a.smp.tools",
-      "SMP_CERT_NAMES": "*.smp.tools,smp.tools"}, []),
-])
-def test_tunnel_seed_args_follow_the_access_answers(tmp_path: Path, env: dict[str, str], expected: list[str]) -> None:
-    (tmp_path / ".env").write_text("".join(f"{k}={v}\n" for k, v in env.items()))
-    r = run(tmp_path, "tunnel_seed_args", None)
-    assert r.returncode == 0, r.stderr
-    assert r.stdout.splitlines() == expected
+def test_install_no_longer_seeds_the_tunnel_endpoints(tmp_path: Path) -> None:
+    """The endpoints come from .env (the settings only override them): no tunnel_seed helper, no call of `smp tunnel-seed`."""
+    r = run(tmp_path, "type tunnel_seed tunnel_seed_args", [])
+    assert r.returncode != 0 and "not found" in r.stderr
+    assert "tunnel-seed" not in INSTALL_SH.read_text()
 
+
+# policies_seed with `docker compose exec server smp ...` stubbed: ARGS is what the CLI would be called with.
+POLICIES_STUB = r"""
+dc() { printf '%s\n' "$*" > dc.args; return "${DC_RC:-0}"; }
+policies_seed "${JOIN:-yes}"
+"""
+
+
+@pytest.mark.parametrize(("lan", "join", "expected"), [
+    ("off", "yes", "exec -T server smp policies-seed --domain-join --tunnel"),  # the PCs reach the DC only through the tunnel
+    ("", "yes", "exec -T server smp policies-seed --domain-join --tunnel"),
+    ("on", "yes", "exec -T server smp policies-seed --domain-join"),
+    ("allowlist", "yes", "exec -T server smp policies-seed --domain-join"),
+    ("off", "no", "exec -T server smp policies-seed --tunnel"),  # no join wanted: the tunnel policy is still needed
+    ("on", "no", None),  # nothing to create: the CLI isn't called
+])
+def test_policies_seed_adds_the_tunnel_policy_without_lan_access_to_the_dc(
+    tmp_path: Path, lan: str, join: str, expected: str | None,
+) -> None:
+    (tmp_path / ".env").write_text(f"SMP_DC_LAN_ACCESS={lan}\n" if lan else "")
+    r = run(tmp_path, POLICIES_STUB, None, env={**os.environ, "JOIN": join})
+    assert r.returncode == 0, r.stderr
+    if expected is None:
+        assert not (tmp_path / "dc.args").exists()
+    else:
+        assert (tmp_path / "dc.args").read_text().strip() == expected
+
+
+def test_policies_seed_failure_only_warns_and_names_what_to_create(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("SMP_DC_LAN_ACCESS=off\n")
+    r = run(tmp_path, POLICIES_STUB, None, env={**os.environ, "DC_RC": "1"})
+    assert r.returncode == 0
+    out = r.stdout + r.stderr
+    assert "policies were not created" in out and "Domain join policy" in out and "Tunnel policy" in out
+
+
+def test_answers_domain_join_key_is_known_and_yes_no(tmp_path: Path) -> None:
+    (tmp_path / "answers.env").write_text("SMP_DOMAIN_JOIN=no\n")
+    script = 'ANSWERS=answers.env; answers_load answers.env; yesno "Join?" y SMP_DOMAIN_JOIN && echo YES || echo NO'
+    r = run(tmp_path, script, None)
+    assert r.returncode == 0 and r.stdout.strip() == "NO", r.stderr
+    (tmp_path / "answers.env").write_text("")
+    assert run(tmp_path, script, None).stdout.strip() == "YES"  # the default
+    (tmp_path / "answers.env").write_text("SMP_DOMAIN_JOIN=maybe\n")
+    r = run(tmp_path, script, None)
+    assert r.returncode != 0 and "SMP_DOMAIN_JOIN must be yes or no" in r.stderr
 
 
 # ------------------------------------------------------------------ the public route check (frp)
@@ -700,3 +763,40 @@ def test_udp_port_refusal_is_reported(tmp_path: Path) -> None:
     log = f"{LOGIN}\n{HTTPS_OK}\nx [W] [smp-wireguard-smp.iskola.hu] start error: port not allowed"
     out = route(tmp_path, log, env=ROUTE_ENV + "SMP_WG_PUBLIC_UDP_PORT=7002\n")
     assert "refused the device tunnel's UDP port: port not allowed" in out and "ROUTE=ok" in out
+
+
+# ------------------------------------------------------------------ SMP_DC_IP must be an address of this host (LAN mode)
+IP_STUB = r"""
+ip() { printf '%s\n' '1: lo    inet 127.0.0.1/8 scope host lo' '2: eth0    inet 192.168.1.5/24 brd 192.168.1.255 scope global eth0' '2: eth0    inet 192.168.1.60/24 scope global secondary eth0'; }
+dc_ip_check
+"""
+
+
+@pytest.mark.parametrize(("access", "dc_ip", "warned"), [
+    ("on", "192.168.1.60", False),  # a (secondary) address of the host
+    ("allowlist", "192.168.1.61", True),
+    ("on", "192.168.1.6", True),  # not a prefix match of 192.168.1.60
+    ("on", "192.168.1.5", False),
+    ("off", "192.168.1.61", False),  # tunnel only: the LAN never needs it
+    ("", "192.168.1.61", False),
+])
+def test_dc_ip_must_be_a_host_address_in_lan_mode(tmp_path: Path, access: str, dc_ip: str, warned: bool) -> None:
+    (tmp_path / ".env").write_text(f"SMP_DC_LAN_ACCESS={access}\nSMP_DC_IP={dc_ip}\n")
+    r = run(tmp_path, IP_STUB, None)
+    assert r.returncode == 0, r.stderr  # only a warning: never fails an upgrade
+    assert ("is not an address of this server" in r.stdout) is warned
+    if warned:
+        assert dc_ip in r.stdout and "logon fails" in r.stdout and "docker compose up -d samba-dc" in r.stdout
+
+
+@pytest.mark.parametrize(("names", "expected"), [
+    # install.sh's own order: the host's short name first, then its full name and the LAN address
+    ("localhost,127.0.0.1,srv,srv.school.lan,192.168.1.10", "srv.school.lan"),
+    ("localhost,127.0.0.1,srv,192.168.1.10", "192.168.1.10"),
+    ("localhost,127.0.0.1,srv,*.units.test", "localhost"),  # never a one-word host name
+])
+def test_the_agent_command_never_names_a_one_word_host(tmp_path: Path, names: str, expected: str) -> None:
+    (tmp_path / ".env").write_text("SMP_ACCESS_MODE=local\n")
+    r = run(tmp_path, f'names="{names}"\nfirst_lan_name', [])
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == expected

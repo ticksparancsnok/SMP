@@ -30,17 +30,10 @@ def upgrade() -> None:
         op.f("ck_organizations_hostname_lower"), "organizations", "hostname IS NULL OR hostname = lower(hostname)"
     )
 
-    # D-M12: the one existing school answers on the install's public host name from now on.
-    # (Nothing changes for it: a single unit answers on any host name anyway.)
-    from smp.core.config import get_settings
-
-    public = get_settings().public_hostname.strip().lower().rstrip(".")
-    if public and ":" not in public and "/" not in public:
-        op.execute(
-            sa.text("UPDATE organizations SET hostname = :h WHERE (SELECT count(*) FROM organizations) = 1").bindparams(
-                h=public
-            )
-        )
+    # The one existing school keeps no host name of its own (NULL), as on a fresh install: a single unit answers on
+    # any host name and follows SMP_PUBLIC_HOSTNAME in .env. (This migration used to copy that name into the column,
+    # where it was preferred over .env from then on: `smp unit set-hostname --clear` undoes that on an install
+    # upgraded so. `smp unit add` asks for a name for it before a second unit is added.)
 
     # A PC's key belongs to one unit. (Fails if one key is enrolled in two schools: a
     # multi-unit stack didn't exist before, so that can't have happened on purpose.)

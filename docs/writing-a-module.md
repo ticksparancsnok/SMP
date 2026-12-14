@@ -86,7 +86,7 @@ from smp.modules.dns import models  # noqa: E402,F401  (so Alembic sees the tabl
 |---|---|---|---|
 | room-scoped | `room_scoped=True`: things that live in a room (screens, devices, room policies) | in that room | in every room of the building |
 | org-wide | `org_wide=True`: inherently school-wide data (blocklists, own short links) | everywhere | everywhere |
-| building-level | neither flag: administrating people, rooms, policies | everywhere (legacy teacher behaviour) | **only in that building** |
+| building-level | neither flag: administrating people, rooms, policies | in the room's building (everywhere for a room in no building) | **only in that building** |
 
 Building-level is the safe default: a manager of one building must not get a school-wide power because a permission was left unclassified. The price is that `require("perm")` (org-wide) denies them, so a handler for a building-level permission uses `any_room=True` and scopes its data (section 4). Flag `org_wide` only when the data really is the whole school's.
 
@@ -180,6 +180,7 @@ Rules:
   Forgetting this is the one way to leak between buildings, so write a test with a manager of another building (section 7).
 - **Audit and buildings:** `ctx.audit(action, obj, details)` records which buildings the entry is about (`audit_log.building_ids`), and that decides which managers can read it. It works it out from `obj`: a `Building`, an object with `building_id`, or one with `room_id` (looked up inside the INSERT). Pass `building_ids=[...]` when `obj` doesn't carry it (a link table, a user's role change) or the entry concerns two buildings (a move: the old and the new). Without any building the entry is unit level only. It is set at insert time and never updated (the table is append-only).
 - Read settings with `await ctx.settings("dns")`. It returns your pydantic model with defaults filled in.
+- `PUT /api/v1/modules/{name}/settings` may send only some fields: the others keep their stored values (your `validate_settings` and the model see the merged document).
 - Effective policy for a device: `await effective_policies(ctx.db, ctx.org_id, device=d, kinds={"dns"})` (from `smp.core.policy`).
 - **Dashboard widgets** (`Module.dashboard`) are built for every signed-in user, so they obey the same scope: use `can_anywhere(perm)` to decide whether to show a card, then restrict its counts and lists with `rooms_with` / `buildings_with` as above. A card that counts the whole school for a manager of one building leaks the other buildings' data.
 - **Errors a user can see: raise `AppError`** (`smp.core.errors`) instead of `HTTPException`, with an English message, a stable code, and the values in the message as params:

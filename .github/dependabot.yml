@@ -1,0 +1,28 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+# Pull requests that move the pinned images (tag@sha256:digest) and GitHub Actions (commit SHA)
+# to their newest release. The images named in shell scripts (tools/backup.sh RCLONE_IMAGE,
+# tools/preflight.sh SMP_CHECK_IMAGE) are not seen here: docs/operations.md, "Pinned images and
+# actions", says how to update those by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directories:
+      - /server
+      - /nginx
+      - /wg
+      - /samba-dc
+      - /agent
+      - /Site-blocker/school-dns-demo
+    schedule:
+      interval: weekly

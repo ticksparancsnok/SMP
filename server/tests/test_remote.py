@@ -108,7 +108,8 @@ async def setup(app, admin, n=1, capable=True):
     return room, agents, [d["id"] for d in devices]
 
 
-async def test_remote_control_flow(app, admin):
+async def test_remote_control_flow(app, admin, monkeypatch):
+    monkeypatch.setattr("smp.modules.classroom.api.BLOCK_INPUT_MIN_S", 0.0)  # (its own test below)
     room, (pc,), (device_id,) = await setup(app, admin)
     async with login_as(app, admin, "teacher.r", [{"role": "teacher", "room_id": room["id"]}]) as t:
         view = (await t.get(f"/api/v1/classroom/rooms/{room['id']}")).json()
@@ -230,8 +231,75 @@ async def test_control_ends_when_the_right_to_it_does(app, admin, monkeypatch):
     await admin.patch(f"/api/v1/devices/{device_id}", json={"room_id": other["id"]})
     assert await ws.close_code() == (4000, "classroom.remote_access_lost")
 
-    reasons = [e["details"]["reason"] for e in (await admin.get("/api/v1/audit", params={"action": "classroom.remote.stop"})).json()]
+    # The view is closed before its classroom.remote.stop entry is written: wait for the last one.
+    for _ in range(50):
+        reasons = [e["details"]["reason"] for e in (await admin.get("/api/v1/audit", params={"action": "classroom.remote.stop"})).json()]
+        if len(reasons) >= 3:
+            break
+        await asyncio.sleep(0.05)
     assert sorted(reasons) == ["access lost", "access lost", "signed out"]
+
+
+async def test_policy_without_monitoring_allows_no_control(app, admin, monkeypatch):
+    """A classroom policy with monitoring switched off (e.g. outside lessons) refuses remote control, gives
+    the PC no "remote" entry, and ends a session that is running when it takes effect."""
+    from smp.modules.classroom import api as classroom_api
+
+    monkeypatch.setattr(classroom_api, "REMOTE_RECHECK_S", 0.05)
+    room, (pc,), (device_id,) = await setup(app, admin)
+    path = f"/api/v1/classroom/devices/{device_id}/remote"
+    ws = await WsClient(app, path, cookie_of(admin)).connect()
+    assert (await ws.json())["type"] == "ready"
+    assert await remote_of(pc) is not None
+
+    off = (await admin.post("/api/v1/policies", json={"kind": "classroom", "name": "Off", "data": {"enabled": False}})).json()
+    r = await admin.post("/api/v1/policy-assignments", json={"policy_id": off["id"], "target_type": "room",
+                                                             "target_id": room["id"]})
+    assert r.status_code == 201, r.text
+    assert await remote_of(pc) is None  # not even before the view notices
+    assert await ws.close_code() == (4000, "classroom.remote_monitoring_off")
+    assert await (await WsClient(app, path, cookie_of(admin)).connect()).close_code() == (4409, "classroom.remote_monitoring_off")
+    assert await remote_of(pc) is None
+
+
+async def test_leaving_during_the_handshake_ends_control(app, admin, monkeypatch):
+    """A browser that goes before the session is set up (Stop pressed at once, the Wi-Fi drops) still ends
+    it: the PC stops, the end is audited, and someone else may take control."""
+    from smp.modules.classroom import api as classroom_api
+
+    room, (pc,), (device_id,) = await setup(app, admin)
+    path = f"/api/v1/classroom/devices/{device_id}/remote"
+
+    async def gone(websocket, data):
+        raise classroom_api.WebSocketDisconnect(1001)  # the browser left before "ready" reached it
+
+    with monkeypatch.context() as m:
+        m.setattr(classroom_api.WebSocket, "send_json", gone)
+        ws = WsClient(app, path, cookie_of(admin))
+        ws.task = asyncio.create_task(app(ws.scope, ws.to_app.get, ws.from_app.put))
+        await ws.to_app.put({"type": "websocket.connect"})
+        with pytest.raises(classroom_api.WebSocketDisconnect):
+            await asyncio.wait_for(ws.task, 5)
+    assert await remote_of(pc) is None
+    stops = (await admin.get("/api/v1/audit", params={"action": "classroom.remote.stop"})).json()
+    assert [e["details"]["reason"] for e in stops] == ["closed"]
+
+    async with login_as(app, admin, "teacher.h", [{"role": "teacher", "room_id": room["id"]}]) as t:
+        other = await WsClient(app, path, cookie_of(t)).connect()
+        assert (await other.json())["type"] == "ready"
+        await other.leave()
+
+
+def test_ended_sessions_are_forgotten():
+    from smp.modules.classroom.remote import RemoteSessions
+
+    sessions = RemoteSessions()
+    s = RemoteSession(uuid.uuid4(), None, uuid.uuid4(), "pc", uuid.uuid4(), "teacher")
+    sessions.start(s)
+    sessions.end_devices({s.device_id}, "locked")
+    assert s.ended.is_set() and s.end_reason == "locked" and sessions.get(s.device_id) is None
+    sessions.finish(s, "locked")  # its view finishing it afterwards changes nothing
+    assert sessions.get(s.device_id) is None
 
 
 async def test_old_agents_cant_be_controlled(app, admin):
@@ -268,3 +336,55 @@ def test_moves_are_merged():
     move = lambda x: {"t": "move", "x": x, "y": 0}  # noqa: E731
     click = {"t": "button", "b": 0, "down": True}
     assert coalesce_moves([move(1), move(2), click, move(3), move(4)]) == [move(2), click, move(4)]
+
+
+async def test_block_input_switches_are_throttled_and_wake_only_that_pc(app, admin):
+    """The student-input switch can't be flipped faster than once a second (each flip is audited and goes into the PC's
+    config), and it wakes the controlled PC's long poll only, not every PC's."""
+    from smp.core.events import Event
+
+    room, _agents, (device_id, _) = await setup(app, admin, n=2)
+    woken: list[Event] = []
+
+    async def note(event: Event) -> None:
+        woken.append(event)
+
+    app.state.bus.subscribe("agent.config.changed", note)
+    async with login_as(app, admin, "teacher.bi", [{"role": "teacher", "room_id": room["id"]}]) as t:
+        ws = await WsClient(app, f"/api/v1/classroom/devices/{device_id}/remote", cookie_of(t)).connect()
+        assert (await ws.json())["type"] == "ready"
+        for on in (True, False, True, False, True):
+            await ws.send({"block_input": on})
+        answers = [(await ws.json())["on"] for _ in range(5)]
+        assert answers == [True, True, True, True, True]  # the first flip counts; the rest come too soon
+        await asyncio.sleep(0.05)
+        flips = [e for e in woken if e.payload.get("reason", "").startswith("student input")]
+        assert len(flips) == 1 and flips[0].payload["only_device_id"] == device_id
+        await ws.leave()
+    entries = (await admin.get("/api/v1/audit", params={"action": "classroom.remote.block_input"})).json()
+    assert len(entries) == 1
+
+
+async def test_a_locked_pc_gets_no_remote_entry_and_control_ends(app, admin, monkeypatch):
+    """A lock that lands while control is starting: the PC's config carries the lock only, and the re-check ends
+    the session as locked."""
+    monkeypatch.setattr("smp.modules.classroom.api.REMOTE_RECHECK_S", 0.1)
+    room, (pc,), (device_id,) = await setup(app, admin)
+    async with login_as(app, admin, "teacher.lk", [{"role": "teacher", "room_id": room["id"]}]) as t:
+        ws = await WsClient(app, f"/api/v1/classroom/devices/{device_id}/remote", cookie_of(t)).connect()
+        assert (await ws.json())["type"] == "ready"
+        session = app.state.registry.get("classroom").remote.get(uuid.UUID(device_id))
+        # the lock is stored without ending the session (as when it commits between the handshake's check and the start)
+        from smp.core import db
+        from smp.core.models import Device
+        from smp.modules.classroom.models import ClassroomLock
+
+        async with db.sessionmaker()() as s:
+            device = await s.get(Device, uuid.UUID(device_id))
+            assert device is not None
+            s.add(ClassroomLock(org_id=device.org_id, room_id=uuid.UUID(room["id"]), device_id=device.id, message="x"))
+            await s.commit()
+        section = (await pc.heartbeat(capabilities=["classroom", "lock", "remote"])).json()["config"]["classroom"]
+        assert "lock" in section and "remote" not in section
+        assert await ws.close_code() == (4000, "classroom.remote_locked")
+        assert session is not None and session.end_reason == "locked"

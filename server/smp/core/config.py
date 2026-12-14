@@ -9,8 +9,20 @@ from urllib.parse import urlsplit
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
 
 MIN_SECRET_KEY_LENGTH = 32
+
+
+def _from_file(value: str, path: str) -> str:
+    """`value`, or when it is empty and `path` is set, the contents of that file (a Docker secret, stripped): the
+    `<SETTING>_FILE` variant of a secret setting. A missing file counts as not set (the setting's own check says so)."""
+    if value or not path:
+        return value
+    try:
+        return Path(path).read_text().strip()
+    except FileNotFoundError:
+        return ""
 
 
 class Settings(BaseSettings):
@@ -23,6 +35,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="SMP_", env_file=".env", extra="ignore")
 
     database_url: str = "postgresql+asyncpg://smp:smp@localhost:5432/smp"
+    # The password of database_url's user, from a file (the Docker stack's smp_db_password secret): replaces the one in
+    # the URL, so the URL in the container's environment holds none.
+    database_password_file: str = ""
     db_echo: bool = False
 
     # Slug of the school the CLI works on when --org-slug is not given (and only while it is the
@@ -31,6 +46,11 @@ class Settings(BaseSettings):
     default_org: str = "default"
 
     session_ttl_hours: int = 12
+    # A session nobody used for this long ends (a PC left signed in). Background refreshes of an open page don't
+    # count as use. 0 = only session_ttl_hours ends it.
+    session_idle_minutes: int = 60
+    # With cookie_secure the browser gets it as "__Host-<name>": a cookie of that name can only be set by this
+    # very host name, never by another host of the same parent domain (smp/core/context.py session_token).
     session_cookie_name: str = "smp_session"
     # Set to false only for local development over plain http.
     cookie_secure: bool = True
@@ -39,8 +59,15 @@ class Settings(BaseSettings):
     # Failed logins are counted per account, from any IP; unknown usernames are
     # throttled exactly like real ones (no enumeration oracle).
     login_max_failures: int = 5  # failed logins for one username ...
-    login_lockout_seconds: int = 60  # ... lock it for this long
+    login_lockout_seconds: int = 60  # ... lock it for this long; each lockout in a row doubles it ...
+    login_lockout_max_seconds: int = 900  # ... up to this
     login_ip_attempts_per_minute: int = 20  # all login attempts from one IP
+    # The domain's own lockout: the same .env values the Samba DC applies (SMP_AD_LOCKOUT_THRESHOLD /
+    # SMP_AD_LOCKOUT_MINUTES; for an external DC, set them to that domain's policy). With the directory module
+    # SMP's per-account limit is kept tighter (smp/core/throttle.py domain_safe_limits), so SMP locks a name
+    # before the domain locks the account, also at the PCs. Threshold 0: the domain never locks.
+    ad_lockout_threshold: int = 20
+    ad_lockout_minutes: int = 2
 
     # Device agents: how long a heartbeat may wait for a config change (long-poll).
     # Below nginx's proxy_read_timeout; agents call again right away.
@@ -62,6 +89,9 @@ class Settings(BaseSettings):
     # Largest installer that can be uploaded (bytes). nginx lets bigger bodies through
     # to this server for that one endpoint, so this is the limit that counts.
     software_max_upload_bytes: int = 8 * 1024**3
+    # The most the installers of one school (unit) may use together (bytes); 0 = no limit. For a host shared by
+    # several schools: one school's uploads can't fill the disk for the others.
+    software_unit_quota_bytes: int = 0
 
     # Reverse proxies whose X-Forwarded-For is trusted (comma separated IPs/CIDRs, "*" = any).
     # Must include the proxy, or every client looks like the proxy's IP to the throttle.
@@ -88,10 +118,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _read_key_file(self):
-        if self.secret_key_file and not self.secret_key:
-            self.secret_key = Path(self.secret_key_file).read_text().strip()
-        if self.backup_key_file and not self.backup_key:
-            self.backup_key = Path(self.backup_key_file).read_text().strip()
+        self.secret_key = _from_file(self.secret_key, self.secret_key_file)
+        self.backup_key = _from_file(self.backup_key, self.backup_key_file)
+        self.dns_sync_token = _from_file(self.dns_sync_token, self.dns_sync_token_file)
+        if password := _from_file("", self.database_password_file):
+            self.database_url = make_url(self.database_url).set(password=password).render_as_string(hide_password=False)
         return self
 
     def previous_keys(self) -> list[str]:
@@ -135,6 +166,7 @@ class Settings(BaseSettings):
     # Go CoreDNS service after the database transaction has committed.
     dns_sinkhole_url: str = "http://127.0.0.1:8080"
     dns_sync_token: str = ""
+    dns_sync_token_file: str = ""  # (the Docker stack's dns_sync_token secret)
     # Where the sinkhole answers the school's computers: its LAN address and port (the
     # same SMP_SINKHOLE_IP / SMP_DNS_PORT the compose file publishes it on), and its DNS
     # address inside the docker network, which the agent-DNS module (DNS over HTTPS)

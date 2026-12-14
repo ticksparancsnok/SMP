@@ -10,13 +10,14 @@
 // Labels: `<i18nPrefix>.<field>` and `<i18nPrefix>.<field>.help` when translated,
 // otherwise the schema's (English) title and description. Enum option labels:
 // `<i18nPrefix>.<field>.<value>`, otherwise the raw value.
-import { useId } from 'vue'
+import { reactive, useId } from 'vue'
 import type { JsonSchema } from '../api/types'
 import { t, tOr } from '../i18n'
 
 // `required`: keys of fields the form must have filled in beyond what the schema says (e.g. a field that is
 // only mandatory in some installs); such a field gets the browser's required check and no "optional" tag.
-const props = defineProps<{ schema: JsonSchema; disabled?: boolean; i18nPrefix?: string; required?: string[] }>()
+// `hints`: a read-only line shown under a field's description, by field key (e.g. the value an empty field falls back to).
+const props = defineProps<{ schema: JsonSchema; disabled?: boolean; i18nPrefix?: string; required?: string[]; hints?: Record<string, string> }>()
 const uid = useId()
 const model = defineModel<Record<string, unknown>>({ required: true })
 
@@ -56,8 +57,24 @@ function fields(): Field[] {
 function setNumber(f: Field, raw: string) {
   model.value[f.key] = raw === '' ? (f.nullable ? null : 0) : Number(raw)
 }
+// A list field is a textarea with one item per line. While it is being edited it
+// shows the text as typed (with its empty lines and spaces, else Enter and a space
+// between words would vanish at once); the value is updated on every keystroke, and
+// the text is tidied up when the field is left.
+const listDrafts = reactive<Record<string, string>>({})
+const parseList = (raw: string) => raw.split('\n').map((s) => s.trim()).filter(Boolean)
+function listText(f: Field): string {
+  const value = ((model.value[f.key] as string[] | null) ?? []).join('\n')
+  const draft = listDrafts[f.key]
+  // a draft only while it still matches the value (not after the form was reloaded)
+  return draft !== undefined && parseList(draft).join('\n') === value ? draft : value
+}
 function setList(f: Field, raw: string) {
-  model.value[f.key] = raw.split('\n').map((s) => s.trim()).filter(Boolean)
+  listDrafts[f.key] = raw
+  model.value[f.key] = parseList(raw)
+}
+function endList(f: Field) {
+  delete listDrafts[f.key]
 }
 function setText(f: Field, raw: string) {
   model.value[f.key] = raw === '' && f.nullable ? null : raw
@@ -92,9 +109,10 @@ function setText(f: Field, raw: string) {
           v-else-if="f.type.startsWith('array')"
           class="mono"
           style="min-height: 70px"
-          :value="((model[f.key] as string[] | null) ?? []).join('\n')"
+          :value="listText(f)"
           :disabled="props.disabled"
           @input="setList(f, ($event.target as HTMLTextAreaElement).value)"
+          @blur="endList(f)"
         ></textarea>
         <select
           :id="`${uid}-${f.key}`"
@@ -116,6 +134,7 @@ function setText(f: Field, raw: string) {
         />
       </template>
       <span v-if="f.description" class="muted small">{{ f.description }}</span>
+      <span v-if="props.hints?.[f.key]" class="small">{{ props.hints[f.key] }}</span>
     </div>
   </div>
 </template>

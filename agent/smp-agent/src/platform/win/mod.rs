@@ -17,6 +17,7 @@
 //!                coloured = a teacher is watching. The icon is the GDPR notice.
 //!                It also shows the lock screen when a teacher locks the computer
 //!                (lock_window.rs, with keyboard and mouse blocked by input_block.rs).
+//!   cad_lock.rs  Ctrl+Alt+Del while locked: Keyboard Filter keys, a trimmed Ctrl+Alt+Del screen.
 //!   tray_visibility.rs  keeps that icon on the taskbar (not in the "^" overflow)
 //!   wts.rs       Windows sessions: which one is active, who is logged in, starting
 //!                a process in it.
@@ -28,12 +29,17 @@
 //!                restore) and the browsers' secure-DNS policies; registry.rs: small helpers.
 //!   domain.rs    joining the domain (capabilities/domain): NetRequestOfflineDomainJoin in memory,
 //!                sessions for the restart decision, InitiateShutdownW, the secure channel's status.
+//!   gui.rs       `smp-agent.exe` without arguments: the install / logs / uninstall window;
+//!                app_entry.rs: its Start-menu shortcut.
 //!   software.rs  installing software for capabilities/software: msiexec, detection
 //!                rules (Windows Installer, registry), restarts (shutdown.exe).
 
+mod app_entry;
+mod cad_lock;
 mod capture;
 pub mod dns;
 mod domain;
+pub mod gui;
 pub mod helper;
 mod input_block;
 mod input_inject;
@@ -83,21 +89,25 @@ pub fn startup_notes() -> Vec<String> {
 }
 
 /// C:\ProgramData\SMP, or SMP-1, SMP-2, ... if someone else made that one before the
-/// agent was installed (platform/state_dir.rs). Decided once per process; the same rule
-/// finds the same folder at every start, also after an update.
+/// agent was installed (platform/state_dir.rs). Decided once per process; the folder
+/// that holds the agent's identity is found again at every start, also after an update.
 fn chosen_state_dir() -> &'static (PathBuf, Vec<String>) {
     static CHOSEN: std::sync::OnceLock<(PathBuf, Vec<String>)> = std::sync::OnceLock::new();
     CHOSEN.get_or_init(|| {
+        use crate::platform::state_dir::{choose, STATE_FILE};
         let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        let (dir, mut notes) = crate::platform::state_dir::choose(&base, security::inspect_dir, security::create_private_dir);
+        // Where the agent lives when someone took every name (a student scripting it, to
+        // keep the agent from starting): under Program Files, where only administrators
+        // create things.
+        let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        let fallback = program_files.join("SMP").join("data");
+        let holds_state = |dir: &Path| dir.join(STATE_FILE).is_file();
+        let (dir, mut notes) = choose(&base, &fallback, security::inspect_dir, holds_state, security::create_private_dir);
         if let Some(dir) = dir {
             let _ = security::restrict_dir(&dir); // our permissions, also on folders made by older versions
             return (dir, notes);
         }
-        // Someone took every name (a student scripting it, to keep the agent from
-        // starting): a folder under Program Files, where only administrators create things.
-        let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        let fallback = program_files.join("SMP").join("data");
+        // every name is taken: the fallback
         if security::inspect_dir(&fallback) == crate::platform::state_dir::Found::Missing {
             let _ = std::fs::create_dir_all(program_files.join("SMP"));
             let _ = security::create_private_dir(&fallback);
@@ -109,15 +119,12 @@ fn chosen_state_dir() -> &'static (PathBuf, Vec<String>) {
 }
 
 /// A log file under C:\ProgramData\SMP\logs (the service has no console). Keeps
-/// one older file: <name>.old.
-pub fn log_file(name: &str) -> Option<std::fs::File> {
+/// one older file: <name>.old, switched to whenever the file reaches 5 MB
+/// (platform/log_file.rs).
+pub fn log_file(name: &str) -> Option<crate::platform::log_file::RotatingLog> {
     let dir = state_dir().join("logs");
     std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(name);
-    if std::fs::metadata(&path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
-        let _ = std::fs::rename(&path, dir.join(format!("{name}.old")));
-    }
-    std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+    crate::platform::log_file::RotatingLog::open(dir.join(name), 5 * 1024 * 1024).ok()
 }
 
 /// The Windows build number, e.g. 19045 (Windows 10 22H2) or 26100 (Windows 11 24H2).
@@ -128,6 +135,15 @@ fn windows_build() -> u32 {
 /// ("Windows 11 Pro", "23H2 (build 22631.4317)") from the registry.
 pub fn os_info() -> (String, String) {
     let build = windows_build();
+    let server = reg_string("InstallationType").is_some_and(|t| t.starts_with("Server")); // "Server", "Server Core"
+    let product = reg_string("ProductName").unwrap_or_default();
+    if server && product.starts_with("Windows Server") {
+        // Windows Server's ProductName is right ("Windows Server 2022 Datacenter"); its builds
+        // overlap the desktop's (Server 2022 is 20348, Server 2025 is 26100).
+        let ubr = reg_dword("UBR").map(|u| format!(".{u}")).unwrap_or_default();
+        let display = reg_string("DisplayVersion").unwrap_or_default();
+        return (product, format!("{display} (build {build}{ubr})").trim().to_string());
+    }
     // ProductName still says "Windows 10" on Windows 11; the build number tells them apart.
     let name = if build >= 22000 { "Windows 11" } else { "Windows 10" };
     let edition = match reg_string("EditionID").as_deref() {
@@ -141,51 +157,124 @@ pub fn os_info() -> (String, String) {
     (format!("{name} {edition}").trim().to_string(), format!("{display} (build {build}{ubr})").trim().to_string())
 }
 
+/// When this boot of Windows began (unix seconds): now minus the uptime, as worked out the
+/// first time in this boot and then kept in a volatile registry key (HKLM\SOFTWARE\SMP\Boot,
+/// gone at the next restart; Fast Startup keeps it, as it keeps the uptime). A later
+/// correction of the clock doesn't change it, so records that outlive the process
+/// (software.json, update.json) can tell this boot from another. Without the key (not
+/// SYSTEM or an administrator): worked out now. None: the clock is before 1970.
+pub fn boot_time() -> Option<u64> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE,
+        REG_QWORD, RRF_RT_REG_QWORD,
+    };
+    use windows::Win32::System::SystemInformation::GetTickCount64;
+    const PARENT: &str = r"SOFTWARE\SMP";
+    const KEY: &str = r"SOFTWARE\SMP\Boot";
+    const VALUE: &str = "Time";
+
+    let stored = || {
+        let (mut value, mut size) = (0u64, 8u32);
+        // SAFETY: value is a u64 and size says so.
+        let err = unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(KEY), &HSTRING::from(VALUE), RRF_RT_REG_QWORD, None,
+                         Some((&mut value as *mut u64).cast()), Some(&mut size))
+        };
+        (err == ERROR_SUCCESS).then_some(value)
+    };
+    if let Some(boot) = stored() {
+        return Some(boot);
+    }
+    // SAFETY: plain query (milliseconds since Windows started).
+    let uptime_s = unsafe { GetTickCount64() } / 1000;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let boot = now.saturating_sub(uptime_s);
+    let create = |path: &str, options| {
+        let mut key = HKEY::default();
+        // SAFETY: `key` is a valid out pointer; the caller closes the key.
+        let err = unsafe {
+            RegCreateKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(path), None, None, options, KEY_SET_VALUE, None, &mut key, None)
+        };
+        (err == ERROR_SUCCESS).then_some(key)
+    };
+    // The parent first, as a normal key: created as part of a volatile one it would be
+    // volatile too, and no normal key (AgentDnsPolicies) could be made under it any more.
+    let Some(parent) = create(PARENT, REG_OPTION_NON_VOLATILE) else { return Some(boot) };
+    // SAFETY: opened above.
+    let _ = unsafe { RegCloseKey(parent) };
+    if let Some(key) = create(KEY, REG_OPTION_VOLATILE) {
+        // Another process of the agent may have written it meanwhile: its value wins.
+        if let Some(boot) = stored() {
+            // SAFETY: opened above.
+            let _ = unsafe { RegCloseKey(key) };
+            return Some(boot);
+        }
+        // SAFETY: the key was opened above; the data is the u64's 8 bytes.
+        unsafe {
+            let _ = RegSetValueExW(key, &HSTRING::from(VALUE), None, REG_QWORD, Some(&boot.to_le_bytes()));
+            let _ = RegCloseKey(key);
+        }
+    }
+    Some(boot)
+}
+
 /// The user at the computer right now (None: nobody, or the login screen).
 pub fn console_user() -> Option<String> {
     wts::interactive_session().and_then(wts::session_user)
 }
 
+/// One logon, as the per-session caches below remember their answers: the session, the account
+/// ("domain\\name", lower case) and when the logon began (wts::session_logon). Not the session and
+/// the user name alone: a local and a domain account of the same name, signing in one after the
+/// other in the same session, must never share an answer (an administrator's, a guest's).
+type Logon = (u32, String, i64);
+
+fn logon(session: u32) -> Option<Logon> {
+    wts::session_logon(session).map(|(account, at)| (session, account, at))
+}
+
 /// The user at the computer and their SID, for the heartbeat. The main loop asks every
-/// second, so the SID (a token lookup) is remembered per (session, user name) and only
-/// looked up again when one of them changes. A failed lookup isn't remembered: the token
-/// may not be ready yet during a logon, and asking again is cheap.
+/// second, so the SID (a token lookup) is remembered per logon (`Logon`) and only looked up
+/// again when that changes. A failed lookup isn't remembered: the token may not be ready yet
+/// during a logon, and asking again is cheap.
 pub fn console_account() -> (Option<String>, Option<String>) {
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<(u32, String, String)>> = Mutex::new(None);
+    static CACHE: Mutex<Option<(Logon, String)>> = Mutex::new(None);
 
     let session = wts::interactive_session();
     let user = session.and_then(wts::session_user);
-    let (Some(session), Some(name)) = (session, user.as_deref()) else { return (user, None) };
+    let (Some(session), Some(_)) = (session, user.as_deref()) else { return (user, None) };
+    let Some(key) = logon(session) else { return (user, None) };
     let mut cache = CACHE.lock().unwrap();
-    if let Some((s, u, sid)) = cache.as_ref() {
-        if *s == session && u == name {
+    if let Some((k, sid)) = cache.as_ref() {
+        if *k == key {
             return (user, Some(sid.clone()));
         }
     }
     let sid = wts::session_user_sid(session);
-    *cache = sid.clone().map(|sid| (session, name.to_string(), sid));
+    *cache = sid.clone().map(|sid| (key, sid));
     (user, sid)
 }
 
 /// Is the user at the computer in the domain group `group_sid`, according to their logon token (not the
-/// server)? Remembered per (session, user, group): the token's groups don't change during a logon, and the
+/// server)? Remembered per (logon, group): the token's groups don't change during a logon, and the
 /// workers ask on every pass. A failed lookup isn't remembered (the token may not be ready during a logon).
 pub fn console_user_in_group(group_sid: &str) -> bool {
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<(u32, String, String, bool)>> = Mutex::new(None);
+    static CACHE: Mutex<Option<(Logon, String, bool)>> = Mutex::new(None);
 
-    let session = wts::interactive_session();
-    let (Some(session), Some(name)) = (session, session.and_then(wts::session_user)) else { return false };
+    let Some(key) = wts::interactive_session().and_then(logon) else { return false };
+    let session = key.0;
     let mut cache = CACHE.lock().unwrap();
-    if let Some((s, u, g, answer)) = cache.as_ref() {
-        if *s == session && *u == name && g == group_sid {
+    if let Some((k, g, answer)) = cache.as_ref() {
+        if *k == key && g == group_sid {
             return *answer;
         }
     }
     let answer = token::session_user_in_group(session, group_sid);
     if let Some(answer) = answer {
-        *cache = Some((session, name, group_sid.to_string(), answer));
+        *cache = Some((key, group_sid.to_string(), answer));
     }
     answer.unwrap_or(false)
 }
@@ -193,16 +282,16 @@ pub fn console_user_in_group(group_sid: &str) -> bool {
 /// Is the user at the computer a local account (not a domain one) that is a member of the PC's Administrators group
 /// (S-1-5-32-544, nested groups included: the logon token has them all; UAC's filtering doesn't matter, see
 /// token::session_user_is_member)? None: a domain account (the directory decides those), nobody there, or couldn't
-/// tell. Remembered per (session, user) like `console_user_in_group`; a failed lookup isn't.
+/// tell. Remembered per logon like `console_user_in_group`; a failed lookup isn't.
 pub fn console_user_local_admin() -> Option<bool> {
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<(u32, String, Option<bool>)>> = Mutex::new(None);
+    static CACHE: Mutex<Option<(Logon, Option<bool>)>> = Mutex::new(None);
 
-    let session = wts::interactive_session()?;
-    let name = wts::session_user(session)?;
+    let key = logon(wts::interactive_session()?)?;
+    let session = key.0;
     let mut cache = CACHE.lock().unwrap();
-    if let Some((s, u, answer)) = cache.as_ref() {
-        if *s == session && *u == name {
+    if let Some((k, answer)) = cache.as_ref() {
+        if *k == key {
             return *answer;
         }
     }
@@ -211,30 +300,30 @@ pub fn console_user_local_admin() -> Option<bool> {
         .zip(std::env::var("COMPUTERNAME").ok())
         .map(|(domain, pc)| domain.eq_ignore_ascii_case(&pc))?;
     let answer = if local { Some(token::session_user_is_member(session, "S-1-5-32-544")?) } else { None };
-    *cache = Some((session, name, answer));
+    *cache = Some((key, answer));
     answer
 }
 
 /// The SID of the user at the computer if their logon token holds the guest group `group_sid`
-/// (capabilities/guest); None: not a guest, nobody there, or couldn't tell. Remembered per (session, user,
-/// group) like `console_user_in_group`; the SID and the group come from the same token.
+/// (capabilities/guest); None: not a guest, nobody there, or couldn't tell. Remembered per (logon, group)
+/// like `console_user_in_group`; the SID and the group come from the same token.
 pub fn console_guest_sid(group_sid: &str) -> Option<String> {
     use std::sync::Mutex;
-    /// (session, user name, group, the user's SID if they are in the group)
-    type Answer = (u32, String, String, Option<String>);
+    /// (logon, group, the user's SID if they are in the group)
+    type Answer = (Logon, String, Option<String>);
     static CACHE: Mutex<Option<Answer>> = Mutex::new(None);
 
-    let session = wts::interactive_session()?;
-    let name = wts::session_user(session)?;
+    let key = logon(wts::interactive_session()?)?;
+    let session = key.0;
     let mut cache = CACHE.lock().unwrap();
-    if let Some((s, u, g, answer)) = cache.as_ref() {
-        if *s == session && *u == name && g == group_sid {
+    if let Some((k, g, answer)) = cache.as_ref() {
+        if *k == key && g == group_sid {
             return answer.clone();
         }
     }
     let (sid, found) = token::session_user_sid_in_group(session, group_sid)?;
     let answer = found.then_some(sid);
-    *cache = Some((session, name, group_sid.to_string(), answer.clone()));
+    *cache = Some((key, group_sid.to_string(), answer.clone()));
     answer
 }
 

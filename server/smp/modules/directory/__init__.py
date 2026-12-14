@@ -31,7 +31,10 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from smp.core.models import Device
 from smp.core.module import EventSubject, Module, Permission
 
 MANAGE = "directory.manage"
@@ -137,6 +140,21 @@ class DirectoryModule(Module):
         # A role change (or a disabled or deleted user) can make a logged-in teacher a student or back.
         for subject in ("core.user.updated", "core.user.deleted"):
             bus.subscribe(subject, user_changed)
+
+    async def device_removing(self, db: AsyncSession, device: Device) -> None:
+        """A device whose PC left the domain cleanly is deleted: the sync then deletes its computer account at once
+        instead of disabling it (it is not a PC's account any more, and a reinstall of the PC would meet it:
+        "name taken"). Decided here, from the join row, because the sync only runs after the row is gone."""
+        from smp.modules.directory.models import KIND_COMPUTER, DirectoryObject
+        from smp.modules.directory.snapshot import has_left
+
+        if not await has_left(db, device.id):
+            return
+        row = (await db.execute(select(DirectoryObject).where(
+            DirectoryObject.org_id == device.org_id, DirectoryObject.kind == KIND_COMPUTER,
+            DirectoryObject.smp_key == str(device.id)))).scalar_one_or_none()
+        if row is not None:
+            row.data = {**(row.data or {}), "left": True}
 
     async def startup(self) -> None:
         await self.service.start(self.bus)

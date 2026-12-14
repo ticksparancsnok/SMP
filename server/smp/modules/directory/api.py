@@ -16,6 +16,7 @@ text in `errors`.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import Any, Literal
 
@@ -41,6 +42,7 @@ from smp.modules.directory.models import (
 )
 from smp.modules.directory.service import RunInfo, load_settings, service
 
+log = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -154,5 +156,8 @@ async def directory_sync(ctx: Ctx = Depends(require(MANAGE))) -> RunOut:
     try:
         result = await service.run(ctx.org_id, reason="manual", registry=ctx.registry, bus=ctx.bus)
     except DirectoryError as e:
-        raise AppError(e.status, e.code, e.message) from e
+        # The code says what happened (the UI translates it); the message can carry the LDAP server's own text and
+        # DNs: in the server log, not in the answer.
+        log.warning("directory: manual sync of unit %s failed: %s", ctx.org_id, e.message)
+        raise AppError(e.status, e.code, "the domain sync failed: see the server log") from e
     return _run_out(result)

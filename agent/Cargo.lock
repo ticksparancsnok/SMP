@@ -1360,6 +1360,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "ureq",
+ "webpki-roots 1.0.12",
  "windows",
  "windows-service",
 ]

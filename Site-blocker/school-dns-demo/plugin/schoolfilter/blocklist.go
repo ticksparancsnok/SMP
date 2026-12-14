@@ -67,15 +67,37 @@ var defaultPrivateDNSDomains = func() map[string]Entry {
 		"cloudflare-dns.com",
 		"dns.adguard-dns.com",
 		"dns.adguard.com",
+		"dns.alidns.com",
+		"dns.controld.com",
 		"dns.google",
+		"dns.google.com",
+		"dns.mullvad.net",
 		"dns.nextdns.io",
+		"dns.pub",
 		"dns.quad9.net",
+		"dns.switch.ch",
+		"dns0.eu",
+		"dns10.quad9.net",
+		"dns11.quad9.net",
+		"dns9.quad9.net",
 		"doh.cleanbrowsing.org",
+		"doh.dns.sb",
+		"doh.familyshield.opendns.com",
+		"doh.libredns.gr",
+		"doh.mullvad.net",
 		"doh.opendns.com",
+		"doh.pub",
+		"doh.xfinity.com",
+		"family.adguard-dns.com",
+		"family.canadianshield.cira.ca",
+		"freedns.controld.com",
 		"mask-h2.icloud.com",
 		"mask.icloud.com",
 		"mozilla.cloudflare-dns.com",
 		"one.one.one.one",
+		"private.canadianshield.cira.ca",
+		"protected.canadianshield.cira.ca",
+		"unfiltered.adguard-dns.com",
 	}
 	entries := make(map[string]Entry, len(domains))
 	for _, domain := range domains {
@@ -376,9 +398,9 @@ func LoadBlocklist(path string) (*Blocklist, error) {
 //  2. blocklist  -> blocked (same matching)
 //  3. otherwise  -> allowed
 //
-// TODO(evaluate, issue #3): total allowlist ("whitelist") control, i.e. step 3 becomes
-// "blocked" for some clients (exam mode, primary-school labs). Needs per-client
-// policies first (readme.md, section 4: ClientMap -> Policy.Mode).
+// Total allowlist ("allow only", issue #3) is not done here: this plugin has no per-client
+// state. It is implemented on the agent (its resolver, capabilities/dns) and in the server's
+// DoH relay, driven by the server's dns policy mode; PCs without an agent are not covered.
 func (b *Blocklist) Match(domain string) (Entry, bool) {
 	normalized, err := normalizeDomain(domain)
 	if err != nil {
@@ -395,6 +417,18 @@ func (b *Blocklist) Match(domain string) (Entry, bool) {
 		return entry, true
 	}
 	return lookup(b.entries, normalized)
+}
+
+// Allowed: does the allowlist cover domain (itself, or a parent with includeSubdomains)?
+func (b *Blocklist) Allowed(domain string) bool {
+	normalized, err := normalizeDomain(domain)
+	if err != nil {
+		return false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	_, allowed := lookup(b.allow, normalized)
+	return allowed
 }
 
 // lookup finds the entry for domain itself, or for its nearest parent that has

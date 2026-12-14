@@ -32,6 +32,9 @@
 //!   api.rs      the two signed requests, behind a trait
 //!   backend.rs  the operating system, behind a trait (Windows: platform/win/domain.rs)
 //!   engine.rs   the state machine; tested with fakes (tests.rs)
+//!
+//! `leave_on_uninstall` (below) is the one thing outside the engine: a manual
+//! `smp-agent uninstall` leaves the domain too, but only one this agent joined the PC to.
 
 pub mod api;
 pub mod backend;
@@ -56,11 +59,11 @@ use serde_json::Value;
 
 use crate::core::api::Client;
 use crate::core::capability::Capability;
-use api::{JoinApi, ServerApi};
-use backend::DomainBackend;
+use api::{JoinApi, Report, ServerApi, State};
+use backend::{DomainBackend, Membership};
 use config::Parsed;
 use engine::Engine;
-use store::Store;
+use store::{Saved, Store};
 
 enum Message {
     Config(Parsed),
@@ -90,6 +93,92 @@ impl Domain {
             .map_err(|e| log::error!("domain: can't start its thread: {e}"))
             .ok();
         Self { to_worker: Some(to_worker), worker }
+    }
+}
+
+/// What a manual uninstall did about the PC's domain.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))] // only `smp-agent uninstall` (Windows) calls it
+#[derive(Debug, PartialEq, Eq)]
+pub enum UninstallLeave {
+    /// A workgroup (or no domain support here): nothing to do.
+    NotInDomain,
+    /// The PC stays in `domain`: SMP didn't join it (`by_older_agent`: nothing says who did,
+    /// so a PC joined before this note existed ends up here until the service has seen its domain config).
+    Stays { domain: String, by_older_agent: bool },
+    /// A join to `domain` waits for the PC's restart: Windows still shows a workgroup, so
+    /// nothing can be unjoined, and after the restart the PC is in the domain without the agent.
+    JoinWaiting(String),
+    /// An earlier leave already waits for the restart.
+    AlreadyLeaving(String),
+    /// Unjoined; takes effect at the next restart. `report`: whether SMP was told.
+    Left { domain: String, report: Result<(), String> },
+    /// Reading the membership or leaving failed (the uninstall goes on).
+    Failed(String),
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))] // only `smp-agent uninstall` (Windows) calls it
+enum Decision {
+    NotInDomain,
+    JoinWaiting(String),
+    AlreadyLeaving(String),
+    Leave,
+    Stays { domain: String, by_older_agent: bool },
+}
+
+/// Pure: leave only a domain this agent joined the PC to (SMP's own DC), never twice.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))] // only `smp-agent uninstall` (Windows) calls it
+/// `waiting_join`: the domain of a join that has not had its restart yet.
+fn decide(membership: &Membership, saved: &Saved, waiting_join: Option<String>) -> Decision {
+    match membership {
+        Membership::NotJoined => waiting_join.map_or(Decision::NotInDomain, Decision::JoinWaiting),
+        Membership::Domain(d) if saved.leave_pending.is_some() => Decision::AlreadyLeaving(d.clone()),
+        Membership::Domain(d) if saved.joined_by_us(d) => Decision::Leave,
+        Membership::Domain(d) => Decision::Stays { domain: d.clone(), by_older_agent: saved.joined_domain.is_none() },
+    }
+}
+
+/// Manual `smp-agent uninstall` (the service is stopped): leave the domain if this agent
+/// joined the PC to it, write the engine's leave note (an agent that is still there finishes
+/// the report after the restart) and tell the server `left_pending_reboot`, best effort.
+/// Never restarts the PC. `api` is None when the agent has no identity to sign with.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))] // only `smp-agent uninstall` (Windows) calls it
+pub fn leave_on_uninstall(backend: &dyn DomainBackend, api: Option<&dyn JoinApi>, state_dir: &Path) -> UninstallLeave {
+    if !backend.available() {
+        return UninstallLeave::NotInDomain;
+    }
+    let membership = match backend.membership() {
+        Ok(m) => m,
+        Err(e) => return UninstallLeave::Failed(format!("can't read the domain membership: {e:#}")),
+    };
+    let store = Store::new(state_dir);
+    let saved = store.load();
+    let up = backend.uptime();
+    let waiting_join = saved
+        .pending
+        .as_ref()
+        .filter(|p| !up.is_some_and(|up| rules::restarted_since(p, up, backend.unix_now())))
+        .map(|p| p.domain.clone());
+    match decide(&membership, &saved, waiting_join) {
+        Decision::NotInDomain => UninstallLeave::NotInDomain,
+        Decision::JoinWaiting(d) => UninstallLeave::JoinWaiting(d),
+        Decision::AlreadyLeaving(d) => UninstallLeave::AlreadyLeaving(d),
+        Decision::Stays { domain, by_older_agent } => UninstallLeave::Stays { domain, by_older_agent },
+        Decision::Leave => {
+            if let Err(e) = backend.leave() {
+                return UninstallLeave::Failed(format!("leaving the domain failed: {e:#}"));
+            }
+            let domain = saved.joined_domain.clone().unwrap_or_default();
+            let pending = engine::pending_now(backend, &domain);
+            if let Err(e) = store.save(&Saved { leave_pending: Some(pending), ..saved }) {
+                log::warn!("domain: can't write domainjoin.json: {e}");
+            }
+            let report = Report { state: State::LeftPendingReboot, domain: Some(domain.clone()), edition: backend.edition(), error: None };
+            let report = match api {
+                Some(api) => api.report(&report).map_err(|e| e.to_string()),
+                None => Err("this agent has no identity".into()),
+            };
+            UninstallLeave::Left { domain, report }
+        }
     }
 }
 

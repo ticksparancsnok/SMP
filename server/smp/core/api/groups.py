@@ -5,14 +5,16 @@
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, func, select
 
+from smp.core import group_names
 from smp.core import roles as role_table
 from smp.core.api import ORMModel
 from smp.core.api.users import group_visible, users_in_buildings, visible_user_buildings
 from smp.core.context import Ctx, require
 from smp.core.errors import AppError
+from smp.core.inputs import FreeText, Name, not_null
 from smp.core.models import (
     Building,
     Group,
@@ -32,19 +34,23 @@ GROUPS_WRITE = "core.groups.write"
 
 
 class GroupIn(BaseModel):
-    name: str = Field(min_length=1, max_length=200)
+    name: Name  # no comma (checked in the route): the user list's Class column separates classes by commas
     kind: str = Field("custom", pattern=r"^(class|staff|custom)$")
-    description: str = ""
+    description: FreeText = ""
     # The buildings the group belongs to; empty = school-wide (only for those who may
     # edit the whole school; a manager's default is all of their buildings).
     building_ids: list[uuid.UUID] | None = None
 
 
 class GroupUpdate(BaseModel):
-    name: str | None = Field(None, min_length=1, max_length=200)
+    """Only what is sent changes; null only for building_ids (= unchanged)."""
+
+    name: Name | None = None
     kind: str | None = Field(None, pattern=r"^(class|staff|custom)$")
-    description: str | None = None
+    description: FreeText | None = None
     building_ids: list[uuid.UUID] | None = None  # replaces the group's buildings
+
+    v_null = field_validator("name", "kind", "description", mode="before")(not_null)
 
 
 class GroupOut(ORMModel):
@@ -180,6 +186,35 @@ def _building_ids(*sets: set[uuid.UUID]) -> list[uuid.UUID] | None:
     return sorted(union) if union else None
 
 
+def _check_name(name: str, current: str | None = None) -> None:
+    """A comma would split the name in two in the user list's Class column (export, then import); a group that
+    already has one keeps it until it is renamed."""
+    if "," in name and name != current:
+        raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "groups.name_comma", "a group name can't contain a comma")
+
+
+async def _check_name_free(ctx: Ctx, name: str, buildings: set[uuid.UUID], own_id: uuid.UUID | None = None) -> None:
+    """Two buildings may each have a class of the same name, one building may not (nor may a school-wide group share
+    its name with any other): smp/core/group_names.py. The caller holds group_names.lock. Not told: which group has
+    the name (it may be one the caller can't see)."""
+    if await group_names.clashes(ctx.db, ctx.org_id, name, buildings, own_id):
+        raise AppError(
+            status.HTTP_409_CONFLICT,
+            "groups.name_taken",
+            f"a group named {name!r} already exists in one of these buildings or school-wide",
+            name=name,
+        )
+
+
+async def _lock(ctx: Ctx, acc: _Access, g: Group) -> None:
+    """Lock the group's row until the commit and read it again: two replacements of its members, teachers or
+    buildings run one after the other instead of merging, and the edit right is decided on what is stored now."""
+    await ctx.db.execute(select(Group.id).where(Group.id == g.id).with_for_update())
+    await ctx.db.refresh(g, ["teachers", "buildings"])
+    if not acc.editable(g):
+        raise _out_of_scope()
+
+
 async def _set_buildings(ctx: Ctx, g: Group, wanted: set[uuid.UUID]) -> bool:
     """Replace the group's buildings; True when they changed."""
     current = _buildings(g)
@@ -214,7 +249,10 @@ async def list_groups(ctx: Ctx = Depends(require(GROUPS_READ, any_room=True))):
 @router.post("", response_model=GroupOut, status_code=201)
 async def create_group(body: GroupIn, ctx: Ctx = Depends(require(GROUPS_WRITE, any_room=True))):
     acc = _Access(ctx)
+    _check_name(body.name)
     buildings = await acc.buildings_for(body.building_ids)
+    await group_names.lock(ctx.db, ctx.org_id)
+    await _check_name_free(ctx, body.name, buildings)
     g = Group(org_id=ctx.org_id, **body.model_dump(exclude={"building_ids"}))
     ctx.db.add(g)
     await ctx.db.flush()
@@ -247,11 +285,19 @@ async def update_group(group_id: uuid.UUID, body: GroupUpdate, ctx: Ctx = Depend
     acc = _Access(ctx)
     g = await acc.load(group_id, edit=True)
     changes = body.model_dump(exclude_unset=True, exclude={"building_ids"})
+    if "name" in changes or body.building_ids is not None:
+        await group_names.lock(ctx.db, ctx.org_id)  # before the group's row (see group_names.lock)
+    await _lock(ctx, acc, g)
+    if "name" in changes:
+        _check_name(changes["name"], g.name)
     before = _buildings(g)
     moved = False
     after = before
     if body.building_ids is not None:
         after = await acc.buildings_for(body.building_ids)
+    if ("name" in changes and changes["name"] != g.name) or after != before:
+        await _check_name_free(ctx, changes.get("name", g.name), after, own_id=g.id)
+    if body.building_ids is not None:
         moved = await _set_buildings(ctx, g, after)
         if moved:
             changes["building_ids"] = sorted(map(str, after))
@@ -271,8 +317,18 @@ async def update_group(group_id: uuid.UUID, body: GroupUpdate, ctx: Ctx = Depend
 async def delete_group(group_id: uuid.UUID, ctx: Ctx = Depends(require(GROUPS_WRITE, any_room=True))):
     g = await _Access(ctx).load(group_id, edit=True)
     removed = await remove_assignments_for(ctx, TargetType.GROUP, g.id)
+    # The memberships go with it (ON DELETE CASCADE): the entry says who was in it and who taught it.
+    members = (await ctx.db.execute(select(GroupMember.user_id).where(GroupMember.group_id == g.id))).scalars()
     ctx.audit(
-        "core.group.delete", g, {"name": g.name, "removed_assignments": removed}, building_ids=_building_ids(_buildings(g))
+        "core.group.delete",
+        g,
+        {
+            "name": g.name,
+            "removed_assignments": removed,
+            "member_ids": sorted(map(str, members)),
+            "teacher_ids": sorted(str(t.id) for t in g.teachers),
+        },
+        building_ids=_building_ids(_buildings(g)),
     )
     ctx.emit("core.group.deleted", {"id": str(g.id), "name": g.name})
     if removed:
@@ -303,6 +359,7 @@ async def set_members(
     can only add users they can see, and members they can't see stay."""
     acc = _Access(ctx)
     g = await acc.load(group_id, edit=True)
+    await _lock(ctx, acc, g)
     wanted = set(user_ids)
     found = set()
     if wanted:
@@ -341,6 +398,7 @@ async def set_teachers(
     can see, and teachers they can't see stay."""
     acc = _Access(ctx)
     g = await acc.load(group_id, edit=True)
+    await _lock(ctx, acc, g)
     wanted = set(user_ids)
     if wanted:
         teacher_roles = [r for r in role_table.ROLE_DEFS if "teacher" in role_table.with_inherited(r)]

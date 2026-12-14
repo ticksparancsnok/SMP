@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fastapi import status
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core.config import get_settings
@@ -48,6 +48,13 @@ if TYPE_CHECKING:
 # modules/domainjoin/dcqueue.py read the same variables for a single-unit install.
 SHARE_DIR_ENV, DEFAULT_SHARE_DIR = "SMP_AD_SHARE_DIR", "/dc-share"
 JOBS_DIR_ENV, DEFAULT_JOBS_DIR = "SMP_AD_JOBS_DIR", "/dc-jobs"
+
+# A new unit's slug (smp unit add, smp bootstrap): it becomes the tunnel gateway's unit id (wg/units.sh checks the same
+# pattern), part of docker service, volume and network names (cli.py render_units_compose, tools/units.sh) and a folder
+# name (secrets/units/<slug>/, the DC's share). A unit made before this rule keeps its slug; the places that use one
+# still check what they can take (cli.py _COMPOSE_SLUG_RE, dns/api.py UNIT_SLUG_RE).
+UNIT_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
+UNIT_SLUG_RULE = "1 to 32 lower-case letters, digits and '-' (not at the start or the end)"
 
 _PATH_UNSAFE = re.compile(r"[^a-z0-9._-]+")
 
@@ -80,6 +87,45 @@ def match_org(orgs: list[Organization], host: str | None) -> Organization | None
 async def iter_orgs(db: AsyncSession) -> list[Organization]:
     """Every unit, oldest first (for the background loops)."""
     return list((await db.execute(select(Organization).order_by(Organization.created_at, Organization.slug))).scalars())
+
+
+def fill_net_indexes(indexes: list[int | None]) -> list[int]:
+    """The units' network numbers (`Organization.unit_net_index`, given oldest first) with each missing one filled in,
+    in that order, with the lowest number no unit has. Units whose numbers are all missing get 0, 1, 2... in order,
+    the numbering of the releases that kept no number (their position), so an install upgraded from one keeps its
+    networks. A gap that a removed unit left is the next new unit's."""
+    taken = {i for i in indexes if i is not None}
+    out: list[int] = []
+    free = 0
+    for i in indexes:
+        if i is None:
+            while free in taken:
+                free += 1
+            i = free
+            taken.add(i)
+        out.append(i)
+    return out
+
+
+# Any constant will do: it serialises the commands that number the units (assign_unit_net_indexes).
+_NET_INDEX_LOCK = 0x534D_5000_6E65_7400
+
+
+async def assign_unit_net_indexes(db: AsyncSession) -> list[Organization]:
+    """Store a network number for every unit that has none (`fill_net_indexes`'s rule), so it never changes after:
+    `smp unit add` and `smp bootstrap` call it for the unit they make, `smp unit compose` before it writes the networks
+    (a unit made by another path, or an older release, gets its number there at the latest). The caller commits.
+    Returns every unit, oldest first. The lock makes a second command that numbers units wait for this one's commit,
+    which then sees the number taken here (otherwise both could pick the same free one)."""
+    await db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _NET_INDEX_LOCK})
+    # Read again after the lock (populate_existing): a unit loaded before it may have been numbered meanwhile.
+    orgs = list((await db.execute(select(Organization).order_by(Organization.created_at, Organization.slug)
+                                  .execution_options(populate_existing=True))).scalars())
+    for o, i in zip(orgs, fill_net_indexes([o.unit_net_index for o in orgs]), strict=True):
+        if o.unit_net_index is None:
+            o.unit_net_index = i
+    await db.flush()
+    return orgs
 
 
 async def resolve_org(db: AsyncSession, host: str | None) -> Organization | None:

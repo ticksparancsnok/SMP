@@ -297,7 +297,7 @@ export interface paths {
          * Set Password
          * @description Reset: a given password (whoever may edit the user), or (body without password) a
          *     new one-time password (the same, or class teachers for their students). Either way
-         *     all sessions end and the user must choose a new password.
+         *     all sessions end, the API tokens they created are revoked, and the user must choose a new password.
          */
         post: operations["set_password_api_v1_users__user_id__password_post"];
         delete?: never;
@@ -497,10 +497,13 @@ export interface paths {
         post?: never;
         /**
          * Delete Device
-         * @description Delete a device (204). With `uninstall_agent=true` the PC's agent is asked to uninstall itself first (202,
-         *     the device): it stays, with `uninstall_requested_at` set, until the agent confirms, which deletes it. Only an
-         *     active device whose agent reports the "uninstall" capability may be asked (else 409). A plain DELETE always
-         *     deletes at once, also while an uninstall is pending (the way out when the PC never comes back).
+         * @description Delete a device. An active device whose agent reports the "uninstall" capability is wiped first (202, the
+         *     device): the PC leaves the domain if SMP joined it, its agent uninstalls itself and removes its files, and the
+         *     agent's confirmation deletes the device. Meanwhile it stays, with `uninstall_requested_at` set. A PC that SMP
+         *     joined to its domain leaves it first (`retiring_at` is set meanwhile: the agent is told to uninstall once it has
+         *     left, see Module.uninstall_blocked). Everything else (an old agent, a retired device) is deleted at once (204),
+         *     and so is a device whose uninstall is already pending: the way out when the PC never comes back.
+         *     (Retire keeps the agent installed.)
          */
         delete: operations["delete_device_api_v1_devices__device_id__delete"];
         options?: never;
@@ -813,7 +816,10 @@ export interface paths {
         };
         /** Get Module Settings */
         get: operations["get_module_settings_api_v1_modules__name__settings_get"];
-        /** Put Module Settings */
+        /**
+         * Put Module Settings
+         * @description Save a module's settings. The body may hold only some of them: the others keep their stored values.
+         */
         put: operations["put_module_settings_api_v1_modules__name__settings_put"];
         post?: never;
         delete?: never;
@@ -910,6 +916,45 @@ export interface paths {
         patch: operations["update_link_api_v1_shortlinks_links__link_id__patch"];
         trace?: never;
     };
+    "/api/v1/dns/rooms/{room_id}/allowed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Room Allowed */
+        get: operations["list_room_allowed_api_v1_dns_rooms__room_id__allowed_get"];
+        put?: never;
+        /**
+         * Add Room Allowed
+         * @description Allow a site for the room: until the end of its allow-only window, else for `minutes`. Adding a name again
+         *     renews it. Wakes the room's agents.
+         */
+        post: operations["add_room_allowed_api_v1_dns_rooms__room_id__allowed_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dns/rooms/{room_id}/allowed/{item_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove Room Allowed */
+        delete: operations["remove_room_allowed_api_v1_dns_rooms__room_id__allowed__item_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/dns/blocklist": {
         parameters: {
             query?: never;
@@ -927,6 +972,31 @@ export interface paths {
         /** Create Entry */
         post: operations["create_entry_api_v1_dns_blocklist_post"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dns/blocklist/import-batches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Import Batches
+         * @description The imports on the blocklist, newest first: one row per import (its entries share addedBy and addedAt), with
+         *     how many of its entries are still there.
+         */
+        get: operations["list_import_batches_api_v1_dns_blocklist_import_batches_get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Import Batch
+         * @description Remove every entry one import added that is still on the blocklist (hand-added entries are never touched).
+         */
+        delete: operations["delete_import_batch_api_v1_dns_blocklist_import_batches_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1170,8 +1240,9 @@ export interface paths {
         put?: never;
         /**
          * Uninstalled
-         * @description The agent has uninstalled itself (body ignored). An uninstall the admin asked for deletes the device; one
-         *     nobody asked for (the PC's owner removed the agent) retires it, keeping it and its history.
+         * @description The agent has uninstalled itself (body ignored): the device is deleted, whether an admin asked for it (Delete)
+         *     or the PC's owner removed the agent by hand, so the PC and SMP end the same way (Retire is how to keep a device).
+         *     The directory module then deletes the PC's computer account if it left the domain.
          */
         post: operations["uninstalled_api_v1_agent_uninstalled_post"];
         delete?: never;
@@ -1209,8 +1280,8 @@ export interface paths {
         };
         /**
          * List Rejected
-         * @description Machines an admin rejected: they can't ask again (also not with a new key from the
-         *     same MAC) until "allow again" or REJECT_TTL after they last tried.
+         * @description Machines an admin rejected: their key can't ask again until "allow again" or
+         *     REJECT_TTL after it last tried.
          */
         get: operations["list_rejected_api_v1_agent_join_requests_rejected_get"];
         put?: never;
@@ -1254,8 +1325,8 @@ export interface paths {
         put?: never;
         /**
          * Reject
-         * @description No. The machine is remembered (key and MAC), so it doesn't come straight back
-         *     with a new request, also not after an IP change or a reinstall.
+         * @description No. The machine's key is remembered, so it doesn't come straight back with a new
+         *     request, also not after an IP change. (A reinstall makes a new key: a new request.)
          */
         post: operations["reject_api_v1_agent_join_requests__request_id__reject_post"];
         delete?: never;
@@ -1452,7 +1523,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get Frame */
+        /**
+         * Get Frame
+         * @description The latest picture, for someone watching the PC's room now (their watching is audited), taken in the room the
+         *     PC is in now; a full-size one only for a viewer who has the PC enlarged.
+         */
         get: operations["get_frame_api_v1_classroom_devices__device_id__frame_get"];
         put?: never;
         post?: never;
@@ -1494,7 +1569,8 @@ export interface paths {
          *     logo and block keyboard and mouse until unlocked. Locking a locked one again changes
          *     its message. Stays until someone unlocks it (also across server restarts), while
          *     the computer is in this room. Computers with a staff member logged in are skipped
-         *     (counted in `skipped`, and in the audit entry): their lock isn't stored either.
+         *     (counted in `skipped`, and in the audit entry): their lock isn't stored either. So are computers whose agent
+         *     can't lock (`unsupported`): it would ignore the lock.
          */
         post: operations["lock_screens_api_v1_classroom_rooms__room_id__lock_post"];
         delete?: never;
@@ -2054,6 +2130,16 @@ export interface components {
             /** Ip */
             ip: string | null;
         };
+        /**
+         * AutoValueOut
+         * @description What a tunnel setting is while it is empty, and where that comes from.
+         */
+        AutoValueOut: {
+            /** Value */
+            value: string | number | null;
+            /** Source */
+            source: string | null;
+        };
         /** BuildingIn */
         BuildingIn: {
             /** Name */
@@ -2081,12 +2167,20 @@ export interface components {
              */
             room_count: number;
         };
-        /** BuildingUpdate */
+        /**
+         * BuildingUpdate
+         * @description Only what is sent changes.
+         */
         BuildingUpdate: {
             /** Name */
             name?: string | null;
             /** Description */
             description?: string | null;
+        };
+        /** DeletedOut */
+        DeletedOut: {
+            /** Deleted */
+            deleted: number;
         };
         /** DeviceCreate */
         DeviceCreate: {
@@ -2234,6 +2328,7 @@ export interface components {
             staff_session: boolean;
             /** Route */
             route?: string | null;
+            update_failed?: components["schemas"]["UpdateFailedOut"] | null;
             /** Notes */
             notes: string;
         };
@@ -2259,8 +2354,16 @@ export interface components {
             last_handshake_at?: string | null;
             /** Route */
             route?: string | null;
+            /**
+             * State
+             * @default off
+             */
+            state: string;
         };
-        /** DeviceUpdate */
+        /**
+         * DeviceUpdate
+         * @description Only what is sent changes. null is accepted only where a device can have nothing (mac, room_id).
+         */
         DeviceUpdate: {
             /** Display Name */
             display_name?: string | null;
@@ -2414,7 +2517,12 @@ export interface components {
         /**
          * FileDetection
          * @description Installed = this file exists. %ProgramFiles%, %ProgramFiles(x86)%, %SystemRoot%
-         *     and the like are expanded on the computer.
+         *     and the like are expanded on the computer. With `min_version`: and its file version (the
+         *     one in its version resource, as Explorer's Details tab shows it) is at least that one,
+         *     compared number by number like `at_least`, so an older copy someone put there by hand
+         *     is upgraded instead of being taken for the package. A file without a version resource
+         *     then counts as not installed. An agent from before `min_version` existed ignores it and
+         *     only checks that the file exists.
          */
         FileDetection: {
             /**
@@ -2424,6 +2532,8 @@ export interface components {
             type: "file";
             /** Path */
             path: string;
+            /** Min Version */
+            min_version?: string | null;
         };
         /** FleetVersion */
         FleetVersion: {
@@ -2455,10 +2565,27 @@ export interface components {
             peers_total: number;
             /** Peers With Handshake */
             peers_with_handshake: number;
-            /** Shared Dir Present */
-            shared_dir_present: boolean;
             /** Problem */
             problem?: string | null;
+            /**
+             * Warnings
+             * @default []
+             */
+            warnings: string[];
+            ports?: components["schemas"]["GatewayPortsOut"] | null;
+            auto: components["schemas"]["TunnelAutoOut"];
+        };
+        /**
+         * GatewayPortsOut
+         * @description How the gateway container is published, as it reports it (what `port` and `public_port` should match).
+         */
+        GatewayPortsOut: {
+            /** Lan */
+            lan: number | null;
+            /** Public Udp */
+            public_udp: number | null;
+            /** Route */
+            route: string | null;
         };
         /** GroupIn */
         GroupIn: {
@@ -2520,7 +2647,10 @@ export interface components {
             /** Kind */
             kind: string;
         };
-        /** GroupUpdate */
+        /**
+         * GroupUpdate
+         * @description Only what is sent changes; null only for building_ids (= unchanged).
+         */
         GroupUpdate: {
             /** Name */
             name?: string | null;
@@ -2548,6 +2678,21 @@ export interface components {
             config_version: string;
             /** Server Time */
             server_time: string;
+        };
+        /**
+         * ImportBatchOut
+         * @description One import on the blocklist: its entries share addedBy and addedAt.
+         */
+        ImportBatchOut: {
+            /** Addedby */
+            addedBy: string;
+            /**
+             * Addedat
+             * Format: date-time
+             */
+            addedAt: string;
+            /** Entries */
+            entries: number;
         };
         /** ImportErrorOut */
         ImportErrorOut: {
@@ -2817,6 +2962,11 @@ export interface components {
              * @default 0
              */
             skipped: number;
+            /**
+             * Unsupported
+             * @default 0
+             */
+            unsupported: number;
         };
         /** LoginIn */
         LoginIn: {
@@ -2951,8 +3101,9 @@ export interface components {
         };
         /**
          * MsiDetection
-         * @description Installed = Windows Installer knows the product code. Without one, the agent
-         *     reads it from the .msi file itself. Only for .msi packages.
+         * @description Installed = Windows Installer knows the product code. Without one, the .msi file's
+         *     own (read by the server at upload, else by the agent from the file), and the one of an
+         *     older file of the package the agent installed. Only for .msi packages.
          */
         MsiDetection: {
             /**
@@ -3088,7 +3239,10 @@ export interface components {
              */
             updated_at: string;
         };
-        /** PolicyUpdate */
+        /**
+         * PolicyUpdate
+         * @description Only what is sent changes; null only for building_id.
+         */
         PolicyUpdate: {
             /** Name */
             name?: string | null;
@@ -3141,7 +3295,10 @@ export interface components {
          * RegistryDetection
          * @description Installed = this key exists under HKEY_LOCAL_MACHINE (the agent looks in the 64-
          *     and the 32-bit view). With `value`: that value exists in it; with `equals` too: its
-         *     data is exactly that (e.g. DisplayVersion = 24.08, so a new version reinstalls).
+         *     data is exactly that; with `at_least` instead: its data is a version at least that one,
+         *     compared number by number (e.g. DisplayVersion at least 24.08: an older version is
+         *     upgraded, and a program that updated itself to a newer one is left alone). An agent from
+         *     before `at_least` existed ignores it and only checks that the value exists.
          */
         RegistryDetection: {
             /**
@@ -3155,6 +3312,8 @@ export interface components {
             value?: string | null;
             /** Equals */
             equals?: string | null;
+            /** At Least */
+            at_least?: string | null;
         };
         /** Reported */
         Reported: {
@@ -3171,6 +3330,8 @@ export interface components {
             unfiltered: boolean;
             /** Config Version */
             config_version?: string | null;
+            /** Browser List Problem */
+            browser_list_problem?: string | null;
             /**
              * Received At
              * Format: date-time
@@ -3240,6 +3401,47 @@ export interface components {
             /** Fleet */
             fleet: components["schemas"]["FleetVersion"][];
         };
+        /** RoomAllowIn */
+        RoomAllowIn: {
+            /**
+             * Name
+             * @description A domain (it covers its subdomains)
+             */
+            name: string;
+            /**
+             * Minutes
+             * @description How long it counts when no allow-only window of the room ends it (default 45)
+             */
+            minutes?: number | null;
+        };
+        /** RoomAllowedItem */
+        RoomAllowedItem: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Created By */
+            created_by: string;
+        };
+        /** RoomAllowedOut */
+        RoomAllowedOut: {
+            /** Allow Only */
+            allow_only: boolean;
+            /** Ends At */
+            ends_at: string | null;
+            /** Items */
+            items: components["schemas"]["RoomAllowedItem"][];
+            /** Too Old */
+            too_old: string[];
+        };
         /** RoomIn */
         RoomIn: {
             /** Name */
@@ -3289,12 +3491,20 @@ export interface components {
             id: string;
             /** Name */
             name: string;
+            /**
+             * Building
+             * @default
+             */
+            building: string;
             /** Devices */
             devices: number;
             /** Online */
             online: number;
         };
-        /** RoomUpdate */
+        /**
+         * RoomUpdate
+         * @description Only what is sent changes; null only for building_id.
+         */
         RoomUpdate: {
             /** Name */
             name?: string | null;
@@ -3366,11 +3576,8 @@ export interface components {
         ScheduleIn: {
             /** Name */
             name: string;
-            /**
-             * Timezone
-             * @default Europe/Budapest
-             */
-            timezone: string;
+            /** Timezone */
+            timezone?: string | null;
             /**
              * Windows
              * @default []
@@ -3420,6 +3627,11 @@ export interface components {
              */
             locked: boolean;
             /**
+             * Can Lock
+             * @default false
+             */
+            can_lock: boolean;
+            /**
              * Can Remote
              * @default false
              */
@@ -3431,6 +3643,16 @@ export interface components {
              * @default false
              */
             staff_session: boolean;
+            /**
+             * Lock Not Applied
+             * @default false
+             */
+            lock_not_applied: boolean;
+            /**
+             * Foreign Desktop
+             * @default false
+             */
+            foreign_desktop: boolean;
         };
         /** SoftwareAssignmentIn */
         SoftwareAssignmentIn: {
@@ -3580,7 +3802,7 @@ export interface components {
             /** Publisher */
             publisher: string;
             /** Notes */
-            notes: string;
+            notes: string | null;
             /**
              * Upload Id
              * Format: uuid
@@ -3595,9 +3817,9 @@ export interface components {
             /** Sha256 */
             sha256: string;
             /** Install Args */
-            install_args: string;
+            install_args: string | null;
             /** Uninstall Command */
-            uninstall_command: string;
+            uninstall_command: string | null;
             /** Detection */
             detection: {
                 [key: string]: unknown;
@@ -3610,6 +3832,11 @@ export interface components {
             timeout_s: number;
             /** Removable */
             removable: boolean;
+            /**
+             * File Missing
+             * @default false
+             */
+            file_missing: boolean;
             /**
              * Created At
              * Format: date-time
@@ -3698,6 +3925,8 @@ export interface components {
             sha256: string;
             /** Kind */
             kind: string;
+            /** Product Code */
+            product_code?: string | null;
             /**
              * Created At
              * Format: date-time
@@ -3773,6 +4002,16 @@ export interface components {
              * @enum {string}
              */
             block_page_language: "hu" | "en";
+            /**
+             * Max Entries
+             * @default 500000
+             */
+            max_entries: number;
+            /**
+             * Sync Too Large
+             * @default false
+             */
+            sync_too_large: boolean;
         };
         /**
          * TargetType
@@ -3803,6 +4042,8 @@ export interface components {
             last_used_at: string | null;
             /** Revoked At */
             revoked_at: string | null;
+            /** Created By */
+            created_by: string | null;
             /** Token */
             token: string;
         };
@@ -3839,6 +4080,18 @@ export interface components {
             last_used_at: string | null;
             /** Revoked At */
             revoked_at: string | null;
+            /** Created By */
+            created_by: string | null;
+        };
+        /**
+         * TunnelAutoOut
+         * @description The values the four overridable settings take while empty (Settings shows them read-only).
+         */
+        TunnelAutoOut: {
+            endpoint_lan: components["schemas"]["AutoValueOut"];
+            endpoint_public: components["schemas"]["AutoValueOut"];
+            port: components["schemas"]["AutoValueOut"];
+            public_port: components["schemas"]["AutoValueOut"];
         };
         /** UnlockIn */
         UnlockIn: {
@@ -3851,6 +4104,22 @@ export interface components {
             dn: string;
             /** Kind */
             kind: string;
+        };
+        /**
+         * UpdateFailedOut
+         * @description The agent update that failed to come up on the PC, as its agent reports it; only while SMP still offers that
+         *     build. gave_up: the PC stopped trying it (until another build is offered, or the offer is withdrawn and made
+         *     again).
+         */
+        UpdateFailedOut: {
+            /** Version */
+            version: string;
+            /** Attempts */
+            attempts: number;
+            /** Gave Up */
+            gave_up: boolean;
+            /** Reason */
+            reason: string;
         };
         /** UserCreate */
         UserCreate: {
@@ -3987,7 +4256,10 @@ export interface components {
              */
             can_edit: boolean;
         };
-        /** UserUpdate */
+        /**
+         * UserUpdate
+         * @description Only what is sent changes; null only clears the e-mail address.
+         */
         UserUpdate: {
             /** Display Name */
             display_name?: string | null;
@@ -4034,6 +4306,11 @@ export interface components {
              */
             locked: boolean;
             /**
+             * Can Lock
+             * @default false
+             */
+            can_lock: boolean;
+            /**
              * Can Remote
              * @default false
              */
@@ -4045,6 +4322,16 @@ export interface components {
              * @default false
              */
             staff_session: boolean;
+            /**
+             * Lock Not Applied
+             * @default false
+             */
+            lock_not_applied: boolean;
+            /**
+             * Foreign Desktop
+             * @default false
+             */
+            foreign_desktop: boolean;
             thumb: components["schemas"]["FrameInfo"] | null;
             detail: components["schemas"]["FrameInfo"] | null;
         };
@@ -5355,9 +5642,7 @@ export interface operations {
     };
     delete_device_api_v1_devices__device_id__delete: {
         parameters: {
-            query?: {
-                uninstall_agent?: boolean;
-            };
+            query?: never;
             header?: never;
             path: {
                 device_id: string;
@@ -6387,6 +6672,102 @@ export interface operations {
             };
         };
     };
+    list_room_allowed_api_v1_dns_rooms__room_id__allowed_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                room_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomAllowedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_room_allowed_api_v1_dns_rooms__room_id__allowed_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                room_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomAllowIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomAllowedItem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_room_allowed_api_v1_dns_rooms__room_id__allowed__item_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                room_id: string;
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_blocklist_api_v1_dns_blocklist_get: {
         parameters: {
             query?: {
@@ -6441,6 +6822,60 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["EntryOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_import_batches_api_v1_dns_blocklist_import_batches_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportBatchOut"][];
+                };
+            };
+        };
+    };
+    delete_import_batch_api_v1_dns_blocklist_import_batches_delete: {
+        parameters: {
+            query: {
+                /** @description addedBy of the import (list_import_batches) */
+                added_by: string;
+                /** @description addedAt of the import */
+                added_at: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletedOut"];
                 };
             };
             /** @description Validation Error */
@@ -7854,7 +8289,10 @@ export interface operations {
     };
     tunnel_status_api_v1_tunnel_status_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description only these computers (repeat the parameter); none: every one */
+                device_id?: string[];
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -7868,6 +8306,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeviceTunnel"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -7894,7 +8341,10 @@ export interface operations {
     };
     dns_status_api_v1_agentdns_status_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description only these computers (repeat the parameter); none: every one */
+                device_id?: string[];
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -7908,6 +8358,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeviceDns"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -7954,7 +8413,10 @@ export interface operations {
     };
     join_status_api_v1_domainjoin_status_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description only these computers (repeat the parameter); none: every one */
+                device_id?: string[];
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -7968,6 +8430,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeviceJoin"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

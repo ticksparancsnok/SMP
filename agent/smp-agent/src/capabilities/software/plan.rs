@@ -42,6 +42,53 @@ pub fn decide(action: Action, installed: bool, installed_sha256: Option<&str>, c
     }
 }
 
+/// Is the version `have` (e.g. a DisplayVersion read from the registry) at least `want`?
+/// Compared number by number: the runs of digits in each, in order, so "24.9" < "24.10",
+/// "24.08" = "24.8" = "24.8.0", and "v3.0.21" is 3, 0, 21. Whatever isn't a digit only
+/// separates the numbers. Data without a single digit is no version: false.
+pub fn version_at_least(have: &str, want: &str) -> bool {
+    use std::cmp::Ordering;
+    fn numbers(text: &str) -> Vec<&str> {
+        text.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).map(|n| n.trim_start_matches('0')).collect()
+    }
+    // Two runs of digits without their leading zeros: the longer is bigger, else as text.
+    let compare = |a: &str, b: &str| a.len().cmp(&b.len()).then_with(|| a.cmp(b));
+    let (have, want) = (numbers(have), numbers(want));
+    if have.is_empty() {
+        return false;
+    }
+    for i in 0..have.len().max(want.len()) {
+        // a missing number is 0: "24.8" is "24.8.0"
+        match compare(have.get(i).copied().unwrap_or(""), want.get(i).copied().unwrap_or("")) {
+            Ordering::Equal => continue,
+            other => return other == Ordering::Greater,
+        }
+    }
+    true
+}
+
+/// A file's version as its version resource holds it (VS_FIXEDFILEINFO's dwFileVersionMS
+/// and dwFileVersionLS: four 16-bit numbers) -> "a.b.c.d", as Explorer's Details tab shows it.
+#[cfg_attr(not(windows), allow(dead_code))] // version resources are read on Windows only
+pub fn file_version_text(ms: u32, ls: u32) -> String {
+    format!("{}.{}.{}.{}", ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff)
+}
+
+/// Does a file rule find the program? `version`: the file's version (None: the file has no
+/// version resource, or it couldn't be read). Without `min_version` the file only has to
+/// exist. With one, a file whose version can't be read counts as not installed: we can't
+/// tell it from an older copy someone put there by hand, and taking that as the package
+/// would leave the old program in place for good, while installing over it is what the
+/// admin asked for. A rule naming a file that has no version at all then fails after the
+/// installation ("the detection rule doesn't find the program: check the rule"), and is
+/// fixed by dropping its minimum version.
+pub fn file_rule_matches(exists: bool, version: Option<&str>, min_version: Option<&str>) -> bool {
+    match min_version {
+        None => exists,
+        Some(want) => exists && version.is_some_and(|have| version_at_least(have.trim(), want.trim())),
+    }
+}
+
 /// A program to start: `args` are quoted the normal way (paths with spaces), `raw` is
 /// the admin's text, passed on exactly as typed (installers parse their own command
 /// lines, often not the way Windows quoting expects). No shell is involved, so `raw`
@@ -90,9 +137,23 @@ pub fn uninstall_invocation(p: &Package, product_code: Option<&str>, log: &Path)
         }
         Kind::Exe => {
             let (program, raw) = split_command(&p.uninstall_command).ok_or("the package has no uninstall command")?;
+            if !p.uninstall_command.trim_start().starts_with('"') && !unquoted_program_is_whole(&program) {
+                return Err(format!(
+                    "the uninstall command's program path must be in quotes (\"...\") if it may contain spaces: \
+                     without them Windows would start {program}"
+                ));
+            }
             Ok(Invocation { program, args: vec![], raw })
         }
     }
+}
+
+/// An unquoted program ends at the first space. That is only certainly the whole program if
+/// it is a bare name (`msiexec`) or a path that ends in `.exe`: `C:\Program Files\X\un.exe`
+/// would start `C:\Program` (or `C:\Program.exe`, which anyone may be able to create there).
+fn unquoted_program_is_whole(program: &str) -> bool {
+    let is_path = program.contains(['\\', '/', ':']);
+    !is_path || program.to_ascii_lowercase().ends_with(".exe")
 }
 
 /// `"C:\Program Files\X\uninst.exe" /S` -> (`C:\Program Files\X\uninst.exe`, `/S`):
@@ -203,6 +264,46 @@ mod tests {
     }
 
     #[test]
+    fn versions_at_least() {
+        assert!(version_at_least("24.08", "24.08"));
+        assert!(version_at_least("24.8", "24.08"), "the same number");
+        assert!(version_at_least("24.8.0", "24.08"));
+        assert!(version_at_least("24.09", "24.08"), "self-updated to a newer version");
+        assert!(version_at_least("24.10", "24.9"), "numbers, not text");
+        assert!(version_at_least("124.0.6367.91", "123.0.6312.122"));
+        assert!(version_at_least("3.0.21.0", "v3.0.21"));
+        assert!(version_at_least("25", "24.99.99"));
+        assert!(version_at_least("99999999999999999999999.1", "99999999999999999999999"), "no overflow");
+        assert!(!version_at_least("24.07", "24.08"), "older");
+        assert!(!version_at_least("9.9", "24.0"));
+        assert!(!version_at_least("24", "24.0.1"));
+        assert!(!version_at_least("", "1.0"));
+        assert!(!version_at_least("unknown", "1.0"), "no digits: not a version");
+    }
+
+    #[test]
+    fn file_versions_and_file_rules() {
+        // 3.0.21.0: 0x0003_0000, 0x0015_0000; every part is 16 bits
+        assert_eq!(file_version_text(0x0003_0000, 0x0015_0000), "3.0.21.0");
+        assert_eq!(file_version_text(0x007c_0000, 0x18df_005b), "124.0.6367.91");
+        assert_eq!(file_version_text(0xffff_ffff, 0), "65535.65535.0.0");
+        assert_eq!(file_version_text(0, 0), "0.0.0.0");
+
+        // without a minimum version: the file only has to be there, as before
+        assert!(file_rule_matches(true, None, None));
+        assert!(file_rule_matches(true, Some("1.0.0.0"), None));
+        assert!(!file_rule_matches(false, None, None));
+        // with one: new enough
+        assert!(file_rule_matches(true, Some("3.0.21.0"), Some("3.0.21")));
+        assert!(file_rule_matches(true, Some("3.0.22.0"), Some(" 3.0.21 ")), "updated itself: still installed");
+        // an older copy someone put there by hand is not the package
+        assert!(!file_rule_matches(true, Some("3.0.20.0"), Some("3.0.21")));
+        // no version resource: can't tell it from an older copy
+        assert!(!file_rule_matches(true, None, Some("3.0.21")));
+        assert!(!file_rule_matches(false, Some("9.0.0.0"), Some("3.0.21")), "not there at all");
+    }
+
+    #[test]
     fn command_lines() {
         let msi = pkg("msi", |v| v["install_args"] = "ALLUSERS=1 INSTALLDIR=\"C:\\Program Files\\X\"".into());
         let inv = install_invocation(&msi, Path::new(r"C:\ProgramData\SMP\software\ab.msi"), Path::new(r"C:\l.log"));
@@ -218,6 +319,21 @@ mod tests {
         assert_eq!((inv.program.as_str(), inv.raw.as_str()), (r"C:\x\vlc.exe", "/S"));
         let un = uninstall_invocation(&exe, None, Path::new("l")).unwrap();
         assert_eq!((un.program.as_str(), un.raw.as_str()), (r"%ProgramFiles%\VLC\uninstall.exe", "/S /NCRC"));
+    }
+
+    #[test]
+    fn unquoted_uninstall_programs_must_be_whole() {
+        let un = |command: &str| uninstall_invocation(&pkg("exe", |v| v["uninstall_command"] = command.into()), None, Path::new("l"));
+        // `D:\Apps\My Tool\uninst.exe /S` would start D:\Apps\My(.exe)
+        let refused = un(r"D:\Apps\My Tool\uninst.exe /S").unwrap_err();
+        assert!(refused.contains("quotes") && refused.contains(r"D:\Apps\My"), "{refused}");
+        assert!(un(r"C:\Program Files\X\un.exe").is_err());
+        assert!(un(r"%ProgramFiles%\My App\un.exe /S").is_err());
+        // whole programs, as before
+        assert_eq!(un(r"C:\Tools\un.exe /S").unwrap().program, r"C:\Tools\un.exe");
+        assert_eq!(un(r"C:\Tools\UN.EXE").unwrap().program, r"C:\Tools\UN.EXE");
+        assert_eq!(un(r#""D:\Apps\My Tool\uninst.exe" /S"#).unwrap().program, r"D:\Apps\My Tool\uninst.exe");
+        assert_eq!(un("msiexec /x {11111111-2222-3333-4444-555555555555} /qn").unwrap().program, "msiexec");
     }
 
     #[test]
