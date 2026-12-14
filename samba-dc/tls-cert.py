@@ -5,6 +5,10 @@
 
 """The domain controller's LDAPS certificate (called by entrypoint.sh at every start).
 
+The primary (name "dc", the default) and a replica (its own name, e.g. "dc2") each run this on
+their own files: each makes its own CA, whose key never leaves that controller and signs only
+that controller's certificate.
+
 Samba makes its own "temporary" certificate on a first start: no subjectAltName and no
 authorityKeyIdentifier, so a modern TLS client (Python's ssl, Java, Go) refuses it. This
 script replaces it with a CA of our own and a server certificate it signs, in the same
@@ -13,13 +17,14 @@ files Samba reads (`tls cafile/certfile/keyfile` defaults):
     <dir>/smp-ca.key   the CA's private key (only here, never leaves the DC)
     <dir>/ca.pem       the CA certificate (public; entrypoint.sh copies it to /dc-share)
     <dir>/key.pem      the server's private key
-    <dir>/cert.pem     the server certificate: CN and subjectAltName dc.<domain>
+    <dir>/cert.pem     the server certificate: CN and subjectAltName <NAME>.<domain>
 
 Usage:
-    tls-cert.py ensure DIR DOMAIN [MIN_DAYS]   make or renew what is missing, wrong or has
+    tls-cert.py ensure DIR DOMAIN [MIN_DAYS [NAME]]   make or renew what is missing, wrong or has
                                                 less than MIN_DAYS (default 180) left;
                                                 prints "unchanged" or "made: <why>"
-    tls-cert.py check DIR DOMAIN MIN_DAYS      exit 0 when all is fine, 1 otherwise (no change)
+    tls-cert.py check DIR DOMAIN MIN_DAYS [NAME]      exit 0 when all is fine, 1 otherwise (no change)
+(NAME is the controller's name, default "dc"; a CA of another NAME is "not ours".)
 
 The CA is valid 15 years, the server certificate 5. Everything lives in the DC's volume and
 so in its backups; a restore without the CA key just gets a new CA and certificate at the
@@ -70,7 +75,12 @@ def key_pem(key):
     )
 
 
-def ca_problem(d, min_days):
+def ca_prefix(name):
+    """The start of the CA's common name; the primary's (name "dc") is the one it always had."""
+    return CA_CN_PREFIX if name == "dc" else f"{CA_CN_PREFIX} {name}"
+
+
+def ca_problem(d, name, min_days):
     """(CA key, CA certificate, None) when the CA in d is ours and good, else (None, None, why)."""
     try:
         ca_key = serialization.load_pem_private_key(read(d + "/smp-ca.key"), None)
@@ -79,7 +89,7 @@ def ca_problem(d, min_days):
         return None, None, f"no usable CA ({type(e).__name__})"
     cn = ca.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
     assert isinstance(cn, str)  # bytes only for bit-string attributes, never a common name
-    if not cn.startswith(CA_CN_PREFIX):
+    if not cn.startswith(ca_prefix(name)):
         return None, None, "the CA is not ours"
     if pub(ca_key) != pub(ca):
         return None, None, "the CA key does not match the CA certificate"
@@ -88,9 +98,9 @@ def ca_problem(d, min_days):
     return ca_key, ca, None
 
 
-def leaf_problem(d, domain, ca, min_days):
+def leaf_problem(d, name, domain, ca, min_days):
     """Why the server certificate in d is not what we want, or None."""
-    host = "dc." + domain
+    host = f"{name}.{domain}"
     try:
         key = serialization.load_pem_private_key(read(d + "/key.pem"), None)
         cert = x509.load_pem_x509_certificate(read(d + "/cert.pem"))
@@ -114,12 +124,12 @@ def leaf_problem(d, domain, ca, min_days):
     return None
 
 
-def make_ca(d, domain):
+def make_ca(d, dc_name, domain):
     key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     name = x509.Name(
         [
             x509.NameAttribute(NameOID.ORGANIZATION_NAME, "SMP"),
-            x509.NameAttribute(NameOID.COMMON_NAME, f"{CA_CN_PREFIX} ({domain})"),
+            x509.NameAttribute(NameOID.COMMON_NAME, f"{ca_prefix(dc_name)} ({domain})"),
         ]
     )
     t = now() - datetime.timedelta(minutes=5)
@@ -148,9 +158,9 @@ def make_ca(d, domain):
     return key, cert
 
 
-def make_leaf(d, domain, ca_key, ca):
+def make_leaf(d, name, domain, ca_key, ca):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    host = "dc." + domain
+    host = f"{name}.{domain}"
     t = now() - datetime.timedelta(minutes=5)
     cert = (
         x509.CertificateBuilder()
@@ -194,9 +204,10 @@ def main(argv):
         return 2
     mode, d, domain = argv[1], argv[2], argv[3].lower()
     days = int(argv[4]) if len(argv) > 4 else 180
-    ca_key, ca, why = ca_problem(d, days)
+    name = argv[5].lower() if len(argv) > 5 else "dc"
+    ca_key, ca, why = ca_problem(d, name, days)
     if ca is not None:
-        why = leaf_problem(d, domain, ca, days)
+        why = leaf_problem(d, name, domain, ca, days)
     if mode == "check":
         if why:
             print(why)
@@ -206,8 +217,8 @@ def main(argv):
         return 0
     os.makedirs(d, mode=0o700, exist_ok=True)
     if ca is None:  # only a missing or bad CA is replaced; an old server certificate keeps its CA
-        ca_key, ca = make_ca(d, domain)
-    make_leaf(d, domain, ca_key, ca)
+        ca_key, ca = make_ca(d, name, domain)
+    make_leaf(d, name, domain, ca_key, ca)
     print("made: " + why)
     return 0
 

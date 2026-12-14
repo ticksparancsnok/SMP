@@ -11,8 +11,6 @@ What triggers a pass: device and policy events, the directory's settings, and a 
 whose delay is over). Passes are serialised and bursts of events collapse into one. Nothing here
 ever raises into the caller: a failure is logged and the next trigger tries again.
 
-Each school (unit, core/orgs.py) has its own DC and its own queue folder: a pass works through every unit side by
-side, with each request going to its own unit's queue, and a unit whose DC is down or silent does not hold the others up.
 """
 
 from __future__ import annotations
@@ -29,7 +27,7 @@ from smp.core import db
 from smp.core.config import get_settings
 from smp.core.events import Event
 from smp.core.models import AuditLog, Device, DeviceStatus, Organization, Policy, PolicyAssignment, Room
-from smp.core.orgs import Unit, iter_orgs, unit_of
+from smp.core.orgs import Unit, the_org, unit_of
 from smp.core.security import encrypt_secret
 from smp.modules.directory import ldapconn
 from smp.modules.directory.ldapconn import DirectoryError
@@ -75,7 +73,10 @@ def now() -> datetime:
 
 async def computer_ou(s, device: Device) -> str:
     """The DN of the OU the PC's account goes in (the directory module makes it when it is missing).
-    Imported late: the directory module owns it."""
+    Imported late: the directory module owns it. With an external domain: the one flat OU of SMP_EXT_DC_COMPUTERS_OU
+    (nothing is made there; the helper's account goes in it)."""
+    if get_settings().external_join:
+        return get_settings().ext_dc_computers_ou.strip()
     from smp.modules.directory.lookup import computer_ou_dn
 
     return await computer_ou_dn(s, device)
@@ -171,35 +172,33 @@ class DomainJoinService:
     # ------------------------------------------------------------------ one pass
 
     async def run_once(self) -> None:
-        """A pass over every unit, side by side: each has its own DC and queue, so one that is down (its requests wait
-        up to a minute) must not hold the others up."""
+        """One pass for the school (a DC that is down makes its requests wait up to a minute)."""
         if not await self._anything_to_do():
             return
         async with db.sessionmaker()() as s:
-            units = [(o.id, unit_of(o)) for o in await iter_orgs(s)]
-        results = await asyncio.gather(*(self._run_unit(org_id, unit) for org_id, unit in units), return_exceptions=True)
-        for (org_id, _), r in zip(units, results, strict=True):
-            if isinstance(r, asyncio.CancelledError):
-                raise r
-            if isinstance(r, BaseException):
-                log.error("domainjoin: the pass for unit %s failed", org_id, exc_info=r)
+            org = await the_org(s)
+        if org is not None:
+            await self._run_unit(org.id, unit_of(org))
 
     async def _run_unit(self, org_id: uuid.UUID, unit: Unit) -> None:
-        # Housekeeping (blobs nobody fetched, restart leftovers) is the same whether or not the DC is there. A unit
+        # Housekeeping (blobs nobody fetched, restart leftovers) is the same whether or not the DC is there. A school
         # without a domain has nothing to provision: it gets that and no more.
         await self._housekeeping(org_id, unit)
         if await self._sync_leaves(org_id):
             return  # Domain is off for this unit: nothing is provisioned, PCs leave
-        if get_settings().external_dc:
+        settings = get_settings()
+        if settings.external_dc and not settings.external_join:
             return  # an external domain controller is read only for SMP: no computer accounts, no join blobs
-        if not dcqueue.dir_present(unit) or ldapconn.readiness(unit).info is None:
+        # (an external DC with joins: the helper container answers the queue, and its ext-info.json shows it has read the AD)
+        if not dcqueue.dir_present(unit) or ldapconn.readiness(unit).info is None or (
+                settings.external_join and dcqueue.ext_info(unit) is None):
             return  # no domain controller (yet): nothing to ask
         todo = await self._plan(org_id)
         for i in range(0, len(todo), BATCH):
             outcomes = await asyncio.gather(*(self._provision(d, unit) for d in todo[i:i + BATCH]))
             if outcomes.count("timeout") == len(outcomes):
                 # The DC answers none of them: asking for the rest now would only wait for as long.
-                log.warning("domainjoin: the domain controller of %s did not answer; the others wait for the next pass", unit.slug)
+                log.warning("domainjoin: the domain controller of %s did not answer; the rest waits for the next pass", unit.slug)
                 break
 
     async def _sync_leaves(self, org_id: uuid.UUID) -> bool:

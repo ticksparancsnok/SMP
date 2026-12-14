@@ -1,0 +1,68 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+# Override that lets SMP join PCs to an EXTERNAL domain controller (SMP_DC_MODE=external, on top of
+# docker-compose.ext-dc.yml). Opt-in: install.sh puts it into
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.ext-dc.yml:docker-compose.ext-join.yml
+# only when the school answers yes to "Let SMP join PCs to this domain?"; without it nothing here
+# exists and the external DC stays read-only, as before.
+#
+# The `ext-join` helper is the samba-dc image run as a small worker (/smp/dc-jobs.py serve-external, no
+# Samba daemon). It answers the same /dc-jobs queue as samba-dc and builds the offline-join blob with
+# Samba's `net` against the school's DC, as the SAME bind account the server reads with (the
+# one in secrets/ext_dc, mounted read-only): that account needs the delegated rights on the one OU
+# SMP_EXT_DC_COMPUTERS_OU (docs/domain-controller.md). The server only gets the two settings below.
+# Built, but not yet tested against a real Windows DC.
+#
+# No port is published. The helper needs the DC only: LDAPS 636, Kerberos 88, kpasswd 464 (and
+# maybe SMB 445 / RPC 135, docs/domain-controller.md); Docker cannot filter egress, so allow the
+# DC's firewall to that host only, from this one. extra_hosts lets Kerberos and TLS find the DC by
+# the name in its certificate without touching the container's resolver.
+services:
+  server:
+    environment:
+      SMP_EXT_DC_JOIN: ${SMP_EXT_DC_JOIN:-off}
+      SMP_EXT_DC_COMPUTERS_OU: ${SMP_EXT_DC_COMPUTERS_OU:-}
+  ext-join:
+    build: ./samba-dc
+    entrypoint: ["/smp/dc-jobs.py", "serve-external"]
+    init: true
+    environment:
+      SMP_AD_DOMAIN: ${SMP_AD_DOMAIN:-}
+      SMP_DC_IP: ${SMP_DC_IP:?set SMP_DC_IP in .env}
+      SMP_EXT_DC_TLS_NAME: ${SMP_EXT_DC_TLS_NAME:?set SMP_EXT_DC_TLS_NAME in .env}
+      SMP_EXT_DC_CA_FILE: ${SMP_EXT_DC_CA_FILE:-}
+      SMP_EXT_DC_BIND_USER: ${SMP_EXT_DC_BIND_USER:-}
+      SMP_EXT_DC_BIND_PASSWORD_FILE: ${SMP_EXT_DC_BIND_PASSWORD_FILE:-/run/ext_dc/bind_password}
+      SMP_EXT_DC_COMPUTERS_OU: ${SMP_EXT_DC_COMPUTERS_OU:-}
+      SMP_DC_JOBS_DIR: /dc-jobs
+    extra_hosts:
+      - "${SMP_EXT_DC_TLS_NAME}:${SMP_DC_IP}"
+    volumes:
+      # The bind account's password and the CA: the same folder the server reads. The helper rereads
+      # the password for every job, so a rotation needs no restart.
+      - ./secrets/ext_dc:/run/ext_dc:ro
+      # The queue shared with the server (requests/, results/).
+      - dcjobs-tmpfs:/dc-jobs
+    read_only: true
+    tmpfs:
+      # The temporary savefile, the Kerberos cache and krb5.conf: memory only.
+      - /run/smp:mode=0700
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      # Root in the container, no other power, yet it must serve the server's queue (uid 10001, mode 700):
+      # CHOWN hands result files to that uid, DAC_OVERRIDE reads requests and writes results there,
+      # FOWNER sets their mode afterwards (the same three as the samba-dc service uses for the queue).
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    restart: unless-stopped

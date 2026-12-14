@@ -13,13 +13,10 @@ school at a time."""
 import asyncio
 import json
 import logging
-import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, Query, Request, status
@@ -36,7 +33,7 @@ from smp.core.context import Ctx, client_ip, require
 from smp.core.errors import AppError
 from smp.core.inputs import LIKE_ESCAPE, contains_pattern
 from smp.core.models import ModuleSetting, Organization
-from smp.core.orgs import iter_orgs
+from smp.core.orgs import the_org
 from smp.core.uploads import read_limited
 from smp.modules.dns import allowed, imports
 from smp.modules.dns.domains import (
@@ -263,65 +260,22 @@ async def _agentdns_settings(s: AsyncSession, org_id: uuid.UUID):
 
 @dataclass(frozen=True)
 class SinkholeTarget:
-    """Where one school's lists go. The token is a secret: never put a target in a response."""
+    """Where the school's lists go. The token is a secret: never put a target in a response."""
 
     url: str
     token: str = ""
 
 
-class SinkholeNotConfigured(httpx.HTTPError):
-    """The school has no sinkhole of its own, and an instance with several schools has no
-    shared one: nothing is sent (sending one school's list to another's sinkhole, or
-    replacing it, would be worse than not syncing)."""
-
-
-UNIT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")  # a docker service / DNS label (and a folder name)
-
-
-def units_dir() -> Path:
-    """Where the per-unit sinkhole secrets are mounted (<dir>/<slug>/dns-sync-token, read
-    only; written by the unit generator). Settings.dns_units_dir (SMP_DNS_UNITS_DIR)."""
-    return Path(get_settings().dns_units_dir)
-
-
-def _unit_token(slug: str) -> str | None:
-    if not UNIT_SLUG_RE.match(slug):  # the slug becomes a path and a host name
-        return None
-    try:
-        token = (units_dir() / slug / "dns-sync-token").read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-    return token or None
-
-
 def env_target() -> SinkholeTarget:
-    """The deployment's single sinkhole (SMP_DNS_SINKHOLE_URL, SMP_DNS_SYNC_TOKEN)."""
+    """The school's sinkhole (SMP_DNS_SINKHOLE_URL, SMP_DNS_SYNC_TOKEN). Neither is a module setting: the settings API
+    would show them, and an admin must not be able to point the token at another host."""
     settings = get_settings()
     return SinkholeTarget(settings.dns_sinkhole_url, settings.dns_sync_token)
 
 
-async def sinkhole_target(s: AsyncSession, org_id: uuid.UUID) -> SinkholeTarget:
-    """The sinkhole of this school (unit).
-
-    A unit has its own sinkhole container, `dns-sinkhole-<slug>` (same port as the
-    environment's sinkhole URL), and its token in <units_dir>/<slug>/dns-sync-token. A
-    school without that token file is a single-school install: the environment's
-    sinkhole, as before, but only while it is the only school (else SinkholeNotConfigured).
-    Neither URL nor token is a module setting: the settings API would show them, and
-    an admin must not be able to point the token at another host."""
-    slug = await s.scalar(select(Organization.slug).where(Organization.id == org_id))
-    token = _unit_token(slug) if slug else None
-    if token is not None:
-        port = urlsplit(get_settings().dns_sinkhole_url).port or 8080
-        return SinkholeTarget(f"http://dns-sinkhole-{slug}:{port}", token)
-    if (await s.execute(select(func.count()).select_from(Organization))).scalar_one() > 1:
-        raise SinkholeNotConfigured(f"school {slug!r} has no DNS sinkhole of its own ({units_dir()}/<slug>/dns-sync-token)")
-    return env_target()
-
-
 async def push_to_sinkhole(payload: SyncPayload, target: SinkholeTarget | None = None) -> None:
     """Replace the Go sinkhole's lists (it applies allowlist -> blocklist -> allow).
-    `target`: the school's sinkhole (sinkhole_target); none = the environment's.
+    `target`: none = env_target().
     Raises httpx.HTTPError if it can't be reached or refuses the token."""
     target = target or env_target()
     headers = {"Content-Type": "application/json"}
@@ -359,26 +313,25 @@ async def sinkhole_load_error(target: SinkholeTarget) -> str | None:
 
 
 async def heal_sinkholes(registry) -> list[uuid.UUID]:
-    """Push the lists again to every unit (DNS on) whose sinkhole reports a load error. Returns those units.
-    One unit's trouble (unreachable, a failed push) doesn't stop the others; it is retried next round."""
-    from smp.core.orgs import feature_enabled, iter_orgs  # ruff: ignore[import-outside-top-level]
+    """Push the lists again to the sinkhole (DNS on) when it reports a load error. Returns the school's id if it did.
+    Trouble (unreachable, a failed push) is retried next round."""
+    from smp.core.orgs import feature_enabled, the_org  # ruff: ignore[import-outside-top-level]
 
     async with db.sessionmaker()() as s:
-        units = [o.id for o in await iter_orgs(s) if feature_enabled(registry, o, "dns")]
-    healed = []
-    for org_id in units:
-        try:
-            async with db.sessionmaker()() as s:
-                target = await sinkhole_target(s, org_id)  # a unit without a sinkhole of its own is skipped (below)
-            error = await sinkhole_load_error(target)
-            if error is None:
-                continue
-            log.warning("the DNS sinkhole of unit %s could not load its saved lists (%s), so it is not filtering: sending them again", org_id, error)
-            await sync_org(org_id)
-            healed.append(org_id)
-        except Exception as e:  # noqa: BLE001 - next round
-            log.debug("DNS sinkhole check for unit %s: %s", org_id, e)
-    return healed
+        org = await the_org(s)
+        org_id = org.id if org is not None and feature_enabled(registry, org, "dns") else None
+    if org_id is None:
+        return []
+    try:
+        error = await sinkhole_load_error(env_target())
+        if error is None:
+            return []
+        log.warning("the DNS sinkhole could not load its saved lists (%s), so it is not filtering: sending them again", error)
+        await sync_org(org_id)
+    except Exception as e:  # noqa: BLE001 - next round
+        log.debug("DNS sinkhole check: %s", e)
+        return []
+    return [org_id]
 
 
 async def sinkhole_state(target: SinkholeTarget) -> tuple[int, int, str, tuple[str, ...]]:
@@ -426,9 +379,8 @@ async def sync_org(org_id: uuid.UUID) -> None:
         async with db.sessionmaker()() as s:
             counts = await list_counts(s, org_id)
             payload = await sync_payload(s, org_id)
-            target = await sinkhole_target(s, org_id)
         try:
-            await push_to_sinkhole(payload, target)
+            await push_to_sinkhole(payload)
         except HTTPStatusError as e:
             _pushed[org_id] = None  # resync_all retries; the sinkhole keeps its old lists until then
             if e.response.status_code == status.HTTP_413_CONTENT_TOO_LARGE:
@@ -454,24 +406,22 @@ async def upstreams_changed(org_id: uuid.UUID) -> bool:
 
 
 async def resync_all() -> None:
-    """Push to every school's sinkhole that is not known to hold what we last sent: after a failed push, after the
+    """Push to the school's sinkhole when it is not known to hold what we last sent: after a failed push, after the
     server's start, and when a sinkhole came back without its lists (no data volume) or was changed by another
-    process (`smp dns-sync`). A sinkhole that does not answer is skipped quietly until it does. The units are
-    looked at side by side, so one slow sinkhole does not hold up the others. Never raises.
+    process (`smp dns-sync`). A sinkhole that does not answer is skipped quietly until it does. Never raises.
     shortcut: only the counts, the language and the servers are compared, so a failed push is always retried,
     but a same-size change made behind our back is not noticed; `smp dns-sync` fixes that."""
     async with db.sessionmaker()() as s:
-        orgs = await iter_orgs(s)
-    await asyncio.gather(*(_resync_one(org) for org in orgs))
+        org = await the_org(s)
+    if org is not None:
+        await _resync_one(org)
 
 
 async def _resync_one(org: Organization) -> None:
-    """resync_all for one unit. Never raises."""
+    """resync_all for the school. Never raises."""
     try:
-        async with db.sessionmaker()() as s:
-            target = await sinkhole_target(s, org.id)
-        held = await sinkhole_state(target)
-    except (httpx.HTTPError, ValueError, KeyError) as e:  # no sinkhole of its own, unreachable, or not its answer
+        held = await sinkhole_state(env_target())
+    except (httpx.HTTPError, ValueError, KeyError) as e:  # unreachable, or not its answer
         log.debug("DNS sinkhole of %s not checked: %s", org.slug, e)
         return
     if _pushed.get(org.id) == held:  # (None and missing never equal a state)
@@ -483,7 +433,7 @@ async def _resync_one(org: Organization) -> None:
                     return
         await sync_org(org.id)
         log.info("DNS sinkhole of %s resynchronised", org.slug)
-    except Exception as e:  # noqa: BLE001 - one school's trouble must not stop the others
+    except Exception as e:  # noqa: BLE001
         log.warning("DNS sinkhole of %s: resynchronising failed: %s", org.slug, e)
 
 
@@ -852,11 +802,11 @@ async def sync_status(ctx: Ctx = Depends(require(READ))):
     language = (await _dns_settings(ctx.db, ctx.org_id)).block_page_language
     sinkhole_url = ""
     try:
-        target = await sinkhole_target(ctx.db, ctx.org_id)
+        target = env_target()
         sinkhole_url = target.url
         await ctx.db.rollback()  # read only: the connection goes back to the pool while the sinkhole is asked (up to 3 s)
         sync_configured = await sinkhole_answers(target)
-    except httpx.HTTPError:  # SinkholeNotConfigured
+    except httpx.HTTPError:
         sync_configured = False
     return SyncStatusOut(
         entries=count or 0,

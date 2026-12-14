@@ -70,10 +70,10 @@ from smp.core.dashboard import ONLINE_WINDOW
 from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import AuditLog, Building, Device, DeviceStatus, ModuleSetting, Organization, Room
-from smp.core.orgs import module_on, require_org, unknown_unit
+from smp.core.orgs import module_on, require_org, unit_of
 from smp.core.policy import emit_policy_changed, room_for_ip
 from smp.core.uploads import read_limited
-from smp.modules.agent import AgentSettings, RolloutSettings, crypto, download
+from smp.modules.agent import AgentSettings, RolloutSettings, crypto, dcsettings, download
 from smp.modules.agent.models import AgentJoinRequest
 
 router = APIRouter()
@@ -150,19 +150,9 @@ def _server_time() -> str:
     return datetime.now(UTC).isoformat()
 
 
-async def _host_org(s: AsyncSession, request: Request) -> Organization:
-    """The unit this request's Host belongs to (smp/core/orgs.py): the one school of a single-unit
-    install on any host name; with several, the one whose host name it is, else 404 core.unknown_unit."""
-    return await require_org(
-        s, request.headers.get("host"),
-        none_exist=AppError(status.HTTP_503_SERVICE_UNAVAILABLE, "agent.not_ready", "the school isn't set up yet"),
-    )
-
-
-async def _check_unit(s: AsyncSession, request: Request, device: Device) -> None:
-    """A device only talks on its own unit's host name (401 like any unknown device otherwise)."""
-    if (await _host_org(s, request)).id != device.org_id:
-        raise _unauthorized("unknown device")
+async def _school(s: AsyncSession) -> Organization:
+    """The school (smp/core/orgs.py); 503 agent.not_ready before the bootstrap."""
+    return await require_org(s, none_exist=AppError(status.HTTP_503_SERVICE_UNAVAILABLE, "agent.not_ready", "the school isn't set up yet"))
 
 
 def _audit(s: AsyncSession, org_id, action: str, request: Request, target: Any = None, details: dict | None = None,
@@ -305,13 +295,8 @@ async def join(request: Request):
     ip = client_ip(request)
     now = datetime.now(UTC)
     async with db.sessionmaker()() as s:
-        org = await _host_org(s, request)
-        if body.org and body.org != org.slug:  # no longer how the school is chosen; if sent, it must be this host's
-            raise unknown_unit()
+        org = await _school(s)  # `body.org` (old agents send it) is ignored
         owner_row = (await s.execute(select(Device.org_id, Device.status).where(Device.agent_id == fp))).one_or_none()
-        if owner_row is not None and owner_row.org_id != org.id:  # this PC is enrolled in another unit (a key belongs to one)
-            return JoinOut(status="rejected", fingerprint=fp, fingerprint_display=crypto.display_fingerprint(fp),
-                           server_time=_server_time())
         if owner_row is not None:
             return JoinOut(status=_device_state(owner_row.status), fingerprint=fp,
                            fingerprint_display=crypto.display_fingerprint(fp), server_time=_server_time())
@@ -376,10 +361,8 @@ async def join_status(request: Request):
     raw = await read_limited(request, MAX_BODY_BYTES)
     fp = request.headers.get("x-smp-key", "")
     async with db.sessionmaker()() as s:
-        org = await _host_org(s, request)
+        org = await _school(s)
         device = (await s.execute(select(Device).where(Device.agent_id == fp, Device.agent_public_key.is_not(None)))).scalar_one_or_none()
-        if device is not None and device.org_id != org.id:
-            device = None  # another unit's PC: nothing is known about it here (its join then answers "rejected")
         req = None
         if device is None:
             req = (
@@ -415,10 +398,12 @@ class AgentDevice:
     hostname: str
 
 
-async def authenticate_agent(request: Request) -> tuple[AgentDevice, bytes]:
+async def authenticate_agent(request: Request, max_body: int = MAX_BODY_BYTES) -> tuple[AgentDevice, bytes]:
     """For other modules' agent endpoints (e.g. classroom frame uploads): verify the
     signature of an approved device's request. Returns the device and the raw body.
-    Approved means active: a device set back to pending (or retired) is refused like an unknown one."""
+    Approved means active: a device set back to pending (or retired) is refused like an unknown one.
+    `max_body`: the largest body read (the whole body is signed, so it is read into memory; files uploads
+    pass their bigger limit, everything else keeps the default)."""
     fp = request.headers.get("x-smp-key", "")
     if not _FINGERPRINT_RE.fullmatch(fp):
         raise _unauthorized("unknown device")
@@ -426,11 +411,10 @@ async def authenticate_agent(request: Request) -> tuple[AgentDevice, bytes]:
         device = (await s.execute(select(Device).where(Device.agent_id == fp, Device.agent_public_key.is_not(None)))).scalar_one_or_none()
         if device is None or device.status != DeviceStatus.ACTIVE:  # retired, or set back to pending: not approved now
             raise _unauthorized("unknown device")
-        await _check_unit(s, request, device)
         key = device.agent_public_key
         assert key is not None  # selected with agent_public_key IS NOT NULL
         found = AgentDevice(id=device.id, org_id=device.org_id, room_id=device.room_id, hostname=device.hostname)
-    raw = await read_limited(request, MAX_BODY_BYTES)  # only now: an unknown key never gets its body read
+    raw = await read_limited(request, max_body)  # only now: an unknown key never gets its body read
     await _verify(request, key, raw)
     return found, raw
 
@@ -576,13 +560,13 @@ async def heartbeat(request: Request):
                                   .with_for_update())).scalar_one_or_none()
         if device is None or device.status != DeviceStatus.ACTIVE:
             raise _unauthorized("unknown device")
-        await _check_unit(s, request, device)
         assert device.agent_public_key is not None  # selected with agent_public_key IS NOT NULL
         await _verify(request, device.agent_public_key, raw)
         device.last_seen_at = datetime.now(UTC)
         device.last_ip = reported or observed  # None when the agent can't tell its own
         device.observed_ip = observed
         device.logged_in_user = body.user or None
+        device.logged_in_sid = ((body.user_sid or "").strip().upper() or None) if body.user else None
         # Phase S: is the user a staff member (directory module; skipped when it isn't installed)? Computed only
         # while Monitoring or DNS wants it for the unit.
         if (directory := registry.get("directory")) is not None:
@@ -810,7 +794,7 @@ async def approve(request_id: uuid.UUID, body: ApproveIn, ctx: Ctx = Depends(req
             raise AppError(status.HTTP_403_FORBIDDEN, "agent.room_out_of_scope",
                            "this computer's network isn't a room of your buildings; choose a room instead",
                            permission=WRITE)
-    # A key belongs to one device of one unit: also a device of another unit counts.
+    # A key belongs to one device.
     taken = (await ctx.db.execute(select(Device.id).where(Device.agent_id == req.fingerprint))).scalar_one_or_none()
     if taken is not None:
         raise AppError(status.HTTP_409_CONFLICT, "agent.key_in_use", "this key already belongs to a device")
@@ -1037,6 +1021,19 @@ async def _save_rollout(ctx: Ctx, new: RolloutSettings, action: str) -> None:
     ctx.audit(action, target_type="module", target_id="agent", details={"old": old, "new": row.data})
     ctx.emit("agent.config.changed", {"reason": "staged rollout"})  # the pilots' long polls get the offer at once
     await ctx.commit()
+
+
+class DcSettingsOut(BaseModel):
+    dc: bool  # the unit has a domain controller that reads the settings (its settings/ folder exists)
+    applied: bool | None  # "Repair the agent at boot" as the DC applied it; None: not said (an older DC image, or not yet)
+
+
+@router.get("/dc-settings", response_model=DcSettingsOut)
+async def dc_settings(ctx: Ctx = Depends(require("core.settings.read"))):
+    """Whether the unit's domain controller has applied the "Repair the agent at boot" setting (Settings, agent card)."""
+    jobs = unit_of(await ctx.get_org()).jobs_dir
+    dc, applied = await run_in_threadpool(lambda: ((jobs / "settings").is_dir(), dcsettings.read_applied(jobs)))
+    return DcSettingsOut(dc=dc, applied=applied)
 
 
 @router.get("/rollout", response_model=RolloutOut)

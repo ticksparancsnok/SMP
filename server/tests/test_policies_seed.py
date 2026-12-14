@@ -70,20 +70,6 @@ async def test_a_kind_the_school_already_has_is_left_alone_and_a_rerun_changes_n
     assert all(len(a) == 1 for k, (_, a) in (await _policies()).items() if k != "agentdns")
 
 
-async def test_each_unit_gets_its_own_and_needs_a_choice_with_several(org):
-    async with db.sessionmaker()() as s:
-        await s.execute(update(Organization).where(Organization.id == org.id).values(hostname="default.example"))
-        s.add(Organization(slug="b", name="School B", hostname="b.example"))
-        await s.commit()
-    r = smp("policies-seed", "--domain-join")
-    assert r.returncode != 0 and "--org-slug is required" in r.stderr
-    assert smp("policies-seed", "--domain-join", "--unit", "b").returncode == 0
-    async with db.sessionmaker()() as s:
-        orgs = {o.slug: o.id for o in (await s.execute(select(Organization))).scalars()}
-        mine = (await s.execute(select(Policy.org_id).where(Policy.kind == "domainjoin"))).scalars().all()
-    assert mine == [orgs["b"]]
-
-
 async def test_a_unit_with_the_feature_off_gets_no_policy(org):
     async with db.sessionmaker()() as s:
         await s.execute(update(Organization).where(Organization.id == org.id).values(disabled_modules=["tunnel"]))

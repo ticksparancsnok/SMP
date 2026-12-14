@@ -5,9 +5,8 @@
 """The file queue to the domain controller's provisioning helper (docs/plans/domain-tunnel-roadmap.md, Phase 9).
 
 A volume shared with the DC (env SMP_AD_JOBS_DIR, default /dc-jobs; the DC mounts it read-write, the server too).
-With several units (schools) each unit has its own DC and its own sub-folder, <SMP_AD_JOBS_DIR>/<slug>
-(core/orgs.py `unit_of(org).jobs_dir`): every function below takes that unit's folder, so a request never lands in
-another school's queue. `None`: the install-wide folder (a single-unit install, the tests). The layout of a folder:
+Every function below takes the school's `Unit` (core/orgs.py `unit_of(org)`; `jobs_dir` is that folder), or `None`
+for the install-wide folder (the tests). The layout of the folder:
 
     requests/<id>.json   written by the server: {"machine_name", "ou_dn", "reuse", "owner"} and, when the PC's own account is
                          the one under that name, "expect_sid". "owner" is the device's id: the DC tags an account it makes
@@ -90,6 +89,18 @@ def dir_present(unit: Unit | None = None) -> bool:
     return (jobs_dir(unit) / "requests").is_dir()
 
 
+def ext_info(unit: Unit | None = None) -> dict[str, str] | None:
+    """<jobs>/ext-info.json, which the external-DC helper writes once it has read the domain's NetBIOS name from the AD
+    ({"domain", "netbios", "computers_ou"}). None while it is missing, garbled, or has no usable "netbios"."""
+    try:
+        doc = json.loads((jobs_dir(unit) / "ext-info.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("netbios"), str) or not doc["netbios"].strip():
+        return None
+    return {k: v for k, v in doc.items() if isinstance(v, str)}
+
+
 def _write_request(jobs: Path, job_id: str, machine_name: str, ou_dn: str, reuse: bool, expect_sid: str | None = None,
                    owner: str | None = None) -> None:
     d = jobs / "requests"
@@ -150,7 +161,7 @@ def _sweep(jobs: Path, keep: frozenset[str], older_than_s: float) -> int:
 
 
 async def sweep_results(keep: set[str], older_than_s: float = 10.0, unit: Unit | None = None) -> int:
-    """`keep`: the ids being waited for (all units' ids are fine: they are uuids). A result for one of them is taken
+    """`keep`: the ids being waited for (uuids). A result for one of them is taken
     within a poll (POLL_S); any other one is an answer nobody will read (it came after the time-out, or before a
     restart), with a join blob in it: deleted at the next pass once it is `older_than_s` old (a DC still writing it
     gets that long)."""

@@ -215,7 +215,7 @@ class DnsModule(Module):
         from smp.modules.dns import api
 
         try:
-            answers = await api.sinkhole_answers(await api.sinkhole_target(db, org.id))
+            answers = await api.sinkhole_answers(api.env_target())
         except Exception:  # noqa: BLE001
             answers = False
         if not answers:

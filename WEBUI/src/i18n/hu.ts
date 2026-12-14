@@ -73,6 +73,7 @@ const hu: Dictionary = {
   'nav./dns': 'Oldal blokkoló',
   'nav./classroom': 'Monitorozás',
   'nav./software': 'Programtelepítés',
+  'nav./files': 'Saját fájlok',
 
   'nav./buildings': 'Épületek',
   'module.core': 'Alaprendszer',
@@ -81,6 +82,7 @@ const hu: Dictionary = {
   'module.agent': 'Gépügynökök',
   'module.classroom': 'Monitorozás',
   'module.software': 'Programtelepítés',
+  'module.files': 'Felhőmappák',
   'module.tunnel': 'Gépalagút',
   'module.directory': 'Tartományi címtár',
   'module.agentdns': 'Ügynök DNS',
@@ -126,6 +128,7 @@ const hu: Dictionary = {
   'perm.software.status.read': 'Szoftvercsomagok és telepítésük állapotának megtekintése (teremhez kötött)',
   'perm.software.packages.write': 'Szoftvercsomagok feltöltése, módosítása és törlése',
   'perm.software.assignments.write': 'Annak eldöntése, mely gépek telepítsenek vagy távolítsanak el egy csomagot',
+  'perm.files.own': 'Saját felhőmappa használata (Saját fájlok; Dokumentumok\\SMP az iskolai gépeken)',
 
   // ------------------------------------------------------------ lookup labels
   'role.admin': 'Adminisztrátor',
@@ -173,7 +176,6 @@ const hu: Dictionary = {
   'code.permission.missing': 'Nincs jogosultságod ehhez a művelethez. ({permission})',
   'code.otp.secret_key_missing': 'A szerver nincs beállítva egyszeri jelszavakhoz (hiányzik az SMP_SECRET_KEY).',
   'code.db.unavailable': 'Az adatbázis most nem érhető el. Próbáld újra egy perc múlva.',
-  'code.core.unknown_unit': 'Ez a cím nem tartozik egyetlen, ezen a szerveren üzemelő iskolához sem.',
   'code.auth.not_authenticated': 'Nincs bejelentkezve.',
   'code.auth.password_change_required': 'Előbb meg kell változtatnod a jelszavadat.',
   'code.auth.invalid_credentials': 'Hibás felhasználónév vagy jelszó.',
@@ -266,8 +268,6 @@ const hu: Dictionary = {
   'code.dns.blocklist_full': 'A blokklistán legfeljebb {max} bejegyzés lehet, és most {entries} van rajta. Előbb törölj egy már nem szükséges importot (Importok).',
   'code.dns.sync_too_large': 'A változás mentve, de a listák túl nagyok a DNS-szűrőnek, ezért az a listák egy régebbi változatával szűr tovább. Törölj már nem szükséges importokat (Importok).',
   'code.agentdns.timed_with_domain_join': 'Amíg számítógépek lépnek a tartományba, az Ügynök DNS-hozzárendelésnek nem lehet ütemezése vagy záró időpontja: amikor egy ilyen hozzárendelés nem érvényes, a gépek nem érik el a tartomány neveit, és a tartományi felhasználók nem tudnak bejelentkezni. Rendeld hozzá az Ügynök DNS-t ütemezés és záró időpont nélkül.',
-  'code.agentdns.upstream_not_own': 'Ha több iskola van ezen a szerveren, a DNS over HTTPS továbbítási célja csak az iskola saját szűrője (sinkhole) lehet. Hagyd üresen.',
-  'code.agentdns.unfiltered_upstream_internal': 'Ha több iskola van ezen a szerveren, a szűretlen DNS-kiszolgáló csak egy SMP-n kívüli feloldó címe lehet (nem név, és nem az SMP saját konténereinek címe).',
   'code.docs.admin_only': 'Az API dokumentáció csak adminisztrátoroknak érhető el.',
   'code.agent.key_in_use': 'Ez az ügynökkulcs már egy géphez tartozik.',
   'code.agent.device_online':
@@ -292,8 +292,6 @@ const hu: Dictionary = {
   'code.tunnel.busy': 'Most nem sikerült alagútcímet kiosztani. Próbáld újra egy pillanat múlva.',
   'code.tunnel.bad_key': 'Az alagútkulcs érvénytelen: egy 32 bájtos WireGuard-kulcsnak kell lennie.',
   'code.tunnel.bad_request': 'Az alagútkérés érvénytelen.',
-  'code.tunnel.subnet_required': 'Ezen a szerveren több iskola osztozik, ezért mindegyiknek saját alagúthálózat kell: add meg az iskoláét.',
-  'code.tunnel.subnet_overlap': 'A(z) {subnet} alagúthálózat átfedésben van egy másik iskola hálózatával. Válassz másikat.',
   'code.tunnel.subnet_unusable': 'A(z) {subnet} alagúthálózat nem használható: a 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 vagy 100.64.0.0/10 tartományba kell esnie.',
   'code.tunnel.subnet_reserved': 'A(z) {subnet} alagúthálózat átfedésben van a(z) {other} hálózattal, amelyet az SMP saját konténerei használnak. Válassz másikat (például 10.77.0.0/16).',
   'code.domainjoin.not_enabled': 'Ennél a számítógépnél nincs bekapcsolva a tartományba léptetés (rendelj hozzá „Tartományba léptetés” szabályt a Szabályok oldalon).',
@@ -391,6 +389,15 @@ const hu: Dictionary = {
       default: return 'az ütemezett mentés ki van kapcsolva: lásd docs/operations.md'
     }
   },
+  'widget.core.domain_controllers': 'Tartományvezérlők',
+  'widget.core.domain_controllers.hint': (p) => {
+    switch (p.state) {
+      case 'ok': return `${n(p, 'dcs')} tartományvezérlő, a replikáció működik`
+      case 'failing': return n(p, 'failing') ? `${n(p, 'failing')} replikációs kapcsolat hibás` : 'a vezérlő hibát jelent'
+      case 'stale': return 'az állapot elavult: fut az elsődleges vezérlő?'
+      default: return 'a vezérlő még nem jelentett állapotot'
+    }
+  },
   'widget.core.temporary_policies': 'Ideiglenes szabályok',
   'widget.core.temporary_policies.hint': 'pl. vizsgamód',
   'widget.core.failed_logins': 'Sikertelen belépések',
@@ -402,6 +409,8 @@ const hu: Dictionary = {
   'widget.dns.blocklist.hint': 'DNS blokklista bejegyzések',
   'widget.software.installations': 'Sikertelen telepítések',
   'widget.software.installations.hint': (p) => `${n(p, 'in_progress')} folyamatban`,
+  'widget.files.usage': 'Saját fájlok',
+  'widget.files.usage.hint': (p) => `keret: ${Math.floor(n(p, 'quota_bytes') / 1024 ** 2)} MB`,
 
   // ------------------------------------------------------------ placeholder page
   'placeholder.module_without_ui': 'A(z) {module} modul be van kapcsolva, de a felülete még nem készült el.',
@@ -890,6 +899,49 @@ const hu: Dictionary = {
   'audit.open': 'megnyitás',
   'audit.empty': 'Nincs bejegyzés.',
 
+  // ------------------------------------------------------------ domain controllers
+  'nav./domain-controllers': 'Tartományvezérlők',
+  'dc.subtitle': 'A tartományvezérlők, a mesterszerepek birtokosai, és hogy a vezérlők replikálnak-e egymással. Az elsődleges vezérlő 5 percenként jelent.',
+  'dc.mode.external': 'Ez a telepítés külső tartományvezérlőt használ: az SMP nem figyeli.',
+  'dc.mode.none': 'Ennél a telepítésnél nincs Samba tartományvezérlő.',
+  'dc.unknown': 'A tartományvezérlő még nem jelentett állapotot. Az elsődleges vezérlő 5 percenként írja; a régebbi vezérlő-kép egyáltalán nem írja.',
+  'dc.stale': 'Az állapot elavult (utolsó jelentés: {at}). Fut az elsődleges vezérlő?',
+  'dc.failing': 'A replikáció hibás: lásd lent a replikációs kapcsolatokat.',
+  'dc.error': 'A vezérlő hibát jelent: {error}',
+  'dc.unpublished': 'A gépek megkapják ezeket a vezérlőcímeket, de egyetlen tartományvezérlő sem jelenti őket: {ips}',
+  'dc.reported': 'Jelentette: {reporter}, ekkor: {at}',
+  'dc.controllers': 'Vezérlők',
+  'dc.name': 'Név',
+  'dc.dns_name': 'DNS-név',
+  'dc.ip': 'IP-címek',
+  'dc.site': 'Telephely',
+  'dc.roles': 'Mesterszerepek',
+  'dc.published': 'A gépek megkapják',
+  'dc.replication': 'Replikáció',
+  'dc.yes': 'Igen',
+  'dc.no': 'Nem',
+  'dc.repl.ok': 'Rendben',
+  'dc.repl.failing': 'Hibás',
+  'dc.no_dcs': 'Egy tartományvezérlő sem jelentkezett.',
+  'dc.links': 'Replikációs kapcsolatok',
+  'dc.partner': 'Partner',
+  'dc.direction': 'Irány',
+  'dc.direction.in': 'Bejövő',
+  'dc.direction.out': 'Kimenő',
+  'dc.naming_context': 'Névkörnyezet',
+  'dc.last_success': 'Utolsó siker',
+  'dc.never': 'soha',
+  'dc.failures': 'Egymás utáni hibák',
+  'dc.last_error': 'Utolsó hiba',
+  'dc.no_links': 'Nincs jelentett replikációs kapcsolat.',
+  'dc.role.SchemaMasterRole': 'Sémamester',
+  'dc.role.InfrastructureMasterRole': 'Infrastruktúramester',
+  'dc.role.RidAllocationMasterRole': 'RID-mester',
+  'dc.role.PdcEmulationMasterRole': 'PDC-emulátor',
+  'dc.role.DomainNamingMasterRole': 'Tartománynév-mester',
+  'dc.role.DomainDnsZonesMasterRole': 'Tartományi DNS-zónák mestere',
+  'dc.role.ForestDnsZonesMasterRole': 'Erdő DNS-zónák mestere',
+
   // ------------------------------------------------------------ settings & tokens
   // domain directory status block (components/DirectoryStatus.vue)
   'directory.title': 'Szinkron állapota',
@@ -1000,6 +1052,8 @@ const hu: Dictionary = {
   'settings.agent.repair_agent_at_boot': 'Az ügynök javítása indításkor',
   'settings.agent.repair_agent_at_boot.help':
     'A tartományvezérlő csoportházirendje minden tartományi gépen indítási szkriptet futtat, amely újratelepíti az ügynököt, ha hiányzik vagy hibás. Kikapcsolva a szkript kimarad a házirendből. Saját tartományvezérlővel rendelkező egységre vonatkozik; a változás körülbelül egy percen belül eljut a házirendbe.',
+  'settings.agent.dc_not_applied':
+    'A tartományvezérlő még nem alkalmazta. A régebbi tartományvezérlő-image figyelmen kívül hagyja ezt a beállítást, amíg újra nem építik.',
   'settings.agent.auto_update': 'Ügynökök automatikus frissítése',
   'settings.agent.auto_update.help':
     'A gépek maguktól telepítik az ügynöknek azt a verzióját, amelyet ez az SMP kínál (az SMP frissítéseivel érkezik). Kikapcsolva: kézzel kell telepíteni.',
@@ -1041,7 +1095,6 @@ const hu: Dictionary = {
   'settings.tunnel.public_port.help': 'UDP-port a nyilvános útvonalon. Üresen = automatikus: az frp útvonal által továbbított UDP-port, különben ugyanaz, mint a fenti port. Az itt megadott érték felülírja.',
   'settings.tunnel.auto': 'Automatikus: {value} ({source})',
   'settings.tunnel.auto_source.env': 'a .env fájlból',
-  'settings.tunnel.auto_source.unit': 'az iskola nyilvános gazdaneve',
   'settings.tunnel.auto_source.gateway': 'az átjárótól',
   'settings.tunnel.auto_source.port': 'ugyanaz, mint a fenti port',
   'settings.tunnel.auto_source.default': 'az alapértelmezett',
@@ -1074,14 +1127,8 @@ const hu: Dictionary = {
     'Meg van adva az átjáró nyilvános gazdaneve, de az frp útvonal nem továbbít UDP-portot az átjáróhoz, ezért az iskolán kívüli gépek nem tudnak csatlakozni. Állítsd be a SMP_WG_PUBLIC_UDP_PORT értékét a .env fájlban (a VPS-en az frps-nek engedélyeznie kell a portot), és futtasd: „docker compose up -d”.',
   'settings.tunnel.warning.public_port_mismatch':
     'Az frp útvonal a(z) {public_udp} nyilvános UDP-portot továbbítja, de a gépeknek megadott nyilvános port (az alábbi nyilvános port, ennek hiányában az átjáró portja) más, ezért az iskolán kívüli gépek nem érik el. Töröld az alábbi nyilvános portot (automatikus) vagy állítsd {public_udp}-ra.',
-  'settings.tunnel.problem.no_subnet':
-    'Ezen a szerveren több iskola osztozik, és ennek az iskolának még nincs saját alagúthálózata, ezért nincs alagútja. Add meg lent, és mentsd el.',
   'settings.tunnel.problem.no_endpoint':
     'Sem az átjáró iskolai hálózati címe, sem a nyilvános gazdaneve nem ismert (lent nincs megadva, és a .env fájlból sem érhető el), ezért egyik gép sem kap alagutat. Adj meg lent legalább egyet, és mentsd el, vagy állítsd be a SMP_SINKHOLE_IP értékét a .env fájlban.',
-  'settings.tunnel.problem.subnet_overlap':
-    'Ennek az iskolának az alagúthálózata átfedésben van egy másik iskoláéval. Amíg valamelyiket nem módosítod, az átjáró géplistája egyik iskolánál sem frissül.',
-  'settings.tunnel.problem.unit_id':
-    'Az iskola rövid neve nem használható átjáró-egységnévnek (kisbetűk, számjegyek és kötőjel, legfeljebb 32 karakter), ezért nincs alagútja.',
   'settings.tunnel.problem.subnet_reserved':
     'Az iskola alagúthálózata átfedésben van egy hálózattal, amelyet az SMP saját konténerei használnak, ezért az átjáró nem tudja használni, és az iskolának nincs alagútja. Válassz alább másikat, és mentsd.',
   'settings.directory.local_admins_are_staff': 'A helyi rendszergazdák munkatársnak számítanak',
@@ -1098,10 +1145,11 @@ const hu: Dictionary = {
     'Az SMP-ben törölt felhasználó fiókja a tartományban azonnal letiltásra kerül; ennyi nap után törlődik véglegesen (1–3650).',
   'settings.directory.external_student_group': 'Diák csoport (külső tartomány)',
   'settings.directory.external_student_group.help':
-    'Csak külső tartományvezérlővel: az az AD-csoport (név vagy teljes DN), amelynek tagjai – a beágyazott csoportokkal együtt – SMP-diákok lesznek (iskolaszinten). Üresen: kikapcsolva.',
+    'Csak külső tartományvezérlővel: az az AD-csoport (név vagy teljes DN), amelynek tagjai – a beágyazott csoportokkal együtt – SMP-diákok lesznek (iskolaszinten). Üresen: a telepítéskor megadott csoport (SMP_EXT_DC_STUDENT_GROUP a .env-ben), ha van; különben kikapcsolva.',
   'settings.directory.external_staff_group': 'Tanári csoport (külső tartomány)',
   'settings.directory.external_staff_group.help':
-    'Csak külső tartományvezérlővel: az az AD-csoport (név vagy teljes DN), amelynek tagjai – a beágyazott csoportokkal együtt – SMP-tanárok lesznek (iskolaszinten). Üresen: kikapcsolva.',
+    'Csak külső tartományvezérlővel: az az AD-csoport (név vagy teljes DN), amelynek tagjai – a beágyazott csoportokkal együtt – SMP-tanárok lesznek (iskolaszinten). Üresen: a telepítéskor megadott csoport (SMP_EXT_DC_STAFF_GROUP a .env-ben), ha van; különben kikapcsolva.',
+  'settings.directory.env_in_effect': 'Érvényben: {value} (a .env-ből)',
   'settings.software.max_parallel_downloads': 'Egyszerre futó letöltések',
   'settings.software.max_parallel_downloads.help':
     'Hány gép tölthet le telepítőt egyszerre; a többi kivárja a sorát. Egy 500 MB-os telepítő 100 Mbps-on kb. egy perc, így 5 egyszerre megtölt egy ilyen hálózatot.',
@@ -1534,6 +1582,83 @@ const hu: Dictionary = {
   'policies.target_not_applied': 'Nem érvényesül',
   'policies.target_not_applied_hint': 'Ez a szabálytípus számítógépekre hat (iskola, épület, terem vagy gép szerint), nem a bejelentkezett személyekre: ez a hozzárendelés nem csinál semmit. Rendeld inkább termekhez vagy gépekhez.',
   'code.core.policy.target_not_applied': 'Ez a szabálytípus számítógépekre hat: az iskolához, egy épülethez, teremhez vagy géphez rendeld, ne csoporthoz vagy felhasználóhoz.',
+
+  // ------------------------------------------------------------ felhőmappák (Saját fájlok)
+  'files.subtitle': 'Saját mappád az iskola szerverén: bármelyik böngészőből eléred, az iskolában és otthon is.',
+  'files.pc_hint': 'Az iskolai gépeken ugyanezek a fájlok a Dokumentumok\\SMP mappában vannak, a változások mindkét irányban átkerülnek.',
+  'files.root': 'Saját fájlok',
+  'files.upload': 'Fájlok feltöltése',
+  'files.new_folder': 'Új mappa',
+  'files.folder_name': 'A mappa neve',
+  'files.create': 'Létrehozás',
+  'files.drop_hint': 'Húzd ide a fájlokat, és ebbe a mappába kerülnek (egyenként legfeljebb {max}), vagy',
+  'files.choose': 'válaszd ki őket',
+  'files.dropping': 'Engedd el a fájlokat a feltöltéshez',
+  'files.folders_not_supported': 'Mappát nem lehet ide húzni: hozd létre a mappát, és abba töltsd fel a fájlokat.',
+  'files.usage': 'Foglalt: {used} / {quota}',
+  'files.size': 'Méret',
+  'files.modified': 'Módosítva',
+  'files.empty': 'Ez a mappa üres.',
+  'files.not_loaded': 'Nem sikerült betölteni a mappát.',
+  'files.download': 'Letöltés',
+  'files.open_folder': 'A(z) {name} mappa megnyitása',
+  'files.move': 'Átnevezés / áthelyezés',
+  'files.move_title': 'Átnevezés vagy áthelyezés: {name}',
+  'files.new_name': 'Név',
+  'files.target_folder': 'Mappa',
+  'files.confirm_delete_file': 'Biztosan törlöd: {name}? Az iskolai gépek Dokumentumok\\SMP mappájából is törlődik.',
+  'files.confirm_delete_folder': (p) =>
+    `Biztosan törlöd a mappát a teljes tartalmával együtt (${n(p, 'count')} elem): ${p.name}? Az iskolai gépek Dokumentumok\\SMP mappájából is törlődik.`,
+  'files.uploads': 'Feltöltések',
+  'files.clear_finished': 'Lista ürítése',
+  'files.waiting': 'Várakozik…',
+  'files.uploaded': 'Feltöltve',
+  'files.exists_ask': 'Már van itt egy {name} nevű fájl.',
+  'files.folder_exists_ask': 'Már van itt egy {name} nevű mappa.',
+  'files.conflict_ask': 'Ezt a fájlt közben módosították (talán egy iskolai gépen).',
+  'files.replace': 'Csere',
+  'files.keep_both': 'Mindkettő megtartása',
+  'files.skip': 'Kihagyás',
+  'code.files.bad_path': (p) => {
+    switch (p.reason) {
+      case 'empty': return 'A név nem lehet üres.'
+      case 'too_long': return 'Az útvonal túl hosszú (a mappákkal együtt legfeljebb 400 karakter).'
+      case 'too_deep': return 'Túl sok egymásba ágyazott mappa (legfeljebb 8).'
+      case 'empty_part': return 'A név nem lehet üres, „.” vagy „..”.'
+      case 'name_too_long': return 'A név túl hosszú (legfeljebb 255 karakter).'
+      case 'bad_character': return 'A név nem tartalmazhatja ezeket a karaktereket: < > : " / \\ | ? *'
+      case 'trailing_dot_or_space': return 'A név nem végződhet ponttal vagy szóközzel.'
+      case 'reserved_name': return 'Ezt a nevet a Windows vagy az SMP saját célra tartja fenn (pl. CON, PRN, AUX, NUL, COM1, LPT1): válassz másikat.'
+      default: return 'Ez a név nem használható.'
+    }
+  },
+  'code.files.too_large': (p) => `A fájl túl nagy: legfeljebb ${Math.floor(n(p, 'max_bytes') / 1024 ** 2)} MB-os fájl tölthető fel.`,
+  'code.files.quota_exceeded': (p) =>
+    p.scope === 'unit'
+      ? `Megtelt az iskola felhőmappáinak tárhelye (összesen ${Math.floor(n(p, 'quota_bytes') / 1024 ** 3)} GB): szólj a rendszergazdának.`
+      : `Megtelt a mappád: a fájljaid együtt legfeljebb ${Math.floor(n(p, 'quota_bytes') / 1024 ** 2)} MB-ot foglalhatnak. Törölj valamit, hogy legyen hely.`,
+  'code.files.too_many': 'A mappádban legfeljebb {max_entries} fájl és mappa lehet.',
+  'code.files.disk_full': 'Nincs elég szabad hely az SMP szerver lemezén ehhez a fájlhoz.',
+  'code.files.no_storage': 'Ennek az SMP szervernek még nincs mappája a felhasználók fájljaihoz (SMP_FILES_DIR): szólj a rendszergazdának.',
+  'code.files.conflict': 'Ezt a fájlt közben módosították (talán egy iskolai gépen).',
+  'code.files.exists': 'Már van ilyen nevű fájl vagy mappa.',
+  'code.files.is_folder': 'Már van ilyen nevű mappa.',
+  'code.files.not_a_folder': 'Az útvonal egyik mappája valójában fájl.',
+  'code.files.not_found': 'Ez a fájl vagy mappa már nem létezik.',
+  'code.files.into_itself': 'Mappát nem lehet saját magába áthelyezni.',
+  'code.files.users_only': 'Felhőmappája csak felhasználónak van (API-tokennek nincs).',
+  'code.files.content_missing': 'A fájl tartalma hiányzik a szerverről.',
+  'settings.files.max_file_mb': 'Legnagyobb fájl (MB)',
+  'settings.files.max_file_mb.help': 'A legnagyobb fájl, amelyet egy felhasználó feltölthet (legfeljebb 25 MB)',
+  'settings.files.user_quota_mb': 'Tárhely felhasználónként (MB)',
+  'settings.files.user_quota_mb.help': 'Ennyi helyet foglalhatnak együtt egy felhasználó fájljai',
+  'settings.files.unit_quota_gb': 'Tárhely az egész iskolának (GB)',
+  'settings.files.unit_quota_gb.help': 'Ennyi helyet foglalhatnak együtt az iskola összes felhasználójának fájljai (0: nincs korlát)',
+  'audit.action.files.file.upload': 'Fájl feltöltve',
+  'audit.action.files.file.delete': 'Fájl törölve',
+  'audit.action.files.folder.create': 'Mappa létrehozva',
+  'audit.action.files.folder.delete': 'Mappa törölve',
+  'audit.action.files.move': 'Fájl vagy mappa áthelyezve',
 }
 
 export default hu

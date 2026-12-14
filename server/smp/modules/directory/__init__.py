@@ -57,12 +57,12 @@ class DirectorySettings(BaseModel):
     external_student_group: str = Field(
         "", title="Student group (external domain)",
         description="Only with an external domain controller: the group (sAMAccountName or full DN) whose members, nested "
-        "groups included, become SMP students. Empty: no student mapping",
+        "groups included, become SMP students. Empty: the group chosen at install (SMP_EXT_DC_STUDENT_GROUP), else no student mapping",
     )
     external_staff_group: str = Field(
         "", title="Staff group (external domain)",
         description="Only with an external domain controller: the group (sAMAccountName or full DN) whose members, nested "
-        "groups included, become SMP teachers (school-wide). Empty: no staff mapping",
+        "groups included, become SMP teachers (school-wide). Empty: the group chosen at install (SMP_EXT_DC_STAFF_GROUP), else no staff mapping",
     )
     local_admins_are_staff: bool = Field(
         False, description="A local (non-domain) Windows account that is a member of the PC's Administrators group counts "

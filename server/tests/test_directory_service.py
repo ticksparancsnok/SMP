@@ -579,6 +579,14 @@ async def test_status_before_and_after(app, org, admin, dc):  # noqa: F811
     assert body["unmanaged"] == [{"dn": stray, "kind": "ou"}] and body["kept_ous"] == []
 
 
+async def test_status_delivers_the_env_groups_only_in_external_mode(app, org, admin, dc, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(get_settings(), "ext_dc_student_group", "Students")
+    monkeypatch.setattr(get_settings(), "ext_dc_staff_group", "Staff")
+    assert (await admin.get(STATUS)).json()["env_groups"] == {"student": "", "staff": ""}  # samba: not in play
+    monkeypatch.setattr(get_settings(), "dc_mode", "external")
+    assert (await admin.get(STATUS)).json()["env_groups"] == {"student": "Students", "staff": "Staff"}
+
+
 async def test_status_when_not_configured_not_ready_disabled_and_failing(app, org, admin, dc, tmp_path, monkeypatch):  # noqa: F811
     s = (await admin.get(STATUS)).json()
     assert s["state"] == "idle"
@@ -1086,29 +1094,6 @@ async def test_computer_sids_reads_the_domainjoin_table(app, org):
         snap = await snapshot.load_snapshot(s, org.id, computers=True)
         assert snap.computer_sids == {"S-1-5-21-1-2-3-1105": new.id}
         assert (await snapshot.load_snapshot(s, org.id, computers=True, joins=False)).computer_sids == {}
-
-
-async def test_a_unit_sharing_the_domain_never_takes_over_the_other_units_accounts(app, org, dc):  # noqa: F811
-    """Two units made before `smp unit add` refused it share the install's domain: the second one's sync leaves the first
-    one's accounts alone (an error for its own user of that name), and nothing that is mapped already changes."""
-    from smp.core.models import Organization
-
-    anna = await mk_user(org, "kiss.anna", "teacher", display="Kiss Anna")
-    await service.run(org.id)
-    dn, before = dc.find("kiss.anna")
-    async with db.sessionmaker()() as s:
-        b = Organization(slug="b", name="B", hostname="b.smp.tools")  # no domain of its own: the install's, like unit A
-        s.add(b)
-        await s.commit()
-    b_anna = await mk_user(b, "kiss.anna", "admin", display="Kiss Anna (B)")
-    info = await service.run(b.id)
-    assert not info.ok and any("kiss.anna" in e and "unit 'default'" in e for e in info.errors)
-    assert dc.find("kiss.anna") == (dn, before)
-    assert f"user:{b_anna.id}" not in await rows(b) and (await rows(org))[f"user:{anna.id}"].dn == dn
-    errors = await audit(b, "directory.user.error")
-    assert len(errors) == 1 and "not taken over" in errors[0].details["message"]
-    assert any("SMP-Teachers is a group of unit 'default'" in e for e in info.errors)  # its role groups neither
-    assert (await service.run(org.id)).ok  # unit A is unaffected
 
 
 async def test_device_events_matter_only_with_the_domainjoin_module(app, org, dc, monkeypatch):  # noqa: F811

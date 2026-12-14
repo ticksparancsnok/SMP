@@ -9,11 +9,11 @@ Choose it when the PCs you manage are on the school's own network and you do not
 to reach SMP from home or manage PCs that leave the building. If you do, look at
 [hybrid mode](2-hybrid-mode.md) or [online mode](3-online-mode.md) instead.
 
-This page covers one school (a *single unit*) and then explains what to do when you
+This page covers one school and then explains what to do when you
 have several sites or several schools. For the list of components and a glossary, see
 the [software chart](README.md).
 
-![Local mode, single unit: the PCs, the router, and the containers on the SMP server](../images/local-single-unit.svg)
+![Local mode, one school: the PCs, the router, and the containers on the SMP server](../images/local-single-unit.svg)
 
 ## What runs
 
@@ -24,7 +24,7 @@ containers run on the one Linux host:
 |---|---|---|
 | **nginx** | always | The only web entry (ports 80 and 443). ⚠️ **Third-party** (nginx), SMP's configuration. |
 | **server** | always | The brain: rules, users, devices, audit log, and the web UI. Built by SMP. |
-| **db** | always | PostgreSQL 17 holds all of SMP's data. ⚠️ **Third-party**. |
+| **db** | always | PostgreSQL 19 holds all of SMP's data. ⚠️ **Third-party**. |
 | **dns-sinkhole** | always | The school's DNS server and the block page. SMP's Go plugin on ⚠️ **third-party** CoreDNS. |
 | **samba-dc** | optional | The Windows domain. Starts only if you choose it at install time. ⚠️ **Third-party** (Samba AD, chrony), SMP's setup scripts. |
 | **wg** | only if the domain controller's LAN access is "off" | The tunnel gateway. With the local-mode default (LAN access "on") it does not run. |
@@ -252,20 +252,16 @@ controller, **encrypted** with the key `SMP_BACKUP_KEY`, into
 `backups/scheduled/<date-time>/`. The default is once a day, keeping 14 days. Nothing
 leaves the server by itself: copying the backups somewhere safe is up to you.
 
-## Several units
+## Several sites or schools
 
-> **In short:** local mode serves **one school per SMP install.** One stack serving
-> several schools is a hosted feature that exists only in online mode.
+> **In short:** one SMP install serves **one school.** Several sites of one school use
+> buildings; several schools each get their own install.
 
-An SMP stack that serves several units (schools) is offered only in online mode with a
-Let's Encrypt wildcard certificate. Those stacks work through the tunnel and DNS over
-HTTPS only, with no school LAN. Local mode stays single-unit on purpose.
-
-![Two ways to cover several sites: one unit with buildings, or one SMP per school](../images/local-several-schools.svg)
+![Two ways to cover several sites: one school with buildings, or one SMP per school](../images/local-several-schools.svg)
 
 Pick the option that fits your situation.
 
-**Option A: one school with several buildings or sites.** Stay one unit and use
+**Option A: one school with several buildings or sites.** Stay with one install and use
 **Buildings**. SMP organises places as *Organization > Building > Room > Device*, and
 a manager can be limited to one building: they administer only that building's users,
 rooms, devices, groups, policies and audit log.
@@ -277,7 +273,9 @@ rooms, devices, groups, policies and audit log.
 
 **Option B: several separate schools.** Install SMP once per school, each with its own
 server, database, domain controller and DNS. The installs do not talk to each other.
-Each has its own administrators, updates, certificate and backups.
+Each has its own administrators, updates, certificate and backups. A provider hosting
+many schools: that is the territory of the sibling project; for your own several schools
+see [docs/hosting.md](../../docs/hosting.md) (one stack each, `tools/new-school.sh`).
 
 ## When something is down
 

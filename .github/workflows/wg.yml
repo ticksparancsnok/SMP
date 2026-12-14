@@ -2,11 +2,11 @@ name: Tunnel gateway checks
 
 # The device-tunnel gateway (wg/):
 # - ruleset: wg/tests/ruleset-test.sh, a dry run of nft-ruleset.sh against the golden rulesets
-#   and fixtures (one unit, two isolated units, refused input), first with the runner's sh, then
-#   inside the gateway image (busybox sh as in production, and `nft -c` on every ruleset);
-# - e2e: wg/tests/e2e.sh, real kernel WireGuard in docker: one gateway, PCs in two units and
-#   stub DCs and DNS sinkholes; peers.json is switched live (v1, v2, a peer or a unit removed, a
-#   refused file, back to v1) and packets check reachability and isolation at each step.
+#   and fixtures (one school, refused input), first with the runner's sh, then inside the
+#   gateway image (busybox sh as in production, and `nft -c` on every ruleset);
+# - e2e: wg/tests/e2e.sh, real kernel WireGuard in docker: one gateway, a PC, a stub DC and
+#   DNS sinkhole; peers.json is applied (v1), a v2 file is refused, v1 again, and packets check
+#   reachability at each step; a second gateway tests the LAN-mode DC.
 on:
   push:
     branches: [main, "v*"]

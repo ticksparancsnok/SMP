@@ -636,6 +636,18 @@ impl Client {
         self.post(path, body, timeout)
     }
 
+    /// A signed PUT of raw bytes (a synced file, capabilities/files; may be empty), answered with JSON.
+    /// The whole body is signed, so it's held in memory: only for small files.
+    pub fn put_bytes_json<R: DeserializeOwned>(&self, path: &str, body: &[u8], timeout: Duration) -> Result<R, ApiError> {
+        let resp = self.send("PUT", path, "application/octet-stream", &[], body, timeout)?;
+        resp.into_json::<R>().map_err(|e| ApiError::Transport(format!("bad response: {e}")))
+    }
+
+    /// A signed DELETE without a body; the answer's body (204: none) is ignored.
+    pub fn delete(&self, path: &str, timeout: Duration) -> Result<(), ApiError> {
+        self.send("DELETE", path, "application/octet-stream", &[], &[], timeout).map(|_| ())
+    }
+
     fn post<B: Serialize, R: DeserializeOwned>(&self, path: &str, body: &B, timeout: Duration) -> Result<R, ApiError> {
         let raw = serde_json::to_vec(body).map_err(|e| ApiError::Transport(e.to_string()))?;
         let resp = self.send("POST", path, "application/json", &[], &raw, timeout)?;

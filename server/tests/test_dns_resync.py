@@ -14,7 +14,6 @@ import pytest
 from sqlalchemy import delete
 
 from smp.core import db
-from smp.core.config import get_settings
 from smp.core.models import Organization
 from smp.modules.dns import DnsModule, api
 from smp.modules.dns.models import DnsBlocklistEntry
@@ -51,14 +50,13 @@ class FakeSinkhole:
 
 
 @pytest.fixture
-def sink(monkeypatch, tmp_path):
+def sink(monkeypatch):
     fake = FakeSinkhole()
     patched = SimpleNamespace(
         AsyncClient=lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(fake.handle), **kw),
         Timeout=httpx.Timeout, HTTPError=httpx.HTTPError,
     )
     monkeypatch.setattr(api, "httpx", patched)
-    monkeypatch.setattr(get_settings(), "dns_units_dir", str(tmp_path))
     api._pushed.clear()
     api._too_large.clear()
     return fake
@@ -103,14 +101,6 @@ async def test_after_a_server_restart_one_push_then_none(org, sink):
     assert sink.pushes == 2
     await api.resync_all()
     assert sink.pushes == 2
-
-
-async def test_a_sinkhole_that_is_not_ours_to_push_to_is_skipped(org, sink):
-    async with db.sessionmaker()() as s:
-        s.add(Organization(slug="school-b", name="B"))  # two units, neither with a sinkhole of its own
-        await s.commit()
-    await api.resync_all()
-    assert sink.pushes == 0 and sink.checks == 0
 
 
 async def test_one_failing_school_does_not_stop_the_loop(org, sink, monkeypatch):
@@ -167,29 +157,3 @@ async def test_a_slow_sinkhole_does_not_hold_up_list_edits(admin, org, monkeypat
     release.set()
     await asyncio.wait_for(asyncio.gather(*list(api._running)), 5)
     assert calls == [org.id, org.id] and not api._running and not api._waiting
-
-
-async def test_one_slow_sinkhole_does_not_hold_up_the_others(org, sink, monkeypatch, tmp_path):
-    """resync_all looks at the units side by side: a sinkhole that hangs delays only its own unit."""
-    async with db.sessionmaker()() as s:
-        b = Organization(slug="school-b", name="B")
-        s.add(b)
-        await s.commit()
-    for slug in ("default", "school-b"):
-        (tmp_path / slug).mkdir()
-        (tmp_path / slug / "dns-sync-token").write_text("t\n")
-    other_pushed = asyncio.Event()
-
-    async def state(target):
-        if "-default:" in target.url:  # the oldest unit, looked at first: hangs until the other one was dealt with
-            await other_pushed.wait()
-        return (-1, 0, "hu", ())
-
-    async def push(org_id) -> None:
-        if org_id == b.id:
-            other_pushed.set()
-
-    monkeypatch.setattr(api, "sinkhole_state", state)
-    monkeypatch.setattr(api, "sync_org", push)
-    await asyncio.wait_for(api.resync_all(), 5)  # one unit at a time would never finish
-    assert other_pushed.is_set()

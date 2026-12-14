@@ -131,6 +131,19 @@ export const auditActionLabel = (code: string) =>
   // domainjoin.<state> comes straight from the PC's report: the Devices page's wording for that state
   tOr(`audit.action.${code}`, code.startsWith('domainjoin.') ? tOr(`devices.join.${code.slice(11)}`, code) : code)
 
+/** A size for people, in the UI language: 0 B, 512 B, 1.5 KB, 23 MB (1 KB = 1024 bytes, like Windows). */
+export function fmtBytes(bytes: number): string {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let value = Math.max(0, bytes)
+  let i = 0
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024
+    i++
+  }
+  const digits = i === 0 || value >= 100 ? 0 : 1
+  return `${value.toLocaleString(intlLocale(), { maximumFractionDigits: digits })} ${units[i]}`
+}
+
 export function fmtTime(d: Date): string {
   return d.toLocaleTimeString(intlLocale())
 }

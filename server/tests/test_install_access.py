@@ -427,14 +427,6 @@ def test_no_dc_writes_no_secret(fresh: Path) -> None:
     assert r.returncode == 0 and not (fresh / "secrets").exists()
 
 
-def test_several_schools_never_asks_dc_lan_access(fresh: Path) -> None:
-    # yes to the DC, Enter for the domain and NetBIOS defaults; a LAN-access question would eat a missing answer and die
-    r = run(fresh, 'ACC_MODE=online ACC_HOST=s.example.org UNITS_BASE=example.org\ndc_ask && echo "LAN=$DC_LAN IP=$DC_IP"', ["y", "", ""])
-    assert r.returncode == 0, r.stderr
-    assert "Who on the school network" not in r.stdout
-    assert "LAN=off IP=10.77." in r.stdout
-
-
 def test_single_school_online_still_asks_dc_lan_access(fresh: Path) -> None:
     r = run(fresh, 'ACC_MODE=online ACC_HOST=s.example.org\ndc_ask && echo "LAN=$DC_LAN"', ["y", "", "", ""])
     assert r.returncode == 0, r.stderr
@@ -446,16 +438,15 @@ EXT_FLOW = 'ACC_MODE={mode} ACC_HOST=smp.iskola.hu {extra}\ndc_ask && echo "EXT=
 
 
 def ext_answers(ca: str = "", password: str = "s3cret pw") -> list[str]:
-    # mode 2, domain, IP, encryption (Enter = ldaps), host name, CA, account, password
-    return ["2", "School.LAN", "192.168.1.10", "", "DC1.school.lan", ca, "smp-read@school.lan", password]
+    # mode 2, domain, IP, encryption (Enter = ldaps), host name, CA, account, password, student group, staff group
+    return ["2", "School.LAN", "192.168.1.10", "", "DC1.school.lan", ca, "smp-read@school.lan", password, "", ""]
 
 
 def test_external_dc_is_offered_only_for_local_and_hybrid(fresh: Path) -> None:
-    for mode, extra in (("online", ""), ("hybrid", "UNITS_BASE=iskola.hu")):
-        r = run(fresh, EXT_FLOW.format(mode=mode, extra=extra), ["2", "3"])  # 2 is refused and asked again, 3 = no DC
-        assert r.returncode == 0, r.stderr
-        assert "an external domain controller is for" in r.stdout and "EXT=no ON=no" in r.stdout
-        assert "EXTERNAL" not in r.stdout
+    r = run(fresh, EXT_FLOW.format(mode="online", extra=""), ["2", "3"])  # 2 is refused and asked again, 3 = no DC
+    assert r.returncode == 0, r.stderr
+    assert "an external domain controller is for" in r.stdout and "EXT=no ON=no" in r.stdout
+    assert "EXTERNAL" not in r.stdout
     r = run(fresh, EXT_FLOW.format(mode="hybrid", extra=""), ["3"])
     assert "EXTERNAL domain controller" in r.stdout
 
@@ -505,12 +496,14 @@ def test_external_dc_refuses_a_bad_ca_and_asks_again(fresh: Path) -> None:
 
 
 def test_external_dc_asks_again_on_bad_input(fresh: Path) -> None:
-    answers = ["2", "school", "School.LAN", "10.0.0.999", "192.168.1.10", "tls", "ldaps", "1.2.3.4", "dc1.school.lan", "", "a|b", "smp-read", "pw"]
+    answers = ["2", "school", "School.LAN", "10.0.0.999", "192.168.1.10", "tls", "ldaps", "1.2.3.4", "dc1.school.lan", "", "a|b", "smp-read", "pw", "Stu|dents", "Students", ""]
     r = run(fresh, EXT_FLOW.format(mode="local", extra=""), answers)
     assert r.returncode == 0, r.stderr
     for text in ("not a valid domain name: school", "not an IPv4 address: 10.0.0.999", "type ldaps or starttls", "not a valid host name: 1.2.3.4", "can't hold"):
         assert text in r.stdout
     assert env_of(fresh)["SMP_EXT_DC_BIND_USER"] == "smp-read"
+    env = env_of(fresh)
+    assert env["SMP_EXT_DC_STUDENT_GROUP"] == "Students" and "SMP_EXT_DC_STAFF_GROUP" not in env  # empty = not written
 
 
 def test_dot_local_domain_is_accepted_for_external_but_not_for_samba(fresh: Path) -> None:
@@ -547,6 +540,81 @@ def test_answers_external_dc(fresh: Path) -> None:
     assert env["SMP_EXT_DC_URL"] == "ldap://192.168.1.10" and env["SMP_DC_MODE"] == "external"
     assert (fresh / "secrets" / "ext_dc" / "bind_password").read_text() == "pw-1"
     assert "pw-1" not in r.stdout and "SMP_EXT_DC_BIND_PASSWORD, not shown" in r.stdout
+    assert "SMP_EXT_DC_STUDENT_GROUP" not in env  # optional: absent = empty
+
+
+def test_answers_external_dc_groups(fresh: Path) -> None:
+    r = answers_flow(fresh, [*EXT_KEYS, "SMP_EXT_DC_STUDENT_GROUP=Students", "SMP_EXT_DC_STAFF_GROUP=CN=Staff,OU=Groups,DC=school,DC=lan"])
+    assert r.returncode == 0, r.stderr
+    env = env_of(fresh)
+    assert env["SMP_EXT_DC_STUDENT_GROUP"] == "Students" and env["SMP_EXT_DC_STAFF_GROUP"] == "CN=Staff,OU=Groups,DC=school,DC=lan"
+
+
+JOIN_OU = "OU=SMP Computers,DC=school,DC=lan"
+JOIN_FILE = "docker-compose.yml:docker-compose.ext-dc.yml:docker-compose.ext-join.yml"
+
+
+def test_external_dc_join_yes_writes_the_switch_the_ou_and_the_compose_file(fresh: Path) -> None:
+    r = run(fresh, EXT_FLOW.format(mode="local", extra=""), [*ext_answers(password="hunter2-pw"), "y", JOIN_OU])
+    assert r.returncode == 0, r.stderr
+    env = env_of(fresh)
+    assert env["SMP_EXT_DC_JOIN"] == "on" and env["SMP_EXT_DC_COMPUTERS_OU"] == JOIN_OU
+    assert env["COMPOSE_FILE"] == JOIN_FILE
+    assert "docs/domain-controller.md" in r.stdout and "Protected Users" in r.stdout
+    assert "SMP never changes this domain" not in r.stdout
+    assert "hunter2-pw" not in r.stdout + r.stderr + (fresh / ".env").read_text()
+
+
+def test_external_dc_join_no_or_unanswered_leaves_the_helper_out(fresh: Path) -> None:
+    for extra in (["n"], []):  # an ended stdin is the default, no
+        r = run(fresh, EXT_FLOW.format(mode="local", extra=""), [*ext_answers(), *extra])
+        assert r.returncode == 0, r.stderr
+        env = env_of(fresh)
+        assert env["SMP_EXT_DC_JOIN"] == "off" and "SMP_EXT_DC_COMPUTERS_OU" not in env
+        assert env["COMPOSE_FILE"] == "docker-compose.yml:docker-compose.ext-dc.yml"
+        assert "SMP never changes this domain" in r.stdout
+
+
+def test_external_dc_join_switching_off_removes_the_override(fresh: Path) -> None:
+    with (fresh / ".env").open("a") as f:
+        f.write(f"COMPOSE_FILE={JOIN_FILE}\nSMP_EXT_DC_JOIN=on\nSMP_EXT_DC_COMPUTERS_OU={JOIN_OU}\n")
+    r = run(fresh, EXT_FLOW.format(mode="local", extra=""), [*ext_answers(), "n"])
+    assert r.returncode == 0, r.stderr
+    env = env_of(fresh)
+    assert env["COMPOSE_FILE"] == "docker-compose.yml:docker-compose.ext-dc.yml" and env["SMP_EXT_DC_JOIN"] == "off"
+    r = run(fresh, EXT_FLOW.format(mode="local", extra=""), [*ext_answers(), "y", JOIN_OU])
+    assert env_of(fresh)["COMPOSE_FILE"] == JOIN_FILE  # and on again, once
+
+
+def test_external_dc_join_refuses_a_bad_ou_and_asks_again(fresh: Path) -> None:
+    bad = ["", "Computers,DC=school,DC=lan", "OU=SMP Computers", "CN=Computers,DC=school,DC=lan", "OU=A|B,DC=school,DC=lan",
+           "OU=A&B,DC=school,DC=lan", "OU=A\\B,DC=school,DC=lan", "OU=A$B,DC=school,DC=lan", "OU=A#B,DC=school,DC=lan",
+           'OU=A"B,DC=school,DC=lan', "OU=A'B,DC=school,DC=lan", "OU=A`B,DC=school,DC=lan"]
+    good = "ou=SMP Computers,dc=school,dc=lan"  # case does not matter; written as typed
+    r = run(fresh, EXT_FLOW.format(mode="local", extra=""), [*ext_answers(), "y", *bad, good])
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.count("can't hold") == 8 and r.stdout.count("a full DN of an OU is needed") == 4
+    assert env_of(fresh)["SMP_EXT_DC_COMPUTERS_OU"] == good
+
+
+def test_answers_external_dc_join(fresh: Path) -> None:
+    r = answers_flow(fresh, [*EXT_KEYS, "SMP_EXT_DC_JOIN=yes", f"SMP_EXT_DC_COMPUTERS_OU={JOIN_OU}"])
+    assert r.returncode == 0, r.stderr
+    env = env_of(fresh)
+    assert env["SMP_EXT_DC_JOIN"] == "on" and env["SMP_EXT_DC_COMPUTERS_OU"] == JOIN_OU and env["COMPOSE_FILE"] == JOIN_FILE
+    assert "pw-1" not in r.stdout + r.stderr
+
+
+def test_answers_external_dc_join_off_by_default_and_errors(fresh: Path) -> None:
+    r = answers_flow(fresh, EXT_KEYS)  # absent = no, the OU is never asked
+    assert r.returncode == 0, r.stderr
+    assert env_of(fresh)["SMP_EXT_DC_JOIN"] == "off" and "SMP_EXT_DC_COMPUTERS_OU" not in env_of(fresh)
+    r = answers_flow(fresh, [*EXT_KEYS, "SMP_EXT_DC_JOIN=yes"])
+    assert r.returncode != 0 and "SMP_EXT_DC_COMPUTERS_OU is missing" in r.stderr
+    r = answers_flow(fresh, [*EXT_KEYS, "SMP_EXT_DC_JOIN=yes", "SMP_EXT_DC_COMPUTERS_OU=OU=a|b,DC=school,DC=lan"])
+    assert r.returncode != 0 and "was refused" in r.stderr
+    r = answers_flow(fresh, [*EXT_KEYS, "SMP_EXT_DC_JOIN=maybe"])
+    assert r.returncode != 0 and "SMP_EXT_DC_JOIN must be yes or no" in r.stderr
 
 
 def test_answers_external_dc_refused_in_online_mode_and_with_a_missing_key(fresh: Path) -> None:

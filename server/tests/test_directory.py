@@ -97,12 +97,11 @@ class Sim:
         self.mapping: dict[tuple[str, str], MapEntry] = {}
         self.now = NOW
         self.retention = 30
-        self.elsewhere: dict[str, str] = {}  # objectGUID -> the other unit (same domain) that has it mapped
 
     def run(self, only: set[uuid.UUID] | None = None) -> Outcome:
         self.dc.clear_writes()
         out = _work(self.dc.info, self.snap, self.mapping, STAFF_ROLES, self.retention,
-                    {str(u) for u in only} if only is not None else None, self.now, elsewhere=self.elsewhere)
+                    {str(u) for u in only} if only is not None else None, self.now)
         self.mapping = {k: m for k, m in self.mapping.items() if not m.drop}
         return out
 
@@ -538,6 +537,60 @@ def test_user_delete_disables_renames_and_moves_to_disabled(dc):
     sim.snap.users.append(su("anna", "student", display="Anna Second"))
     sim.clean()
     assert dc.find("anna")[0] == f"CN=Anna Second,{STUDENTS}"
+
+
+def test_a_group_deleted_and_recreated_with_the_same_name_in_one_sync_has_no_clash(dc):
+    sim = Sim(dc, school())
+    sim.clean()
+    old = sim.snap.groups[0]
+    sim.snap.groups = [SGroup(uuid.uuid4(), old.name, old.description, old.created_at, old.member_ids)]
+    sim.clean()  # no "already exists": the old group is deleted before the new one is made
+    assert sim.snap.groups[0].id != old.id
+    cn = f"CN=10.B,OU=Groups,{SMP_OU}"
+    assert [dn for dn in dc.entries(GROUPS) if dn.startswith("CN=10.B,")] == [cn]
+    assert dc.members(naming.class_group_sam(sim.snap.groups[0].id)) == {f"CN=Anna Kiss,{STUDENTS}", f"CN=Bela Nagy,{STUDENTS}"}
+    assert sim.run().total_writes == 0
+
+
+def test_a_user_deleted_and_recreated_with_the_same_name_in_one_sync_has_no_clash(dc):
+    sim = Sim(dc, school())
+    sim.clean()
+    old = sim.user("anna")
+    new = su("anna", "student", display="Anna Kiss")
+    sim.snap.users = [new if u.id == old.id else u for u in sim.snap.users]
+    sim.snap.groups = [SGroup(g.id, g.name, g.description, g.created_at, (g.member_ids - {old.id}) | {new.id}) for g in sim.snap.groups]
+    sim.clean()
+    assert dc.find("anna")[0] == f"CN=Anna Kiss,{STUDENTS}"
+    assert dc.has(f"CN={naming.deleted_sam(str(old.id))},{DISABLED}")
+    assert dc.members(naming.class_group_sam(sim.snap.groups[0].id)) == {f"CN=Anna Kiss,{STUDENTS}", f"CN=Bela Nagy,{STUDENTS}"}
+    assert sim.run().total_writes == 0
+
+
+def test_a_building_deleted_and_recreated_with_the_same_name_in_one_sync_has_no_clash(dc):
+    sim = Sim(dc, school())
+    sim.clean()
+    old = next(b for b in sim.snap.buildings if b.name == "Main")
+    new = SBuilding(uuid.uuid4(), "Main", old.created_at)
+    sim.snap.buildings = [new if b.id == old.id else b for b in sim.snap.buildings]
+    sim.snap.rooms = [SRoom(r.id, r.name, new.id, r.created_at) if r.building_id == old.id else r for r in sim.snap.rooms]
+    sim.snap.users = [su("vezeto", ("manager", None, new.id)) if u.username == "vezeto" else u for u in sim.snap.users]
+    sim.clean()
+    assert dc.has(f"OU=Lab 1,OU=Main,{COMPUTERS}") and len([d for d in dc.entries(COMPUTERS) if d.startswith("OU=Main")]) == 1
+    assert sim.run().total_writes == 0
+
+
+@pytest.mark.parametrize("new_first", [True, False])
+def test_a_new_building_takes_the_name_another_one_gives_up_in_the_same_sync(dc, new_first):
+    sim = Sim(dc, school())
+    sim.clean()
+    old = next(b for b in sim.snap.buildings if b.name == "Main")
+    renamed, new = SBuilding(old.id, "Old", old.created_at), SBuilding(uuid.uuid4(), "Main", old.created_at)
+    rest = [b for b in sim.snap.buildings if b.id != old.id]
+    sim.snap.buildings = [new, renamed, *rest] if new_first else [renamed, *rest, new]
+    out = sim.clean()
+    assert out.warnings == []
+    assert dc.has(f"OU=Lab 1,OU=Old,{COMPUTERS}") and dc.has(f"OU=Main,{COMPUTERS}")
+    assert sim.run().total_writes == 0
 
 
 def test_purge_after_the_retention_period(dc):
@@ -1433,28 +1486,6 @@ def test_a_working_account_keeps_its_name_when_an_older_user_is_renamed_to_it(dc
     assert dc.has(newer_dn) and sim.entry("user", newer.id).dn == newer_dn
     assert sim.entry("user", older.id).dn.startswith("CN=kiss anna (")
     assert sim.run().total_writes == 0
-
-
-# --------------------------------------------------------------------------- two units in one domain
-
-
-def test_an_account_another_unit_has_mapped_is_never_adopted(dc):
-    sim = Sim(dc, school())
-    sim.clean()
-    theirs = dc.find("anna")[0]  # as if unit B's sync had made it: the same domain, the same OU=SMP
-    their_guid = parse_guid(dc.raw(theirs)["objectGUID"][0])
-    ours = Sim(dc, Snapshot([su("anna", display="Anna Masik")]))
-    ours.elsewhere = {their_guid: "b"}
-    before = dc.entries()[theirs]
-    out = ours.run()
-    assert [e.message for e in out.errors] == [
-        "user 'anna': the logon name anna is an account of unit 'b' (the two units share the domain); not taken over"]
-    assert ("user", str(ours.snap.users[0].id)) not in ours.mapping and dc.entries()[theirs] == before
-    assert not [w for w in dc.writes if norm_dn(w[1]) == norm_dn(theirs)]
-    # an object both units have mapped already (from before) is left as it was, and named in the warnings
-    ours.mapping[("user", str(ours.snap.users[0].id))] = MapEntry("user", str(ours.snap.users[0].id), their_guid, None, "anna", theirs)
-    out = ours.run()
-    assert any("managed by unit 'b' too" in w and "anna" in w for w in out.warnings)
 
 
 # --------------------------------------------------------------------------- a computer account taken over by a replacement

@@ -24,12 +24,14 @@
 #    challenge, and reports success or failure, but NEVER installs it: a staging certificate
 #    is untrusted, and PCs that are already enrolled would refuse the server (they pin the
 #    certificate they saw and trust OS-trusted ones, nothing else). Set it to 0 for the real one.
-#  - Several units on one stack (hosted, `*.smp.tools`): SMP_CERT_NAMES lists the names the
+#  - Extra or wildcard names (e.g. `*.smp.tools`): SMP_CERT_NAMES lists the names the
 #    certificate covers, comma or space separated, e.g. `*.smp.tools,smp.tools`. A wildcard
 #    (`*.base.tld`, one label deep; it does not cover `base.tld` itself) works because this
 #    service only uses the DNS-01 challenge. Empty (the default): just SMP_PUBLIC_HOSTNAME,
 #    exactly as before. The first name is the certificate's main name and names its files in
 #    nginx/certs/acme/certificates/ (`*` becomes `_`). Changing the list issues a new certificate.
+#  - lego v5: a state written by lego v4 (account key in accounts/<CA>/<email>/keys/) is moved to
+#    v5's layout once, with `lego migrate`, so the same Let's Encrypt account is kept.
 #  - Tests/troubleshooting: SMP_ACME_ONCE=1 does one cycle and exits (its exit status is
 #    the result); SMP_ACME_LEGO overrides the lego binary.
 set -eu
@@ -109,14 +111,26 @@ chmod 700 "$state"
 lineage=$state/certificates/$(printf '%s' "$main" | sed 's/\*/_/g')
 namesfile=$state/names  # the names the lineage was issued for (a lineage without it: the main name only)
 
-# lego with the common options. Runs in the background so SIGTERM (docker stop) works.
+# `lego run` with the common options: it issues, or with --renew-* renews. Runs in the background
+# so SIGTERM (docker stop) works. disable-rns: wait for Cloudflare's own name servers only, as lego v4
+# did; the host's resolver (a school's DNS, a caching 1.1.1.1) may serve the old TXT record for minutes.
 trap 'say "stopping"; exit 0' TERM INT
 run_lego() {
     # shellcheck disable=SC2086  # $domain_args is split on purpose (globbing is off: set -f)
-    "$lego" --path "$state" --server "$server" --email "$email" --accept-tos \
-        $domain_args --dns cloudflare --key-type ec256 "$@" &
+    "$lego" run --path "$state" --server "$server" --email "$email" --accept-tos \
+        $domain_args --dns cloudflare --dns.propagation.disable-rns --key-type ec256 "$@" &
     wait $!
 }
+
+# A lego v4 state: move it to v5's layout (same account, same certificate files). migrate asks
+# for a Y and writes a .yml note into its working directory: run it in the tmpfs, drop the note.
+if find "$state/accounts" -path '*/keys/*.key' 2>/dev/null | grep -q .; then
+    say "moving the ACME state in nginx/certs/$(basename "$state")/ to lego v5's layout"
+    mkdir -p /run/acme/migrate
+    (cd /run/acme/migrate && echo Y | "$lego" migrate --path "$state") \
+        || say "WARNING: lego migrate failed; lego v5 registers a new Let's Encrypt account instead" >&2
+    rm -rf /run/acme/migrate
+fi
 
 # Copy the lineage to nginx/certs/ when it differs from what is there. Temp files in the
 # same directory, so each rename is atomic and the pair is swapped back to back.
@@ -141,14 +155,14 @@ cycle() {
     [ ! -s "$namesfile" ] || stored=$(cat "$namesfile")
     if [ -s "$lineage.crt" ] && [ -s "$lineage.key" ] && [ "$stored" != "$names" ]; then
         say "SMP_CERT_NAMES changed ($stored -> $names): requesting a new certificate"
-        run_lego run || return 1
+        run_lego --renew-force --no-random-sleep || return 1
         printf '%s' "$names" > "$namesfile"
     elif [ -s "$lineage.crt" ] && [ -s "$lineage.key" ]; then
         say "checking whether the certificate for $names needs renewing"
-        run_lego renew --days 30 || return 1
+        run_lego --renew-days 30 || return 1
     else
         say "no certificate for $names yet: requesting one from Let's Encrypt (DNS-01 via Cloudflare, this takes a minute or two)"
-        run_lego run || return 1
+        run_lego || return 1
         printf '%s' "$names" > "$namesfile"
     fi
     [ -s "$lineage.crt" ] && [ -s "$lineage.key" ] || { say "lego produced no certificate"; return 1; }

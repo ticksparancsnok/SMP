@@ -7,8 +7,7 @@
 Everything about roles that is not a permission list lives here as data, so no code
 needs `if role == "manager"`. The hierarchy it describes:
 
-    Organization (the "unit" of the product; later several units per instance, each
-    on its own subdomain) -> Building -> Room -> Device
+    Organization (the school: one per install) -> Building -> Room -> Device
 
     role          rank  assignable at         inherits     may grant
     admin          100  org                   -            every role

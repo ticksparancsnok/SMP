@@ -273,6 +273,12 @@ async def test_signatures_are_enforced(app, admin):
         assert (await c.get("/api/v1/users", headers=agent.headers("/api/v1/users", b""))).status_code == 401
 
 
+async def test_join_ignores_the_org_an_old_agent_sends(app, admin):
+    agent = FakeAgent(app)
+    r = await agent.post("/api/v1/agent/join", {"public_key": agent.public_key, "hostname": "X", "org": "no-such-school"})
+    assert r.status_code == 200 and r.json()["status"] == "pending"
+
+
 async def test_join_must_be_signed_by_the_registered_key(app, admin):
     agent = FakeAgent(app)
     body = {"public_key": agent.public_key, "hostname": "X"}

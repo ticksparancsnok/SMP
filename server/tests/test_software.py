@@ -502,13 +502,12 @@ class _Body:
 
 async def _other_school(content: bytes):
     """A second school with an uploaded installer and a package using it: (org, package).
-    With two schools, a request's Host picks one: the test client's "test" stays the first's."""
+    The test client stays in the first school (the oldest)."""
     from smp.core.models import Organization
     from smp.modules.software.models import SoftwarePackage
 
     async with db.sessionmaker()() as s:
-        await s.execute(update(Organization).values(hostname="test"))
-        b = Organization(slug="school-b", name="School B", hostname="b.test")
+        b = Organization(slug="school-b", name="School B")
         s.add(b)
         await s.flush()
         got = await storage.receive(_Body(content), "b.msi", b.id)

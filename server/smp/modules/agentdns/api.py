@@ -80,14 +80,14 @@ async def query(request: Request) -> Response:
         raise AppError(status.HTTP_400_BAD_REQUEST, "agentdns.bad_query", str(e)) from None
     answer = None
     if entry.unfiltered is not None:  # a staff PC: the unfiltered upstream, the filtered path when that fails
-        answer = await proxy.resolve_unfiltered(entry.unfiltered, body, entry.org_id)
+        answer = await proxy.resolve_unfiltered(entry.unfiltered, body)
     if answer is None:  # not unfiltered (or the unfiltered path failed): allow-only (never for staff), the extra block list of its place, then the sinkhole
         if entry.allow_only is not None and entry.unfiltered is None:
             answer = blocked_answer(body, entry.allow_only, allow_only=True)
         if answer is None and entry.extra_block:
             answer = blocked_answer(body, entry.extra_block)
     if answer is None:
-        answer = await proxy.resolve(entry.upstream, body, entry.org_id)
+        answer = await proxy.resolve(entry.upstream, body)
     return Response(answer, media_type=CONTENT_TYPE, headers={"Cache-Control": "no-store"})
 
 

@@ -43,12 +43,24 @@ name is safe to use). The temporary savefile (it holds the machine password) liv
 mode-700 directory on tmpfs and is deleted right after it is read. Results the server never
 collected are deleted after 15 minutes. Nothing secret is ever logged: one line per request.
 
+External mode (`serve-external`, a separate container of the same image): the same queue and results, but the
+accounts are made on the school's own Windows domain controller. The bind account (a UPN, member of Protected
+Users: no NTLM, so Kerberos only) has delegated rights on ONE flat OU. `net` and the LDAPS connection both use
+Kerberos, the TLS peer is checked against the CA file and name. Settings come from the environment:
+SMP_AD_DOMAIN, SMP_DC_IP, SMP_EXT_DC_TLS_NAME, SMP_EXT_DC_CA_FILE (empty: the system's CAs),
+SMP_EXT_DC_BIND_USER, SMP_EXT_DC_BIND_PASSWORD_FILE (read again for every job), SMP_EXT_DC_COMPUTERS_OU,
+SMP_DC_JOBS_DIR. Requests must name that OU or one below it. krb5.conf, smb.conf, the credential cache and the
+savefile live in /run/smp (tmpfs). <jobs>/ext-info.json = {"domain", "netbios", "computers_ou"} (the NetBIOS name
+is read from CN=Partitions, never guessed) is written atomically once it is known and whenever it changes.
+
 Usage:
     dc-jobs.py serve <domain> <netbios>   forever (set up the directories, then poll every 2 s)
+    dc-jobs.py serve-external             the same against an external Windows DC (see above)
     dc-jobs.py selftest                   offline checks of the validation (no Samba needed)
 """
 
 import base64
+import ipaddress
 import json
 import os
 import re
@@ -59,6 +71,9 @@ import sys
 import tempfile
 import time
 import unicodedata
+from typing import Any
+
+EXT: dict[str, str] = {}   # external mode: the settings of load_ext_config(), filled by serve_external(); empty = the Samba DC
 
 JOBS_DIR = os.environ.get("SMP_DC_JOBS_DIR", "/dc-jobs")
 SHARE_DIR = os.environ.get("SMP_DC_SHARE_DIR", "/dc-share")
@@ -72,6 +87,9 @@ NET_TIMEOUT = 120
 MAX_REQUEST_BYTES = 4096
 MAX_RDN_VALUE = 64           # AD's limit for an OU name
 MAX_DEPTH = 8                # OUs below OU=Computers,OU=SMP
+EXT_RUN_DIR = "/run/smp"     # tmpfs of the external container
+EXT_INFO_RETRY = 30          # seconds between tries to read the NetBIOS name
+EXT_INFO_REFRESH = 600       # seconds between re-reads once it is known
 
 ID_RE = re.compile(r"^[a-f0-9]{32}$")
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # a bad id still gets a result when its file name is this plain
@@ -80,6 +98,9 @@ SID_RE = re.compile(r"^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$")
 OWNER_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 TAG_ATTR = "adminDescription"   # not shown in ADUC's General tab; the directory sync writes only description
 TAG_PREFIX = "smp-device:"
+NETBIOS_RE = re.compile(r"^[A-Za-z0-9._ -]{1,15}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
+USER_RE = re.compile(r"^[^\s%@/\\\x00-\x1f\x7f]{1,64}(@[A-Za-z0-9.-]{1,253})?$")
 
 
 def log(msg):
@@ -200,11 +221,23 @@ def format_dn(rdns):
     return ",".join(a.upper() + "=" + escape_value(v) for a, v in rdns)
 
 
+def computers_root(base_dn):
+    """The RDNs (leaf first) every request's OU must equal or lie below: OU=Computers,OU=SMP,<base_dn>, in external
+    mode the one configured OU (SMP_EXT_DC_COMPUTERS_OU)."""
+    if EXT:
+        return parse_dn(EXT["ou"])
+    return [("ou", "Computers"), ("ou", "SMP")] + parse_dn(base_dn)
+
+
+def root_text():
+    return EXT["ou"] if EXT else "OU=Computers,OU=SMP"
+
+
 def computers_ou(ou_dn, base_dn):
     """Validate a request's ou_dn: it must be OU=Computers,OU=SMP,<base_dn> or an OU tree
     below it (every extra RDN an OU, at most MAX_DEPTH of them; compared RDN by RDN, case
     insensitive). Returns the canonical DN text, else raises ValueError."""
-    fixed = [("ou", "Computers"), ("ou", "SMP")] + parse_dn(base_dn)
+    fixed = computers_root(base_dn)
     got = parse_dn(ou_dn)
     if len(got) < len(fixed) or len(got) > len(fixed) + MAX_DEPTH:
         raise ValueError("not below OU=Computers,OU=SMP")
@@ -235,7 +268,7 @@ def parse_request(raw, base_dn):
     try:
         ou_canon = computers_ou(ou, base_dn)
     except ValueError:
-        raise ValueError("ou_dn is not OU=Computers,OU=SMP or an OU below it") from None
+        raise ValueError(f"ou_dn is not {root_text()} or an OU below it") from None
     reuse = doc.get("reuse", False)
     if not isinstance(reuse, bool):
         raise ValueError("reuse must be true or false")
@@ -260,6 +293,8 @@ def proven(account_sid, account_tag, expect_sid, owner):
 
 
 def open_samdb():
+    if EXT:
+        return open_remote_samdb()
     from samba.auth import system_session
     from samba.param import LoadParm
     from samba.samdb import SamDB
@@ -350,12 +385,12 @@ def failure(e):
 
 
 def under_computers(dn_text, base_dn):
-    """True when the (existing, Samba-formatted) DN lies below OU=Computers,OU=SMP."""
+    """True when the (existing, Samba-formatted) DN lies below OU=Computers,OU=SMP (external mode: the configured OU)."""
     try:
         got = parse_dn(dn_text)
     except ValueError:
         return False
-    fixed = [("ou", "Computers"), ("ou", "SMP")] + parse_dn(base_dn)
+    fixed = computers_root(base_dn)
     if len(got) <= len(fixed):
         return False
     tail = got[len(got) - len(fixed) :]
@@ -378,13 +413,17 @@ def run_net(domain, netbios, name, ou_canon, reuse, password, savefile):
         "domain=" + realm,
         "machine_name=" + name,
         "machine_account_ou=" + ou_canon,
-        "dcname=dc." + domain,
+        "dcname=" + (EXT["tls_name"] if EXT else "dc." + domain),
         "savefile=" + savefile,
     ]
     if reuse:
         cmd.append("reuse")
-    cmd += ["-U", f"{SYNC_USER}@{domain}"]
     env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "PASSWD": password}
+    if EXT:   # the bind account is in Protected Users: no NTLM, Kerberos or nothing
+        cmd += ["-s", EXT["smb_conf"], "-U", EXT["principal"], "--use-kerberos=required"]
+        env.update(KRB5_CONFIG=EXT["krb5_conf"], KRB5CCNAME=EXT["ccache"])
+    else:
+        cmd += ["-U", f"{SYNC_USER}@{domain}"]
     try:
         p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=NET_TIMEOUT, check=False)
@@ -392,6 +431,8 @@ def run_net(domain, netbios, name, ou_canon, reuse, password, savefile):
         raise RuntimeError("provisioning timed out") from None
     out = p.stdout.decode("utf-8", "replace").replace(password, "***")
     if p.returncode != 0:
+        if EXT and bind_reason(out):
+            raise RuntimeError(bind_reason(out))
         raise RuntimeError("provisioning failed: " + one_line(out))
 
 
@@ -411,7 +452,7 @@ def provision(domain, netbios, name, ou_canon, reuse, work_root, expect_sid=None
         if existing:
             dn, classes = existing[0]
             if len(existing) != 1 or "computer" not in classes or not under_computers(dn, base_dn):
-                return {"ok": False, "error": f"an account named {name}$ already exists outside OU=Computers,OU=SMP"}
+                return {"ok": False, "error": f"an account named {name}$ already exists outside {root_text()}"}
             account_sid, account_tag = sid_and_tag(samdb, dn)
             if not proven(account_sid, account_tag, expect_sid, owner):
                 return {"ok": False, "code": "name_taken",
@@ -425,8 +466,7 @@ def provision(domain, netbios, name, ou_canon, reuse, work_root, expect_sid=None
                 warnings.append(f"the account stays in {dn}: it could not be moved ({failure(e)})")
         elif reuse:
             reuse = False   # nothing to reuse: provision normally
-        with open(os.path.join(SHARE_DIR, "sync-password"), encoding="utf-8") as f:
-            password = f.read()
+        password = read_password()
         if not password:
             return {"ok": False, "error": "the sync account's password file is empty"}
         workdir = tempfile.mkdtemp(prefix="odj-", dir=work_root)
@@ -542,8 +582,8 @@ def samba_ready():
         return False
 
 
-def work_root():
-    for p in ("/dev/shm", "/run"):
+def work_root(candidates=("/dev/shm", "/run")):
+    for p in candidates:
         if os.path.isdir(p) and os.access(p, os.W_OK):
             d = os.path.join(p, "smp-dc-jobs")
             os.makedirs(d, mode=0o700, exist_ok=True)
@@ -559,7 +599,10 @@ def process_pending(domain, netbios, wroot):
     rfd = open_dir(rs)
     try:
         names = sorted(f for f in os.listdir(qfd) if not f.startswith("."))
-        if names and not samba_ready():
+        unreachable = False
+        if names and EXT:
+            unreachable = not ext_ready()   # answer the requests (the server shows the reason) instead of leaving them
+        elif names and not samba_ready():
             return
         base_dn = None
         for fname in names:
@@ -574,9 +617,11 @@ def process_pending(domain, netbios, wroot):
                     raise ValueError("invalid request id (32 lower-case hex digits)")
                 raw = read_request(qfd, fname)
                 if base_dn is None:
-                    base_dn = base_dn_of(open_samdb())
+                    base_dn = ext_base_dn() if EXT else base_dn_of(open_samdb())
                 name, ou, reuse, expect_sid, owner = parse_request(raw, base_dn)
                 machine = name
+                if unreachable:
+                    raise ValueError(f"the domain controller cannot be reached ({EXT['ip']}:636)")
                 result = provision(domain, netbios, name, ou, reuse, wroot, expect_sid, owner)
             except ValueError as e:
                 result = {"ok": False, "error": str(e)}
@@ -600,6 +645,267 @@ def process_pending(domain, netbios, wroot):
     finally:
         os.close(qfd)
         os.close(rfd)
+
+
+# ---- external DC (a school's own Windows domain controller) --------------------------
+
+
+def read_password():
+    """The password of the account `net` runs as: smp-sync's file (Samba mode, as it was) or the bind account's (external
+    mode: read again for every job, so a rotation applies at once; a trailing newline is not part of it)."""
+    if not EXT:
+        with open(os.path.join(SHARE_DIR, "sync-password"), encoding="utf-8") as f:
+            return f.read()
+    try:
+        with open(EXT["pw_file"], encoding="utf-8") as f:
+            password = f.read().rstrip("\r\n")
+    except (OSError, UnicodeDecodeError):
+        raise RuntimeError("the bind account's password file cannot be read") from None
+    if not password:
+        raise RuntimeError("the bind account's password file is empty")
+    return password
+
+
+def load_ext_config(env, run=EXT_RUN_DIR):
+    """The settings of external mode from the environment (see the module docstring). Raises ValueError (one line)."""
+    def need(key, rx=None):
+        v = env.get(key, "").strip()
+        if not v:
+            raise ValueError(f"{key} is not set")
+        if rx is not None and not rx.match(v):
+            raise ValueError(f"{key} is not valid")
+        return v
+
+    domain = need("SMP_AD_DOMAIN", HOST_RE).lower()
+    realm = domain.upper()
+    try:
+        ip = str(ipaddress.ip_address(need("SMP_DC_IP")))
+    except ValueError:
+        raise ValueError("SMP_DC_IP is not an IP address") from None
+    try:
+        ou = format_dn(parse_dn(need("SMP_EXT_DC_COMPUTERS_OU")))
+    except ValueError:
+        raise ValueError("SMP_EXT_DC_COMPUTERS_OU is not a valid DN") from None
+    ca = env.get("SMP_EXT_DC_CA_FILE", "").strip()
+    if re.search(r"[\x00-\x1f\x7f]", ca):
+        raise ValueError("SMP_EXT_DC_CA_FILE is not valid")
+    user = need("SMP_EXT_DC_BIND_USER", USER_RE)
+    # the realm is the domain's, whatever the UPN suffix says: Kerberos wants its case right (lsc.local -> LSC.LOCAL)
+    return {
+        "domain": domain, "realm": realm, "ip": ip, "ou": ou,
+        "tls_name": need("SMP_EXT_DC_TLS_NAME", HOST_RE).lower(),
+        "ca": ca or "/etc/ssl/certs/ca-certificates.crt",
+        "principal": user.split("@")[0] + "@" + realm,
+        "pw_file": need("SMP_EXT_DC_BIND_PASSWORD_FILE"),
+        "run": run,
+        "krb5_conf": os.path.join(run, "krb5.conf"), "smb_conf": os.path.join(run, "smb.conf"),
+        "ccache": "FILE:" + os.path.join(run, "krb5cc"),
+    }
+
+
+def krb5_conf_text(cfg):
+    return (
+        "[libdefaults]\n"
+        f"    default_realm = {cfg['realm']}\n"
+        "    dns_lookup_kdc = false\n"
+        "    dns_lookup_realm = false\n"
+        "    rdns = false\n"
+        "    udp_preference_limit = 1\n"   # AES tickets of a Protected Users member are large: TCP only
+        f"    default_ccache_name = {cfg['ccache']}\n"
+        "[realms]\n"
+        f"    {cfg['realm']} = {{\n"
+        f"        kdc = {cfg['ip']}\n"
+        "    }\n"
+        "[domain_realm]\n"
+        f"    .{cfg['domain']} = {cfg['realm']}\n"
+        f"    {cfg['domain']} = {cfg['realm']}\n"
+    )
+
+
+def smb_conf_text(cfg, netbios=None):
+    """smb.conf for `net` and the LDAPS connection: only the TLS check, the realm and writable directories (the root is
+    read-only)."""
+    d = os.path.join(cfg["run"], "samba")
+    lines = [
+        "[global]",
+        f"    realm = {cfg['realm']}",
+        "    security = ads",
+        "    name resolve order = host",
+        "    tls verify peer = ca_and_name",
+        f"    tls cafile = {cfg['ca']}",
+    ]
+    if netbios:
+        lines.insert(1, f"    workgroup = {netbios}")
+    lines += [f"    {k} = {d}/{v}" for k, v in (("lock directory", "lock"), ("state directory", "state"),
+              ("cache directory", "cache"), ("private dir", "private"), ("pid directory", "pid"),
+              ("ncalrpc dir", "ncalrpc"))]
+    return "\n".join(lines) + "\n"
+
+
+def write_ext_conf(cfg, netbios=None):
+    """krb5.conf and smb.conf (they hold no secret) in the tmpfs; the Samba directories they name."""
+    for sub in ("lock", "state", "cache", "private", "pid", "ncalrpc"):
+        os.makedirs(os.path.join(cfg["run"], "samba", sub), mode=0o700, exist_ok=True)
+    for path, text in ((cfg["krb5_conf"], krb5_conf_text(cfg)), (cfg["smb_conf"], smb_conf_text(cfg, netbios))):
+        write_file_atomic(path, text.encode("utf-8"), 0o644)
+
+
+def write_file_atomic(path, data, mode):
+    """Write PATH through a temporary dot file in the same directory and a rename."""
+    tmp = os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.{os.urandom(4).hex()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+    except BaseException:
+        os.close(fd)
+        os.unlink(tmp)
+        raise
+    os.close(fd)
+    os.rename(tmp, path)
+
+
+def ext_base_dn():
+    """The domain's base DN: the DC= RDNs at the end of the configured OU (no connection needed)."""
+    rdns = [r for r in parse_dn(EXT["ou"]) if r[0] == "dc"]
+    return format_dn(rdns)
+
+
+def ext_ready():
+    import socket
+
+    try:
+        with socket.create_connection((EXT["ip"], 636), timeout=3):
+            return True
+    except OSError:
+        return False
+
+
+def bind_reason(text):
+    """One line about why the bind account could not be used, from Samba's / Kerberos's own words; None when the text
+    says nothing of the kind (an access denied on the OU is a different problem)."""
+    t = text.lower()
+    if "clock skew" in t or "skew too great" in t or "ap_err_skew" in t:
+        return "clock skew: this host's time and the domain controller's differ too much for Kerberos"
+    if any(k in t for k in ("preauth", "pre-authentication", "logon_failure", "wrong_password", "account_locked",
+                            "account_disabled", "client_revoked", "client not found", "password_expired",
+                            "password_must_change", "account_restriction", "logon_type_not_granted")):
+        return "the bind account was refused: wrong password, locked, or not allowed"
+    if any(k in t for k in ("certificate", "gnutls", "ssl")):
+        return "the domain controller's TLS certificate was not accepted (check the CA file and the TLS name)"
+    if any(k in t for k in ("connection refused", "unable to open tcp", "no route", "timed out", "unreachable",
+                            "no_logon_servers", "failed to connect")):
+        return "the domain controller cannot be reached"
+    return None
+
+
+def open_remote_samdb():
+    """A SamDB on the external DC: LDAPS, Kerberos only, the TLS peer checked (smb.conf). Raises RuntimeError (one line)."""
+    password = read_password()
+    try:
+        from samba.auth import system_session
+        from samba.credentials import MUST_USE_KERBEROS, Credentials
+        from samba.param import LoadParm
+        from samba.samdb import SamDB
+
+        lp = LoadParm()
+        lp.load(EXT["smb_conf"])
+        creds = Credentials()
+        creds.guess(lp)
+        creds.set_username(EXT["principal"].split("@")[0])
+        creds.set_realm(EXT["realm"])
+        creds.set_password(password)
+        creds.set_kerberos_state(MUST_USE_KERBEROS)
+        return SamDB(url="ldaps://" + EXT["tls_name"], session_info=system_session(lp), credentials=creds, lp=lp)
+    except Exception as e:  # noqa: BLE001 - one safe line for the server
+        text = failure(e)
+        if type(e).__name__ == "LdbError" and e.args and e.args[0] == 49:   # LDB_ERR_INVALID_CREDENTIALS
+            text += " NT_STATUS_LOGON_FAILURE"
+        raise RuntimeError(bind_reason(text) or "the bind to the domain controller failed: " + text[:150]) from None
+
+
+def pick_netbios(entries, domain):
+    """[(dnsRoot, nETBIOSName), ...] of the partitions -> the NetBIOS name (upper case) of DOMAIN, or None. Never the
+    first entry: a forest may hold child domains."""
+    for root, nb in entries:
+        if root.casefold() == domain.casefold() and NETBIOS_RE.match(nb):
+            return nb.upper()
+    return None
+
+
+def read_netbios(samdb, domain):
+    import ldb
+
+    res = samdb.search(base=ldb.Dn(samdb, "CN=Partitions," + str(samdb.get_config_basedn())), scope=ldb.SCOPE_ONELEVEL,
+                       expression="(&(objectClass=crossRef)(nETBIOSName=*))", attrs=["dnsRoot", "nETBIOSName"])
+    return pick_netbios([(str(r), str(m["nETBIOSName"][0])) for m in res if "dnsRoot" in m for r in m["dnsRoot"]], domain)
+
+
+def ext_info(cfg, netbios):
+    return {"domain": cfg["domain"], "netbios": netbios, "computers_ou": cfg["ou"]}
+
+
+def refresh_ext_info(cfg, state):
+    """Read the NetBIOS name now and then; (re)write ext-info.json when it is new. Logs one line per distinct problem."""
+    now = time.monotonic()
+    if now < state["next"]:
+        return
+    state["next"] = now + EXT_INFO_RETRY
+    try:
+        if not ext_ready():
+            raise RuntimeError("the domain controller cannot be reached")
+        netbios = read_netbios(open_samdb(), cfg["domain"])
+        if netbios is None:
+            raise RuntimeError(f"no NetBIOS name for {cfg['domain']} in CN=Partitions")
+        info = ext_info(cfg, netbios)
+        if info != state["info"]:
+            write_file_atomic(os.path.join(JOBS_DIR, "ext-info.json"), json.dumps(info).encode("utf-8"), 0o644)
+            write_ext_conf(cfg, netbios)
+            state["info"] = info
+            log(f"ext-info.json written (NetBIOS name {netbios})")
+        state["next"] = now + EXT_INFO_REFRESH
+        state["msg"] = None
+    except Exception as e:  # noqa: BLE001
+        msg = str(e)[:200] if isinstance(e, RuntimeError) else failure(e)
+        if msg != state["msg"]:
+            log("cannot read the NetBIOS name: " + msg)
+            state["msg"] = msg
+
+
+def serve_external():
+    try:
+        cfg = load_ext_config(os.environ)
+    except ValueError as e:
+        log(f"external mode is not configured: {e}")
+        return 1
+    EXT.update(cfg)
+    try:
+        setup_dirs()
+        os.makedirs(cfg["run"], mode=0o700, exist_ok=True)
+        write_ext_conf(cfg)
+        wroot = work_root((cfg["run"],))
+        try:
+            os.unlink(os.path.join(JOBS_DIR, "ext-info.json"))   # a leftover of another domain
+        except FileNotFoundError:
+            pass
+    except OSError as e:
+        log(f"cannot set up {JOBS_DIR} or {cfg['run']} ({e.strerror or e}): offline joins are not served")
+        return 1
+    os.environ["KRB5_CONFIG"] = cfg["krb5_conf"]
+    os.environ["KRB5CCNAME"] = cfg["ccache"]
+    for d in os.listdir(wroot):
+        shutil.rmtree(os.path.join(wroot, d), ignore_errors=True)
+    log(f"serving {JOBS_DIR}/requests every {POLL_SECONDS} s against {cfg['tls_name']}, OU {cfg['ou']}")
+    state: dict[str, Any] = {"next": 0.0, "info": None, "msg": None}
+    while True:
+        try:
+            refresh_ext_info(cfg, state)
+            process_pending(cfg["domain"], (state["info"] or {}).get("netbios"), wroot)
+        except Exception as e:  # noqa: BLE001 - the loop must not die
+            log("loop error: " + type(e).__name__)
+        time.sleep(POLL_SECONDS)
 
 
 def serve(domain, netbios):
@@ -736,13 +1042,112 @@ def selftest():
         if proven(*args) is not want:
             print("FAIL proof:", args, "should be", want)
             fails += 1
+    fails += selftest_external()
     print("selftest:", "ok" if not fails else f"{fails} FAILED")
     return 1 if fails else 0
+
+
+def selftest_external():
+    fails = 0
+    env = {"SMP_AD_DOMAIN": "LSC.local", "SMP_DC_IP": "172.16.0.4", "SMP_EXT_DC_TLS_NAME": "win-server.lsc.local",
+           "SMP_EXT_DC_CA_FILE": "", "SMP_EXT_DC_BIND_USER": "smp@lsc.local",
+           "SMP_EXT_DC_BIND_PASSWORD_FILE": "/run/ext_dc/bind_password",
+           "SMP_EXT_DC_COMPUTERS_OU": "ou=SMP Computers,dc=lsc,dc=local"}
+    cfg = load_ext_config(env)
+    for want, got in (("OU=SMP Computers,DC=lsc,DC=local", cfg["ou"]), ("smp@LSC.LOCAL", cfg["principal"]),
+                      ("/etc/ssl/certs/ca-certificates.crt", cfg["ca"]), ("FILE:/run/smp/krb5cc", cfg["ccache"])):
+        if want != got:
+            print("FAIL ext config:", want, got)
+            fails += 1
+    for key, val in (("SMP_DC_IP", "dc.lsc.local"), ("SMP_EXT_DC_COMPUTERS_OU", "nonsense"), ("SMP_EXT_DC_BIND_USER", "a b"),
+                     ("SMP_EXT_DC_TLS_NAME", ""), ("SMP_AD_DOMAIN", "x;y"), ("SMP_EXT_DC_CA_FILE", "a\nb")):
+        try:
+            load_ext_config({**env, key: val})
+            print("FAIL ext config (should be refused):", key, repr(val))
+            fails += 1
+        except ValueError:
+            pass
+    krb = krb5_conf_text(cfg)
+    for line in ("default_realm = LSC.LOCAL", "dns_lookup_kdc = false", "rdns = false", "kdc = 172.16.0.4",
+                 "default_ccache_name = FILE:/run/smp/krb5cc", ".lsc.local = LSC.LOCAL"):
+        if line not in krb:
+            print("FAIL krb5.conf lacks:", line)
+            fails += 1
+    smb = smb_conf_text(cfg, "LSC")
+    for line in ("workgroup = LSC", "realm = LSC.LOCAL", "tls verify peer = ca_and_name",
+                 "tls cafile = /etc/ssl/certs/ca-certificates.crt", "private dir = /run/smp/samba/private"):
+        if line not in smb:
+            print("FAIL smb.conf lacks:", line)
+            fails += 1
+    if "workgroup" in smb_conf_text(cfg):
+        print("FAIL smb.conf names a workgroup before it is known")
+        fails += 1
+    if ext_info(cfg, "LSC") != {"domain": "lsc.local", "netbios": "LSC", "computers_ou": "OU=SMP Computers,DC=lsc,DC=local"}:
+        print("FAIL ext-info")
+        fails += 1
+    parts = [("lsc.local", "LSC"), ("newandimproved.lsc.local", "NEWLSC"), ("child.lsc.local", "CH")]
+    picks: list[tuple[str, str | None]] = [("lsc.local", "LSC"), ("NEWANDIMPROVED.lsc.local", "NEWLSC"), ("other.local", None)]
+    for domain, nb_want in picks:
+        if pick_netbios(parts, domain) != nb_want or pick_netbios(parts[::-1], domain) != nb_want:
+            print("FAIL netbios pick:", domain)
+            fails += 1
+    if pick_netbios([("lsc.local", "bad;name")], "lsc.local") is not None:
+        print("FAIL netbios with a bad character")
+        fails += 1
+    reasons: list[tuple[str, str | None]] = [
+        ("Clock skew too great", "clock skew"), ("KRB5KDC_ERR_PREAUTH_FAILED", "refused"),
+        ("NT_STATUS_LOGON_FAILURE", "refused"), ("NT_STATUS_ACCOUNT_LOCKED_OUT", "refused"),
+        ("gnutls_handshake failed: certificate", "TLS"), ("Connection refused", "reached"),
+        ("NT_STATUS_ACCESS_DENIED", None)]
+    for text, r_want in reasons:
+        got = bind_reason(text)
+        if (got is None) != (r_want is None) or (r_want and got and r_want not in got):
+            print("FAIL bind reason:", text, "->", got)
+            fails += 1
+    # the OU rule: the configured OU or an OU below it; the Samba rule does not apply
+    base = "DC=lsc,DC=local"
+    EXT.update(cfg)
+    try:
+        if ext_base_dn() != base:
+            print("FAIL ext base dn:", ext_base_dn())
+            fails += 1
+        for d in ("OU=SMP Computers," + base, "ou=smp computers,dc=LSC,dc=local", "OU=Room 1,OU=SMP Computers," + base):
+            try:
+                computers_ou(d, base)
+            except ValueError:
+                print("FAIL ext OU (should pass):", d)
+                fails += 1
+        for d in ("OU=Computers,OU=SMP," + base, "OU=Other," + base, "OU=SMP Computers,DC=evil,DC=local", base,
+                  "CN=X,OU=SMP Computers," + base, "OU=X,OU=Y,OU=SMP Computers," + base.replace("local", "com")):
+            try:
+                computers_ou(d, base)
+                print("FAIL ext OU (should be refused):", d)
+                fails += 1
+            except ValueError:
+                pass
+        if not under_computers("CN=PC-01,OU=SMP Computers," + base, base) or under_computers("CN=PC-01,CN=Computers," + base, base) \
+                or under_computers("OU=SMP Computers," + base, base):
+            print("FAIL ext under_computers")
+            fails += 1
+        req = json.dumps({"machine_name": "PC-01", "ou_dn": "OU=Other," + base}).encode()
+        try:
+            parse_request(req, base)
+            print("FAIL ext request outside the OU")
+            fails += 1
+        except ValueError as e:
+            if "OU=SMP Computers" not in str(e):
+                print("FAIL ext request message:", e)
+                fails += 1
+    finally:
+        EXT.clear()
+    return fails
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "serve":
         sys.exit(serve(sys.argv[2].lower(), sys.argv[3].upper()))
+    if len(sys.argv) == 2 and sys.argv[1] == "serve-external":
+        sys.exit(serve_external())
     if len(sys.argv) == 2 and sys.argv[1] == "selftest":
         sys.exit(selftest())
     print(__doc__.split("Usage:")[1].strip(), file=sys.stderr)

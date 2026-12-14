@@ -6,7 +6,8 @@
 
 SMP never writes to the external directory. Per run (`sync_external`):
 
-  1. the two groups of the directory settings (external_student_group, external_staff_group; a sAMAccountName or a DN)
+  1. the two groups of the directory settings (external_student_group, external_staff_group; a sAMAccountName or a DN;
+     while one is empty, SMP_EXT_DC_STUDENT_GROUP / SMP_EXT_DC_STAFF_GROUP from .env stand in)
      are looked up, and their members, nested groups included (the AD matching rule 1.2.840.113556.1.4.1941), read;
   2. every member becomes an SMP user (`auth_source=ldap`, no password here, `external_id` = objectGUID), found again
      by that GUID, else by user name if that user is a domain user not bound to a directory object yet; a local user of
@@ -34,6 +35,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core import db
+from smp.core.config import get_settings
 from smp.core.events import Event
 from smp.core.identity import LDAP_SOURCE
 from smp.core.models import AuditLog, AuthSession, ModuleSetting, RoleAssignment, User
@@ -413,7 +415,9 @@ async def sync_external(app: Any, unit: Unit) -> dict[str, Any]:
     Raises DirectoryError when the directory cannot be read (nothing is changed then)."""
     async with db.sessionmaker()() as s:
         cfg = await _settings(s, unit.org_id)
-    refs = {role: ref.strip() for role, ref in ((STUDENT, cfg.external_student_group), (TEACHER, cfg.external_staff_group))
+    env = get_settings()  # the installer's answers (.env) count while the Settings field is empty
+    refs = {role: ref.strip() for role, ref in ((STUDENT, cfg.external_student_group or env.ext_dc_student_group),
+                                                (TEACHER, cfg.external_staff_group or env.ext_dc_staff_group))
             if ref.strip()}
     read = await asyncio.to_thread(_read, unit, refs) if refs else _Read()
 

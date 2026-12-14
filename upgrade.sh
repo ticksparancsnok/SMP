@@ -29,9 +29,6 @@
 #                          (tools/db-backup.sh); checked by reading it back
 #      domain.smpbackup    the Samba domain controller's state, the same way, only when the
 #                          domain controller is set up (compose service samba-dc)
-#      domain-<slug>.smpbackup   the same for each running unit's domain controller (compose service
-#                          samba-dc-<slug>) when several schools share the stack (docs/hosting.md);
-#                          one that is not running is warned about and left out
 #      the files it replaces or removes, and lists of what it adds/changes/removes
 # 5. replaces the files. Never touched: .env, nginx/certs/ (the PC agents trust exactly
 #    that certificate), the Docker volumes (database, DNS lists), backups/
@@ -49,8 +46,6 @@
 #    still runs as before (e.g. the build failed) is kept as it is, with nothing lost
 #    (backups/<time>-from-<version>/dc-containers records which containers ran before).
 #    If replacing the files fails, only the files are put back (nothing else had changed).
-#    With several schools on one stack (docker-compose.units.yml; multi-unit is still being tested, not stable yet), tools/units.sh then runs once more
-#    (the file is made by the new server, and is not part of the release); a failure there is a warning.
 # 7. summarizes: versions before -> after, files changed, where the backup is, and removes
 #    the older upgrade backups: only the newest one is kept
 #
@@ -68,9 +63,7 @@
 # everything done in SMP since that upgrade is lost. The database it replaces is kept as
 # smp_before_restore until the next restore. The domain controller's state is imported back
 # the same way (stopped meanwhile); what it replaces is kept inside its volume as
-# .before-restore.sock until the next restore (docs/domain-controller.md). Each unit's domain controller
-# goes back from its own domain-<slug>.smpbackup, into its own service only; one that refuses (a second
-# domain controller: dc-restore never rolls a replicated domain back) is reported and the others go on.
+# .before-restore.sock until the next restore (docs/domain-controller.md).
 #
 # It holds the lock backups/.lock for its whole run, so a scheduled backup (tools/backup.sh) never
 # runs during an upgrade or a rollback (it skips; a running one is waited for first). A second
@@ -85,6 +78,8 @@
 # PCs update their agent by themselves to the one the new version offers (within a few
 # minutes, see agent/README.md "Updates"; Settings -> Device agents can switch it off).
 set -euo pipefail
+# [A-Za-z0-9] in the checks below means ASCII only: in a UTF-8 locale bash's ranges also take é, ａ or ٣.
+unset LC_ALL; export LC_COLLATE=C
 
 if [ -t 1 ]; then B=$'\e[1m' R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' N=$'\e[0m'; else B="" R="" G="" Y="" N=""; fi
 say()  { printf '%s\n' "$*"; }
@@ -363,7 +358,7 @@ main() {
     fi
 
     # ---------------------------------------------------------------- 4. backup
-    local backup cert_before cert_after db_size="" dc_size="" dc_state=0 unit_n="" unit_svcs f
+    local backup cert_before cert_after db_size="" dc_size="" dc_state=0
     backup=backups/$(date +%Y%m%d-%H%M%S)-from-${installed// /}
     mkdir -p -m 700 backups
     chmod 700 backups
@@ -383,17 +378,6 @@ main() {
             smp_dc_backup "$backup/domain.smpbackup" || { rm -rf -- "$backup"; die "no backup, so nothing was changed (see above; --no-db-backup skips it)"; }
             dc_size=$(du -h "$backup/domain.smpbackup" | cut -f1)
             say "$backup/domain.smpbackup ($dc_size), read back and checked"
-        fi
-        # several schools on one stack: each running unit's domain controller, a file each
-        unit_svcs=$(smp_dc_units) || { rm -rf -- "$backup"; die "no backup, so nothing was changed (see above; --no-db-backup skips it)"; }
-        if [ -n "$unit_svcs" ]; then
-            step "Backing up the units' domain controllers (encrypted with SMP_BACKUP_KEY)"
-            smp_dc_units_backup "$backup" || { rm -rf -- "$backup"; die "no backup, so nothing was changed (see above; --no-db-backup skips it)"; }
-            for f in "$backup"/domain-*.smpbackup; do
-                [ -e "$f" ] || continue
-                say "$f ($(du -h "$f" | cut -f1)), read back and checked"
-                unit_n=$((${unit_n:-0} + 1))
-            done
         fi
     fi
 
@@ -455,13 +439,6 @@ main() {
         die "the upgrade to SMP $offered failed; SMP $installed runs again (backup: $backup/)"
     fi
 
-    # docker-compose.units.yml is made by the server (smp unit compose) and is not part of the release: made again
-    # by the new one, now that it is up, so that a changed generator takes effect. The upgrade itself worked: only a warning.
-    if [ -f docker-compose.units.yml ] && [ -f tools/units.sh ] && grep -qx docker-compose.units.yml < <(env_get COMPOSE_FILE | tr ':' '\n'); then
-        step "Making the schools' compose file again (tools/units.sh)"
-        warn "Multi-unit (several schools on one instance) is still being tested and is not stable yet. Use a single-unit install for production."
-        sh tools/units.sh || warn "tools/units.sh failed (see above): the units run as before; run it again once the cause is fixed."
-    fi
     rm -f "$UPGRADE_MARKER"
     trap - INT TERM HUP
 
@@ -471,7 +448,7 @@ main() {
     versions_table "$work/installed-Version.toml" Version.toml
     say ""
     say "files:    $(wc -l <"$work/plan/added") new, $(wc -l <"$work/plan/changed") changed, $(wc -l <"$work/plan/removed") removed"
-    say "backup:   $backup/ (${db_size:+database $db_size, }${dc_size:+domain $dc_size, }${unit_n:+$unit_n unit domain(s), }the previous files; ./upgrade.sh --rollback goes back)"
+    say "backup:   $backup/ (${db_size:+database $db_size, }${dc_size:+domain $dc_size, }the previous files; ./upgrade.sh --rollback goes back)"
     prune_backups "$backup"
     check_certificate "$cert_before" "$cert_after"
     if [ $dc_failed = yes ]; then
@@ -486,14 +463,9 @@ main() {
     [ $replica = no ] || replica_check
 }
 
-# dc_containers: "<service> <container id>" for each domain controller of this stack (samba-dc, and each unit's
-# samba-dc-<slug>), the id empty when it isn't running. upgrade.sh keeps it in the backup as dc-containers.
+# dc_containers: "samba-dc <container id>", the id empty when it isn't running. upgrade.sh keeps it in the backup as dc-containers.
 dc_containers() {
-    local svc units
-    units=$(smp_dc_units 2>/dev/null) || units=""
-    for svc in samba-dc $units; do
-        printf '%s %s\n' "$svc" "$(docker compose ps -q --status running "$svc" </dev/null 2>/dev/null || true)"
-    done
+    printf '%s %s\n' samba-dc "$(docker compose ps -q --status running samba-dc </dev/null 2>/dev/null || true)"
 }
 # dc_unchanged DIR SERVICE: SERVICE still runs in the container it ran in when DIR was made (DIR/dc-containers). Then
 # the failed upgrade never started a new domain controller on its volume (`up -d` didn't run, or left it alone), and
@@ -643,24 +615,17 @@ rollback_to() {
     target_version=$(cat "$dir/installed-version" 2>/dev/null || sh tools/version.sh release "$dir/Version.toml" 2>/dev/null || sh tools/version.sh release)
     have_db=no
     [ -f "$dir/database.smpbackup" ] && have_db=yes
-    local have_dc=no keep_db=no unit_files=() unit_failed=no f
+    local have_dc=no keep_db=no
     [ -f "$dir/domain.smpbackup" ] && have_dc=yes
-    for f in "$dir"/domain-*.smpbackup; do [ ! -e "$f" ] || unit_files+=("$f"); done
     if [ "$mode" = auto ] && [ -s "$dir/db-revision" ] && [ "$(smp_db_revision 2>/dev/null)" = "$(cat "$dir/db-revision")" ]; then
         keep_db=yes  # no migration ran: the database is still SMP $target_version's
         have_db=no
     fi
     # A domain controller whose container the failed upgrade never replaced still runs on its own data (e.g. the
     # build failed before `up -d`): kept as it is, with what was done in the domain meanwhile.
-    local keep_dc=no kept_units=() restore_units=() slug
+    local keep_dc=no
     if [ "$mode" = auto ]; then
         if [ $have_dc = yes ] && dc_unchanged "$dir" samba-dc; then have_dc=no keep_dc=yes; fi
-        for f in ${unit_files[@]+"${unit_files[@]}"}; do
-            slug=${f##*/domain-}
-            slug=${slug%.smpbackup}
-            if dc_unchanged "$dir" "samba-dc-$slug"; then kept_units+=("samba-dc-$slug"); else restore_units+=("$f"); fi
-        done
-        unit_files=(${restore_units[@]+"${restore_units[@]}"})
     fi
 
     step "Going back to SMP $target_version (from $installed), using $dir/"
@@ -686,12 +651,6 @@ rollback_to() {
     elif ! is_replica && smp_dc_enabled 2>/dev/null; then
         say "domain:    this backup has no domain controller backup: the domain controller is left as it is"
     fi
-    if [ ${#unit_files[@]} -gt 0 ]; then
-        say "units:     ${#unit_files[@]} unit domain controller(s) go back too, each from its own file into its own service (a unit with no file is left as it is):"
-        for f in "${unit_files[@]}"; do say "              ${f##*/}"; done
-        warn "A unit that dc-restore refuses (its domain has a second domain controller) is reported and left as it is; the others go on."
-    fi
-    [ ${#kept_units[@]} = 0 ] || say "units:     kept as they are (the upgrade hadn't replaced their containers): ${kept_units[*]}"
     if [ "$assume_yes" = no ]; then
         yesno "Go back to SMP $target_version?" n || die "stopped; nothing was changed"
     fi
@@ -720,11 +679,6 @@ rollback_to() {
             say "dc-restore accepts it"
         fi
     fi
-    if [ ${#unit_files[@]} -gt 0 ]; then
-        step "Checking the units' domain controller backups"
-        smp_dc_units_verify "$dir" || die "nothing was changed"
-        say "they open with this SMP_BACKUP_KEY and are readable archives"
-    fi
 
     step "Putting the files back"
     cert_before=$(sha256sum nginx/certs/fullchain.pem 2>/dev/null | cut -d' ' -f1 || true)
@@ -736,7 +690,7 @@ rollback_to() {
     step "Building SMP $target_version (the current one keeps running meanwhile)"
     { docker compose build server </dev/null && docker compose build </dev/null; } || die "building failed (see above); fix it and run ./upgrade.sh --rollback $dir again"  # one large compile at a time (install.sh)
 
-    if [ $have_db = yes ] || [ $have_dc = yes ] || [ ${#unit_files[@]} -gt 0 ]; then
+    if [ $have_db = yes ] || [ $have_dc = yes ]; then
         # shellcheck source=tools/db-backup.sh
         source tools/db-backup.sh  # the old version's copy, now in place
     fi
@@ -748,16 +702,15 @@ rollback_to() {
         # installers uploaded since the backup: kept a while, not deleted at the next start (an older db-backup.sh lacks it)
         ! declare -F smp_software_hold >/dev/null || smp_software_hold \
             || warn "can't tell SMP to keep the uploaded installers for now (see above): installers uploaded since the upgrade are deleted when SMP starts"
+        # the users' files: the same, and the PCs give back what they made since (an older db-backup.sh lacks it)
+        ! declare -F smp_files_restored >/dev/null || smp_files_restored \
+            || warn "can't tell SMP about the restore (see above): the users' files made since the upgrade are deleted when SMP starts, and the PCs don't give theirs back"
     fi
     if [ $have_dc = yes ]; then
         step "Restoring the domain controller (it is offline until it's back up)"
         docker compose stop samba-dc </dev/null
         smp_dc_restore "$dir/domain.smpbackup" || die "restoring failed (see above); the domain controller is stopped. Fix it and run ./upgrade.sh --rollback $dir again"
         say "domain controller restored"
-    fi
-    if [ ${#unit_files[@]} -gt 0 ]; then
-        step "Restoring the units' domain controllers (each is offline until it's back up)"
-        smp_dc_units_restore "$dir" ${kept_units[@]+"${kept_units[@]}"} || unit_failed=yes  # reported above; the others went on, and all are started below
     fi
 
     step "Starting SMP $target_version"
@@ -771,7 +724,6 @@ rollback_to() {
     step "Back at SMP $target_version"
     check_certificate "$cert_before" "$(sha256sum nginx/certs/fullchain.pem 2>/dev/null | cut -d' ' -f1 || true)"
     [ $have_db = no ] || say "The database from before the rollback is kept as smp_before_restore (until the next restore)."
-    [ $unit_failed = no ] || warn "Not every unit's domain controller went back (see above): those run as they did before the rollback, the rest of SMP is back at $target_version."
 }
 
 # Sourced (the tests do that): only the functions are wanted.

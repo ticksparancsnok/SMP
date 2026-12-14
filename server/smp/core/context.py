@@ -47,7 +47,7 @@ from smp.core.models import (
     Room,
     User,
 )
-from smp.core.orgs import module_on, require_org, resolve_org, unknown_unit
+from smp.core.orgs import module_on, require_org, the_org
 from smp.core.security import hash_token
 
 if TYPE_CHECKING:
@@ -495,21 +495,17 @@ async def _principal_from_cookie(
 
 
 async def host_org(request: HTTPConnection, db: AsyncSession) -> Organization | None:
-    """The unit this request's Host header serves (orgs.resolve_org), looked up once per request."""
+    """The school (orgs.the_org; any Host name reaches it), looked up once per request."""
     if not hasattr(request.state, "host_org"):
-        request.state.host_org = await resolve_org(db, request.headers.get("host"))
+        request.state.host_org = await the_org(db)
     return request.state.host_org
 
 
 async def _belongs_to_host(request: Request, db: AsyncSession, principal: Principal) -> bool:
-    """Is the principal (a user's session or an API token) of the school this host name serves?
-    Several schools can share a server: a login of school A is no login on school B's host name,
-    whichever way it got there (cookies are per host anyway; a Bearer token is not). A host no
-    school answers on (several schools exist) is a 404, like everywhere (D-M11)."""
+    """Is the principal (a user's session or an API token) of the school? A principal of a deleted
+    or other organization id is refused."""
     org = await host_org(request, db)
-    if org is None:
-        raise unknown_unit()
-    return org.id == principal.org_id
+    return org is not None and org.id == principal.org_id
 
 
 async def get_principal(request: Request, db: AsyncSession = Depends(get_session)) -> Principal:
@@ -563,7 +559,7 @@ async def websocket_ctx(websocket: Any, db: AsyncSession) -> Ctx | None:
     principal = await _principal_from_cookie(db, cookie[0], websocket.app.state.registry, legacy=cookie[1])
     if principal is None or principal.must_change_password:
         return None
-    org = await resolve_org(db, websocket.headers.get("host"))
+    org = await the_org(db)
     if org is None or org.id != principal.org_id:
         return None
     return Ctx(websocket, db, principal, principal.org_id)
@@ -590,10 +586,9 @@ def require(*perms: str, any_room: bool = False) -> Callable[..., Awaitable[Ctx]
 
 
 def module_gate(name: str, always_open: tuple[str, ...] = ()) -> Callable[..., Awaitable[None]]:
-    """Router-level dependency of a toggleable module: 404 `module.disabled` while the unit this request's Host
-    serves has it switched off, so the module looks absent. It runs before any authentication on purpose
-    (agent routes authenticate inside the handler). A host no unit answers on passes: the handler's own
-    unit lookup refuses it (404 core.unknown_unit, 401, ...)."""
+    """Router-level dependency of a toggleable module: 404 `module.disabled` while the school has it switched
+    off, so the module looks absent. It runs before any authentication on purpose (agent routes authenticate
+    inside the handler). Before the bootstrap it passes: the handler's own lookup refuses it."""
 
     # HTTPConnection: the routers of some modules have WebSocket routes too.
     async def dep(request: HTTPConnection, db: AsyncSession = Depends(get_session)) -> None:
@@ -611,9 +606,7 @@ def module_disabled(name: str) -> AppError:
 
 
 async def public_ctx(request: Request, db: AsyncSession = Depends(get_session)) -> Ctx:
-    """Unauthenticated context bound to the school this host name serves (for public routes such
-    as short-link redirects): 404 `core.unknown_unit` on a host no school answers on."""
-    org = await require_org(
-        db, request.headers.get("host"), none_exist=HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "not bootstrapped")
-    )
+    """Unauthenticated context bound to the school (for public routes such as short-link redirects):
+    503 before the bootstrap."""
+    org = await require_org(db)
     return Ctx(request, db, None, org.id)

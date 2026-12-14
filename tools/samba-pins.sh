@@ -15,6 +15,8 @@
 # may convert the domain database on its first start: test the image (samba-dc/tests/run.sh, replica.sh) and read
 # "Upgrading Samba" before releasing it.
 set -euo pipefail
+# [A-Za-z0-9] in the checks below means ASCII only: in a UTF-8 locale bash's ranges also take é, ａ or ٣.
+unset LC_ALL; export LC_COLLATE=C
 
 here=$(cd "$(dirname "$0")/.." && pwd -P)
 pins=$here/samba-dc/apt-pins.txt

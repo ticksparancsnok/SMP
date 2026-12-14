@@ -242,15 +242,17 @@ def _grantable_roles(ctx: Ctx, p: Principal) -> frozenset[str]:
     particular: the wildcard token for everyone; any other one only roles whose every
     permission it holds itself (a sign-in to such an account would otherwise reach
     further than the token: a users-and-groups sync token may give and manage students
-    and guests, and teachers only if it also holds the teacher's permissions), and
+    and guests, and teachers only if it also holds the teacher's permissions; a self_only
+    permission such as the student's own cloud folder reaches nobody else and does not count), and
     never a role that can manage tokens (it must not mint staff above itself)."""
     if p.kind == "user":
         return frozenset(r for r in role_table.ROLE_DEFS if any(role_table.can_grant(sr.role, r) for sr in p.roles))
     if "*" in p.global_perms:
         return frozenset(role_table.ROLE_DEFS)
     managing = _token_managing_roles(ctx)
+    own = frozenset(code for code, perm in ctx.registry.permissions.items() if perm.self_only)
     return frozenset(
-        r for r in role_table.ROLE_DEFS if r not in managing and p.holds_all(ctx.registry.role_permissions(r))
+        r for r in role_table.ROLE_DEFS if r not in managing and p.holds_all(ctx.registry.role_permissions(r) - own)
     )
 
 

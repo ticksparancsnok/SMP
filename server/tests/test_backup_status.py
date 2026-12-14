@@ -15,7 +15,7 @@ import pytest
 
 from smp.core import db
 from smp.core.backup_status import BACKUP_KEY, card
-from smp.core.models import ModuleSetting, Organization
+from smp.core.models import ModuleSetting
 from tests.conftest import login_scoped
 
 API = "/api/v1"
@@ -107,25 +107,6 @@ async def test_report_cli_stores_the_outcome_for_every_unit(org):
     assert [a.details for a in rows] == [{"interval": "daily"}, {"interval": "daily", "result": "ok", "remote": "failed"},
                                          {"result": "failed"}]
     assert {a.actor_name for a in rows} == {"cli"}
-
-
-async def test_with_several_units_only_the_installs_own_unit_gets_the_failure_message(org):
-    async with db.sessionmaker()() as s:
-        # newer units: one with a domain of its own (never the install's), one without (the install's is the oldest such)
-        b = Organization(slug="b", name="School B", hostname="b.smp.tools", ad_domain="ad.b.smp.tools")
-        c = Organization(slug="c", name="School C", hostname="c.smp.tools")
-        s.add_all([b, c])
-        await s.commit()
-    msg = "these domain controllers weren't running: samba-dc-b; the copy to b2:host-backups failed"
-    r = smp("backup", "report", "--interval", "daily", "--result", "failed", "--remote", "failed", "--message", msg)
-    assert r.returncode == 0, r.stderr
-    async with db.sessionmaker()() as s:
-        own, others = await stored(s, org), [await stored(s, b), await stored(s, c)]
-    assert own["last_run"]["message"] == msg
-    for d in others:  # the outcome, without the install's details
-        assert d["last_run"]["result"] == "failed" and d["remote"] == "failed" and d["last_run"]["message"] == ""
-        w = card(d, NOW)
-        assert w is not None and w.data["state"] == "failed" and "samba-dc" not in w.hint and "b2:" not in w.hint
 
 
 async def test_only_admins_see_the_card(app, admin):

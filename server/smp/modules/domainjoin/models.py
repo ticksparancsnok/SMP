@@ -73,6 +73,9 @@ class DomainJoin(UUIDPk, Timestamps, OrgScoped, Base):
     # Trust repair (P9-4): the PC was told to leave (and, once it has left, to join again with its account) because its
     # trust was broken. Counts as "leave wanted" until it left; cleared when it is `left` and the join is requested.
     repairing: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # Counts the admin's "retry leaving" presses; the leave section carries it (when > 0) so an agent that never saw the
+    # `leave_failed` state still notices the press and drops its back-off.
+    leave_retry: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     # What the agent last reported.
     reported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     reported_domain: Mapped[str | None] = mapped_column(String(255))

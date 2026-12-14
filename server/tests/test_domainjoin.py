@@ -932,7 +932,7 @@ async def test_external_dc_shows_external_dc_instead_of_pending(app, admin, dc, 
     await switch(admin, "org")
     await settle(app)
     from types import SimpleNamespace
-    monkeypatch.setattr("smp.modules.domainjoin.api.get_settings", lambda: SimpleNamespace(external_dc=True))
+    monkeypatch.setattr("smp.modules.domainjoin.api.get_settings", lambda: SimpleNamespace(external_dc=True, external_join=False))
     assert (await status_of(admin))[device_id]["state"] == "external_dc"
 
 

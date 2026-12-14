@@ -4,7 +4,7 @@
 
 """LoginThrottle on its own, with a fake clock: the per-IP window, the per-account
 lockout and the periodic sweep that keeps its memory bounded. (The login API's use of it
-is in test_auth.py and test_multiunit.py.)"""
+is in test_auth.py.)"""
 
 from smp.core.throttle import FAILURE_MEMORY_SECONDS, LoginThrottle
 

@@ -568,16 +568,24 @@ fi
 # less than 180 days left. Offline, like everything below. A failure only warns: Samba then
 # uses (or makes) its own certificate, which Windows and `ldapsearch -x` still accept.
 #
-# A replica does not make one: the CA's private key stays on the primary alone (a second copy
-# would make every controller a CA), and the SMP server only ever talks to the primary. The
-# replica's LDAPS (636) therefore uses Samba's own self-signed certificate, which Windows (Kerberos
-# and signed LDAP on 389) never looks at; see docs/domain-controller.md.
+# A replica makes its own: a CA of its own (common name with the controller's name) and a
+# certificate for <SMP_DC_NAME>.<domain>. The CA's private key stays on the replica and signs
+# only its certificate; the primary's CA key is never copied (a second copy would make every
+# controller a CA). The SMP server talks to the primary only; an operator who wants to verify
+# the replica's LDAPS copies its public CA file once (see docs/domain-controller.md). The
+# primary's certificate is the one it always was (name "dc": same names, same CA).
 tls_ok=0
 if [ "$role" = replica ]; then
-    say "LDAPS certificate: Samba's own (a replica has no SMP CA; the SMP server talks to the primary)"
-elif tls_out=$(python3 -I /smp/tls-cert.py ensure "$data/private/tls" "$domain" 180 2>&1); then
+    tls_name=$dc_name
+else
+    tls_name=dc
+fi
+if tls_out=$(python3 -I /smp/tls-cert.py ensure "$data/private/tls" "$domain" 180 "$tls_name" 2>&1); then
     tls_ok=1
-    say "LDAPS certificate for dc.$domain: $tls_out"
+    say "LDAPS certificate for $tls_name.$domain: $tls_out"
+    if [ "$role" = replica ]; then
+        say "this controller's own CA certificate (public) is $data/private/tls/ca.pem; copy it with: docker compose exec samba-dc cat $data/private/tls/ca.pem"
+    fi
 else
     warn "could not set up the LDAPS certificate: $tls_out; Samba's own certificate stays (a client that verifies it will refuse it)"
 fi
@@ -824,8 +832,6 @@ if [ "$role" = primary ] && [ -d /dc-jobs ]; then
     mkdir -p "${gpo_settings%/*}" && chown "$server_uid:$server_uid" "${gpo_settings%/*}" && chmod 0755 "${gpo_settings%/*}" \
         || warn "cannot make ${gpo_settings%/*}: the agent repair setting of the SMP server does not reach the Group Policy (it stays on)"
 fi
-# (read by gpo.py: a plain file only, never through a link, a FIFO or a device; the folder is the server's)
-gpo_sig() { python3 -I /smp/gpo.py sig 2> /dev/null || echo none; }
 gpo_rc=0
 [ "$role" != primary ] || python3 -I /smp/gpo.py settle "$domain" || gpo_rc=$?
 case $gpo_rc in
@@ -878,42 +884,24 @@ else
     warn "$jobs is missing (docker-compose.yml mounts the dcjobs-tmpfs volume there): offline domain joins are not served"
 fi
 
+# The status file for the SMP server's "Domain controllers" panel (dc-status.py): /dc-share/dc-status.json, written
+# once Samba answers, then every 5 minutes. Primary only; it never stops the container. If it stops (it
+# should not), it is started again after a minute. See "The status file" in docs/domain-controller.md.
+if [ "$role" = primary ] && [ -d "$share" ]; then
+    (
+        while :; do
+            python3 -I /smp/dc-status.py serve || true
+            sleep 60
+        done
+    ) &
+fi
+
 # The baseline Group Policy, until it is complete (gpo.py settle says 0): every 30 seconds at
 # first, then every 2 minutes. Only what changed is logged. A wrong setting (2) ends it. Once complete (primary
 # only) it keeps looking every 30 seconds whether the SMP server changed the settings file (above) and settles
 # again only then; a settle that fails after that goes back to the retry schedule.
 if [ "$role" = primary ] && [ "$gpo_rc" != 2 ]; then
-    (
-        n=0
-        last=''
-        settled=0
-        [ "$gpo_rc" != 0 ] || settled=1
-        seen=$(gpo_sig)
-        while :; do
-            if [ "$settled" = 1 ] || [ "$n" -lt 5 ]; then
-                n=$((n + 1))
-                sleep 30
-            else
-                sleep 120
-            fi
-            now=$(gpo_sig)
-            if [ "$settled" = 1 ] && [ "$now" = "$seen" ]; then
-                continue
-            fi
-            seen=$now
-            rc=0
-            out=$(python3 -I /smp/gpo.py settle "$domain" 2>&1) || rc=$?
-            if [ "$out" != "$last" ]; then
-                printf '%s\n' "$out"
-                last=$out
-            fi
-            case $rc in
-                0) settled=1 ;;
-                2) break ;;
-                *) settled=0; n=0 ;;
-            esac
-        done
-    ) &
+    gpo_watch "$domain" "$gpo_rc" &
 fi
 
 # SYSVOL between the controllers (sysvol_sync.py; "Second domain controller" in the docs):
@@ -938,9 +926,23 @@ elif [ -n "$peers" ]; then
     ) &
 fi
 
+# A replica's certificate (5 years) is renewed the same way as the primary's (loop below): once a
+# day, a certificate with less than 30 days left restarts the container.
+if [ "$role" = replica ] && [ "$tls_ok" = 1 ]; then
+    (
+        while :; do
+            sleep 86400
+            if ! python3 -I /smp/tls-cert.py check "$data/private/tls" "$domain" 30 "$tls_name" > /dev/null 2>&1; then
+                warn "the LDAPS certificate needs renewing: restarting this container"
+                kill -TERM 1
+            fi
+        done
+    ) &
+fi
+
 # While Samba runs: re-check the gateway's address, and publish the TLS CA certificate again
 # if it did not work before (it normally already did, above). Every 2 seconds at first, then
-# every 10. (A replica has neither a tunnel gateway nor a CA to publish.)
+# every 10. (A replica has neither a tunnel gateway nor a CA to publish to /dc-share.)
 (
     [ "$role" = primary ] || exit 0
     n=0
@@ -960,7 +962,7 @@ fi
         if [ "$day" -ge 8640 ]; then
             day=0
             # (only when this start could make a certificate: else a daily restart would not help)
-            if [ "$tls_ok" = 1 ] && ! python3 -I /smp/tls-cert.py check "$data/private/tls" "$domain" 30 > /dev/null 2>&1; then
+            if [ "$tls_ok" = 1 ] && ! python3 -I /smp/tls-cert.py check "$data/private/tls" "$domain" 30 "$tls_name" > /dev/null 2>&1; then
                 warn "the LDAPS certificate needs renewing: restarting this container"
                 kill -TERM 1
             fi

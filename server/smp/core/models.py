@@ -57,24 +57,12 @@ JSONType = JSON().with_variant(JSONB(), "postgresql")
 
 class Organization(UUIDPk, Timestamps, Base):
     __tablename__ = "organizations"
-    __table_args__ = (CheckConstraint("hostname IS NULL OR hostname = lower(hostname)", name="hostname_lower"),)
 
     slug: Mapped[str] = mapped_column(String(64), unique=True)
     name: Mapped[str] = mapped_column(String(200))
     timezone: Mapped[str] = mapped_column(String(64), default="Europe/Budapest")
-    # Several units (schools) can share one stack, one host name each (a.smp.tools): the Host
-    # of a request picks the unit (smp/core/orgs.py). Lower case, no port. None: a single-unit
-    # install, which answers on any host name. The columns below are the unit's own domain
-    # (None = the install-wide SMP_AD_DOMAIN / SMP_DC_IP settings, see orgs.unit_of).
-    hostname: Mapped[str | None] = mapped_column(String(255), unique=True)
-    ad_domain: Mapped[str | None] = mapped_column(String(255))
-    ad_netbios: Mapped[str | None] = mapped_column(String(15))
-    dc_ip: Mapped[str | None] = mapped_column(String(45))
     # Modules this unit switched off (names, e.g. ["dns", "agentdns"]); empty = all on. See orgs.module_on.
     disabled_modules: Mapped[list[str]] = mapped_column(JSONType, default=list, server_default=text("'[]'"))
-    # Which /28 of SMP_UNIT_NETWORK_BASE is the unit's docker network `unit-<slug>` (cli.py plan_units): fixed when the
-    # unit is made, so removing another unit moves no network. None until orgs.assign_unit_net_indexes gives it one.
-    unit_net_index: Mapped[int | None] = mapped_column(Integer, unique=True)
 
 
 # --------------------------------------------------------------------------- people
@@ -316,6 +304,9 @@ class Device(UUIDPk, Timestamps, OrgScoped, Base):
     # subnet of the IP the agent reports from (laptops moving between VLANs / APs).  # ruff: ignore[line-too-long]
     room_mode: Mapped[str] = mapped_column(String(16), default="fixed", server_default="fixed")  # ruff: ignore[line-too-long]
     logged_in_user: Mapped[str | None] = mapped_column(String(256))  # console session user  # ruff: ignore[line-too-long]
+    # That user's Windows SID as the agent reports it (a domain account's objectSid, "S-1-5-21-..."): who the  # ruff: ignore[line-too-long]
+    # files module syncs Documents\SMP for. None: nobody logged on, or an agent too old to report it.  # ruff: ignore[line-too-long]
+    logged_in_sid: Mapped[str | None] = mapped_column(String(256))
     agent_version: Mapped[str | None] = mapped_column(String(32))
     # What the PC's agent can do, as it reports in each heartbeat (e.g. ["classroom",  # ruff: ignore[line-too-long]
     # "lock", "remote", ...]): the UI offers a feature only to agents that have it.  # ruff: ignore[line-too-long]

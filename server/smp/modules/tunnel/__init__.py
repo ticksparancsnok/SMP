@@ -23,7 +23,7 @@ Removing a device, resetting its identity, un-approving it or switching the poli
 the peer at the next render (which every relevant event triggers). Roadmap: D4, §9 Phase 4.
 
 Where the endpoints and ports come from: .env owns this server's LAN address (SMP_SINKHOLE_IP) and the
-school's public name (SMP_PUBLIC_HOSTNAME, or the unit's own name), the gateway its ports (status.json).
+school's public name (SMP_PUBLIC_HOSTNAME), the gateway its ports (status.json).
 The settings of the same names are overrides: empty means automatic (`resolve()`), a value wins.
 
 Off by default: nothing happens without a "tunnel" policy assignment, endpoints in the
@@ -42,13 +42,13 @@ from typing import Any
 from fastapi import APIRouter
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from pydantic_core import PydanticCustomError
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core.config import get_settings
 from smp.core.models import Device, DeviceStatus, ModuleSetting, Organization
 from smp.core.module import Module
-from smp.core.orgs import Unit, host_name, unit_of
+from smp.core.orgs import Unit, unit_of
 from smp.core.policy import effective_policies
 from smp.modules.tunnel import allocator, destinations, wg
 
@@ -142,7 +142,7 @@ PUBLIC_MODES = ("hybrid", "online")  # SMP_ACCESS_MODE values that have a public
 @dataclass(frozen=True)
 class Resolved:
     """The tunnel's endpoints and ports as they take effect (`resolve`), and what each is when its setting is
-    empty (`auto_*`, with where it comes from: "env", "unit", "gateway", "port" or "default"; "" / None source:
+    empty (`auto_*`, with where it comes from: "env", "gateway", "port" or "default"; "" / None source:
     nothing). The effective `public` is "" when there is no public route."""
 
     lan: str
@@ -175,7 +175,7 @@ def _env_port() -> int | None:
 def resolve(settings: TunnelSettings, unit: Unit, gw: wg.GatewayStatus) -> Resolved:
     """The effective values: a setting that is set wins, an empty one is automatic.
       lan          SMP_SINKHOLE_IP (this server's LAN address)
-      public       the unit's public host name (its own, else SMP_PUBLIC_HOSTNAME), only with SMP_ACCESS_MODE
+      public       the school's public host name (SMP_PUBLIC_HOSTNAME), only with SMP_ACCESS_MODE
                    hybrid or online
       port         the gateway's reported LAN port, else SMP_WG_PORT, else 51820
       public_port  with the frp route the gateway's public UDP port, else the effective `port`
@@ -204,7 +204,7 @@ def resolve(settings: TunnelSettings, unit: Unit, gw: wg.GatewayStatus) -> Resol
         auto_lan=auto_lan,
         auto_lan_source="env" if auto_lan else None,
         auto_public=auto_public,
-        auto_public_source=("env" if unit.hostname == host_name(get_settings().public_hostname) else "unit") if auto_public else None,
+        auto_public_source="env" if auto_public else None,
         auto_port=auto_port,
         auto_port_source=port_source,
         auto_public_port=auto_public_port,
@@ -236,20 +236,15 @@ async def unit_for(db: AsyncSession, org_id) -> Unit:
     return unit_of(org)
 
 
-async def effective_subnet(db: AsyncSession, org_id) -> ipaddress.IPv4Network | None:
-    """The unit's tunnel network, or None: a unit of a multi-unit install that has no `subnet` of its own
-    in its tunnel settings has no tunnel (two units must never both default to 10.77.0.0/16). With one
-    unit the default applies as before."""
+async def effective_subnet(db: AsyncSession, org_id) -> ipaddress.IPv4Network:
+    """The school's tunnel network: the configured `subnet`, else the default."""
     row = await db.get(ModuleSetting, (org_id, "tunnel"))
-    data = row.data if row else {}
-    if not data.get("subnet") and (await db.scalar(select(func.count()).select_from(Organization)) or 0) > 1:
-        return None
-    return allocator.parse_subnet(TunnelSettings.model_validate(data).subnet)
+    return allocator.parse_subnet(TunnelSettings.model_validate(row.data if row else {}).subnet)
 
 
 def allowed_destinations(settings: TunnelSettings, unit: Unit) -> list[str]:
     """What tunnel PCs may reach: the admin's list plus the unit's domain controller, when it has one.
-    Tunnel PCs use the first DC only (docs/plans/phase11-multiunit-dc2.md, D-R2): a second DC lives on
+    Tunnel PCs use the first DC only (docs/domain-controller.md "Second domain controller", D-R2): a second DC lives on
     the school LAN, out of the tunnel's reach."""
     return destinations.with_domain_controller(settings.allowed_destinations, unit.dc_ips[0] if unit.dc_ips else "")
 
@@ -297,7 +292,7 @@ class TunnelModule(Module):
         """Called by the settings endpoint with the raw request body before it is validated and stored."""
         from smp.modules.tunnel.service import check_settings
 
-        await check_settings(db, org_id, body)
+        await check_settings(body)
 
     async def startup(self) -> None:
         await self.service.start()
@@ -312,8 +307,7 @@ class TunnelModule(Module):
         if device.status != DeviceStatus.ACTIVE or not await tunnel_enabled(db, device):
             return None
         settings = await load_settings(db, device.org_id)
-        if (net := await effective_subnet(db, device.org_id)) is None:  # a unit without a subnet of its own
-            return None
+        net = await effective_subnet(db, device.org_id)
         unit = await unit_for(db, device.org_id)
         gw = wg.read_status()
         values = resolve(settings, unit, gw)

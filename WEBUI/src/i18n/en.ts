@@ -75,6 +75,7 @@ const en = {
   'nav./dns': 'Site blocker',
   'nav./classroom': 'Monitoring',
   'nav./software': 'Software deployment',
+  'nav./files': 'My files',
 
   'nav./buildings': 'Buildings',
   // module titles, by module name
@@ -84,6 +85,7 @@ const en = {
   'module.agent': 'Device agents',
   'module.classroom': 'Monitoring',
   'module.software': 'Software deployment',
+  'module.files': 'Cloud folders',
   'module.tunnel': 'Device tunnel',
   'module.directory': 'Domain directory',
   'module.agentdns': 'Agent DNS',
@@ -130,6 +132,7 @@ const en = {
   'perm.software.status.read': 'See software packages and how their installation is going (room-scoped)',
   'perm.software.packages.write': 'Upload, change and delete software packages',
   'perm.software.assignments.write': 'Choose which computers install or remove a package',
+  'perm.files.own': 'Use own cloud folder (My files, Documents\\SMP on the school’s computers)',
 
   // ------------------------------------------------------------ lookup labels
   'role.admin': 'Administrator',
@@ -178,7 +181,6 @@ const en = {
   'code.permission.missing': 'You do not have permission for this action. ({permission})',
   'code.otp.secret_key_missing': 'The server is not configured for one-time passwords (SMP_SECRET_KEY is missing).',
   'code.db.unavailable': 'The database is not available right now. Try again in a minute.',
-  'code.core.unknown_unit': "This address isn't set up for any school on this server.",
   'code.auth.not_authenticated': 'You are not signed in.',
   'code.auth.password_change_required': 'You need to change your password first.',
   'code.auth.invalid_credentials': 'Wrong username or password.',
@@ -273,8 +275,6 @@ const en = {
   'code.dns.blocklist_full': 'The blocklist can hold at most {max} entries and has {entries}. Remove an import you no longer need first (Imports).',
   'code.dns.sync_too_large': 'The change was saved, but the lists are too big for the DNS filter, which keeps filtering with an older version of them. Remove imports you no longer need (Imports).',
   'code.agentdns.timed_with_domain_join': 'Agent DNS assignments can\'t have a schedule or an end date while computers join the domain: whenever such an assignment stops applying, the computers lose the domain\'s names and domain users can\'t log on. Assign Agent DNS without a schedule and an end date.',
-  'code.agentdns.upstream_not_own': 'With several schools on this server, the DNS over HTTPS upstream can only be this school\'s own sinkhole. Leave it empty.',
-  'code.agentdns.unfiltered_upstream_internal': 'With several schools on this server, the unfiltered DNS server must be the address of a resolver outside SMP (not a name, and not an address of SMP\'s own containers).',
   'code.docs.admin_only': 'The API documentation is for administrators only.',
   'code.agent.key_in_use': 'This agent key already belongs to a device.',
   'code.agent.device_online':
@@ -299,8 +299,6 @@ const en = {
   'code.tunnel.busy': 'Could not give out a tunnel address just now. Try again in a moment.',
   'code.tunnel.bad_key': 'The tunnel key is not valid: it must be a 32-byte WireGuard key.',
   'code.tunnel.bad_request': 'The tunnel request is invalid.',
-  'code.tunnel.subnet_required': 'Several schools share this server, so each needs a tunnel network of its own: enter one.',
-  'code.tunnel.subnet_overlap': 'The tunnel network {subnet} overlaps the one of another school. Choose another.',
   'code.tunnel.subnet_unusable': 'The tunnel network {subnet} can\'t be used: it must lie in 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10.',
   'code.tunnel.subnet_reserved': 'The tunnel network {subnet} overlaps {other}, a network of SMP\'s own containers. Choose another (for example 10.77.0.0/16).',
   'code.domainjoin.not_enabled': 'Joining the domain is not switched on for this computer (assign a Domain join policy under Policies).',
@@ -396,6 +394,15 @@ const en = {
       default: return 'scheduled backups are off: see docs/operations.md'
     }
   },
+  'widget.core.domain_controllers': 'Domain controllers',
+  'widget.core.domain_controllers.hint': (p) => {
+    switch (p.state) {
+      case 'ok': return `${plural(n(p, 'dcs'), 'domain controller', 'domain controllers')}, replication works`
+      case 'failing': return n(p, 'failing') ? `${plural(n(p, 'failing'), 'replication link fails', 'replication links fail')}` : 'the controller reports a problem'
+      case 'stale': return 'the status is out of date: is the primary controller running?'
+      default: return 'no status from the controller yet'
+    }
+  },
   'widget.core.temporary_policies': 'Temporary policies',
   'widget.core.temporary_policies.hint': 'e.g. exam mode',
   'widget.core.failed_logins': 'Failed logins',
@@ -407,6 +414,8 @@ const en = {
   'widget.dns.blocklist.hint': 'DNS blocklist entries',
   'widget.software.installations': 'Failed installations',
   'widget.software.installations.hint': (p) => `${n(p, 'in_progress')} in progress`,
+  'widget.files.usage': 'My files',
+  'widget.files.usage.hint': (p) => `of ${Math.floor(n(p, 'quota_bytes') / 1024 ** 2)} MB`,
 
   // ------------------------------------------------------------ placeholder page
   'placeholder.module_without_ui': 'The {module} module is enabled, but its interface is not ready yet.',
@@ -898,6 +907,49 @@ const en = {
   'audit.open': 'open',
   'audit.empty': 'No entries.',
 
+  // ------------------------------------------------------------ domain controllers
+  'nav./domain-controllers': 'Domain controllers',
+  'dc.subtitle': 'The domain controllers, who holds the master roles, and whether they replicate with each other. The primary controller reports every 5 minutes.',
+  'dc.mode.external': 'This install uses an external domain controller: SMP does not monitor it.',
+  'dc.mode.none': 'This install has no Samba domain controller.',
+  'dc.unknown': 'No status from the domain controller yet. The primary controller writes it every 5 minutes; an older controller image does not write it at all.',
+  'dc.stale': 'The status is out of date (last report: {at}). Is the primary controller running?',
+  'dc.failing': 'Replication fails: see the replication links below.',
+  'dc.error': 'The controller reports a problem: {error}',
+  'dc.unpublished': 'The computers are told these controller addresses, but no domain controller reports them: {ips}',
+  'dc.reported': 'Reported by {reporter} at {at}',
+  'dc.controllers': 'Controllers',
+  'dc.name': 'Name',
+  'dc.dns_name': 'DNS name',
+  'dc.ip': 'IP addresses',
+  'dc.site': 'Site',
+  'dc.roles': 'Master roles',
+  'dc.published': 'Given to computers',
+  'dc.replication': 'Replication',
+  'dc.yes': 'Yes',
+  'dc.no': 'No',
+  'dc.repl.ok': 'OK',
+  'dc.repl.failing': 'Failing',
+  'dc.no_dcs': 'No domain controller reported.',
+  'dc.links': 'Replication links',
+  'dc.partner': 'Partner',
+  'dc.direction': 'Direction',
+  'dc.direction.in': 'Inbound',
+  'dc.direction.out': 'Outbound',
+  'dc.naming_context': 'Naming context',
+  'dc.last_success': 'Last success',
+  'dc.never': 'never',
+  'dc.failures': 'Failures in a row',
+  'dc.last_error': 'Last error',
+  'dc.no_links': 'No replication links reported.',
+  'dc.role.SchemaMasterRole': 'Schema master',
+  'dc.role.InfrastructureMasterRole': 'Infrastructure master',
+  'dc.role.RidAllocationMasterRole': 'RID master',
+  'dc.role.PdcEmulationMasterRole': 'PDC emulator',
+  'dc.role.DomainNamingMasterRole': 'Domain naming master',
+  'dc.role.DomainDnsZonesMasterRole': 'Domain DNS zones master',
+  'dc.role.ForestDnsZonesMasterRole': 'Forest DNS zones master',
+
   // ------------------------------------------------------------ settings & tokens
   // domain directory status block (components/DirectoryStatus.vue)
   'directory.title': 'Sync status',
@@ -1015,6 +1067,8 @@ const en = {
   'settings.agent.repair_agent_at_boot': 'Repair the agent at boot',
   'settings.agent.repair_agent_at_boot.help':
     'The domain controller\'s Group Policy runs a start-up script on every domain PC that reinstalls the agent when it is missing or broken. Off: the script is left out of the policy. Applies to a unit with its own domain controller; the change reaches the policy within about a minute.',
+  'settings.agent.dc_not_applied':
+    'Not applied by the domain controller yet. An older domain controller image ignores this setting until it is rebuilt.',
   'settings.agent.lan_address': 'Server address on the school network',
   'settings.agent.lan_address.help':
     'An IPv4 address such as 192.168.1.10. Computers in the school try it first and fall back to the public address, so school traffic stays in the school. Empty: public address only. Needs a Let\'s Encrypt (operating-system-trusted) certificate for the public host name: over the school network the computers accept only such a certificate, never the self-signed one, so without it they never use this address.',
@@ -1050,7 +1104,6 @@ const en = {
   'settings.tunnel.public_port.help': 'UDP port on the public route. Empty = automatic: the UDP port the frp route forwards, otherwise the same as the port above. A value here overrides it.',
   'settings.tunnel.auto': 'Automatic: {value} ({source})',
   'settings.tunnel.auto_source.env': 'from .env',
-  'settings.tunnel.auto_source.unit': "this school's public host name",
   'settings.tunnel.auto_source.gateway': 'from the gateway',
   'settings.tunnel.auto_source.port': 'the same as the port above',
   'settings.tunnel.auto_source.default': 'the default',
@@ -1083,14 +1136,8 @@ const en = {
     'A public gateway host name is set, but the frp route forwards no UDP port to the gateway, so computers outside the school cannot connect. Set SMP_WG_PUBLIC_UDP_PORT in .env (the VPS must allow the port in frps) and run "docker compose up -d".',
   'settings.tunnel.warning.public_port_mismatch':
     'The frp route forwards public UDP port {public_udp}, but the public port computers are told (the public port below, or else the gateway port) is different, so computers outside the school will not reach it. Clear the public port below (automatic) or set it to {public_udp}.',
-  'settings.tunnel.problem.no_subnet':
-    'Several schools share this server and this school has no tunnel network of its own yet, so it has no tunnel. Enter one below and save.',
   'settings.tunnel.problem.no_endpoint':
     'Neither the gateway address on the school network nor the public gateway host name is known (not set below, and not available from .env), so no computer gets a tunnel. Enter at least one below and save, or set SMP_SINKHOLE_IP in .env.',
-  'settings.tunnel.problem.subnet_overlap':
-    "This school's tunnel network overlaps another school's. Until one of them is changed, the gateway's list of computers is not updated for any school.",
-  'settings.tunnel.problem.unit_id':
-    "This school's short name can't be used as a gateway unit name (lower-case letters, digits and hyphens, at most 32 characters), so it has no tunnel.",
   'settings.tunnel.problem.subnet_reserved':
     "This school's tunnel network overlaps a network of SMP's own containers, so the gateway can't use it and this school has no tunnel. Choose another below and save.",
   'settings.directory.local_admins_are_staff': 'Local administrators count as staff',
@@ -1107,10 +1154,11 @@ const en = {
     'A user deleted in SMP is disabled in the domain at once; the account is deleted for good after this many days (1 to 3650).',
   'settings.directory.external_student_group': 'Student group (external domain)',
   'settings.directory.external_student_group.help':
-    'Only with an external domain controller: the AD group (name or full DN) whose members, nested groups included, become SMP students (school-wide). Empty: off.',
+    'Only with an external domain controller: the AD group (name or full DN) whose members, nested groups included, become SMP students (school-wide). Empty: the group chosen at install (SMP_EXT_DC_STUDENT_GROUP in .env), or off.',
   'settings.directory.external_staff_group': 'Staff group (external domain)',
   'settings.directory.external_staff_group.help':
-    'Only with an external domain controller: the AD group (name or full DN) whose members, nested groups included, become SMP teachers (school-wide). Empty: off.',
+    'Only with an external domain controller: the AD group (name or full DN) whose members, nested groups included, become SMP teachers (school-wide). Empty: the group chosen at install (SMP_EXT_DC_STAFF_GROUP in .env), or off.',
+  'settings.directory.env_in_effect': 'In effect: {value} (from .env)',
   'settings.software.max_parallel_downloads': 'Downloads at the same time',
   'settings.software.max_parallel_downloads.help':
     'How many computers may download installers at once; the others wait their turn. A 500 MB installer takes about a minute on 100 Mbps, so 5 at once fill such a network.',
@@ -1546,6 +1594,83 @@ const en = {
   'policies.target_not_applied': 'Not applied',
   'policies.target_not_applied_hint': 'This kind of policy acts on computers (by school, building, room or computer), not on the people logged in: this assignment does nothing. Assign it to rooms or computers instead.',
   'code.core.policy.target_not_applied': 'This kind of policy acts on computers: assign it to the school, a building, a room or a computer, not to a group or a user.',
+
+  // ------------------------------------------------------------ cloud folders (My files)
+  'files.subtitle': 'Your own folder on the school’s server: reach it from any browser, at school or at home.',
+  'files.pc_hint': 'On the school’s computers the same files are in Documents\\SMP, kept in step both ways.',
+  'files.root': 'My files',
+  'files.upload': 'Upload files',
+  'files.new_folder': 'New folder',
+  'files.folder_name': 'Folder name',
+  'files.create': 'Create',
+  'files.drop_hint': 'Drop files here to upload them into this folder (at most {max} each), or',
+  'files.choose': 'choose files',
+  'files.dropping': 'Drop the files to upload them',
+  'files.folders_not_supported': 'Folders can’t be dropped here: create the folder, then upload the files into it.',
+  'files.usage': '{used} of {quota} used',
+  'files.size': 'Size',
+  'files.modified': 'Modified',
+  'files.empty': 'This folder is empty.',
+  'files.not_loaded': 'The folder could not be loaded.',
+  'files.download': 'Download',
+  'files.open_folder': 'Open the folder {name}',
+  'files.move': 'Rename / move',
+  'files.move_title': 'Rename or move: {name}',
+  'files.new_name': 'Name',
+  'files.target_folder': 'Folder',
+  'files.confirm_delete_file': 'Delete {name}? It is deleted from Documents\\SMP on the school’s computers too.',
+  'files.confirm_delete_folder': (p) =>
+    `Delete the folder ${p.name} and everything in it (${plural(n(p, 'count'), 'item', 'items')})? It is deleted from Documents\\SMP on the school’s computers too.`,
+  'files.uploads': 'Uploads',
+  'files.clear_finished': 'Clear the list',
+  'files.waiting': 'Waiting…',
+  'files.uploaded': 'Uploaded',
+  'files.exists_ask': 'There is a file named {name} here already.',
+  'files.folder_exists_ask': 'There is a folder named {name} here already.',
+  'files.conflict_ask': 'This file was changed meanwhile (perhaps on a school computer).',
+  'files.replace': 'Replace',
+  'files.keep_both': 'Keep both',
+  'files.skip': 'Skip',
+  'code.files.bad_path': (p) => {
+    switch (p.reason) {
+      case 'empty': return 'The name can’t be empty.'
+      case 'too_long': return 'The path is too long (at most 400 characters, folders included).'
+      case 'too_deep': return 'Too many folders inside one another (at most 8).'
+      case 'empty_part': return 'A name can’t be empty, “.” or “..”.'
+      case 'name_too_long': return 'The name is too long (at most 255 characters).'
+      case 'bad_character': return 'A name can’t contain these characters: < > : " / \\ | ? *'
+      case 'trailing_dot_or_space': return 'A name can’t end with a dot or a space.'
+      case 'reserved_name': return 'Windows or SMP keeps this name for itself (e.g. CON, PRN, AUX, NUL, COM1, LPT1): choose another.'
+      default: return 'This name can’t be used.'
+    }
+  },
+  'code.files.too_large': (p) => `The file is too large: files of at most ${Math.floor(n(p, 'max_bytes') / 1024 ** 2)} MB can be uploaded.`,
+  'code.files.quota_exceeded': (p) =>
+    p.scope === 'unit'
+      ? `The school’s cloud folders are full (${Math.floor(n(p, 'quota_bytes') / 1024 ** 3)} GB together): tell the system administrator.`
+      : `Your folder is full: your files may use ${Math.floor(n(p, 'quota_bytes') / 1024 ** 2)} MB together. Delete something to make room.`,
+  'code.files.too_many': 'Your folder can hold at most {max_entries} files and folders.',
+  'code.files.disk_full': 'There isn’t enough free disk space on the SMP server for this file.',
+  'code.files.no_storage': 'This SMP server has no folder for users’ files yet (SMP_FILES_DIR): tell the system administrator.',
+  'code.files.conflict': 'This file was changed meanwhile (perhaps on a school computer).',
+  'code.files.exists': 'There is a file or folder of that name already.',
+  'code.files.is_folder': 'There is a folder of that name already.',
+  'code.files.not_a_folder': 'A folder in this path is a file.',
+  'code.files.not_found': 'This file or folder doesn’t exist any more.',
+  'code.files.into_itself': 'A folder can’t be moved into itself.',
+  'code.files.users_only': 'Only users have a cloud folder (an API token has none).',
+  'code.files.content_missing': 'The content of this file is missing on the server.',
+  'settings.files.max_file_mb': 'Largest file (MB)',
+  'settings.files.max_file_mb.help': 'The largest file a user can upload (at most 25 MB)',
+  'settings.files.user_quota_mb': 'Space per user (MB)',
+  'settings.files.user_quota_mb.help': 'How much each user’s files may use together',
+  'settings.files.unit_quota_gb': 'Space for the whole school (GB)',
+  'settings.files.unit_quota_gb.help': 'How much all users’ files of this school may use together (0: no limit)',
+  'audit.action.files.file.upload': 'File uploaded',
+  'audit.action.files.file.delete': 'File deleted',
+  'audit.action.files.folder.create': 'Folder created',
+  'audit.action.files.folder.delete': 'Folder deleted',
+  'audit.action.files.move': 'File or folder moved',
 } satisfies Record<string, Message>
 
 export default en

@@ -5,7 +5,6 @@
 """An external domain controller (SMP_DC_MODE=external): SMP only reads it. The configuration, the encrypted-only
 connection, and every place that would have written to the directory refusing to (the sync, passwords, the domain join)."""
 
-import ipaddress
 import uuid
 
 import pytest
@@ -16,14 +15,13 @@ from smp.core import db
 from smp.core.config import Settings, get_settings
 from smp.core.events import Event
 from smp.core.models import AuthSource, Organization, RoleAssignment, User
-from smp.core.orgs import Unit, unit_of
+from smp.core.orgs import unit_of
 from smp.modules.directory import ldapconn, passwords
 from smp.modules.directory import service as dirservice
 from smp.modules.directory.identity import LdapIdentityProvider
 from smp.modules.directory.ldapclient import Endpoint, LdapConnection, LdapError
 from smp.modules.directory.ldapconn import DirectoryError
 from smp.modules.domainjoin.service import DomainJoinService
-from smp.modules.tunnel.service import Plan, unit_entry
 from tests.conftest import make_client
 from tests.test_directory_support import SYNC_DN, SYNC_PASSWORD, DirMock, FakeDC
 
@@ -369,12 +367,3 @@ async def test_domain_join_provisions_nothing(app, org, ext, monkeypatch):
     monkeypatch.setattr("smp.modules.domainjoin.service.dcqueue.dir_present", lambda u: True)
     await service._run_unit(org.id, unit)
     assert planned == []
-
-
-def test_tunnel_has_no_dc_container_for_an_external_dc(ext_env, monkeypatch):
-    unit = Unit(uuid.uuid4(), "default", "", "school.lan", "", ["10.77.0.2"], share_dir=None, jobs_dir=None)  # type: ignore[arg-type]
-    net = ipaddress.IPv4Network("10.77.0.0/24")
-    plan = Plan({"subnet": "10.77.0.0/24", "gateway_address": "10.77.0.1", "peers": [], "allow": []}, [], {}, unit, net)
-    assert "dc_host" not in unit_entry(plan) and "dc_ip" not in unit_entry(plan)
-    reload(monkeypatch, SMP_DC_MODE="samba")
-    assert unit_entry(plan)["dc_host"] == "samba-dc-default"

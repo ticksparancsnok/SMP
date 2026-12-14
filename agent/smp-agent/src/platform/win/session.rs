@@ -101,6 +101,11 @@ impl Connection {
         protocol::read_status(&mut self.reader)
     }
 
+    fn notify(&mut self, title: &str, text: &str) -> std::io::Result<()> {
+        protocol::write_request(&mut self.writer, &Request::Notify { title: title.into(), text: text.into() })?;
+        protocol::read_ok(&mut self.reader)
+    }
+
     /// Bring a new helper up to date. `user` is who is logged in to its session: the
     /// stored lock is withheld when it was decided for somebody else (see the top of this file).
     fn send_state(&mut self, inner: &Inner, user: Option<&str>) -> std::io::Result<()> {
@@ -183,6 +188,18 @@ impl HelperLink {
         }
     }
 
+    /// A balloon from the tray icon of the session at the screen (none there: not shown).
+    pub fn notify(&self, title: &str, text: &str) {
+        let mut inner = self.shared.inner();
+        let Some(link) = inner.connection.as_mut() else {
+            log::info!("no user session to show a notice in: {text}");
+            return;
+        };
+        if let Err(e) = link.notify(title, text) {
+            log::warn!("couldn't show a notice: {e}");
+            inner.connection = None; // the manager starts a new helper
+        }
+    }
 }
 
 impl ScreenSource for HelperLink {

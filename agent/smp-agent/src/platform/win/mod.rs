@@ -55,6 +55,7 @@ mod tray;
 mod tray_visibility;
 mod tunnel;
 pub mod update;
+mod userfiles;
 mod wts;
 
 use std::path::{Path, PathBuf};
@@ -382,6 +383,11 @@ pub fn dns_backend(state_dir: PathBuf) -> Box<dyn crate::capabilities::dns::back
 /// Joining the school's domain (capabilities/domain): the Windows side.
 pub fn domain_backend() -> Box<dyn crate::capabilities::domain::backend::DomainBackend> {
     Box::new(domain::WindowsDomain)
+}
+
+/// My files (capabilities/files): the Documents folder of the user at the screen, as that user.
+pub fn user_files() -> Box<dyn crate::capabilities::files::sync::UserSide> {
+    Box::new(userfiles::WindowsUserFiles::new())
 }
 
 /// Is Windows' display language Hungarian? (The tray tooltip is Hungarian or English;

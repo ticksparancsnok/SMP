@@ -12,7 +12,7 @@ Site blocking, users and classes, classroom screens, software deployment and a W
 domain, all from one web page, running on your own server.
 
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.2-informational)](Version.toml)
+[![Version](https://img.shields.io/badge/version-1.1.3-informational)](Version.toml)
 [![Server: Docker Compose](https://img.shields.io/badge/server-Docker%20Compose-2496ED)](docker-compose.yml)
 [![Agent: Windows 10/11](https://img.shields.io/badge/agent-Windows%2010%2F11-0078D6)](agent/README.md)
 
@@ -90,7 +90,7 @@ mode. The [software chart](guides/software-chart/README.md) shows each mode in p
 |---|---|
 | [Startup guide](guides/startup-guide.md) | From an empty server to a working school: prerequisites, install, first configuration. |
 | [Software chart](guides/software-chart/README.md) | Every component, which ones are third-party, and how they talk to each other. |
-| [Local](guides/software-chart/1-local-mode.md) · [Hybrid](guides/software-chart/2-hybrid-mode.md) · [Online](guides/software-chart/3-online-mode.md) | Each access mode, operation by operation, for one school and for several. |
+| [Local](guides/software-chart/1-local-mode.md) · [Hybrid](guides/software-chart/2-hybrid-mode.md) · [Online](guides/software-chart/3-online-mode.md) | Each access mode, operation by operation, for one school and for several (one stack each). |
 
 **Reference**: the details.
 
@@ -105,8 +105,6 @@ mode. The [software chart](guides/software-chart/README.md) shows each mode in p
 | [Tunnel gateway](docs/tunnel-gateway.md) | The WireGuard tunnel that brings PCs back to school. |
 | [Architecture](docs/architecture.md) | Design decisions, data model, policies and permissions. |
 | [Writing a module](docs/writing-a-module.md) | Adding a feature: backend module and UI page. |
-
-> **Multi-unit (several schools on one instance) is still being tested and is not stable yet.** Use a single-unit install for production.
 
 ## 🛠️ Everyday commands
 
@@ -132,7 +130,7 @@ More in the [operations reference](docs/operations.md).
 | [`agent/`](agent/README.md) | The program on the school's Windows 10/11 PCs (Rust). |
 | `Site-blocker/` | The DNS sinkhole: SMP's plugin for CoreDNS (Go). |
 | `nginx/`, `frpc/`, `acme/`, `wg/`, `samba-dc/` | The other containers: web entry, public route, certificates, tunnel gateway, domain controller. |
-| `tools/` | Backups, version handling, hosting and multi-unit scripts. |
+| `tools/` | Backups, version handling, hosting scripts. |
 | [`guides/`](guides/README.md) · [`docs/`](docs/operations.md) | Readable guides, and the reference docs. |
 
 ## 📄 License

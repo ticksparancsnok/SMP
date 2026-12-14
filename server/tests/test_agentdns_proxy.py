@@ -6,7 +6,6 @@
 UDP datagrams it takes as the answer, its caches staying bounded, and a TCP answer that doesn't match."""
 
 import asyncio
-import contextlib
 import logging
 import struct
 import uuid
@@ -200,88 +199,47 @@ async def test_device_cache_stays_within_max_entries():
     assert list(p._devices) == ["e"]
 
 
-async def test_host_name_cache_cannot_be_filled_by_strangers(monkeypatch):
-    """Any Host header can be sent: the host -> unit cache keeps at most 64 names."""
-    p = DohProxy()
-    now = [0.0]
-    p.clock = lambda: now[0]
-    looked_up: list[str] = []
-
-    class Session(contextlib.AbstractAsyncContextManager):
-        async def __aexit__(self, *exc):
-            return None
-
-    async def resolve_org(_s, name):
-        looked_up.append(name)
-        return None
-
-    monkeypatch.setattr(proxy_mod.db, "sessionmaker", lambda: Session)
-    monkeypatch.setattr(proxy_mod, "resolve_org", resolve_org)
-
-    for i in range(200):
-        assert await p._unit(f"h{i}.example") is None
-        assert len(p._units) <= 64
-    assert len(looked_up) == 200
-
-    looked_up.clear()
-    await p._unit("h199.example")  # the newest is still cached
-    assert looked_up == []
-    now[0] += p.ttl + 1
-    await p._unit("h199.example")
-    assert looked_up == ["h199.example"]
-
-
 # ---------------------------------------------------------------- overload
 
 
 async def test_over_the_inflight_cap_is_503_with_retry_after():
     p = DohProxy()
-    p._inflight["a"] = p.inflight = p.max_inflight
+    p.inflight = p.max_inflight
     with pytest.raises(AppError) as e:
-        await p.resolve(("dns", 53), wire(b"a"), "a")
+        await p.resolve(("dns", 53), wire(b"a"))
     assert e.value.status_code == 503 and e.value.headers == {"Retry-After": "1"}
-    assert p.inflight == p.max_inflight and p._inflight == {"a": p.max_inflight}  # a refused query doesn't count
+    assert p.inflight == p.max_inflight  # a refused query doesn't count
 
 
-async def test_one_units_slow_sinkhole_does_not_block_the_others():
-    """The in-flight cap is per unit: unit a's queries hang, unit b's still go through."""
+async def test_a_slow_sinkhole_fills_the_cap_and_frees_it_again():
     p = DohProxy()
-    p.max_inflight, p.max_inflight_total = 2, 3
+    p.max_inflight = 2
     hang = asyncio.Event()
-    asked: list[object] = []
 
     async def address(upstream):
         return upstream
 
     async def udp(address, query):
-        asked.append(address)
-        if address[0] == "slow":
-            await hang.wait()
+        await hang.wait()
         return answer_to(query)
 
     p._address = address  # type: ignore[method-assign]
     p._udp = udp  # type: ignore[method-assign]
-    slow = [asyncio.create_task(p.resolve(("slow", 53), wire(b"a", qid=i), "a")) for i in range(2)]
+    slow = [asyncio.create_task(p.resolve(("slow", 53), wire(b"a", qid=i))) for i in range(2)]
     await asyncio.sleep(0)
-    with pytest.raises(AppError) as e:  # unit a's share is used up
-        await p.resolve(("slow", 53), wire(b"a"), "a")
+    with pytest.raises(AppError) as e:
+        await p.resolve(("slow", 53), wire(b"a"))
     assert e.value.status_code == 503
-    assert await p.resolve(("fast", 53), wire(b"b"), "b") == answer_to(wire(b"b"))  # unit b is not affected
-    assert p._inflight == {"a": 2}
-
-    blocker = asyncio.create_task(p.resolve(("slow", 53), wire(b"c"), "c"))  # the total: 3 now
-    await asyncio.sleep(0)
-    with pytest.raises(AppError):
-        await p.resolve(("fast", 53), wire(b"b"), "b")
     hang.set()
-    await asyncio.gather(*slow, blocker)
-    assert p.inflight == 0 and p._inflight == {}
+    await asyncio.gather(*slow)
+    assert p.inflight == 0
+    assert await p.resolve(("slow", 53), wire(b"b")) == answer_to(wire(b"b"))
 
 
-async def test_device_cache_is_shared_out_by_unit():
-    """A unit with many PCs evicts its own entries only, and unknown keys have a cache of their own."""
+async def test_unknown_keys_have_a_cache_of_their_own():
+    """Made-up keys can't push the known devices out of the cache."""
     p = DohProxy()
-    p.max_entries, p.max_unknown = 2, 2
+    p.max_entries, p.max_unknown = 3, 2
     loads: list[str] = []
 
     async def load(fp):
@@ -289,12 +247,11 @@ async def test_device_cache_is_shared_out_by_unit():
         return None if fp.startswith("x") else entry(fp[0])
 
     p._load = load  # type: ignore[method-assign]
-    await p.device("b1")
-    for fp in ("a1", "a2", "a3", "x1", "x2", "x3"):
+    for fp in ("a1", "a2", "x1", "x2", "x3"):
         await p.device(fp)
-    assert list(p._devices) == ["b1", "a2", "a3"]  # unit a pushed out its own oldest, not unit b's
+    assert list(p._devices) == ["a1", "a2"]
     assert list(p._unknown) == ["x2", "x3"]
     loads.clear()
-    b1 = await p.device("b1")
-    assert b1 is not None and b1.org_id == "b" and await p.device("x3") is None
+    a1 = await p.device("a1")
+    assert a1 is not None and a1.org_id == "a" and await p.device("x3") is None
     assert loads == []  # both still cached

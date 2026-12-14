@@ -498,11 +498,11 @@ async def test_effective_policies_joins_policies_once(admin, org):
 async def test_student_permissions_are_minimal(app, admin):
     async with login_as(app, admin, "student_p", [{"role": "student"}]) as student:
         me = (await student.get("/api/v1/auth/me")).json()
-        assert me["permissions"] == []  # students: home page and own account only
+        assert me["permissions"] == ["files.own"]  # students: home page, own account and own cloud folder only
         assert me["room_permissions"] == {}
         for path in ("/rooms", "/devices", "/users", "/groups", "/policies", "/audit", "/tokens", "/shortlinks/links"):
             assert (await student.get("/api/v1" + path)).status_code == 403, path
-        assert (await student.get("/api/v1/dashboard")).json() == []
+        assert [w["id"] for w in (await student.get("/api/v1/dashboard")).json()] == ["files.usage"]
 
 
 async def test_user_class_membership(app, admin, testpol):

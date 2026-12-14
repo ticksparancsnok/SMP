@@ -13,17 +13,14 @@ because a PC may send hundreds of lookups a minute:
     (10). A device retired, removed or switched off is therefore refused up to 60 s late;
     the events that change this (policy, settings, devices, rooms) clear the cache at once
     in this process (AgentDnsModule.subscribe), so in practice it is seconds.
-  * The host name is remembered too (host -> unit, `ttl`): a device may only use the host name of
-    its own unit (several units can share a server, smp/core/orgs.py).
   * An address may look up only `miss_budget` unknown fingerprints per `miss_window` seconds (20 per 10 s; an
     IPv6 client counts by its /64): a client that sends a new made-up key with every request would otherwise
     cost a database lookup each time. Over it, a key not seen as a real device in the last 10 minutes is refused
     without a lookup; the school's own PCs behind the same address are not held back (only a PC that has not
     resolved through DoH for 10 minutes may wait up to `miss_window` while the address is over its budget).
-  * Units don't crowd each other out: each unit has its own share of the device cache (`max_entries`)
-    and of the queries in flight (`max_inflight`; `max_inflight_total` bounds them all), so a unit
-    with many PCs or a slow sinkhole slows only itself. Unknown fingerprints have a cache of their own
-    (`max_unknown`), so made-up keys can't push the known devices out.
+  * The device cache is bounded (`max_entries`) and so are the queries in flight (`max_inflight`, each
+    holds a socket). Unknown fingerprints have a cache of their own (`max_unknown`), so made-up keys
+    can't push the known devices out.
   * A staff PC (DeviceEntry.unfiltered) is forwarded to the unfiltered upstream, decided from the cached
     entry; the staff-session event clears the cache like the other changes. If that upstream fails the
     query takes the filtered path (fails closed), see api.query. That fallback is the normal filter, never allow-only
@@ -55,7 +52,6 @@ from smp.core import db
 from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import Device, DeviceStatus
-from smp.core.orgs import host_name, resolve_org
 from smp.modules.agent import crypto
 from smp.modules.agentdns import BLOCK_TTL, DnsFilter
 
@@ -181,15 +177,11 @@ class DohProxy:
         self.unfiltered_timeout = 1.0  # the whole unfiltered try, its name lookup included: then the filtered try still fits nginx's 10 s
         self.dead_ttl = 20.0  # an unfiltered upstream that failed is not tried again for this long (the filtered path at once)
         self._dead: dict[tuple[str, int], float] = {}
-        self.max_inflight = 256  # per unit
-        self.max_inflight_total = 1024  # all units together (each query in flight holds a socket)
-        self.inflight = 0  # all units
-        self._inflight: dict[object, int] = {}  # unit (org id) -> its queries in flight
+        self.max_inflight = 256  # each query in flight holds a socket
+        self.inflight = 0
         self.max_unknown = 1024
-        self._devices: dict[str, tuple[float, DeviceEntry]] = {}  # known devices, at most max_entries per unit
-        self._unit_devices: dict[object, dict[str, None]] = {}  # unit -> its fingerprints in _devices, oldest first
+        self._devices: dict[str, tuple[float, DeviceEntry]] = {}  # known devices, at most max_entries, oldest first
         self._unknown: dict[str, float] = {}  # fingerprints of no device -> until
-        self._units: dict[str, tuple[float, object]] = {}  # host name -> (until, the unit's org id, None: no unit)
         self.miss_budget = 20  # lookups that found no device, per client address and miss_window
         self.miss_window = 10.0
         self.max_miss_clients = 4096
@@ -204,26 +196,7 @@ class DohProxy:
 
     async def on_event(self, _event: Event) -> None:
         self._devices.clear()
-        self._unit_devices.clear()
         self._unknown.clear()
-        self._units.clear()
-
-    async def _unit(self, host: str | None) -> object:
-        """The org id the host name serves (None: no unit does), one lookup per host name per ttl."""
-        name = host_name(host)
-        now = self.clock()
-        hit = self._units.get(name)
-        if hit is not None and hit[0] > now:
-            return hit[1]
-        async with db.sessionmaker()() as s:
-            org = await resolve_org(s, name)
-        org_id = org.id if org is not None else None
-        if len(self._units) >= 64:  # a stranger can send any Host: keep only the live ones
-            self._units = {k: v for k, v in self._units.items() if v[0] > now}
-            if len(self._units) >= 64:
-                self._units.clear()
-        self._units[name] = (now + self.ttl, org_id)
-        return org_id
 
     async def _load(self, fingerprint: str) -> DeviceEntry | None:
         """The one database lookup per device per ttl."""
@@ -314,21 +287,15 @@ class DohProxy:
                     self._unknown.pop(next(iter(self._unknown)))
             self._unknown[fingerprint] = now + self.negative_ttl
             return None
-        mine = self._unit_devices.get(entry.org_id, {})
-        if len(mine) >= self.max_entries:  # this unit's share is full: expired ones go, else its oldest
-            for fp in [fp for fp in mine if self._devices[fp][0] <= now] or [next(iter(mine))]:
+        if len(self._devices) >= self.max_entries:  # full: expired ones go, else the oldest
+            for fp in [fp for fp, (until, _) in self._devices.items() if until <= now] or [next(iter(self._devices))]:
                 self._forget(fp)
         self._devices[fingerprint] = (now + self.ttl, entry)
-        self._unit_devices.setdefault(entry.org_id, {})[fingerprint] = None
         return entry
 
     def _forget(self, fingerprint: str) -> None:
         self._unknown.pop(fingerprint, None)
-        if (old := self._devices.pop(fingerprint, None)) is not None:
-            mine = self._unit_devices.get(old[1].org_id, {})
-            mine.pop(fingerprint, None)
-            if not mine:
-                self._unit_devices.pop(old[1].org_id, None)
+        self._devices.pop(fingerprint, None)
 
     async def authenticate(self, method: str, path: str, headers, body: bytes, *, client: str | None = None) -> DeviceEntry:
         """The device behind a signed request, or 401. No replay check (see the module docstring). `client`: the
@@ -338,8 +305,6 @@ class DohProxy:
             raise unauthorized("unknown device")
         entry = await self.device(fingerprint, client)
         if entry is None:
-            raise unauthorized("unknown device")
-        if await self._unit(headers.get("host")) != entry.org_id:  # not this unit's host name
             raise unauthorized("unknown device")
         ts = headers.get("x-smp-time", "")
         try:
@@ -390,7 +355,7 @@ class DohProxy:
             raise OSError("the upstream's answer does not match the query")
         return answer
 
-    async def resolve_unfiltered(self, upstream: tuple[str, int], query: bytes, unit: object = None) -> bytes | None:
+    async def resolve_unfiltered(self, upstream: tuple[str, int], query: bytes) -> bytes | None:
         """The unfiltered upstream's answer, or None when the query must take the filtered path (it is dead, slow or
         failed). A failure marks it dead for dead_ttl, so a down resolver costs the first query one unfiltered_timeout
         and the rest nothing, and the two tries together stay below nginx's 10 s."""
@@ -399,7 +364,7 @@ class DohProxy:
             return None
         try:
             async with asyncio.timeout(self.unfiltered_timeout):
-                return await self.resolve(upstream, query, unit)
+                return await self.resolve(upstream, query)
         except AppError as e:
             if e.status_code != status.HTTP_503_SERVICE_UNAVAILABLE:  # busy says nothing about the upstream
                 self._dead[upstream] = now + self.dead_ttl
@@ -407,15 +372,13 @@ class DohProxy:
             self._dead[upstream] = now + self.dead_ttl
         return None
 
-    async def resolve(self, upstream: tuple[str, int], query: bytes, unit: object = None) -> bytes:
-        """Forward one query of `unit` (the device's org id) and return the answer unchanged. 503 over the unit's
-        in-flight cap (or the cap of all units together), 504 when the upstream does not answer, 502 when it
-        cannot be reached."""
-        if self.inflight >= self.max_inflight_total or self._inflight.get(unit, 0) >= self.max_inflight:
+    async def resolve(self, upstream: tuple[str, int], query: bytes) -> bytes:
+        """Forward one query and return the answer unchanged. 503 over the in-flight cap, 504 when the upstream
+        does not answer, 502 when it cannot be reached."""
+        if self.inflight >= self.max_inflight:
             raise AppError(status.HTTP_503_SERVICE_UNAVAILABLE, "agentdns.busy", "too many DNS queries in flight",
                            headers={"Retry-After": "1"})
         self.inflight += 1
-        self._inflight[unit] = self._inflight.get(unit, 0) + 1
         try:
             if log.isEnabledFor(logging.DEBUG):
                 log.debug("agentdns: query for %s", query_name(query))
@@ -441,7 +404,3 @@ class DohProxy:
                 raise AppError(status.HTTP_502_BAD_GATEWAY, "agentdns.upstream_unreachable", "the DNS server is not reachable") from None
         finally:
             self.inflight -= 1
-            if (left := self._inflight[unit] - 1) > 0:
-                self._inflight[unit] = left
-            else:
-                del self._inflight[unit]

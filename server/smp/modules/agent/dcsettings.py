@@ -10,6 +10,10 @@ so a unit without a DC (or with an old DC image) is skipped. The file is rewritt
 every minute while it differs from the setting (a DC that came later, a volume that was reset); a missing file means
 "on" to the DC, which is also the default.
 
+The DC answers in settings/gpo-applied.json ({"repair_agent": bool}, written by gpo.py after a complete settle):
+read_applied() gives what it applied, None while there is no (valid) file: an old DC image never writes it, a new one
+not before its first settle. The file is the DC's (root); _write never touches it.
+
 Next to it, settings/purged-sids.json ({"sids": [...]}) lists the SIDs of the user accounts the directory sync deleted
 for good (purged) in the last PURGED_DAYS days, the newest PURGED_MAX: the `directory.user.purge` audit entries keep
 them. The DC hands them to the PCs' profile cleanup script, which removes the local profiles still left of those
@@ -31,13 +35,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core import db
 from smp.core.models import AuditLog, ModuleSetting, Organization
-from smp.core.orgs import iter_orgs, unit_of
+from smp.core.orgs import the_org, unit_of
 from smp.modules.agent import AgentSettings
 
 log = logging.getLogger(__name__)
 
 FILE = "gpo.json"
 PURGED_FILE = "purged-sids.json"
+APPLIED_FILE = "gpo-applied.json"
 PURGED_DAYS = 180
 PURGED_MAX = 2000  # samba-dc/gpo.py: PURGED_SIDS_MAX (a longer list is ignored there)
 PURGE_ACTION = "directory.user.purge"
@@ -69,6 +74,16 @@ def _write(folder: Path, repair: bool, purged: list[str]) -> bool:
     return True
 
 
+def read_applied(folder: Path) -> bool | None:
+    """What the unit's DC says it applied of "Repair the agent at boot"; None: it has not said (or it is unreadable)."""
+    try:
+        with open(folder / "settings" / APPLIED_FILE, "rb") as f:
+            value = json.loads(f.read(4096)).get("repair_agent")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if isinstance(value, bool) else None
+
+
 async def purged_sids(s: AsyncSession, org_id: uuid.UUID) -> list[str]:
     """The SIDs of the users purged in the last PURGED_DAYS days (the newest PURGED_MAX purges), sorted, each once."""
     since = db.utcnow() - timedelta(days=PURGED_DAYS)
@@ -87,7 +102,7 @@ async def purged_sids(s: AsyncSession, org_id: uuid.UUID) -> list[str]:
 
 
 async def sync_org(org: Organization) -> None:
-    """Write one unit's files. Never raises: a failure is logged and the next pass retries."""
+    """Write the school's files. Never raises: a failure is logged and the next pass retries."""
     try:
         async with db.sessionmaker()() as s:
             row = await s.get(ModuleSetting, (org.id, "agent"))
@@ -100,8 +115,8 @@ async def sync_org(org: Organization) -> None:
 
 async def sync_all() -> None:
     async with db.sessionmaker()() as s:
-        orgs = await iter_orgs(s)
-    for org in orgs:
+        org = await the_org(s)
+    if org is not None:
         await sync_org(org)
 
 

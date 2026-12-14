@@ -880,6 +880,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/domain-controllers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Domain Controllers
+         * @description What the primary DC last reported (empty lists with mode "external" or "none").
+         */
+        get: operations["domain_controllers_api_v1_domain_controllers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/shortlinks/links": {
         parameters: {
             query?: never;
@@ -1419,6 +1439,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agent/dc-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Dc Settings
+         * @description Whether the unit's domain controller has applied the "Repair the agent at boot" setting (Settings, agent card).
+         */
+        get: operations["dc_settings_api_v1_agent_dc_settings_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agent/rollout": {
         parameters: {
             query?: never;
@@ -1799,6 +1839,80 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/files/tree": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Tree */
+        get: operations["tree_api_v1_files_tree_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/files/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Download */
+        get: operations["download_api_v1_files_content_get"];
+        /**
+         * Upload
+         * @description The file as the raw request body (not a form).
+         */
+        put: operations["upload_api_v1_files_content_put"];
+        post?: never;
+        /** Delete Content */
+        delete: operations["delete_content_api_v1_files_content_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/files/folder": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create Folder */
+        post: operations["create_folder_api_v1_files_folder_post"];
+        /** Remove Folder */
+        delete: operations["remove_folder_api_v1_files_folder_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/files/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Move Entry */
+        post: operations["move_entry_api_v1_files_move_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/tunnel/status": {
         parameters: {
             query?: never;
@@ -1962,7 +2076,8 @@ export interface paths {
          * @description A PC whose leave failed (`leave_failed`) is told to leave again: the row is `leaving` again, without the error, and
          *     the agent is woken. Not the join retry: that one needs the policy and `domainjoin.manage`, both gone while Domain is
          *     off, which is when most leaves happen; whoever may retire the computer may retry its leave. The agent paces its own
-         *     attempts (its back-off grows to 30 minutes), so the PC may take a while to report.
+         *     attempts (its back-off grows to 30 minutes), but the press bumps `leave_retry` in its leave section, which makes it
+         *     try at once.
          */
         post: operations["retry_leave_api_v1_domainjoin_devices__device_id__retry_leave_post"];
         delete?: never;
@@ -2176,6 +2291,80 @@ export interface components {
             name?: string | null;
             /** Description */
             description?: string | null;
+        };
+        /** DcOut */
+        DcOut: {
+            /** Name */
+            name: string;
+            /** Dns Name */
+            dns_name: string;
+            /** Site */
+            site: string;
+            /** Ips */
+            ips: string[];
+            /** Roles */
+            roles: string[];
+            /** Published */
+            published: boolean;
+            /** Failing */
+            failing: boolean;
+        };
+        /** DcReplicationOut */
+        DcReplicationOut: {
+            /** Direction */
+            direction: string;
+            /** Partner */
+            partner: string;
+            /** Naming Context */
+            naming_context: string;
+            /** Last Attempt */
+            last_attempt: string | null;
+            /** Last Success */
+            last_success: string | null;
+            /** Consecutive Failures */
+            consecutive_failures: number;
+            /** Last Error */
+            last_error: string;
+            /** Failing */
+            failing: boolean;
+        };
+        /** DcSettingsOut */
+        DcSettingsOut: {
+            /** Dc */
+            dc: boolean;
+            /** Applied */
+            applied: boolean | null;
+        };
+        /** DcStatusOut */
+        DcStatusOut: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "samba" | "external" | "none";
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "ok" | "failing" | "stale" | "unknown";
+            /** Stale */
+            stale: boolean;
+            /** Generated At */
+            generated_at: string | null;
+            /** Reporter */
+            reporter: string;
+            /** Error */
+            error: string;
+            /** Dcs */
+            dcs: components["schemas"]["DcOut"][];
+            /** Fsmo */
+            fsmo: {
+                [key: string]: string;
+            };
+            /** Replication */
+            replication: components["schemas"]["DcReplicationOut"][];
+            /** Unpublished Ips */
+            unpublished_ips: string[];
         };
         /** DeletedOut */
         DeletedOut: {
@@ -2451,6 +2640,22 @@ export interface components {
             /** Inactivereason */
             inactiveReason?: string | null;
         };
+        /**
+         * EnvGroupsOut
+         * @description The groups of .env (SMP_EXT_DC_*_GROUP) that stand in while the directory settings' fields are empty.
+         */
+        EnvGroupsOut: {
+            /**
+             * Student
+             * @default
+             */
+            student: string;
+            /**
+             * Staff
+             * @default
+             */
+            staff: string;
+        };
         /** FeatureOut */
         FeatureOut: {
             /** Feature */
@@ -2535,12 +2740,33 @@ export interface components {
             /** Min Version */
             min_version?: string | null;
         };
+        /** FileEntryOut */
+        FileEntryOut: {
+            /** Path */
+            path: string;
+            /** Is Folder */
+            is_folder: boolean;
+            /** Size */
+            size: number;
+            /** Sha256 */
+            sha256: string | null;
+            /**
+             * Modified At
+             * Format: date-time
+             */
+            modified_at: string;
+        };
         /** FleetVersion */
         FleetVersion: {
             /** Agent Version */
             agent_version: string | null;
             /** Devices */
             devices: number;
+        };
+        /** FolderIn */
+        FolderIn: {
+            /** Path */
+            path: string;
         };
         /** FrameInfo */
         FrameInfo: {
@@ -3098,6 +3324,13 @@ export interface components {
             username: string;
             /** Display Name */
             display_name: string;
+        };
+        /** MoveIn */
+        MoveIn: {
+            /** From Path */
+            from_path: string;
+            /** To Path */
+            to_path: string;
         };
         /**
          * MsiDetection
@@ -3946,6 +4179,13 @@ export interface components {
                 [key: string]: unknown;
             } | null;
             /**
+             * @default {
+             *       "student": "",
+             *       "staff": ""
+             *     }
+             */
+            env_groups: components["schemas"]["EnvGroupsOut"];
+            /**
              * State
              * @enum {string}
              */
@@ -4082,6 +4322,19 @@ export interface components {
             revoked_at: string | null;
             /** Created By */
             created_by: string | null;
+        };
+        /** TreeOut */
+        TreeOut: {
+            /** Revision */
+            revision: number;
+            /** Used Bytes */
+            used_bytes: number;
+            /** Quota Bytes */
+            quota_bytes: number;
+            /** Max File Bytes */
+            max_file_bytes: number;
+            /** Entries */
+            entries: components["schemas"]["FileEntryOut"][];
         };
         /**
          * TunnelAutoOut
@@ -6544,6 +6797,26 @@ export interface operations {
             };
         };
     };
+    domain_controllers_api_v1_domain_controllers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DcStatusOut"];
+                };
+            };
+        };
+    };
     list_links_api_v1_shortlinks_links_get: {
         parameters: {
             query?: {
@@ -7492,6 +7765,26 @@ export interface operations {
             };
         };
     };
+    dc_settings_api_v1_agent_dc_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DcSettingsOut"];
+                };
+            };
+        };
+    };
     rollout_status_api_v1_agent_rollout_get: {
         parameters: {
             query?: never;
@@ -8275,6 +8568,213 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SoftwarePackageStateOut"][];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    tree_api_v1_files_tree_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TreeOut"];
+                };
+            };
+        };
+    };
+    download_api_v1_files_content_get: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_api_v1_files_content_put: {
+        parameters: {
+            query: {
+                path: string;
+                /** @description the sha256 of the version replaced, or "new" */
+                base: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileEntryOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_content_api_v1_files_content_delete: {
+        parameters: {
+            query: {
+                path: string;
+                base: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_folder_api_v1_files_folder_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FolderIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FileEntryOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_folder_api_v1_files_folder_delete: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    move_entry_api_v1_files_move_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MoveIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

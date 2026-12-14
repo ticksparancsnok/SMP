@@ -7,19 +7,13 @@
 to wait, otherwise `retiring_at` until the PC has left the domain; PATCH no longer retires."""
 
 import asyncio
-import uuid
 
 import pytest
-from sqlalchemy import select
 
-from smp.core import db
-from smp.core.models import Device, DeviceStatus, Organization, RoleAssignment, User
-from smp.core.roles import ADMIN
-from smp.core.security import hash_password
+from smp.core.models import DeviceStatus
 from tests.conftest import login_as
 from tests.test_domainjoin import REPORT, audits, dc, pc, row_of, section, settle, stored_row, switch  # noqa: F401
 from tests.test_domainjoin_leave import FEATURE, LEAVE_SECTION, device_of, joined_pc
-from tests.test_multiunit import B_HOST, B_PW, at, login
 
 DEVICES = "/api/v1/devices"
 
@@ -192,24 +186,6 @@ async def test_retire_needs_the_write_permission(app, admin, dc):
             r = await teacher.post(f"{DEVICES}/{device_id}/{path}")
             assert r.status_code == 403, (path, r.text)
     assert (await device_of(device_id)).status == DeviceStatus.ACTIVE
-
-
-async def test_another_unit_cannot_retire_it(app, admin, dc):
-    _, device_id = await pc(app, admin, hostname="RET7")
-    async with db.sessionmaker()() as s:
-        b = Organization(slug="b", name="School B", hostname=B_HOST)
-        s.add(b)
-        await s.flush()
-        s.add(User(org_id=b.id, username="admin", password_hash=hash_password(B_PW),
-                   roles=[RoleAssignment(org_id=b.id, role=ADMIN)]))
-        await s.commit()
-    async with at(app, B_HOST) as b_admin:
-        assert (await login(b_admin, "admin", B_PW)).status_code == 200
-        for path in ("retire", "cancel-retire", "reactivate"):
-            assert (await b_admin.post(f"{DEVICES}/{device_id}/{path}")).status_code == 404, path
-    async with db.sessionmaker()() as s:
-        d = (await s.execute(select(Device).where(Device.id == uuid.UUID(device_id)))).scalar_one()
-        assert d.status == DeviceStatus.ACTIVE and d.retiring_at is None
 
 
 async def test_force_retire_of_an_online_pc_whose_agent_cannot_leave_is_accepted_at_once(app, admin, dc):

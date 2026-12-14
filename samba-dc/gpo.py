@@ -72,6 +72,9 @@ TEMPLATES = os.environ.get("SMP_GPO_TEMPLATES", "/smp/gpo")
 # Written by the SMP server (server/smp/modules/agent/dcsettings.py): {"repair_agent": false} = leave the agent repair script out.
 SETTINGS_FILE = os.environ.get("SMP_GPO_SETTINGS_FILE", "/dc-jobs/settings/gpo.json")
 SETTINGS_MAX_BYTES = 4096
+# Written by this tool after a complete settle: {"repair_agent": <what it applied>}. The server shows it (no file = an older
+# DC image, which never says). Next to gpo.json, not in results/ (the server's queue sweep deletes unknown files there).
+APPLIED_FILE = os.environ.get("SMP_GPO_APPLIED_FILE", "/dc-jobs/settings/gpo-applied.json")
 # Written by the SMP server too: {"sids": [...]}, the SIDs of the user accounts its directory sync deleted for good
 # lately. The computers' startup script removes the local profiles that are still left of them (see wanted_computers).
 PURGED_SIDS_FILE = os.environ.get("SMP_GPO_PURGED_SIDS_FILE", "/dc-jobs/settings/purged-sids.json")
@@ -756,6 +759,26 @@ def link_one(db: SamDBLike, ou_dn: str, gpo_guid: str, base_dn: str) -> LinkResu
 # ---- settle ------------------------------------------------------------------------
 
 
+def write_applied(path: str, repair_agent: bool) -> None:
+    """Tell the server what settle applied. Only when it changed; a temp file and a rename, so the server never reads half
+    of it. The folder is the server's: no link is followed, and nothing is written when the folder is missing (no queue)."""
+    body = json.dumps({"repair_agent": repair_agent}).encode()
+    if read_settings_file(path, SETTINGS_MAX_BYTES) == body or not os.path.isdir(os.path.dirname(path)):
+        return
+    tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".tmp")
+    try:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(body)
+        os.replace(tmp, path)
+    except OSError as e:
+        warn(f"cannot write {path}: {e}")
+
+
 def of_domain(sids: Iterable[str], domain_sid: str) -> list[str]:
     """The SIDs of accounts of the domain domain_sid (S-1-5-21-a-b-c): never a PC's local account or another domain's."""
     if not re.fullmatch(r"S-1-5-21-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}", domain_sid):
@@ -820,6 +843,7 @@ def settle(domain: str) -> int:
     if skipped:
         return EXIT_CONFIG   # said above which GPO; nothing to retry
     log("baseline in place and linked")
+    write_applied(APPLIED_FILE, cfg["repair_agent"])
     return EXIT_DONE
 
 
@@ -901,6 +925,19 @@ def selftest() -> None:
         os.remove(pf)
         os.symlink(target, pf)
         check(read_settings(penv)["purged_sids"] == [] and all_settings_sig(penv) == "none", "a link as the purged-users file is not followed")
+    with tempfile.TemporaryDirectory() as d:
+        af = os.path.join(d, "gpo-applied.json")
+        for want in (False, True, True):
+            write_applied(af, want)
+            with open(af, "rb") as rf:
+                check(json.loads(rf.read()) == {"repair_agent": want}, f"applied file says {want}")
+        check(os.listdir(d) == ["gpo-applied.json"], "no temp file left behind")
+        os.remove(af)
+        os.symlink(os.path.join(d, "elsewhere"), os.path.join(d, ".gpo-applied.json.tmp"))
+        write_applied(af, True)
+        check(not os.path.exists(os.path.join(d, "elsewhere")) and read_settings_file(af, SETTINGS_MAX_BYTES) == b'{"repair_agent": true}', "a link in place of the temp file is not followed")
+        write_applied(os.path.join(d, "no", "gpo-applied.json"), True)  # no folder: nothing, no error
+        check(not os.path.exists(os.path.join(d, "no")), "no folder is not made")
     check(of_domain(["S-1-5-21-10-20-30-1000", "S-1-5-21-10-20-31-1000", "S-1-5-21-10-20-301-1000", "S-1-5-21-1-10-20-30-1000"], "S-1-5-21-10-20-30") == ["S-1-5-21-10-20-30-1000"], "only this domain's SIDs")
     check(of_domain(["S-1-5-21-10-20-30-1000"], "") == [] and of_domain(["S-1-5-21-10-20-30-1000"], "S-1-5-21-10-20") == [], "no or odd domain SID = none")
     cfg = read_settings({"SMP_GPO_SETTINGS_FILE": "/nonexistent/gpo.json"})

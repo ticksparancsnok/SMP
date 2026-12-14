@@ -44,6 +44,8 @@
 # question of a NEW .env is answered from it (see --help); nothing is read from stdin. A required
 # answer that is missing, or one that is invalid, stops the installer and names the key.
 set -euo pipefail
+# [A-Za-z0-9] in the checks below means ASCII only: in a UTF-8 locale bash's ranges also take é, ａ or ٣.
+unset LC_ALL; export LC_COLLATE=C
 
 if [ -t 1 ]; then B=$'\e[1m' R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' N=$'\e[0m'; else B="" R="" G="" Y="" N=""; fi
 say()  { printf '%s\n' "$*"; }
@@ -66,16 +68,16 @@ declare -A ANS_KEYS=(
     [DC_LAN]=SMP_DC_LAN_ACCESS [DC_ALLOW]=SMP_DC_LAN_ALLOW [DC_IP]=SMP_DC_IP
     [DC_MODE]=SMP_DC_MODE [EXT_ENC]=SMP_EXT_DC_ENCRYPTION [EXT_TLS_NAME]=SMP_EXT_DC_TLS_NAME [EXT_CA]=SMP_EXT_DC_CA_FILE
     [EXT_USER]=SMP_EXT_DC_BIND_USER [EXT_PASS]=SMP_EXT_DC_BIND_PASSWORD
+    [EXT_STUDENTS]=SMP_EXT_DC_STUDENT_GROUP [EXT_STAFF]=SMP_EXT_DC_STAFF_GROUP [EXT_JOIN_OU]=SMP_EXT_DC_COMPUTERS_OU
     [BK_INTERVAL]=SMP_BACKUP_INTERVAL [BK_KEEP]=SMP_BACKUP_KEEP_DAYS
     [extra]=SMP_EXTRA_SERVER_NAMES [sinkhole]=SMP_SINKHOLE_IP [school]=SMP_SCHOOL_NAME [admin]=SMP_ADMIN_USERNAME
-    [UNITS_BASE]=SMP_UNITS_BASE
     [RD_NAME]=SMP_DC_NAME [RD_PRIMARY]=SMP_DC_PRIMARY_IP [RD_PRIMARY_HOST]=SMP_DC_PRIMARY_HOST [RD_HOST]=SMP_DC_HOST_ADDR
     [RD_PASS]=SMP_AD_ADMIN_PASSWORD
 )
-ANS_OPTIONAL=" ca_path ACC_FRP_TLS_NAME EXT_CA "  # questions an empty answer is fine for: no key = empty
+ANS_OPTIONAL=" ca_path ACC_FRP_TLS_NAME EXT_CA EXT_STUDENTS EXT_STAFF "  # questions an empty answer is fine for: no key = empty
 # Not questions: settings of the stack that are written into .env as they are (checked when loaded)
 ANS_SETTINGS=(SMP_DOCKER_SUBNET SMP_HTTP_PORT SMP_HTTPS_PORT SMP_DNS_PORT SMP_WG_PORT SMP_WG_SUBNET SMP_WG_PUBLIC_UDP_PORT SMP_PUBLIC_PORT SMP_DB_PORT SMP_BIND_ADDR SMP_ACME_STAGING)
-ANS_YESNO=(SMP_FRP_TLS_VERIFY SMP_UNITS SMP_DOMAIN_JOIN)  # the yes/no questions that have a key (the domain controller's is SMP_DC_MODE / SMP_AD_DOMAIN)
+ANS_YESNO=(SMP_FRP_TLS_VERIFY SMP_DOMAIN_JOIN SMP_EXT_DC_JOIN)  # the yes/no questions that have a key (the domain controller's is SMP_DC_MODE / SMP_AD_DOMAIN)
 
 ans_ask() {  # ans_ask VAR "question" [default] [secret]: the same contract as ask
     local key=${ANS_KEYS[$1]:-} v
@@ -334,40 +336,6 @@ access_save() {
     [ -z "$profiles" ] || env_set COMPOSE_PROFILES "$profiles"
 }
 
-# ------------------------------------------------------------------ several schools on one stack
-# Asked once, on a FRESH .env of an online install only (default no): this install is the base of several schools,
-# each at <name>.<base domain>. It writes the wildcard names; tools/units.sh adds docker-compose.units.yml to
-# COMPOSE_FILE when the first extra unit is added, not this installer.
-# units_ask: the question, answer in UNITS_BASE (empty = no; nothing is written yet). Needs ACC_* from access_ask.
-units_ask() {
-    UNITS_BASE=""
-    [ "${ACC_MODE:-local}" = online ] || return 0
-    say ""
-    say "This install can be the base of several schools (units on one stack), each at <name>.<base domain>."
-    warn "Multi-unit (several schools on one instance) is still being tested and is not stable yet. Use a single-unit install for production."
-    yesno "Is this install the base of several schools?" n SMP_UNITS || return 0
-    # a wildcard certificate can only be made with the DNS challenge
-    [ "$ACC_CERT_MODE" = letsencrypt-cloudflare ] \
-        || die "several schools need a wildcard certificate, and only Let's Encrypt through Cloudflare (the DNS challenge) can make one: choose letsencrypt for the certificate, or answer no here"
-    while :; do
-        ask UNITS_BASE "Base domain of the schools, e.g. smp.tools (each school is <name>.smp.tools)"
-        UNITS_BASE=$(trim "${UNITS_BASE,,}")
-        if ! is_public_name "$UNITS_BASE"; then warn "not a valid domain name: $UNITS_BASE (e.g. smp.tools)"; continue; fi
-        # the public hostname must be on the certificate: the base itself, or one label under it (what *.base covers)
-        if [ "$ACC_HOST" = "$UNITS_BASE" ] || { [[ $ACC_HOST == *."$UNITS_BASE" ]] && [[ ${ACC_HOST%."$UNITS_BASE"} != *.* ]]; }; then break; fi
-        warn "the public hostname $ACC_HOST is not $UNITS_BASE or <name>.$UNITS_BASE: the wildcard certificate would not cover it"
-    done
-}
-
-# units_save: writes the answer of units_ask into .env (after access_save); SMP_SERVER_NAMES gets the same names below
-units_save() {
-    [ -n "${UNITS_BASE:-}" ] || return 0
-    env_nl
-    env_set SMP_CERT_NAMES "*.$UNITS_BASE,$UNITS_BASE"
-    env_set SMP_FRP_DOMAINS "*.$UNITS_BASE,$UNITS_BASE"
-    env_set SMP_WG_DNS_UPSTREAM ""  # one sinkhole per unit: tools/units.sh sets them up; the default one would serve all
-}
-
 # ------------------------------------------------------------------ Windows domain controller
 # An optional Samba AD domain controller (compose service samba-dc, profile "domain"). Asked once,
 # on a FRESH .env only, like the access mode; an existing .env's DC keys are never asked or changed.
@@ -497,7 +465,7 @@ dc_ip_check() {
 # dc_ask_external: the questions for a domain controller the school already has (answers in DC_DOMAIN / DC_IP and
 # EXT_*; nothing is written yet). SMP only reads it over LDAP: it never provisions or changes that domain.
 dc_ask_external() {
-    DC_EXT=yes EXT_ENC=ldaps EXT_TLS_NAME="" EXT_CA="" EXT_USER="" EXT_PASS=""
+    DC_EXT=yes EXT_ENC=ldaps EXT_TLS_NAME="" EXT_CA="" EXT_USER="" EXT_PASS="" EXT_STUDENTS="" EXT_STAFF="" EXT_JOIN=no EXT_JOIN_OU=""
     say ""
     say "The external domain controller: the school's own (Windows Server AD or compatible). SMP reads its users"
     say "and groups over LDAP with a read-only account. It needs the DC's address and a certificate SMP can check."
@@ -547,8 +515,37 @@ dc_ask_external() {
         warn "the password is empty"
     done
     say ""
-    say "SMP never changes this domain. Its users come from the AD groups you set in Settings -> Directory"
-    say "(the student group and the staff group). Domain join and group policies (GPO) are not available."
+    say "Which AD groups are the students and the staff: their members (nested groups included) become SMP students"
+    say "and teachers. A group's name (sAMAccountName) or its full DN; empty = map it later in Settings -> Directory."
+    local g var
+    for g in "EXT_STUDENTS|students" "EXT_STAFF|staff"; do
+        var=${g%%|*}
+        while :; do
+            ask "$var" "AD group of the ${g#*|}, or empty"
+            printf -v "$var" %s "$(trim "${!var}")"
+            case ${!var} in *[\|\&\\\$\#\"\'\`]*) ;; *) break ;; esac
+            warn "has a character that .env can't hold (| & \\ \$ # quotes)"
+        done
+    done
+    say ""
+    say "SMP can also join the PCs to this domain: it then creates, removes and resets their computer accounts in ONE OU"
+    say "of the domain, with the bind account's delegated rights (nothing else in the domain). Not yet tested against a real Windows DC."
+    if yesno "Let SMP join PCs to this domain? (needs the bind account's delegated rights on one OU, see docs/domain-controller.md)" n SMP_EXT_DC_JOIN; then
+        EXT_JOIN=yes
+        while :; do
+            ask EXT_JOIN_OU "The OU for the computer accounts, as a full DN (e.g. OU=SMP Computers,DC=${DC_DOMAIN//./,DC=})"
+            EXT_JOIN_OU=$(trim "$EXT_JOIN_OU")
+            case ${EXT_JOIN_OU^^} in *[\|\&\\\$\#\"\'\`]*) warn "has a character that .env can't hold (| & \\ \$ # quotes)"; continue ;; esac
+            [[ ${EXT_JOIN_OU^^} == OU=* && ${EXT_JOIN_OU^^} == *DC=* ]] && break
+            warn "a full DN of an OU is needed: it starts with OU= and has the domain's DC= parts"
+        done
+        say ""
+        say "SMP changes this domain only in that OU. Before the first join, delegate the rights to the bind account and put it"
+        say "into Protected Users: the PowerShell snippet is in docs/domain-controller.md (External domain controller). Group policies (GPO) are not available."
+    else
+        say ""
+        say "SMP never changes this domain. Domain join and group policies (GPO) are not available."
+    fi
     say "If the PCs must use the DC's DNS, set the DNS upstream in Settings."
 }
 # ext_dc_ask_ip EXCLUDE: the external DC's IPv4 address in DC_IP; never EXCLUDE (this server's own: the DNS sinkhole's)
@@ -563,11 +560,11 @@ ext_dc_ask_ip() {
 }
 
 # dc_ask: the questions, answers in DC_* (nothing is written yet). Needs ACC_MODE / ACC_HOST from access_ask.
-# DC_MODE: samba (SMP's own DC, DC_ON=yes), external (a DC the school has, DC_EXT=yes, only for local / hybrid, not several schools) or none.
+# DC_MODE: samba (SMP's own DC, DC_ON=yes), external (a DC the school has, DC_EXT=yes, only for local / hybrid) or none.
 dc_ask() {
     DC_ON=no DC_EXT=no DC_MODE=none DC_DOMAIN="" DC_NETBIOS="" DC_IP="" DC_LAN=off DC_ALLOW=""
     local def="" subnet d ext_ok=yes
-    [ "${ACC_MODE:-local}" != online ] && [ -z "${UNITS_BASE:-}" ] || ext_ok=no
+    [ "${ACC_MODE:-local}" != online ] || ext_ok=no
     say ""
     say "SMP can run a Windows domain controller (Samba AD) for the school's PCs: domain accounts and logon."
     if [ -n "$ANSWERS" ] && [[ ! -v ANS[SMP_DC_MODE] ]]; then  # --answers without SMP_DC_MODE: the DC is wanted when SMP_AD_DOMAIN is given
@@ -581,7 +578,7 @@ dc_ask() {
             case ${DC_MODE,,} in
                 1 | samba | y | yes) DC_MODE=samba ;;
                 2 | external)
-                    if [ $ext_ok = no ]; then warn "an external domain controller is for the school-network-only and hybrid access modes (not online, not several schools)"; continue; fi
+                    if [ $ext_ok = no ]; then warn "an external domain controller is for the school-network-only and hybrid access modes (not online)"; continue; fi
                     DC_MODE=external ;;
                 3 | none | n | no | "") DC_MODE=none ;;
                 *) warn "type 1, 2 or 3"; continue ;;
@@ -619,25 +616,19 @@ dc_ask() {
         warn "not valid: $DC_NETBIOS (1-15 characters A-Z 0-9 -, not only digits)"
     done
 
-    if [ -n "${UNITS_BASE:-}" ]; then  # the base of several schools is online-only: the DC is reached through the tunnel
-        case ${ANS[SMP_DC_LAN_ACCESS]:-off} in off) ;; *) die "--answers: SMP_DC_LAN_ACCESS must be off with SMP_UNITS=yes (several schools are online-only)" ;; esac
-        DC_LAN=off
-        say "Several schools: the DC is reached only through the tunnel (no LAN access)."
-    else
-        say ""
-        say "Who on the school network may reach the DC? (PCs outside it always use the tunnel.)"
-        say "  off        only through the tunnel; nothing on the LAN can reach it (the default with a public route)"
-        say "  allowlist  also the addresses you list (printers, Linux machines, admin tests), never a student or guest network"
-        say "  on         everything on the school network (the default for a school-network-only install: the LAN must be trusted)"
-        def=off
-        [ "$ACC_MODE" != local ] || def=on
-        while :; do
-            ask DC_LAN "LAN access to the DC (off, allowlist or on)" "$def"
-            DC_LAN=${DC_LAN,,}
-            case $DC_LAN in off | allowlist | on) break ;; esac
-            warn "type off, allowlist or on"
-        done
-    fi
+    say ""
+    say "Who on the school network may reach the DC? (PCs outside it always use the tunnel.)"
+    say "  off        only through the tunnel; nothing on the LAN can reach it (the default with a public route)"
+    say "  allowlist  also the addresses you list (printers, Linux machines, admin tests), never a student or guest network"
+    say "  on         everything on the school network (the default for a school-network-only install: the LAN must be trusted)"
+    def=off
+    [ "$ACC_MODE" != local ] || def=on
+    while :; do
+        ask DC_LAN "LAN access to the DC (off, allowlist or on)" "$def"
+        DC_LAN=${DC_LAN,,}
+        case $DC_LAN in off | allowlist | on) break ;; esac
+        warn "type off, allowlist or on"
+    done
     if [ "$DC_LAN" = allowlist ]; then
         while :; do
             ask DC_ALLOW "Addresses allowed to reach the DC (IPv4 addresses or CIDR ranges, comma separated)"
@@ -695,7 +686,9 @@ dc_save_external() {
         # shellcheck disable=SC2015  # die if either the copy or the chmod fails
         cp "$EXT_CA" secrets/ext_dc/ca.pem && chmod 644 secrets/ext_dc/ca.pem || die "can't write secrets/ext_dc/ca.pem"
     fi
-    env_set COMPOSE_FILE docker-compose.yml:docker-compose.ext-dc.yml
+    local compose=docker-compose.yml:docker-compose.ext-dc.yml  # the join helper is opt-in: the file is left out (or removed again) on "no"
+    [ "${EXT_JOIN:-no}" != yes ] || compose+=:docker-compose.ext-join.yml
+    env_set COMPOSE_FILE "$compose"
     env_set SMP_DC_MODE external
     env_set SMP_AD_DOMAIN "$DC_DOMAIN"
     env_set SMP_DC_IP "$DC_IP"
@@ -703,7 +696,15 @@ dc_save_external() {
     env_set SMP_EXT_DC_TLS_NAME "$EXT_TLS_NAME"
     env_set SMP_EXT_DC_CA_FILE "${EXT_CA:+/run/ext_dc/ca.pem}"
     env_set SMP_EXT_DC_BIND_USER "$EXT_USER"
+    [ -z "$EXT_STUDENTS" ] || env_set SMP_EXT_DC_STUDENT_GROUP "$EXT_STUDENTS"
+    [ -z "$EXT_STAFF" ] || env_set SMP_EXT_DC_STAFF_GROUP "$EXT_STAFF"
     env_set SMP_EXT_DC_BIND_PASSWORD_FILE /run/ext_dc/bind_password
+    if [ "${EXT_JOIN:-no}" = yes ]; then
+        env_set SMP_EXT_DC_JOIN on
+        env_set SMP_EXT_DC_COMPUTERS_OU "$EXT_JOIN_OU"
+    else
+        env_set SMP_EXT_DC_JOIN off
+    fi
 }
 
 # dc_save: writes the answers of dc_ask into .env (and the Administrator password into secrets/) (after access_save: COMPOSE_PROFILES keeps its profiles).
@@ -842,6 +843,8 @@ replica_dc_install() {  # replica_dc_install THIS_HOSTS_MAIN_ADDRESS
     say "   and recreate its domain controller:  docker compose up -d samba-dc"
     say "2. in the .env of the SMP server (the stack with the web portal; the same host, if it is the one) set:"
     say "     SMP_DC2_IP=$DC_IP"
+    say "   (a further replica: after a comma, e.g. SMP_DC2_IP=<the first replica's address>,$DC_IP; at most 3 replicas)"
+    say "   Other replicas, if any: add $RD_HOST,$DC_IP to their SMP_DC_PEERS too and recreate their samba-dc."
     say "   and recreate the server:  docker compose up -d server"
     say "The school's PCs on the LAN then get $DC_IP as their second domain DNS server."
 }
@@ -929,7 +932,7 @@ pc_server() {
 url_port() {
     local https_port bind_addr; https_port=$(env_get SMP_HTTPS_PORT); https_port=${https_port:-443}; bind_addr=$(env_get SMP_BIND_ADDR)
     if [ "$(env_get SMP_ACCESS_MODE)" != local ] && [ "$1" = "$(env_get SMP_PUBLIC_HOSTNAME)" ]; then public_port_suffix; return 0; fi
-    case $1 in *'*'*) return 1 ;; esac  # a wildcard (several schools) is no address
+    case $1 in *'*'*) return 1 ;; esac  # a wildcard (SMP_CERT_NAMES) is no address
     case $bind_addr in 127.*) case $1 in localhost|127.0.0.1) ;; *) return 1 ;; esac ;; esac
     [ "$https_port" = 443 ] || printf ':%s' "$https_port"
 }
@@ -1053,6 +1056,88 @@ route_check() {
     return $rc
 }
 
+# ------------------------------------------------------------------ PostgreSQL: a new major version
+# PostgreSQL can't open an older major's files, so a new major gets a new volume (docker-compose.yml, db: dbdata) and
+# db_move copies the database over once, before `up -d`: from the old volume (pgdata, PostgreSQL 17, up to 1.1.3 C),
+# run in a container of its own image with no network, into the new one, then compares every table's rows. The old
+# volume is left as it was: a rollback (./upgrade.sh --rollback) runs the old version on it again. The new volume
+# remembers which state of the old one it was copied from (its identifier and last checkpoint, smp-moved-from): when
+# the old one has run since (a rollback, then another upgrade), the copy is out of date and is made again.
+PG_OLD_IMAGE=postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+PG_OLD_VOLUME=pgdata
+PG_VOLUME=dbdata
+PG_MOVED_FILE=/var/lib/postgresql/smp-moved-from  # in the new volume, beside <major>/docker
+# every table of the database with its rows, one per line: the same on both sides once the copy is complete
+PG_ROWS_SQL="SELECT table_name || ' ' || (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I', table_schema, table_name), false, true, '')))[1]::text FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY 1"
+
+pg_old_state() {  # pg_old_state VOLUME: the old database's identifier, state and last checkpoint (each run changes them)
+    # (running, or stopped without a clean shutdown: not "shut down", and its checkpoint can lag behind what it holds)
+    if [ -n "$(docker ps -q --filter "volume=$1" </dev/null)" ]; then echo running; return 0; fi
+    docker run --rm --network none --user postgres -v "$1:/var/lib/postgresql/data:ro" --entrypoint pg_controldata \
+        "$PG_OLD_IMAGE" /var/lib/postgresql/data </dev/null \
+        | sed -n 's/^Database system identifier: *//p; s/^Database cluster state: *//p; s/^Latest checkpoint location: *//p' \
+        | paste -sd ' ' -
+}
+
+db_move() {
+    local old="${project}_$PG_OLD_VOLUME" new="${project}_$PG_VOLUME" tmp="${project}-db-move" now was="" rows_old rows_new old_id
+    docker volume inspect "$old" >/dev/null 2>&1 </dev/null || return 0  # a new install (or the old volume removed)
+    now=$(pg_old_state "$old")
+    [ -n "$now" ] || die "can't read the old database in the volume $old (see above); nothing was changed"
+    # (the state taken once it is stopped, below: never "running")
+    if docker volume inspect "$new" >/dev/null 2>&1 </dev/null; then
+        was=$(docker run --rm --network none -v "$new:/v:ro" --entrypoint cat "$PG_OLD_IMAGE" "/v/${PG_MOVED_FILE##*/}" 2>/dev/null </dev/null || true)
+        [ "$was" != "$now" ] || return 0  # copied, and the old one hasn't run since
+    fi
+    step "Moving the database to PostgreSQL 19 (once; the old one stays as it is in the volume $old)"
+    if [ -n "$was" ]; then
+        # copied before, then the old version ran on the old one again (a rollback): what the copy held since is kept
+        # in a backup before it is replaced
+        local keep
+        keep="backups/database-postgres19-before-copy-$(date +%Y%m%d-%H%M%S).smpbackup"
+        warn "The old database was used again after it was copied (a rollback?): copying it again."
+        mkdir -p -m 700 backups
+        # shellcheck source=tools/db-backup.sh
+        source tools/db-backup.sh
+        smp_db_backup "$keep" || die "can't back up the earlier copy in $new (see above); nothing was changed"
+        say "the earlier copy is kept in $keep"
+    elif docker volume inspect "$new" >/dev/null 2>&1 </dev/null; then
+        say "an earlier copy didn't finish: starting again"
+    fi
+    # From here nothing writes to the old database: `up -d` starts the server again.
+    dc stop server db >/dev/null 2>&1 || true
+    dc rm -f db >/dev/null 2>&1 || true
+    docker rm -f "$tmp" >/dev/null 2>&1 </dev/null || true
+    [ ! "$(docker volume ls -q --filter "name=^${new}\$" </dev/null)" ] || docker volume rm "$new" >/dev/null </dev/null \
+        || die "can't remove the incomplete $new (see above; docker ps -a --filter volume=$new)"
+    docker run -d --name "$tmp" --network none -v "$old:/var/lib/postgresql/data" "$PG_OLD_IMAGE" >/dev/null </dev/null \
+        || die "can't start the old database (see above); nothing was changed, the old version still runs on it"
+    db_move_fail() { docker rm -f "$tmp" >/dev/null 2>&1 </dev/null || true; die "$1; the old database in $old is unchanged, and the next ./install.sh starts the copy again"; }
+    local i
+    for i in $(seq 1 60); do
+        docker exec "$tmp" pg_isready -U smp -d smp -q </dev/null 2>/dev/null && break
+        [ "$i" != 60 ] || db_move_fail "the old database didn't start (docker logs $tmp)"
+        sleep 1
+    done
+    old_id=$(docker exec "$tmp" psql -U smp -d smp -tAq -c "SELECT system_identifier FROM pg_control_system()" </dev/null) \
+        || db_move_fail "can't read the old database"
+    dc up -d --wait db || db_move_fail "PostgreSQL 19 didn't start (see above; docker compose logs db)"
+    say "copying..."
+    ( set -o pipefail; docker exec "$tmp" pg_dump -U smp -d smp -Fc | docker compose exec -T db pg_restore -U smp -d smp --exit-on-error ) \
+        || db_move_fail "copying the database failed (see above)"
+    rows_old=$(docker exec "$tmp" psql -U smp -d smp -tAq -c "$PG_ROWS_SQL" </dev/null) || db_move_fail "can't count the old database's rows"
+    rows_new=$(dc exec -T db psql -U smp -d smp -tAq -c "$PG_ROWS_SQL") || db_move_fail "can't count the new database's rows"
+    if [ -z "$rows_old" ] || [ "$rows_old" != "$rows_new" ]; then db_move_fail "the copy doesn't hold the same rows as the old database"; fi
+    if ! { docker stop -t 60 "$tmp" >/dev/null </dev/null && docker rm "$tmp" >/dev/null </dev/null; }; then db_move_fail "can't stop the old database"; fi
+    now=$(pg_old_state "$old")
+    printf '%s\n' "$now" | docker compose exec -T db sh -c "cat >$PG_MOVED_FILE" || die "can't note the copy in $new (see above)"
+    # Backups made before keep counting as this server's (tools/backup.sh: db-cluster, when it prunes)
+    mkdir -p -m 700 backups
+    grep -qxF -- "$old_id" backups/db-cluster-earlier 2>/dev/null || printf '%s\n' "$old_id" >>backups/db-cluster-earlier
+    say "copied: $(grep -c . <<<"$rows_new") tables, the same rows as before"
+    say "The old database stays in the volume $old for a rollback; once you're sure: docker volume rm $old"
+}
+
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 
 # The DNS filter (and a DC with LAN access) bind port 53 on this host's LAN address. At boot Docker can
@@ -1112,7 +1197,8 @@ without the check: ./install.sh --local.
   SMP_AD_DOMAIN*  SMP_AD_NETBIOS  SMP_DC_LAN_ACCESS  SMP_DC_LAN_ALLOW*  SMP_DC_IP*   (SMP's own domain controller; * where that applies)
   with SMP_DC_MODE=external (local or hybrid only): SMP_AD_DOMAIN*  SMP_DC_IP*  SMP_EXT_DC_ENCRYPTION (ldaps, or starttls)
   SMP_EXT_DC_TLS_NAME*  SMP_EXT_DC_CA_FILE (empty: the system CAs)  SMP_EXT_DC_BIND_USER*  SMP_EXT_DC_BIND_PASSWORD*
-  SMP_UNITS (no: the base of several schools, online with letsencrypt only; still being tested, not stable yet)  SMP_UNITS_BASE*  (e.g. smp.tools)
+  SMP_EXT_DC_STUDENT_GROUP  SMP_EXT_DC_STAFF_GROUP (the AD groups that are students / staff; sAMAccountName or DN; empty: map them in Settings later)
+  SMP_EXT_DC_JOIN (no)  SMP_EXT_DC_COMPUTERS_OU*  (yes: SMP joins PCs to that domain; the OU's full DN, e.g. OU=SMP Computers,DC=school,DC=lan; * when yes)
   with --replica-dc: SMP_AD_DOMAIN*  SMP_AD_NETBIOS  SMP_DC_HOST_ADDR (this host's main address)  SMP_DC_IP*  SMP_DC_NAME (dc2)
   SMP_DC_PRIMARY_IP*  SMP_DC_PRIMARY_HOST*  SMP_AD_ADMIN_PASSWORD*  SMP_DC_LAN_ACCESS (on)  SMP_DC_LAN_ALLOW  SMP_DOCKER_SUBNET
   SMP_BACKUP_INTERVAL (daily)  SMP_BACKUP_KEEP_DAYS (14)  SMP_EXTRA_SERVER_NAMES  SMP_SINKHOLE_IP
@@ -1285,9 +1371,10 @@ fi
 [ -f .env.example ] || die ".env.example not found (run this from the SMP directory)"
 project=$(dc config --no-interpolate 2>/dev/null | sed -n 's/^name: //p' | head -n 1)
 project=${project:-smp}
-volume="${project}_pgdata"
+volume="${project}_$PG_VOLUME"
 db_exists=no
 docker volume inspect "$volume" >/dev/null 2>&1 && db_exists=yes
+docker volume inspect "${project}_$PG_OLD_VOLUME" >/dev/null 2>&1 && db_exists=yes volume="${project}_$PG_OLD_VOLUME"
 lan=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 [ -n "$lan" ] || lan=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' || true)
 # Windows (install.cmd, Git's bash): no ip / hostname -I there; the address of the adapter with the default gateway
@@ -1310,16 +1397,18 @@ if [ ! -f .env ]; then
         [ -z "$ANSWERS" ] || die "stopped: --answers never deletes an existing database; restore the .env, or remove the database yourself (docker volume rm $volume)"
         ask answer "Type DELETE to start over, or press Enter to stop"
         [ "$answer" = DELETE ] || die "stopped; restore your .env and run ./install.sh again"
-        ids=$(docker ps -aq --filter "volume=$volume" </dev/null)
-        # shellcheck disable=SC2086  # split on purpose: one argument per container id
-        [ -n "$ids" ] && docker rm -f $ids >/dev/null
-        docker volume rm "$volume" >/dev/null
+        for volume in "${project}_$PG_OLD_VOLUME" "${project}_$PG_VOLUME"; do
+            docker volume inspect "$volume" >/dev/null 2>&1 </dev/null || continue
+            ids=$(docker ps -aq --filter "volume=$volume" </dev/null)
+            # shellcheck disable=SC2086  # split on purpose: one argument per container id
+            [ -n "$ids" ] && docker rm -f $ids >/dev/null
+            docker volume rm "$volume" >/dev/null
+        done
         db_exists=no
         say "old database removed"
     fi
     # Asked before .env exists: if this is interrupted, the next run asks again.
     access_ask
-    units_ask
     dc_ask
     backup_ask
     cp .env.example .env
@@ -1330,7 +1419,6 @@ if [ ! -f .env ]; then
     env_set SMP_BACKUP_KEY "$(secret)"
     env_set SMP_DNS_SINKHOLE_URL "http://dns-sinkhole:8080"
     access_save
-    units_save
     dc_save
     backup_save
     answers_save
@@ -1399,8 +1487,6 @@ if [ -z "$names" ]; then
     if [ "$(env_get SMP_ACCESS_MODE)" != local ] && [ -n "$public_host" ]; then
         names=$(add_name "$names" "$public_host")
     fi
-    # several schools: any <name>.<base domain>, and the base itself (a wildcard does not cover it)
-    if [ -n "${UNITS_BASE:-}" ]; then names=$(add_name "$(add_name "$names" "*.$UNITS_BASE")" "$UNITS_BASE"); fi
     say "SMP will answer to: ${names//,/, }"
     say "Requests for any other name are treated as blocked sites (they get the block page)."
     while :; do
@@ -1488,7 +1574,6 @@ if [ -f tools/preflight.sh ]; then
 fi
 # The address PCs use for the server, compiled into the Windows agent (a build argument of the server image: `install` without
 # --server uses it, the install window shows it). Written on every run, so a change of access mode changes the next build.
-# shortcut: several schools (units) share the base install's agent build, so they get this address; their PCs pass --server.
 env_set SMP_AGENT_SERVER "$(pc_server "$(first_lan_name)")"
 step "Building the containers (the first build compiles the Windows agent too: allow 5-10 minutes, more on a small machine)"
 # The server image (the Windows agent, Rust) first, then the rest: one large compile at a time, so a
@@ -1496,6 +1581,7 @@ step "Building the containers (the first build compiles the Windows agent too: a
 if ! { dc build server && dc build; }; then
     die "building failed (see above). Most often a download during the build (\"Could not find a version\", \"timed out\", \"Temporary failure in name resolution\"): this server can't reach the package registries (PyPI, npm, Rust crates, Go modules); check its DNS, firewall or proxy, then run ./install.sh again. SMP as it was keeps running."
 fi
+db_move
 step "Starting the containers"
 nonlocal_bind
 running_before=$(dc ps -q --status running 2>/dev/null || true)  # container ids: which ones `up -d` leaves as they are
@@ -1705,14 +1791,6 @@ if [ "$access_mode" = hybrid ] || [ "$access_mode" = online ]; then
         say "             the certificate for $public_host: put a trusted one (not self-signed) into nginx/certs/"
     fi
 fi
-if [[ $(env_get SMP_CERT_NAMES) == '*.'* ]]; then
-    say ""
-    say "Schools:     this install is the base of $(env_get SMP_CERT_NAMES) (several schools on one stack)"
-    say "             Multi-unit is still being tested and is not stable yet: use a single-unit install for production."
-    say "             add one with: docker compose exec server smp unit add ...   (--help lists its options)"
-    say "             then run tools/units.sh: it sets the unit up and adds docker-compose.units.yml to COMPOSE_FILE"
-    say "             with the first extra unit (this installer does not)"
-fi
 if [ $dc_on = yes ]; then
     dc_ip=$(env_get SMP_DC_IP)
     wg_port=$(env_get SMP_WG_PORT)
@@ -1733,7 +1811,12 @@ if [ $dc_on = yes ]; then
 elif [ "$(env_get SMP_DC_MODE)" = external ]; then
     say ""
     say "Domain:      $(env_get SMP_AD_DOMAIN), external DC $(env_get SMP_EXT_DC_URL) (at $(env_get SMP_DC_IP)), read with $(env_get SMP_EXT_DC_BIND_USER)"
-    say "             SMP never changes that domain: set the student and staff groups in Settings -> Directory"
+    if [ "$(env_get SMP_EXT_DC_JOIN)" = on ]; then
+        say "             SMP joins PCs to it, in $(env_get SMP_EXT_DC_COMPUTERS_OU) only (the bind account needs the delegated rights, docs/domain-controller.md)"
+        say "             set the student and staff groups in Settings -> Directory"
+    else
+        say "             SMP never changes that domain: set the student and staff groups in Settings -> Directory"
+    fi
 fi
 bk_interval=$(env_get SMP_BACKUP_INTERVAL)
 bk_keep=$(env_get SMP_BACKUP_KEEP_DAYS)

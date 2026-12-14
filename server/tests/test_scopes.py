@@ -196,8 +196,8 @@ async def test_teachers_and_students(school):
     assert not bld_teacher.can(USERS_READ) and bld_teacher.can(USERS_READ, building_id=A.id)
     assert bld_teacher.can(DNS_WRITE) and bld_teacher.can(RESET)
     assert not bld_teacher.can_anywhere(DEVICES_WRITE)
-    # students have no permissions at all, wherever they are
-    assert student.global_perms == frozenset() and bld_student.global_perms == frozenset()
+    # students have no permission but their own cloud folder, wherever they are
+    assert student.global_perms == {"files.own"} and bld_student.global_perms == {"files.own"}
     assert bld_student.building_perms == {} and bld_student.rooms_with(LOCK) == set()
     assert bld_student.scope_building_ids == {A.id}
 

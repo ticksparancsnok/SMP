@@ -13,6 +13,7 @@ import pytest
 from smp.core import db
 from smp.core.models import AuditLog, Organization
 from smp.modules.agent import dcsettings
+from tests.conftest import login_as
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -103,3 +104,26 @@ async def test_a_deleted_file_comes_back_with_the_next_pass(org, jobs):
     (jobs / "settings" / "gpo.json").unlink()
     await dcsettings.sync_all()
     assert read(jobs) == {"repair_agent": True}
+
+
+async def test_the_dcs_answer_is_read_and_shown(org, jobs, admin):
+    async def state():
+        r = await admin.get("/api/v1/agent/dc-settings")
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    assert await state() == {"dc": False, "applied": None}  # no settings/ folder: no DC
+    (jobs / "settings").mkdir()
+    assert await state() == {"dc": True, "applied": None}   # an older DC image never answers
+    answer = jobs / "settings" / "gpo-applied.json"
+    for body, applied in ((b'{"repair_agent": false}', False), (b'{"repair_agent": true}', True),
+                          (b'{"repair_agent": 1}', None), (b'{}', None), (b'[1]', None), (b'not json', None)):
+        answer.write_bytes(body)
+        assert await state() == {"dc": True, "applied": applied}, body
+    await dcsettings.sync_all()  # the server's own pass leaves the DC's file alone
+    assert answer.read_bytes() == b"not json"
+
+
+async def test_only_those_who_read_the_settings_see_the_dcs_answer(app, org, jobs, admin):
+    async with login_as(app, admin, "agent.teacher2", [{"role": "teacher"}]) as c:
+        assert (await c.get("/api/v1/agent/dc-settings")).status_code == 403

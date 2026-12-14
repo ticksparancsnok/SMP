@@ -124,55 +124,22 @@ Upgrade one school first, check it (`tools/monitor.sh -v`, sign in), then the re
 
 Every stack schedules its own encrypted backups (`tools/backup.sh`, `SMP_BACKUP_INTERVAL`, into `<folder>/backups/scheduled/`; its systemd timer is named after the folder, so stacks don't clash). Restore: `tools/backup.sh --restore backups/scheduled/<time>` in that folder.
 
-- The backups are **on the same host**: copy them off it (rsync/restic of `/opt/smp-*/backups/` to another machine), together with each stack's **`.env` and `secrets/`** (with `secrets/units/`): a backup only opens with its `SMP_BACKUP_KEY`, and the domain's Administrator password is in `secrets/ad_admin_password`. Keep those copies away from the host.
-- Each backup holds the stack's `nginx/certs/` (encrypted: the certificate its PCs trust) and, with several schools, `docker-compose.units.yml`; a restore puts both back, so a stack rebuilt from them keeps its PCs and its schools' domains (`docs/operations.md`, "Backups").
-- Uploaded software installers (volume `softwaredata`) are not in the backups. After a restore onto a new machine, packages whose file is gone are marked "file missing" in Software (their computers report the install as failed): upload the installers again. With several schools on one volume, `SMP_SOFTWARE_UNIT_QUOTA_BYTES` (default 0: no limit) caps what each school's installers may take.
+- The backups are **on the same host**: copy them off it (rsync/restic of `/opt/smp-*/backups/` to another machine), together with each stack's **`.env` and `secrets/`**: a backup only opens with its `SMP_BACKUP_KEY`, and the domain's Administrator password is in `secrets/ad_admin_password`. Keep those copies away from the host.
+- Each backup holds the stack's `nginx/certs/` (encrypted: the certificate its PCs trust); a restore puts it back, so a stack rebuilt from it keeps its PCs (`docs/operations.md`, "Backups").
+- The users' files (volume `filesdata`, My files) are in the scheduled backups (`backups/scheduled/files/`), encrypted with the stack's `SMP_BACKUP_KEY`: one stack's backups hold all its sites' files.
+- Uploaded software installers (volume `softwaredata`) are not in the backups. After a restore onto a new machine, packages whose file is gone are marked "file missing" in Software (their computers report the install as failed): upload the installers again.
 - The VPS has no state but `/etc/frp`.
 
 ## 7. Removing a school
 
 1. In the school's folder: `tools/backup.sh run` (a last backup), copy `backups/`, `.env` and `secrets/` away if the data may be needed.
-2. `./uninstall.sh` (type `DELETE`): removes its containers (also a stack's units), images, networks, **all its data** and its backup timer. Then `rm -rf /opt/smp-<slug>`.
+2. `./uninstall.sh` (type `DELETE`): removes its containers, images, networks, **all its data** and its backup timer. Then `rm -rf /opt/smp-<slug>`.
 3. Remove its checks from `/etc/smp-monitor.conf` (here and on the VPS).
 4. VPS: delete the DNS record `<hostname>`; if the UDP port is outside the reserved range, remove it from `allowPorts` and from both firewalls. The port may be handed to the next school.
 
-## 8. Several schools on one stack
+## 8. Many schools as a provider
 
-> **Multi-unit (several schools on one instance) is still being tested and is not stable yet.** Use a single-unit install for production.
-
-The default is one stack per school (above). Several schools ("units") can also share ONE stack: one server, one database, one gateway (`wg0`), one public name per school (`a.smp.tools`, `b.smp.tools`). They are **hosted only**: tunnel and DNS over HTTPS, no school LAN (decision D-M6). Design: `docs/plans/phase11-multiunit-dc2.md` section A.
-
-```sh
-cd /opt/smp-multi
-# 0. once, before the second school: the first school's own host name (`smp unit list` shows its slug)
-docker compose exec server smp unit set-hostname --slug <first> --hostname a.smp.tools
-# 1. the school: its own host name, domain, NetBIOS name and tunnel network (one /24 per school, none overlapping)
-docker compose exec server smp unit add --slug b --name "School B" --hostname b.smp.tools \
-    --ad-domain ad.b.smp.tools --netbios BSCHOOL --tunnel-subnet 10.77.1.0/24     # the DC gets .2
-docker compose exec server smp bootstrap --org-slug b --org-name "School B" --otp  # its first admin
-# 2. its DNS sinkhole and domain controller
-tools/units.sh                                                                    # run it after every `unit add`
-docker compose exec server smp unit list                                          # slug, host, domain, DC, tunnel subnet, name
-```
-
-With several schools each one answers **only on its own host name** (any other name gets 404), so `smp unit add` refuses while a unit has none yet; `smp unit set-hostname` gives it one (or changes it; `--clear` only while there is one unit, which then answers on any name again). `smp unit add` also refuses a domain (`--ad-domain`, else `SMP_AD_DOMAIN`) that another unit has already: every school needs a domain of its own. A new unit's slug (`smp unit add --slug`, and `smp bootstrap --org-slug` when it makes the school) is 1 to 32 lower-case letters, digits and `-`, not at the start or the end: the one rule the server, the generated compose file, `tools/units.sh` and the tunnel gateway all take. (A unit made before with a longer slug keeps it: its compose services still work up to 50 characters, but the gateway leaves a unit over 32 out of the tunnel.)
-
-What `tools/units.sh` does: creates `secrets/units/<slug>/ad_admin_password` and `dns-sync-token` (random, mode 600, never overwritten), has the server print `docker-compose.units.yml` (`smp unit compose`), checks it with `docker compose config -q`, adds it to `COMPOSE_FILE` in `.env`, and runs `docker compose up -d`. Per school it makes a DNS sinkhole `dns-sinkhole-<slug>` and, when the school has a domain, a NetBIOS name and a tunnel subnet, a domain controller `samba-dc-<slug>`, each on its own docker network `unit-<slug>` (volumes `sambadata-`, `dcshare-`, `dnsdata-<slug>`, and `dcjobs-tmpfs-<slug>` in memory). The unit the install's own settings describe (the oldest one with no `--ad-domain`: the first school, before it became several) keeps the main file's `samba-dc`. Back up the new volumes and `secrets/units/` like the main ones.
-
-### Backups and upgrades with several schools
-
-- **Backups** (`tools/backup.sh`, and the one `./upgrade.sh` makes first): besides `domain.smpbackup` (the main `samba-dc`), each **running** `samba-dc-<slug>` is saved to its own `domain-<slug>.smpbackup`, encrypted with `SMP_BACKUP_KEY` like the rest and subject to the same retention. A unit's domain controller that is not running is warned about (in the journal / on screen) and left out of that backup. The units' sinkholes get their lists from the server (`smp dns-sync`); `dcshare-<slug>` is rebuilt by the controller and `dcjobs-tmpfs-<slug>` is in memory. **`secrets/units/` is not in any backup** (neither is `secrets/`): copy it away with the stack's `.env`.
-- **Restore** (`tools/backup.sh --restore`, `./upgrade.sh --rollback`): every `domain-<slug>.smpbackup` goes back into its own `samba-dc-<slug>` only (that service is stopped meanwhile). A unit whose domain has a second domain controller (replica) is **refused** by the restore, as for the main one: it is reported, left running as it was, and the other units go on. Re-join a lost replica instead ([domain-controller.md](domain-controller.md), "Second domain controller").
-- **Upgrades**: `docker-compose.units.yml` is made by the server, not shipped in the release, so `./upgrade.sh` runs `tools/units.sh` once more after the new version is up (a failure there is only a warning: run it by hand). A rollback does not regenerate it.
-- **Removing** the stack (`./uninstall.sh`) removes every unit's containers, volumes and networks with the rest; `secrets/units/` and `docker-compose.units.yml` stay in the folder (it says so).
-- **Removing one school** (any but the install's own, the oldest one with no `--ad-domain`, and the last one): `smp unit remove --slug <slug> --confirm <slug>` erases it from the database (users, devices, policies, settings, its audit log) and its uploaded installers, then prints the rest (its containers, `tools/units.sh`, a server restart, its volumes and `secrets/units/<slug>/`). The other schools keep their docker networks and containers as they are: each school's network has a number of its own (`unit_net_index`), and the next school added takes the lowest free one. Backups made before keep its data until they are pruned.
-
-Before the first run:
-
-- `.env`: `SMP_WG_DNS_UPSTREAM` must be empty or absent (the script refuses otherwise); give the first school an explicit tunnel subnet in its tunnel settings and, if it has a domain controller, set `SMP_WG_SUBNET` to that subnet (the default `10.77.0.0/16` would cover the others).
-- Names: `SMP_SERVER_NAMES`, `SMP_CERT_NAMES` and `SMP_FRP_DOMAINS` need the wildcard and the bare name (`*.smp.tools,smp.tools`); the wildcard certificate needs the Cloudflare DNS challenge.
-- The docker networks of the schools are /28s of `172.30.0.0/16` (`SMP_UNIT_NETWORK_BASE` in `.env` to change it); they must not overlap `SMP_DOCKER_SUBNET`, the tunnel subnets or the host's networks. A school keeps its network when others are added or removed: the network is the school's numbered /28 (fixed when the school is added, the lowest free number; an upgrade numbers the existing schools in the order they were added, so nothing moves).
-- The generated file makes `/dc-share` read-write in the `server` service (a mount below a read-only mount cannot be created); the server only reads it.
+One school per stack; for several schools run one stack each (section 2). Hosting many schools as a provider is the territory of the sibling project.
 
 ## Known limits
 

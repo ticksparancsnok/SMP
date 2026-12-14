@@ -104,7 +104,6 @@ async def test_doh_relay_turns_a_device_of_an_off_unit_away(app, org, admin, sin
     fake = await FakeDns().start()
     proxy = app.state.registry.get("agentdns").proxy
     proxy._devices.clear()
-    proxy._units.clear()
     try:
         agent, _ = await ready(app, admin, fake)
         assert (await doh(agent, make_query())).status_code == 200

@@ -215,6 +215,7 @@ async def test_retry_leave_asks_a_pc_whose_leave_failed_to_try_again(app, admin,
     await settle(app)
     assert (await agent.post(REPORT, {"state": "leave_failed", "error": "ERROR_ACCESS_DENIED"})).status_code == 200
     assert (await stored_row(device_id)).state == "leave_failed"
+    assert "retry" not in await section_of(app, agent)  # an untouched PC's section is as it always was
 
     async with login_as(app, admin, "retryl.teacher", [{"role": "teacher"}]) as teacher:
         assert (await teacher.post(url)).status_code == 403
@@ -224,9 +225,14 @@ async def test_retry_leave_asks_a_pc_whose_leave_failed_to_try_again(app, admin,
     row = await stored_row(device_id)
     assert row.state == "leaving" and row.last_error is None and row.attempts == 0
     assert len(await audits("domainjoin.retry_leave")) == 1
-    assert (await section_of(app, agent))["state"] == "leaving"
+    assert row.leave_retry == 1
+    s = await section_of(app, agent)
+    assert s["state"] == "leaving" and s["retry"] == 1  # the counter lets an agent that never saw `leave_failed` act at once
     r = await admin.post(url)
     assert r.status_code == 409 and r.json()["code"] == "domainjoin.not_retryable"
+    assert (await agent.post(REPORT, {"state": "leave_failed", "error": "ERROR_ACCESS_DENIED"})).status_code == 200
+    assert (await admin.post(url)).status_code == 200
+    assert (await section_of(app, agent))["retry"] == 2
 
 
 async def test_a_stale_joined_report_does_not_undo_the_order_to_leave(app, admin, dc):

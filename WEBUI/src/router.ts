@@ -22,6 +22,11 @@ const router = createRouter({
     { path: '/devices', component: () => import('./views/DevicesView.vue'), meta: { perm: 'core.devices.read' } },
     { path: '/policies', component: () => import('./views/PoliciesView.vue'), meta: { perm: 'core.policies.read' } },
     { path: '/audit', component: () => import('./views/AuditView.vue'), meta: { perm: 'core.audit.read' } },
+    {
+      path: '/domain-controllers',
+      component: () => import('./views/DomainControllersView.vue'),
+      meta: { perm: 'core.settings.read' },
+    },
     { path: '/modules', component: () => import('./views/ModulesView.vue'), meta: { perm: 'core.modules.manage' } },
     { path: '/settings', component: () => import('./views/SettingsView.vue'), meta: { perm: 'core.settings.view' } },
     {
@@ -43,6 +48,11 @@ const router = createRouter({
       path: '/dns',
       component: () => import('./views/DnsView.vue'),
       meta: { perm: 'dns.blocklist.read' },
+    },
+    {
+      path: '/files',
+      component: () => import('./views/FilesView.vue'),
+      meta: { perm: 'files.own' },
     },
     // Planned services, modules without a UI yet, and unknown paths.
     { path: '/:pathMatch(.*)*', component: () => import('./views/PlaceholderView.vue') },
