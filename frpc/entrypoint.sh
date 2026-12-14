@@ -98,7 +98,7 @@ for d in $domains; do
 done
 custom_domains=${custom_domains#, }
 # The proxies' names: unique on frps, which refuses a second proxy of the same name ("proxy
-# [...] already exists") whoever registers it. Several schools share one frps, so the name
+# [...] already exists") whoever registers it. The frps may be shared, so the name
 # carries this route's first name (a wildcard written as `wildcard.`).
 route_id=${domains%% *}
 case $route_id in '*.'*) route_id=wildcard.${route_id#\*.} ;; esac

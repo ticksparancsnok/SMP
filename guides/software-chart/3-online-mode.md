@@ -9,8 +9,8 @@ Read the [component overview](README.md) first if a name below is new. The other
 
 ## When to choose online mode
 
-- SMP runs **away from the school**: for example, the maintainers host SMP for a
-  school on their own machine (one stack per school).
+- SMP runs **away from the school**: for example, on a server in a data centre, not
+  in the school building.
 - The PCs are **mostly off-site** (home, other buildings), so a school network is not
   the place they usually are.
 - You do not want SMP to depend on anything at the school: no server room, no router
@@ -56,7 +56,7 @@ This is the way every request takes, from a browser or a PC to the server.
    (port 8000, also internal).
 
 The VPS firewall opens only: 22 (your admin address), 7000/tcp, 443/tcp, and one UDP port
-per school for the tunnel. There is no port 80.
+for the tunnel. There is no port 80.
 
 ### Without a VPS: the direct route
 
@@ -72,8 +72,7 @@ the installer's "Public route" question (`SMP_PUBLIC_ROUTE=direct`):
 
 Steps 1 to 3 above then collapse into one: the client connects straight to nginx. The
 rest of this page is unchanged, except that wherever it says "the VPS", read "the host's
-internet connection". The several-schools setup below describes the frp route, where
-many stacks share one VPS.
+internet connection".
 
 ## Setting it up (the short version)
 
@@ -212,39 +211,13 @@ replace the files before they expire.
 A timer runs `tools/backup.sh`. It saves the database and the domain controller, encrypted with the key in `.env`, into `backups/scheduled/`.
 The copies **stay on the SMP host**. Copying them somewhere else is up to you.
 
-## Several schools
-
-To host several schools, run one stack per school.
-
-### One stack per school
-
-![Online mode with one stack per school: two stacks on one host, one VPS](../images/online-several-stacks.svg)
-
-`tools/new-school.sh <name>` makes a complete, separate stack in `/opt/smp-<name>`: its own
-containers, database, domain controller, tunnel key, `.env` and backups. The school's name
-is `<name>.<base domain>`, and it gets its own UDP port on the VPS (default range
-7002 to 7099). Let's Encrypt is used if you give it a Cloudflare token file.
-
-All stacks share one VPS: `frps` picks the stack by name. Nothing else is shared except
-the host's kernel and Docker. Plan for these limits:
-
-- **Several stacks fit on one host.** `new-school.sh` gives each stack its own block of
-  five host ports on `127.0.0.1` and its own Docker network, so stacks don't collide.
-  Their configurations have been checked side by side; two full stacks running at once
-  have not been tested yet. See [hosting.md](../../docs/hosting.md), section 3 and
-  "Other limits".
-- All schools share the VPS's bandwidth.
-- A container breakout would reach every school on that host.
-
-A provider hosting many schools: that is the territory of the sibling project.
-
 ## When something is down
 
 | What is down | What people notice |
 |---|---|
 | **The VPS** | Nobody can reach SMP: no web UI, no new requests from any PC. Blocking falls back to the DNS policy (fail open or fail closed). Users who signed in to Windows before can still sign in on cached logons. |
 | **The SMP host** | The same as the VPS being down. The VPS stays up but has nothing to forward to. |
-| **A school's internet** | Its PCs lose SMP, other schools are unaffected. Locks end, because they are built to fail open. |
+| **A PC's internet** | That PC loses SMP. Locks end, because they are built to fail open. |
 | **The server restarts** | A short break. Agents retry with growing delays and reconnect. Locks are stored on the server and come back. The DNS sinkhole keeps its own copy of the block lists, so filtering through it keeps working during the restart. |
 
 An agent that cannot reach SMP for 15 minutes is restarted by a watchdog on the PC. The
@@ -269,7 +242,6 @@ More: [security.md](../../docs/security.md).
 - [Software chart](README.md): the components and the words used here
 - [1. Local mode](1-local-mode.md) and [2. Hybrid mode](2-hybrid-mode.md)
 - [frps-vps.md](../../docs/frps-vps.md): setting up the VPS
-- [hosting.md](../../docs/hosting.md): running several schools
 - [tunnel-gateway.md](../../docs/tunnel-gateway.md): the WireGuard tunnel
 - [domain-controller.md](../../docs/domain-controller.md): the Windows domain
 - [architecture.md](../../docs/architecture.md): how the server is built

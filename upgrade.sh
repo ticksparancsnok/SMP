@@ -6,7 +6,7 @@
 # SMP upgrader: run it in the folder where SMP is installed to download and apply the
 # newest version, or to go back to the version before the last upgrade.
 #
-#   ./upgrade.sh                 newest version (the main branch on GitHub)
+#   ./upgrade.sh                 the latest GitHub release (--ref main: the unreleased code)
 #   ./upgrade.sh --rollback      back to before the last upgrade (files and database)
 #   ./upgrade.sh --force-components   also a new build of the same release: upgrades when any
 #                                component's version in Version.toml differs, not only [release]
@@ -139,11 +139,12 @@ usage() {
 Usage: ./upgrade.sh [options]
        ./upgrade.sh --rollback [backups/<dir>]
 
-Downloads the newest SMP, shows what changes, backs up the database (encrypted) and the
+Downloads the latest SMP release, shows what changes, backs up the database (encrypted) and the
 files it replaces into backups/, replaces the files and rebuilds. .env, the HTTPS
 certificate and all data are kept.
 
-  --ref REF            a branch or tag on GitHub (default: main)
+  --ref REF            a branch or tag on GitHub (default: the latest release; --ref main is the
+                       newest, unreleased code)
   --download-url URL   download this .tar.gz of SMP instead (e.g. a modified SMP)
   --sha256 HASH        refuse the download unless its SHA-256 is HASH
   --yes                don't ask before changing anything

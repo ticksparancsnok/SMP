@@ -99,7 +99,6 @@ mode. The [software chart](guides/software-chart/README.md) shows each mode in p
 | [Operations](docs/operations.md) | Installing, updating, backups, access modes, certificates, DNS, agents, software. |
 | [Security](docs/security.md) | The operator checklist and the security review decisions. |
 | [VPS for the public route](docs/frps-vps.md) | Setting up `frps` on the VPS for hybrid and online mode. |
-| [Hosting schools](docs/hosting.md) | Running many schools for others: `tools/new-school.sh` (through frp or direct), monitoring, upgrades, limits. |
 | [Domain controller](docs/domain-controller.md) | The Windows domain: settings, backups, a second controller. |
 | [Directory sync](docs/directory.md) · [Domain join](docs/domainjoin.md) | How SMP fills the domain and how PCs join it. |
 | [Tunnel gateway](docs/tunnel-gateway.md) | The WireGuard tunnel that brings PCs back to school. |
@@ -130,7 +129,7 @@ More in the [operations reference](docs/operations.md).
 | [`agent/`](agent/README.md) | The program on the school's Windows 10/11 PCs (Rust). |
 | `Site-blocker/` | The DNS sinkhole: SMP's plugin for CoreDNS (Go). |
 | `nginx/`, `frpc/`, `acme/`, `wg/`, `samba-dc/` | The other containers: web entry, public route, certificates, tunnel gateway, domain controller. |
-| `tools/` | Backups, version handling, hosting scripts. |
+| `tools/` | Backups, monitoring, version handling. |
 | [`guides/`](guides/README.md) · [`docs/`](docs/operations.md) | Readable guides, and the reference docs. |
 
 ## 📄 License

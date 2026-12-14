@@ -38,11 +38,11 @@
 # The school's WireGuard UDP port: only a hint (a UDP port never answers; "port unreachable" means nobody listens)
 # udp      school-iskola-wg  127.0.0.1 7002
 
-# Every school, seen from outside, through the VPS and frp (run this from the VPS or any machine elsewhere)
+# The school, seen from outside, through the VPS and frp (run this from the VPS or any machine elsewhere)
 # url      school-iskola   https://smp.iskola.hu/readyz            # HTTP 200 (503 while its database is down), certificate verified
 # cert     school-iskola   smp.iskola.hu 443 14                    # at least 14 days of certificate left
 
-# On a school host: one `stack` per school folder, and its backups
+# On the school's server: the stack folder, and its backups
 # stack    school-iskola   /opt/smp-iskola                         # all containers running and healthy
 # backup   school-iskola   /opt/smp-iskola 36                      # newest scheduled backup at most 36 hours old (daily + slack)
 # disk     host-root       /          15
