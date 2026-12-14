@@ -14,6 +14,8 @@
 #
 #   ./uninstall.sh
 set -euo pipefail
+# [A-Za-z0-9] in the checks below means ASCII only: in a UTF-8 locale bash's ranges also take é, ａ or ٣.
+unset LC_ALL; export LC_COLLATE=C
 cd "$(dirname "$0")"
 
 [ -f docker-compose.yml ] || { echo "error: docker-compose.yml not found" >&2; exit 1; }

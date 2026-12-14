@@ -62,9 +62,9 @@ case "$*" in
     *"rclone/rclone"*" lsf --dirs-only "*) cat "$FAKE/remote-dirs" ;;
     *"rclone/rclone"*" md5sum --download "*) cat "$FAKE/remote-md5" ;;
     "compose ps -q --status running "*)
-        svc=${*##* }
+        eval "svc=\${$#}"  # (not ${*##* }: bash as sh strips each word, dash the joined string)
         [ -e "$FAKE/stopped-$svc" ] || cat "$FAKE/cid-$svc" 2>/dev/null || true ;;
-    "compose stop "*) for s in ${*#compose stop }; do touch "$FAKE/stopped-$s"; done ;;
+    "compose stop "*) shift 2; for s in "$@"; do touch "$FAKE/stopped-$s"; done ;;
     *"smp backup decrypt") cat ;;
     *"/smp/dc-restore "*" --check")
         cat >/dev/null

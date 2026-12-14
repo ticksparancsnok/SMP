@@ -44,6 +44,8 @@
 # question of a NEW .env is answered from it (see --help); nothing is read from stdin. A required
 # answer that is missing, or one that is invalid, stops the installer and names the key.
 set -euo pipefail
+# [A-Za-z0-9] in the checks below means ASCII only: in a UTF-8 locale bash's ranges also take é, ａ or ٣.
+unset LC_ALL; export LC_COLLATE=C
 
 if [ -t 1 ]; then B=$'\e[1m' R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' N=$'\e[0m'; else B="" R="" G="" Y="" N=""; fi
 say()  { printf '%s\n' "$*"; }

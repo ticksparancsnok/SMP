@@ -70,6 +70,8 @@
 # Test hooks: SMP_RCLONE_DOCKER_ARGS (more `docker run` arguments for rclone, e.g. -v for a local remote), SMP_SYSTEMD_DIR, SMP_CRON_DIR (where the files go), SMP_BACKUP_NO_SYSTEMCTL=1 (no
 # systemctl calls), SMP_BACKUP_SCHEDULER=systemd|cron|none (instead of detecting).
 set -euo pipefail
+# [A-Za-z0-9] in the checks below means ASCII only: in a UTF-8 locale bash's ranges also take é, ａ or ٣.
+unset LC_ALL; export LC_COLLATE=C
 
 if [ -t 1 ]; then B=$'\e[1m' R=$'\e[31m' Y=$'\e[33m' N=$'\e[0m'; else B="" R="" Y="" N=""; fi
 say()  { printf '%s\n' "$*"; }

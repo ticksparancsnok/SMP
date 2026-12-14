@@ -22,6 +22,8 @@
 # unattended. At the end it prints what the VPS operator still has to do (frps port, DNS record).
 # Nothing is read from stdin. --dry-run only shows the plan.
 set -euo pipefail
+# [A-Za-z0-9] in the checks below means ASCII only: in a UTF-8 locale bash's ranges also take é, ａ or ٣.
+unset LC_ALL; export LC_COLLATE=C
 
 here=$(cd "$(dirname "$0")/.." && pwd -P)
 [ -f "$here/install.sh" ] && [ -f "$here/docker-compose.yml" ] || { echo "error: $here is not an SMP folder" >&2; exit 1; }
