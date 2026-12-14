@@ -1105,10 +1105,10 @@ const hu: Dictionary = {
     'Az SMP-ben törölt felhasználó fiókja a tartományban azonnal letiltásra kerül; ennyi nap után törlődik véglegesen (1–3650).',
   'settings.directory.external_student_group': 'Diák csoport (külső tartomány)',
   'settings.directory.external_student_group.help':
-    'Csak külső tartományvezérlővel: az az AD-csoport (név vagy teljes DN), amelynek tagjai – a beágyazott csoportokkal együtt – SMP-diákok lesznek (iskolaszinten). Üresen: kikapcsolva.',
+    'Csak külső tartományvezérlővel: az az AD-csoport (név vagy teljes DN), amelynek tagjai – a beágyazott csoportokkal együtt – SMP-diákok lesznek (iskolaszinten). Üresen: a telepítéskor megadott csoport (SMP_EXT_DC_STUDENT_GROUP a .env-ben), ha van; különben kikapcsolva.',
   'settings.directory.external_staff_group': 'Tanári csoport (külső tartomány)',
   'settings.directory.external_staff_group.help':
-    'Csak külső tartományvezérlővel: az az AD-csoport (név vagy teljes DN), amelynek tagjai – a beágyazott csoportokkal együtt – SMP-tanárok lesznek (iskolaszinten). Üresen: kikapcsolva.',
+    'Csak külső tartományvezérlővel: az az AD-csoport (név vagy teljes DN), amelynek tagjai – a beágyazott csoportokkal együtt – SMP-tanárok lesznek (iskolaszinten). Üresen: a telepítéskor megadott csoport (SMP_EXT_DC_STAFF_GROUP a .env-ben), ha van; különben kikapcsolva.',
   'settings.software.max_parallel_downloads': 'Egyszerre futó letöltések',
   'settings.software.max_parallel_downloads.help':
     'Hány gép tölthet le telepítőt egyszerre; a többi kivárja a sorát. Egy 500 MB-os telepítő 100 Mbps-on kb. egy perc, így 5 egyszerre megtölt egy ilyen hálózatot.',

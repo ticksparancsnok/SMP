@@ -580,6 +580,20 @@ def test_a_building_deleted_and_recreated_with_the_same_name_in_one_sync_has_no_
     assert sim.run().total_writes == 0
 
 
+@pytest.mark.parametrize("new_first", [True, False])
+def test_a_new_building_takes_the_name_another_one_gives_up_in_the_same_sync(dc, new_first):
+    sim = Sim(dc, school())
+    sim.clean()
+    old = next(b for b in sim.snap.buildings if b.name == "Main")
+    renamed, new = SBuilding(old.id, "Old", old.created_at), SBuilding(uuid.uuid4(), "Main", old.created_at)
+    rest = [b for b in sim.snap.buildings if b.id != old.id]
+    sim.snap.buildings = [new, renamed, *rest] if new_first else [renamed, *rest, new]
+    out = sim.clean()
+    assert out.warnings == []
+    assert dc.has(f"OU=Lab 1,OU=Old,{COMPUTERS}") and dc.has(f"OU=Main,{COMPUTERS}")
+    assert sim.run().total_writes == 0
+
+
 def test_purge_after_the_retention_period(dc):
     sim = Sim(dc, school())
     sim.clean()

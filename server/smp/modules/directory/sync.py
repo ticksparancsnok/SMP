@@ -318,6 +318,26 @@ class Reconciler:
                 self._relocate(obj, attr, alt, parent)
             self._later.append((obj, attr, name, parent, what))
 
+    def _add_safely(self, kind: str, attr: str, name: str, parent: str, classes: list[str], attrs: dict[str, Any],
+                    key: str, what: str) -> AObj:
+        """ld.add of `attr=name` below `parent`, where a taken name blocks nothing (as in _relocate_safely: e.g. a building
+        renamed later in this run held it): the new object then gets the suffixed name, and the plain one is tried again
+        by _retry_names."""
+        got = name
+        try:
+            self.ld.add(f"{attr}={escape(name)},{parent}", classes, attrs)
+        except LdapOpError as e:
+            if e.code != RC_ALREADY_EXISTS:
+                raise
+            got = naming.suffixed(name, key)
+            self.ld.add(f"{attr}={escape(got)},{parent}", classes,
+                        {k: got if k == attr.lower() else v for k, v in attrs.items()})
+        guid, sid, dn = self.ld.ids_of(f"{attr}={escape(got)},{parent}")
+        obj = AObj(dn=dn, guid=guid, kind=kind, sid=sid, attrs={attr.lower(): [got]})
+        if got != name:
+            self._later.append((obj, attr, name, parent, what))
+        return obj
+
     def _retry_names(self) -> None:
         """The plain names _relocate_safely could not give: free by now when their holder was renamed after them."""
         later, self._later = self._later, []
@@ -366,9 +386,8 @@ class Reconciler:
                 # the name is held by the OU of a deleted building/room (recreated under a new key): it moves aside, its
                 # contents follow it and are moved out by the later steps; _delete_ous removes it when it is empty
                 self._relocate(held, "OU", naming.suffixed(d.name, old[1]), parent)
-            self.ld.add(target, ["top", "organizationalUnit"], {"ou": d.name})
-            guid, sid, dn = self.ld.ids_of(target)
-            obj = AObj(dn=dn, guid=guid, kind="ou", sid=sid, attrs={"ou": [d.name]})
+            obj = self._add_safely("ou", "OU", d.name, parent, ["top", "organizationalUnit"], {"ou": d.name}, d.key,
+                                   f"OU {d.name!r}")
             self.tree.add(obj)
         else:
             self._relocate_safely(obj, "OU", d.name, parent, d.key, f"OU {d.name!r}")
@@ -586,12 +605,9 @@ class Reconciler:
             self._err(f"group {g.name!r}: {g.sam} is a group of unit {other!r} (the two units share the domain); not taken over")
             return
         if obj is None:
-            dn = f"CN={escape(g.name)},{parent_obj.dn}"
             attrs = {"sAMAccountName": g.sam, "description": g.description, "groupType": GROUP_TYPE_GLOBAL_SECURITY}
-            self.ld.add(dn, ["top", "group"], attrs)
-            guid, sid, real_dn = self.ld.ids_of(dn)
-            obj = AObj(dn=real_dn, guid=guid, kind="group", sid=sid, attrs={
-                "cn": [g.name], "samaccountname": [g.sam], "description": [g.description]})
+            obj = self._add_safely("group", "CN", g.name, parent_obj.dn, ["top", "group"], attrs, g.key, f"group {g.name!r}")
+            obj.attrs.update(samaccountname=[g.sam], description=[g.description])
             self.tree.add(obj)
         else:
             changes: dict[str, list[Any]] = {}
