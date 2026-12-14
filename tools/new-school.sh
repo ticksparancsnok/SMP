@@ -70,7 +70,7 @@ Options:
   --frp-tls-name NAME         the name in frps's certificate, if not the server address
   --backup off|hourly|daily|weekly   scheduled backups (default daily), --backup-keep DAYS (default 14)
   --sinkhole-ip IP            the DNS sinkhole's bind address (default 127.0.0.1)
-  --ref REF | --download-url URL | --sha256 HASH    what install.sh downloads (default: its own: newest main)
+  --ref REF | --download-url URL | --sha256 HASH    what install.sh downloads (default: the latest release)
   --dry-run                   show what would be done; write and start nothing
   -h, --help
 

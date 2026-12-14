@@ -10,7 +10,7 @@
 #   bash install.sh                  installs into this folder (empty, or --dir /opt/smp)
 #   bash install.sh --help           options: another branch/tag, your own download, ...
 #
-# 0. gets SMP: downloads the newest version (the main branch on GitHub, or --ref /
+# 0. gets SMP: downloads the latest GitHub release (--ref main: the unreleased code; or
 #    --download-url) and unpacks it here, then continues with the installer that came
 #    with it. Not in a git checkout (its files are used as they are), and not where SMP
 #    is already installed (there it only says if ./upgrade.sh has something newer).
@@ -1159,7 +1159,9 @@ nonlocal_bind() {
 # Where SMP is downloaded from. A modified SMP served elsewhere: --download-url, or change
 # these (keep the AGPL attribution, see NOTICE).
 SMP_REPO_URL=https://github.com/ticksparancsnok/SMP
-SMP_DEFAULT_REF=main
+# Without --ref / --download-url the newest GitHub release is downloaded (latest_release_tag); main when there is none.
+SMP_LATEST_RELEASE_API=https://api.github.com/repos/ticksparancsnok/SMP/releases/latest
+SMP_FALLBACK_REF=main
 # Re-run where SMP is installed and a newer version exists: nothing is rebuilt, the
 # admin is sent to ./upgrade.sh. Its own status, so scripts can tell it from a failure (1).
 EXIT_NEWER_AVAILABLE=3
@@ -1175,7 +1177,8 @@ otherwise it checks the configuration and rebuilds. Scripts that only want a reb
 without the check: ./install.sh --local.
 
   --dir DIR            install into DIR (default: the folder this script is in)
-  --ref REF            a branch or tag of $SMP_REPO_URL (default: $SMP_DEFAULT_REF)
+  --ref REF            a branch or tag of $SMP_REPO_URL (default: the latest release; --ref $SMP_FALLBACK_REF is the
+                       newest, unreleased code)
   --download-url URL   download this .tar.gz of SMP instead (e.g. a modified SMP)
   --sha256 HASH        refuse the download unless its SHA-256 is HASH
   --local              don't download: install the SMP files already in the folder
@@ -1213,7 +1216,7 @@ EOF
 local_files=no
 target=""
 answers_file=""
-ref=$SMP_DEFAULT_REF
+ref=""  # empty: the latest release
 download_url=""
 sha256=""
 fetch_to=""
@@ -1250,12 +1253,38 @@ if [ -n "$answers_file" ]; then
     exec </dev/null  # nothing below may wait for the keyboard
 fi
 [ -z "$replica_dc" ] || [ -z "$fetch_to" ] || die "--replica-dc does not go with --fetch"
-url=${download_url:-$SMP_REPO_URL/archive/$ref.tar.gz}
+
+# latest_release_tag: prints the tag of GitHub's latest release (vX.Y.Z), or nothing when there is none, GitHub
+# can't be reached or the answer isn't a plain tag. A plain, unauthenticated GET; JSON read with sed (no jq on hosts).
+latest_release_tag() {
+    local body="" tag
+    if command -v curl >/dev/null; then
+        body=$(curl -fsSL --connect-timeout 5 --max-time 15 --max-filesize 1000000 -A smp-installer \
+            -H 'Accept: application/vnd.github+json' "$SMP_LATEST_RELEASE_API" 2>/dev/null) || return 0
+    elif command -v wget >/dev/null; then
+        body=$(wget -q -T 15 -t 1 -U smp-installer -O - "$SMP_LATEST_RELEASE_API" 2>/dev/null) || return 0
+    fi
+    tag=$(printf '%s\n' "$body" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && printf '%s\n' "$tag"
+    return 0
+}
 
 # fetch_release DEST: downloads SMP and unpacks it into DEST (which must not exist yet).
 # Prints why and returns 1 when that fails or the download isn't an SMP release.
 fetch_release() {
-    local dest=$1 tmp root entries
+    local dest=$1 tmp root entries url=$download_url
+    if [ -z "$url" ]; then
+        if [ -z "$ref" ]; then
+            ref=$(latest_release_tag)
+            if [ -n "$ref" ]; then
+                say "using the latest release, $ref"
+            else
+                ref=$SMP_FALLBACK_REF
+                warn "no GitHub release found (or GitHub can't be reached): using the $ref branch (--ref chooses another)"
+            fi
+        fi
+        url=$SMP_REPO_URL/archive/$ref.tar.gz
+    fi
     command -v tar >/dev/null || { warn "tar is not installed"; return 1; }
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/smp-download.XXXXXX")
     say "downloading $url"

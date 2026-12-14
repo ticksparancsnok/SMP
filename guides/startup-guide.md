@@ -220,7 +220,7 @@ Most installs need no options. These are the ones you might use:
 | Option | What it does |
 |---|---|
 | `--dir DIR` | Install into `DIR` instead of the folder the script is in. |
-| `--ref REF` | Install a branch or tag of the SMP repository instead of `main`. |
+| `--ref REF` | Install a branch or tag of the SMP repository instead of the latest release (`--ref main`: unreleased code). |
 | `--download-url URL` | Install a `.tar.gz` of SMP from your own server, for example a modified SMP. |
 | `--sha256 HASH` | Refuse the download unless its SHA-256 matches. Use it with `--download-url`. |
 | `--local` | Don't download anything: rebuild the SMP files already in the folder. For scripts, or with no internet. |
@@ -639,7 +639,6 @@ One SMP install serves **one school**. Pick your situation:
 | One school with several buildings or sites | **Stay with one install** and use **Buildings** (section 4.2). Managers can be limited to their building. |
 | Several schools, each with SMP at the school | **One SMP install per school**, set up with this guide. In hybrid mode they can share one VPS: each school gets its own public hostname and its own UDP port. |
 | You host several schools yourself | Use `tools/new-school.sh`, which creates one complete SMP stack per school. Several stacks can share one host and one VPS. See [docs/hosting.md](../docs/hosting.md). |
-| You are a provider hosting many schools | That is the territory of the sibling project. |
 
 ---
 

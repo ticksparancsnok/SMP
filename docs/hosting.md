@@ -45,7 +45,7 @@ What it decides and does (all of it is printed first):
 | access mode, certificate | `online`; Let's Encrypt when a Cloudflare token file is given, else `manual` (put `fullchain.pem` + `privkey.pem` into `<folder>/nginx/certs/`) |
 | the install | writes the answers to a private temporary file and runs `install.sh --answers` (nothing is read from stdin), including the generated secrets, the first administrator (printed once at the end: **write down the one-time password**) and the scheduled backups |
 
-It **refuses** when the slug is not valid, or the folder, compose project, public hostname, UDP port or subnet is already taken (it says by what), or when docker already holds containers/volumes of that project name. `--ref`, `--download-url`, `--sha256` choose what is installed (default: the newest `main`; pass the same `--ref` for every school if they should run the same version).
+It **refuses** when the slug is not valid, or the folder, compose project, public hostname, UDP port or subnet is already taken (it says by what), or when docker already holds containers/volumes of that project name. `--ref`, `--download-url`, `--sha256` choose what is installed (default: the latest release; pass the same `--ref` for every school if they should run the same version).
 
 If the install stops half way, the folder stays: fix the cause and run `./install.sh --local` in it (the `.env` is kept), or remove it again (see "Removing a school") and re-run.
 
@@ -136,10 +136,6 @@ Every stack schedules its own encrypted backups (`tools/backup.sh`, `SMP_BACKUP_
 2. `./uninstall.sh` (type `DELETE`): removes its containers, images, networks, **all its data** and its backup timer. Then `rm -rf /opt/smp-<slug>`.
 3. Remove its checks from `/etc/smp-monitor.conf` (here and on the VPS).
 4. VPS: delete the DNS record `<hostname>`; if the UDP port is outside the reserved range, remove it from `allowPorts` and from both firewalls. The port may be handed to the next school.
-
-## 8. Many schools as a provider
-
-One school per stack; for several schools run one stack each (section 2). Hosting many schools as a provider is the territory of the sibling project.
 
 ## Known limits
 

@@ -317,8 +317,6 @@ school's name while that school is offline. It could not read the traffic, but i
 break that school's public route. Share a VPS only between schools run by the same
 people.
 
-A provider hosting many schools: that is the territory of the sibling project.
-
 ## When something is down
 
 | What is down | PCs in school | PCs away from school |

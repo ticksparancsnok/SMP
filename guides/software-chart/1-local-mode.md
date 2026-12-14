@@ -273,9 +273,8 @@ rooms, devices, groups, policies and audit log.
 
 **Option B: several separate schools.** Install SMP once per school, each with its own
 server, database, domain controller and DNS. The installs do not talk to each other.
-Each has its own administrators, updates, certificate and backups. A provider hosting
-many schools: that is the territory of the sibling project; for your own several schools
-see [docs/hosting.md](../../docs/hosting.md) (one stack each, `tools/new-school.sh`).
+Each has its own administrators, updates, certificate and backups. To run several
+schools yourself, see [docs/hosting.md](../../docs/hosting.md) (one stack each, `tools/new-school.sh`).
 
 ## When something is down
 

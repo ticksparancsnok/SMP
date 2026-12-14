@@ -252,6 +252,83 @@ def test_fetch_refuses_a_release_missing_required_files(tmp_path):
     assert not (tmp_path / "got").exists()
 
 
+# ---- the default download: the latest GitHub release, else main (curl is a stand-in that logs its URLs)
+
+FAKE_CURL = """#!/bin/sh
+echo "$*" >> "$CURL_LOG"
+for a; do url=$a; done
+prev=""; out=""
+for a; do [ "$prev" = -o ] && out=$a; prev=$a; done
+case $url in
+    */releases/latest) [ -f "$API_BODY" ] && cat "$API_BODY" || exit 22 ;;
+    */archive/*.tar.gz) cp "$ARCHIVE" "$out" ;;
+    file://*) cp "${url#file://}" "$out" ;;
+    *) exit 22 ;;
+esac
+"""
+
+
+def fetch_default(tmp_path: Path, api_body: str | None, *args: str) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """install.sh --fetch with no --download-url, against the stand-in curl: (result, the lines curl was called with)."""
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "curl").write_text(FAKE_CURL)
+    (stub / "curl").chmod(0o755)
+    body = tmp_path / "api.json"
+    if api_body is not None:
+        body.write_text(api_body)
+    archive = tarball(tmp_path, release(tmp_path, "r1"))
+    env = {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}", "CURL_LOG": str(tmp_path / "curl.log"),
+           "API_BODY": str(body), "ARCHIVE": str(archive)}
+    out = subprocess.run(["bash", str(ROOT / "install.sh"), "--fetch", str(tmp_path / "got"), *args],
+                         capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env)
+    log = (tmp_path / "curl.log").read_text().splitlines() if (tmp_path / "curl.log").exists() else []
+    return out, log
+
+
+def test_the_default_download_is_the_latest_release(tmp_path):
+    out, log = fetch_default(tmp_path, '{\n  "url": "x",\n  "tag_name": "v1.2.0",\n  "name": "SMP 1.2.0"\n}\n')
+    assert out.returncode == 0, out.stderr + out.stdout
+    assert "using the latest release, v1.2.0" in out.stdout
+    assert log[0].endswith("api.github.com/repos/ticksparancsnok/SMP/releases/latest")
+    assert "Authorization" not in log[0] and "-u " not in log[0]
+    assert "https://github.com/ticksparancsnok/SMP/archive/v1.2.0.tar.gz" in log[-1]
+    assert (tmp_path / "got" / "Version.toml").exists()
+
+
+@pytest.mark.parametrize("api_body", [
+    None,  # the API answers an error (no release yet: 404, rate limit, GitHub or the network down)
+    '{"tag_name": "v1.2"}',
+    '{"tag_name": "1.2.0"}',
+    '{"tag_name": "v1.2.0-rc1"}',
+    '{"tag_name": "v1.2.0/../../x"}',
+    '{"tag_name": "main"}',
+    '{"message": "Not Found"}',
+    "<html>not json</html>",
+    "",
+])
+def test_without_a_usable_release_the_default_download_is_main(tmp_path, api_body):
+    out, log = fetch_default(tmp_path, api_body)
+    assert out.returncode == 0, out.stderr + out.stdout
+    assert "no GitHub release found" in out.stdout and "main" in out.stdout
+    assert "/archive/main.tar.gz" in log[-1]
+    assert (tmp_path / "got" / "Version.toml").exists()
+
+
+def test_an_explicit_ref_skips_the_release_lookup(tmp_path):
+    out, log = fetch_default(tmp_path, '{"tag_name": "v1.2.0"}', "--ref", "main")
+    assert out.returncode == 0, out.stderr + out.stdout
+    assert len(log) == 1 and "/archive/main.tar.gz" in log[0]
+    assert "latest release" not in out.stdout
+
+
+def test_a_download_url_skips_the_release_lookup(tmp_path):
+    archive = tarball(tmp_path, release(tmp_path, "r2"))
+    out, log = fetch_default(tmp_path, '{"tag_name": "v1.2.0"}', "--download-url", archive.as_uri())
+    assert out.returncode == 0, out.stderr + out.stdout
+    assert len(log) == 1 and "releases/latest" not in log[0]
+
+
 def test_the_real_tree_is_a_valid_release():
     out = subprocess.run(["bash", "-c", f'source "{RELEASE_SH}"; smp_check_release "{ROOT}"'],
                          capture_output=True, text=True)

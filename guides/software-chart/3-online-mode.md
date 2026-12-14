@@ -236,8 +236,6 @@ the host's kernel and Docker. Plan for these limits:
 - All schools share the VPS's bandwidth.
 - A container breakout would reach every school on that host.
 
-A provider hosting many schools: that is the territory of the sibling project.
-
 ## When something is down
 
 | What is down | What people notice |

@@ -1,0 +1,80 @@
+name: Release
+
+# A vX.Y.Z tag is pushed (by the maintainer, never by this workflow):
+# - the tag must be "v" + [release] of Version.toml, and [server], [WEBUI] and [agent] must carry the
+#   same X.Y.Z; otherwise the run fails and nothing is published;
+# - the notes are docs/releases/vX.Y.Z.md if it exists, otherwise GitHub's generated notes;
+# - a GitHub release exists per minor version (X.Y): if one is there already (under an older vX.Y.*
+#   tag), a critical fix has been tagged: that release is MOVED to the new tag (title and notes
+#   updated, not marked latest again). Otherwise a new release "SMP X.Y.Z" is created and marked latest.
+# Tags are never moved or deleted. ./install.sh and ./upgrade.sh download the latest release.
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+concurrency:  # one release run at a time; a second one waits, it is never cancelled half way
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag against Version.toml
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || { echo "::error::the tag $TAG is not vX.Y.Z"; exit 1; }
+          number=${TAG#v}
+          release=$(sh tools/version.sh release Version.toml)
+          [ "$TAG" = "v$release" ] || { echo "::error::tag $TAG, but [release] in Version.toml is $release"; exit 1; }
+          for section in server WEBUI agent; do
+            value=$(sh tools/version.sh "$section" Version.toml)
+            [ "$value" = "$number" ] || { echo "::error::[$section] is \"$value\", but the release build carries $number (no revision letter)"; exit 1; }
+          done
+
+      - name: Create or move the release
+        run: |
+          set -euo pipefail
+          number=${TAG#v}
+          minor=${number%.*}   # X.Y
+          title="SMP $number"
+          notes=docs/releases/$TAG.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "The release for $TAG exists already: nothing to do."
+            exit 0
+          fi
+
+          # The existing release of this minor version, under an older patch tag (if any).
+          old=$(gh release list --limit 200 --json tagName --jq '.[].tagName' \
+                | grep -E "^v${minor//./\\.}\.[0-9]+$" | grep -vxF "$TAG" | head -n 1 || true)
+
+          if [ -z "$old" ]; then
+            echo "No release for $minor yet: creating $TAG."
+            if [ -f "$notes" ]; then
+              gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes" --latest
+            else
+              gh release create "$TAG" --verify-tag --title "$title" --generate-notes --latest
+            fi
+          else
+            echo "Moving the release of $old to $TAG (critical fix)."
+            if [ -f "$notes" ]; then
+              cp "$notes" "$RUNNER_TEMP/notes.md"
+            else
+              gh release view "$old" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+              printf '\n\nUpdated to %s (critical fix).\n' "$TAG" >> "$RUNNER_TEMP/notes.md"
+            fi
+            gh release edit "$old" --tag "$TAG" --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
+          fi

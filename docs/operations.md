@@ -7,9 +7,9 @@ DNS, agents and software. For a step-by-step first install, read the
 
 ## Installing
 
-The installer downloads the newest SMP (the `main` branch on GitHub; `--ref` picks a
-branch or tag, `--download-url` a modified SMP from your own server, `--help` lists
-the options) into its folder, creates `.env` with random secrets, works out SMP's
+The installer downloads the latest SMP release from GitHub (`--ref` picks a
+branch or tag, e.g. `--ref main` for unreleased code; `--download-url` a modified SMP from your own
+server; `--help` lists the options) into its folder, creates `.env` with random secrets, works out SMP's
 addresses (it asks for extra names such as `smp.iskola.hu`), builds and starts the
 containers, waits until everything is up, and on first setup asks for the school name
 and the administrator's username. It ends by printing the administrator's **one-time
@@ -21,7 +21,7 @@ command.
 
 ## Updating
 
-**Updating:** `./upgrade.sh` in the same folder. It downloads the newest version and, if
+**Updating:** `./upgrade.sh` in the same folder. It downloads the latest GitHub release and, if
 it's newer than the installed one (`[release]` in `Version.toml`), shows what changes,
 backs up the database (encrypted with `SMP_BACKUP_KEY` from `.env`) and the files it
 replaces into `backups/`, replaces the files and rebuilds. Your data, `.env` and the HTTPS
@@ -37,7 +37,12 @@ fails and the upgrade goes back by itself (after a dropped connection the rest o
 `backups/<time>-from-<version>/upgrade.log`). If it is cut off anyway (a power cut), the file
 `backups/.upgrade-in-progress` stays behind: `./upgrade.sh`, `./install.sh` and
 `tools/backup.sh --restore` then refuse to run, and `./upgrade.sh --rollback` goes back to before
-that upgrade (then upgrade again). It compares `[release]`; a newer build of the same release (e.g. its components
+that upgrade (then upgrade again). It compares `[release]`. A GitHub release is made for each new minor or major version (1.2.0,
+2.0.0); a critical fix to a release gets a new patch tag (1.1.5) and the existing release is moved to
+it, so `./upgrade.sh` offers it as a newer version. Other fixes wait for the next minor release.
+`./upgrade.sh --ref main` installs the unreleased code of the `main` branch instead (what is being
+worked on, not tested as a release; add `--force-components` when `[release]` is the same). If GitHub has no release or can't be reached, `./upgrade.sh` says
+so and uses `main`. A newer build in between (e.g. its components
 went from `1.0.3 B` to `1.0.3 C`) is installed with `./upgrade.sh --force-components`,
 which upgrades when any component's version differs (`./upgrade.sh` alone points this
 out). `--force` reinstalls or downgrades whatever the versions say. Before changing

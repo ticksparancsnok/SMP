@@ -40,7 +40,7 @@ Two files in the `wgshared` Docker volume (`/wg-shared` in the `server` containe
 - `subnet` and `gateway_address` win over `SMP_WG_SUBNET` once a valid file has been read; the gateway re-addresses `wg0` if they change. `port` is informational for the agents: the gateway always listens on 51820 inside its container (the published port is `SMP_WG_PORT`).
 - Each peer becomes `PublicKey` + `AllowedIPs = <address>/32`: no endpoint (the PC dials in), no preshared key. On each change the peer set is replaced completely (`wg syncconf`), so **a peer removed from the file is cut off at the next poll** (within about 5 seconds), keys and all.
 - `allow` entries are `<ip-or-cidr>,<tcp|udp|icmp|any>,<port|any>`. `icmp` and `any` need the port `any`. An entry that does not parse is skipped and logged (fewer rights, never more); everything else in the file is still applied.
-- A missing, half-written or invalid file (bad JSON, bad key, address outside the subnet, duplicate peers, subnet overlapping the container's network, or a file of the removed several-units format with a `units` member: the log says "peers.json v2 (several units) is not supported any more") is ignored: the last good state stays, and the reason is logged once per change. The gateway does not accept a file it cannot fully validate.
+- A missing, half-written or invalid file (bad JSON, bad key, address outside the subnet, duplicate peers, subnet overlapping the container's network) is ignored: the last good state stays, and the reason is logged once per change. The gateway does not accept a file it cannot fully validate.
 
 **`status.json`, written by the gateway** at start and then about every 10 seconds (and right after each change):
 
