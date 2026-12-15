@@ -70,7 +70,7 @@ from smp.core.dashboard import ONLINE_WINDOW
 from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import AuditLog, Building, Device, DeviceStatus, ModuleSetting, Organization, Room
-from smp.core.orgs import module_on, require_org, unit_of
+from smp.core.orgs import module_on, require_org, require_school
 from smp.core.policy import emit_policy_changed, room_for_ip
 from smp.core.uploads import read_limited
 from smp.modules.agent import AgentSettings, RolloutSettings, crypto, dcsettings, download
@@ -274,7 +274,7 @@ async def resolve_building(s: AsyncSession, org_id: uuid.UUID, hint: str | None)
 
     want = nfc(hint)
     rows = [(b, nfc(name)) for b, name in (await s.execute(select(Building.id, Building.name).where(
-        Building.org_id == org_id))).all() if nfc(name).lower() == want.lower()]  # a unit has a handful of buildings
+        Building.org_id == org_id))).all() if nfc(name).lower() == want.lower()]  # a school has a handful of buildings
     if len(rows) == 1:
         return rows[0][0]
     return next((b for b, name in rows if name == want), None)
@@ -300,7 +300,7 @@ async def join(request: Request):
         if owner_row is not None:
             return JoinOut(status=_device_state(owner_row.status), fingerprint=fp,
                            fingerprint_display=crypto.display_fingerprint(fp), server_time=_server_time())
-        # One join at a time per unit: the limits below are counted, then a row is added (parallel joins can't each
+        # One join at a time per school: the limits below are counted, then a row is added (parallel joins can't each
         # pass a count that only one of them may).
         await s.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _unit_lock_key(org.id, _JOIN_LOCK)})
         await s.execute(_join_table().delete().where(AgentJoinRequest.expires_at <= now))
@@ -346,7 +346,7 @@ _JOIN_LOCK, _ROLLOUT_LOCK = 0x4A4F494E, 0x524F4C4C  # "JOIN", "ROLL"
 
 
 def _unit_lock_key(org_id: uuid.UUID, tag: int) -> int:
-    """A signed 64-bit key for an advisory lock of this module about one unit (`tag`: which one)."""
+    """A signed 64-bit key for an advisory lock of this module about one school (`tag`: which one)."""
     return int.from_bytes(org_id.bytes[:8], "big", signed=True) ^ tag
 
 
@@ -527,7 +527,7 @@ async def agent_config(registry, s: AsyncSession, device: Device, platform: str 
         config["agent"]["routes"] = {"lan": {"host": settings.lan_address, "port": settings.lan_port}}
     org = await s.get(Organization, device.org_id)
     for m in registry:
-        # A module the unit switched off looks absent, but may still tell the PC how to tidy up.
+        # A module the school switched off looks absent, but may still tell the PC how to tidy up.
         on = org is None or module_on(registry, org, m.name)
         section = await (m.agent_config if on else m.agent_config_off)(s, device)
         if section is not None:
@@ -568,7 +568,7 @@ async def heartbeat(request: Request):
         device.logged_in_user = body.user or None
         device.logged_in_sid = ((body.user_sid or "").strip().upper() or None) if body.user else None
         # Is the user a staff member (directory module; skipped when it isn't installed)? Computed only
-        # while Monitoring or DNS wants it for the unit.
+        # while Monitoring or DNS wants it for the school.
         if (directory := registry.get("directory")) is not None:
             staff_changed = await directory.staff.update(
                 s, registry, device, device.logged_in_user, body.user_sid, body.user_local_admin)
@@ -1003,7 +1003,7 @@ async def _rollout_out(ctx: Ctx) -> RolloutOut:
 
 
 async def _lock_rollout(ctx: Ctx) -> RolloutSettings:
-    """The unit's rollout settings, read under a lock held until the commit: a change of the pilots and a promotion
+    """The school's rollout settings, read under a lock held until the commit: a change of the pilots and a promotion
     made at the same moment both count (neither saves over the other with what it read before)."""
     await ctx.db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _unit_lock_key(ctx.org_id, _ROLLOUT_LOCK)})
     row = (await ctx.db.execute(select(ModuleSetting).where(ModuleSetting.org_id == ctx.org_id, ModuleSetting.module == ROLLOUT_KEY)
@@ -1024,14 +1024,14 @@ async def _save_rollout(ctx: Ctx, new: RolloutSettings, action: str) -> None:
 
 
 class DcSettingsOut(BaseModel):
-    dc: bool  # the unit has a domain controller that reads the settings (its settings/ folder exists)
+    dc: bool  # the school has a domain controller that reads the settings (its settings/ folder exists)
     applied: bool | None  # "Repair the agent at boot" as the DC applied it; None: not said (an older DC image, or not yet)
 
 
 @router.get("/dc-settings", response_model=DcSettingsOut)
 async def dc_settings(ctx: Ctx = Depends(require("core.settings.read"))):
-    """Whether the unit's domain controller has applied the "Repair the agent at boot" setting (Settings, agent card)."""
-    jobs = unit_of(await ctx.get_org()).jobs_dir
+    """Whether the school's domain controller has applied the "Repair the agent at boot" setting (Settings, agent card)."""
+    jobs = (await require_school(ctx.db)).jobs_dir
     dc, applied = await run_in_threadpool(lambda: ((jobs / "settings").is_dir(), dcsettings.read_applied(jobs)))
     return DcSettingsOut(dc=dc, applied=applied)
 

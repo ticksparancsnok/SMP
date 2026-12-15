@@ -34,12 +34,11 @@ from smp.core.config import get_settings
 from smp.core.db import utcnow
 from smp.core.errors import AppError
 from smp.core.identity import LDAP_SOURCE
-from smp.core.models import Organization, User
-from smp.core.orgs import unit_of
+from smp.core.models import User
 from smp.core.otp import clear_otp
 from smp.modules.directory import ldapconn, passwords
 from smp.modules.directory.ldapconn import DirectoryError
-from smp.modules.directory.lookup import unit_of_org_id, upn_of
+from smp.modules.directory.lookup import directory_school, upn_of
 
 log = logging.getLogger(__name__)
 
@@ -73,19 +72,18 @@ class LdapIdentityProvider:
     source = LDAP_SOURCE
 
     async def verify_password(self, user: User, password: str) -> bool:
-        # The user's own unit: its domain's DC is asked, never another school's.
-        unit = await unit_of_org_id(user.org_id)
-        principal = upn_of(user, unit)
+        school = await directory_school()
+        principal = upn_of(user, school)
         if get_settings().external_dc and user.external_id:
             try:
-                dn = await ldapconn.account_dn_async(user.external_id, unit)
+                dn = await ldapconn.account_dn_async(user.external_id, school)
             except DirectoryError as e:
                 log.warning("directory: %s", e.message)
                 raise _unavailable() from e
             if dn is None:
                 return False  # the account the user was synced from is gone (the next sync disables the user)
             principal = dn
-        match await ldapconn.user_bind_async(principal, password, unit):
+        match await ldapconn.user_bind_async(principal, password, school):
             case ldapconn.BIND_OK:
                 # Not a one-time password any more (it was changed, e.g. at the PC): nothing left to force or to expire.
                 if (user.must_change_password or user.otp_secret is not None) and await self._activated_in_time(user):
@@ -106,19 +104,19 @@ class LdapIdentityProvider:
             case _:  # bad, disabled
                 return False
 
-    async def login_outage(self, org: Organization, password: str) -> AppError | None:
+    async def login_outage(self, password: str) -> AppError | None:
         """For a login that failed without asking the domain controller (no such name, a disabled or local account, the
-        wrong school): ask the unit's DC the way a domain user's check does, with a bind as an account that cannot exist.
-        The 503 when it can't be reached, None when it answered or the unit has no domain. So while the DC is down every
-        failed login of the unit gets the same 503, and the answer (and its time) says nothing about which names are
+        wrong school): ask the school's DC the way a domain user's check does, with a bind as an account that cannot exist.
+        The 503 when it can't be reached, None when it answered or the school has no domain. So while the DC is down every
+        failed login of the school gets the same 503, and the answer (and its time) says nothing about which names are
         domain accounts. The password is not sent: a random one is."""
-        unit = unit_of(org)
-        r = ldapconn.readiness(unit)
+        school = await directory_school()
+        r = ldapconn.readiness(school)
         if r.state == "not_configured" or not password:  # an empty password is refused before any DC is asked
             return None
-        domain = r.info.domain if r.info is not None else unit.ad_domain.strip().lower()
+        domain = r.info.domain if r.info is not None else school.ad_domain.strip().lower()
         probe = f"smp-no-account-{secrets.token_hex(8)}@{domain or 'invalid'}"
-        if await ldapconn.user_bind_async(probe, secrets.token_urlsafe(16), unit) == ldapconn.BIND_UNAVAILABLE:
+        if await ldapconn.user_bind_async(probe, secrets.token_urlsafe(16), school) == ldapconn.BIND_UNAVAILABLE:
             return _unavailable()
         return None
 
@@ -139,9 +137,8 @@ class LdapIdentityProvider:
 
     # --- DirectoryPasswords (core/identity.py)
 
-    def directory_state(self, org: Organization | None = None) -> str:
-        """`org`: the unit asked about (the request's); None: the install-wide settings (a single-unit install)."""
-        return ldapconn.readiness(unit_of(org) if org is not None else None).state
+    def directory_state(self) -> str:
+        return ldapconn.readiness().state
 
     async def set_password(self, db: AsyncSession, user: User, password: str, *, must_change: bool) -> None:
         try:

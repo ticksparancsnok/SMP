@@ -48,7 +48,7 @@ class AgentSettings(BaseModel):
     repair_agent_at_boot: bool = Field(
         True, description="The domain controller's Group Policy puts a start-up script on every domain PC that checks "
         "the agent at boot and reinstalls it when it is missing or broken (it needs this server's public address). "
-        "Off: the script is left out of the policy. Applies to a unit with its own domain controller; the change "
+        "Off: the script is left out of the policy. Applies to a school with its own domain controller; the change "
         "reaches the policy within about a minute",
     )
 
@@ -96,8 +96,8 @@ class AgentModule(Module):
         EventSubject("agent.config.changed", "Something agents' configs depend on changed (wakes heartbeats)"),
     )
 
-    # Subjects after which agents should fetch their config again. Only the event's unit's agents wake (an event
-    # without a unit wakes all); an agent.config.changed whose payload has "only_device_id" wakes that one computer
+    # Subjects after which agents should fetch their config again. Only the event's school's agents wake (an event
+    # without a school wakes all); an agent.config.changed whose payload has "only_device_id" wakes that one computer
     # (a change only its own config carries, e.g. a remote control session).
     WAKE_ON = ("core.policy.changed", "core.settings.changed", "core.device.*", "core.room.*",
                "core.building.*", "agent.config.changed", "core.modules.changed")
@@ -134,7 +134,7 @@ class AgentModule(Module):
             if (event.payload or {}).get("module") == self.name and event.org_id is not None:
                 from smp.modules.agent import dcsettings
 
-                await dcsettings.sync_one(event.org_id)
+                await dcsettings.sync_all()
 
         bus.subscribe("core.settings.changed", settings_changed)
 

@@ -53,7 +53,7 @@ def test_old_failures_and_a_success_reset_the_count():
     assert not t.locked("anna")
 
 
-def test_accounts_of_different_units_are_separate():
+def test_accounts_of_different_schools_are_separate():
     t, _ = throttle()
     for _ in range(3):
         t.record_failure("anna", org="school-a")

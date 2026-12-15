@@ -19,15 +19,15 @@ async def test_a_change_wakes_only_the_heartbeats_it_concerns():
     waits = [asyncio.create_task(hub.wait(gen_a, 1.0, a)), asyncio.create_task(hub.wait(gen_b, 0.3, b)),
              asyncio.create_task(hub.wait(gen_pc, 1.0, a, pc))]
     await asyncio.sleep(0.01)
-    hub.notify(a)  # unit A changed
+    hub.notify(a)  # school A changed
     woke_a, woke_b, woke_pc = await asyncio.gather(*waits)
-    assert woke_a and woke_pc and not woke_b  # unit B's computers slept on
+    assert woke_a and woke_pc and not woke_b  # school B's computers slept on
 
     # one computer's own change: only its heartbeat
     gen_a, gen_pc = hub.generation_for(a), hub.generation_for(a, pc)
     hub.notify(a, pc)
     assert hub.generation_for(a) == gen_a and hub.generation_for(a, pc) > gen_pc
-    # a change without a unit: everyone
+    # a change without a school: everyone
     gen_b = hub.generation_for(b)
     hub.notify()
     assert hub.generation_for(b) > gen_b and hub.generation_for(a) > gen_a

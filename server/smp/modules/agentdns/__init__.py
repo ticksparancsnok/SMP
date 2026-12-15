@@ -14,7 +14,7 @@ The agent runs a small resolver on 127.0.0.1 and sends the PC's lookups to the s
 
 This module is the control plane for that:
 
-  settings   admins and unit managers (agentdns.settings.manage): the sinkhole's LAN address and port,
+  settings   admins and school managers (agentdns.settings.manage): the sinkhole's LAN address and port,
              the address blocked names resolve to, and the sinkhole's DNS address inside the docker network (where
              the DoH endpoint forwards to). Each empty/0 = the deployment's environment
              (SMP_SINKHOLE_IP, SMP_DNS_PORT, SMP_DNS_UPSTREAM; core/config.py)
@@ -89,7 +89,7 @@ from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import AuditLog, Device, DeviceStatus, ModuleSetting, Organization, Policy, PolicyAssignment, Room
 from smp.core.module import Module, Permission
-from smp.core.orgs import iter_orgs, module_on, unit_of
+from smp.core.orgs import School, module_on, the_org, the_school
 from smp.core.policy import effective_policies
 from smp.core.roles import TEACHER, UNIT_MANAGER
 from smp.modules.dns import DnsListPolicy
@@ -307,7 +307,7 @@ class AgentDnsPolicy(BaseModel):
         "anyway). Off: the program is only named in the computer's DNS status, and the agent keeps trying. Services "
         "are never stopped",
     )
-    # `staff_unfiltered` used to be here; it is the dns module's unit-wide setting now (migration 0028).
+    # `staff_unfiltered` used to be here; it is the dns module's school-wide setting now (migration 0028).
     # Old policy data that still has it is ignored.
 
 
@@ -347,7 +347,7 @@ class DnsFilter:
 
 async def extra_filter(db: AsyncSession, device: Device) -> DnsFilter:
     """The extra filter of this device's winning `dns` policy (building / room / device list; a more specific one
-    replaces the broader, no merging). Empty: none, or the dns module is off for the unit. Invalid data in block mode
+    replaces the broader, no merging). Empty: none, or the dns module is off for the school. Invalid data in block mode
     keeps its valid domains (fail open for the rest, as the sinkhole is when its list is unreadable). Invalid data in
     allow_only mode fails closed: the essentials only."""
     effective = await effective_policies(db, device.org_id, device=device, kinds={"dns"})
@@ -491,13 +491,13 @@ class AgentDnsModule(Module):
     title = "Agent DNS"
     description = "Site blocking that follows the computer: the agent's DNS resolver, its routes to the sinkhole"
     # The status list follows who may see devices (core.devices.read, scoped like the devices list); the
-    # settings are for admins (core.settings.read / write) and unit managers (SETTINGS_MANAGE) of their own unit.
+    # settings are for admins (core.settings.read / write) and school managers (SETTINGS_MANAGE) of their own school.
     # UNFILTERED is a property of the user logged in at a PC, not a power to use (like
     # directory.staff_session): see unfiltered_target.
     permissions = (
         Permission(UNFILTERED, "Skip the school's DNS filtering while logged in at a shared computer", (TEACHER,),
                    org_wide=True),
-        Permission(SETTINGS_MANAGE, "Change the Agent DNS settings of the unit (DNS servers, sinkhole address)", (UNIT_MANAGER,)),
+        Permission(SETTINGS_MANAGE, "Change the Agent DNS settings of the school (DNS servers, sinkhole address)", (UNIT_MANAGER,)),
     )
     settings_permission = SETTINGS_MANAGE
     settings_model = AgentDnsSettings
@@ -512,7 +512,7 @@ class AgentDnsModule(Module):
         # agent re-sends every 10 minutes, and GET /status says "awaiting_report" until one could have come after a
         # restart (a table for it would be written 10-minutely by every PC for a value that is stale within minutes).
         # shortcut: not cleared when a device is deleted, only bounded
-        # (api.MAX_REPORTS, the biggest unit's oldest dropped); give it a core.device.deleted handler if that ever matters.
+        # (api.MAX_REPORTS, the oldest dropped); give it a core.device.deleted handler if that ever matters.
         self.reports: dict[uuid.UUID, Any] = {}
         self.started = time.monotonic()  # for DeviceDns.awaiting_report
         # Devices resolving unfiltered now -> their org, for the audit entry when that changes (_note_unfiltered).
@@ -559,7 +559,7 @@ class AgentDnsModule(Module):
         bus.subscribe("core.modules.changed", self._modules_changed)
 
     async def _modules_changed(self, event: Event) -> None:
-        """DNS switched off for a unit: forget what this module keeps in memory for it (the PCs' resolvers are
+        """DNS switched off for a school: forget what this module keeps in memory for it (the PCs' resolvers are
         switched off by their next config, and nothing reads these any more). The proxy's cache is cleared in on_event."""
         if (event.payload or {}).get("feature") != self.feature or event.org_id is None:
             return
@@ -583,11 +583,11 @@ class AgentDnsModule(Module):
         self._purger = asyncio.create_task(self._purge_loop(), name="agentdns-unfiltered-purge")
         try:
             async with database.sessionmaker()() as s:
-                for org in await iter_orgs(s):
-                    if await self._refuses(s, org.id, "domainjoin") and await self._refuses(s, org.id, KIND):
-                        log.warning("agentdns: unit %s joins computers to the domain, but an Agent DNS assignment has a "
-                                    "schedule or an end date: outside it domain users can't log on (assign Agent DNS "
-                                    "without a schedule)", org.slug)
+                org = await the_org(s)
+                if org is not None and await self._refuses(s, org.id, "domainjoin") and await self._refuses(s, org.id, KIND):
+                    log.warning("agentdns: the school joins computers to the domain, but an Agent DNS assignment has a "
+                                "schedule or an end date: outside it domain users can't log on (assign Agent DNS "
+                                "without a schedule)")
         except Exception:  # noqa: BLE001 - only a hint; never stops the start
             log.debug("agentdns: checking the timed assignments failed", exc_info=True)
 
@@ -665,11 +665,11 @@ class AgentDnsModule(Module):
         if not unfiltered and gateway is not None:
             section["tunnel"] = {"host": gateway, "port": DEFAULT_DNS_PORT}
         section["doh"] = {"path": DOH_PATH}
-        org = await db.get(Organization, device.org_id)
+        school = await the_school(db)
         section["block_ip"] = settings.block_ip or (lan[0] if lan is not None else "")
         section["block_ttl"] = BLOCK_TTL
         section["lists_version"] = self.browser_lists.version(device.org_id)  # additive: old agents ignore it
-        if org is not None and (rule := ad_rule(org, tunnel=gateway is not None)) is not None:
+        if school is not None and (rule := ad_rule(school, tunnel=gateway is not None)) is not None:
             section["rules"] = [rule]
         # The browsers' block list is the school list too: a staff PC goes without it. The agent clears its
         # browser policy when the field is missing, and it comes back with the next config after the logoff.
@@ -724,19 +724,19 @@ class AgentDnsModule(Module):
 
 async def purge_unfiltered_history(now: datetime | None = None) -> int:
     """Delete the unfiltered start/stop entries (a history of when staff were logged in on which PC) older than the
-    unit's "Audit log retention (days)" core setting (365 days unless set). Returns the number of entries deleted."""
+    school's "Audit log retention (days)" core setting (365 days unless set). Returns the number of entries deleted."""
     now = now or datetime.now(UTC)
     deleted = 0
     async with database.sessionmaker()() as s:
-        for org_id in [org.id for org in await iter_orgs(s)]:  # ids first: the commit below expires the rows
-            core = await s.scalar(select(ModuleSetting.data).where(ModuleSetting.org_id == org_id,
+        if (org := await the_org(s)) is not None:
+            core = await s.scalar(select(ModuleSetting.data).where(ModuleSetting.org_id == org.id,
                                                                    ModuleSetting.module == "core"))
             days = (core or {}).get("audit_retention_days")
             if not isinstance(days, int) or isinstance(days, bool) or days < 30:
                 days = 365
             await s.execute(text("SET LOCAL smp.audit_purge = 'on'"))  # the audit log's own retention escape hatch
             result = await s.execute(delete(AuditLog).where(
-                AuditLog.org_id == org_id, AuditLog.action.in_((f"{UNFILTERED}.start", f"{UNFILTERED}.stop")),
+                AuditLog.org_id == org.id, AuditLog.action.in_((f"{UNFILTERED}.start", f"{UNFILTERED}.stop")),
                 AuditLog.at < now - timedelta(days=days)))
             deleted += result.rowcount or 0  # type: ignore[attr-defined]
             await s.commit()
@@ -748,17 +748,16 @@ async def purge_unfiltered_history(now: datetime | None = None) -> int:
 AD_MAX_SERVERS = 4  # the agent's MAX_RULE_SERVERS: a rule with more fails its config check
 
 
-def ad_rule(org: Organization, tunnel: bool = False) -> dict[str, Any] | None:
-    """Names under the unit's AD domain go to its domain controllers, never to the sinkhole.
+def ad_rule(school: School, tunnel: bool = False) -> dict[str, Any] | None:
+    """Names under the school's AD domain go to its domain controllers, never to the sinkhole.
     Off unless the domain and at least one DC address are valid. Every valid DC is listed, in order: the
     agent tries the next when one does not answer (the replicas are the school LAN's failover, see
     docs/domain-controller.md "Second domain controller"); at most AD_MAX_SERVERS. A PC with the tunnel on (`tunnel`)
     gets the first DC only: the tunnel routes no other, and off the school LAN it must not ask a replica's LAN address
     on whatever network it is on."""
-    unit = unit_of(org)
-    domain = unit.ad_domain.strip().lower().rstrip(".")
+    domain = school.ad_domain.strip().lower().rstrip(".")
     servers: list[str] = []
-    for raw in unit.dc_ips[:1] if tunnel else unit.dc_ips:
+    for raw in school.dc_ips[:1] if tunnel else school.dc_ips:
         try:
             ip = parse_ipv4(raw)
         except ValueError:
@@ -766,11 +765,11 @@ def ad_rule(org: Organization, tunnel: bool = False) -> dict[str, Any] | None:
         if not ipaddress.IPv4Address(ip).is_loopback and ip not in servers:
             servers.append(ip)
     if len(servers) > AD_MAX_SERVERS:
-        log.warning("agentdns: unit %s: %d DC addresses, the PCs get the first %d", unit.slug, len(servers), AD_MAX_SERVERS)
+        log.warning("agentdns: %d DC addresses, the PCs get the first %d", len(servers), AD_MAX_SERVERS)
         servers = servers[:AD_MAX_SERVERS]
     if "." not in domain or not _HOSTNAME_RE.match(domain) or not servers:
-        if domain and unit.dc_ips:  # both set, but not usable (else the feature is simply off)
-            log.warning("agentdns: unit %s: the AD domain %r / DC address(es) %r are not usable; no rule for the domain",
-                        unit.slug, unit.ad_domain, unit.dc_ips)
+        if domain and school.dc_ips:  # both set, but not usable (else the feature is simply off)
+            log.warning("agentdns: the AD domain %r / DC address(es) %r are not usable; no rule for the domain",
+                        school.ad_domain, school.dc_ips)
         return None
     return {"zone": domain, "servers": servers}

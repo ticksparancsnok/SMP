@@ -3,7 +3,7 @@
 # Attribution required in modified versions: see NOTICE
 
 """Buildings API and the building-scoped write checks of rooms and devices: admins and
-unit managers do everything, a building manager only inside their building, a building
+school managers do everything, a building manager only inside their building, a building
 teacher only reads."""
 
 import uuid
@@ -398,7 +398,7 @@ async def test_manager_device_writes_only_in_own_rooms(app, admin):
     assert (await admin.get(f"/api/v1/devices/{free}")).json()["room_id"] is None
 
 
-async def test_only_unit_level_sets_room_subnets(app, admin):
+async def test_only_school_level_sets_room_subnets(app, admin):
     """Subnets decide which room a network-following device lands in, school-wide: a
     manager setting a broad one could pull other buildings' machines into their room."""
     bid, (rid,) = await make_building("SubnetHall", ["sn1"])

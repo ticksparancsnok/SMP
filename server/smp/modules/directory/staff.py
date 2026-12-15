@@ -11,7 +11,7 @@ decide() and stores the answer. Who reads the flag is up to them: classroom (scr
 control are off, its setting `staff_exemption`) and agentdns (the PC resolves unfiltered, the dns switch
 `staff_unfiltered` and the setting `unfiltered_upstream`), each with its own check on the reading side.
 
-The flag is only computed while a consumer wants it for the PC's unit (wanted() below); otherwise it is cleared.
+The flag is only computed while a consumer wants it for the PC's school (wanted() below); otherwise it is cleared.
 The agent decides nothing here: the server matches the domain SID the agent reports with a directory user. The one
 exception is the directory setting `local_admins_are_staff` (off by default): then the agent's report that a local
 account is in the PC's Administrators group counts as staff too (local_admin_staff()).
@@ -41,7 +41,7 @@ log = logging.getLogger(__name__)
 # account is S-1-5-21-<the PC's numbers>-<RID> and looks the same; it is told apart only by
 # not matching any user's objectSid.
 DOMAIN_USER_SID_RE = re.compile(r"S-1-5-21-\d{1,10}-\d{1,10}-\d{1,10}-\d{1,10}")
-# The consumers of the flag: (the modules that must be on for the unit, the (module, setting field) pairs that must
+# The consumers of the flag: (the modules that must be on for the school, the (module, setting field) pairs that must
 # all be set for it to want the flag). Classroom is Monitoring; DNS needs its switch and the unfiltered server.
 CONSUMERS = (
     (("classroom",), (("classroom", "staff_exemption"),)),
@@ -49,7 +49,7 @@ CONSUMERS = (
 )
 
 
-# unit id -> (the answer of wanted(), until when it holds). Every heartbeat asks; the answer only changes with the unit's
+# school id -> (the answer of wanted(), until when it holds). Every heartbeat asks; the answer only changes with the school's
 # modules or settings, and StaffTracker.config_changed() forgets it on exactly those events. The TTL is the safety net
 # for a change that sends no event here (a settings row edited in the database, another server process).
 WANTED_TTL_S = 60.0
@@ -73,7 +73,7 @@ async def staff_group_sid(db: AsyncSession, org_id: uuid.UUID) -> str | None:
 
 
 async def wanted(db: AsyncSession, registry: ModuleRegistry, org_id: uuid.UUID) -> bool:
-    """Does a consumer want `device.staff_session` for this unit: Monitoring on and its setting `staff_exemption`
+    """Does a consumer want `device.staff_session` for this school: Monitoring on and its setting `staff_exemption`
     on, or DNS on with its switch `staff_unfiltered` on and the Agent DNS setting `unfiltered_upstream` set."""
     if (hit := _wanted_cache.get(org_id)) is not None and hit[1] > time.monotonic():
         return hit[0]
@@ -111,7 +111,7 @@ async def decide(db: AsyncSession, registry: ModuleRegistry, device: Device, use
 async def local_admin_staff(db: AsyncSession, registry: ModuleRegistry, device: Device, user_sid: str | None,
                             user_local_admin: bool | None) -> bool:
     """Is the user at `device` staff as a local administrator: the agent reports a local account in the PC's
-    Administrators group, the unit's setting `local_admins_are_staff` is on, and the SID is not an SMP user's
+    Administrators group, the school's setting `local_admins_are_staff` is on, and the SID is not an SMP user's
     (a domain user is always decided by their role)."""
     if user_local_admin is not True or not await _setting(db, registry, device.org_id, "directory", "local_admins_are_staff"):
         return False
@@ -138,7 +138,7 @@ class StaffTracker:
         # device id -> (org id, the domain SID its console user reported in the last heartbeat): what a role
         # change needs to find the PCs of a user, and what agentdns asks for the user's permission. Not
         # persisted: the agents report again within one long poll after a restart.
-        # Kept only while a consumer wants the flag for the unit (update(), config_changed()).
+        # Kept only while a consumer wants the flag for the school (update(), config_changed()).
         self.domain_sessions: dict[uuid.UUID, tuple[uuid.UUID, str]] = {}
         # device id -> org id of the PCs whose staff flag is the local-administrator rule (no SMP user behind it, so
         # agentdns must not look for one). Same lifetime as domain_sessions.
@@ -174,8 +174,8 @@ class StaffTracker:
         return True
 
     async def config_changed(self, event: Event) -> None:
-        """core.settings.changed / core.modules.changed of a unit: forget the cached wanted() answer (before any await, so
-        the next heartbeat already sees the change) and, when no consumer wants the flag any more, the unit's sessions
+        """core.settings.changed / core.modules.changed of a school: forget the cached wanted() answer (before any await, so
+        the next heartbeat already sees the change) and, when no consumer wants the flag any more, the school's sessions
         (the PCs' flags are cleared by their next heartbeat)."""
         org_id = event.org_id
         _wanted_cache.pop(org_id, None)

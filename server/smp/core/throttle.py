@@ -6,7 +6,7 @@
 
 Two independent limits, both checked before any password hashing:
 
-  * per account (in one unit: the same username in two schools is two accounts, each with its
+  * per account (the same username in two schools is two accounts, each with its
     own counter): `max_failures` failed logins for one username (from any IP) within
     FAILURE_MEMORY_SECONDS lock that username for `lockout_seconds`. Every place that
     checks a password counts here: wrong current passwords in the password change too
@@ -143,7 +143,7 @@ class LoginThrottle:  # ruff: ignore[undocumented-public-class]
 
     @staticmethod
     def _key(username: str, org: object = None, digest: str | None = None) -> str:
-        # The unit is part of the account: "anna" of school A is not "anna" of school B.
+        # The school is part of the account: "anna" of school A is not "anna" of school B.
         return f"{org or ''}/{digest or name_digest(username)}"
 
     @staticmethod

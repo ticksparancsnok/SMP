@@ -6,7 +6,7 @@
 ("allow this site for my room until the end of the lesson", mounted under /api/v1/dns/rooms/{room_id}/allowed).
 
 The allowed set of a device is the union of the winning policy's `allowed`, the school's allowlist, the essentials
-(essentials.py), the unit's own host name and AD domain, and the room's unexpired quick adds. The agent (feature
+(essentials.py), the school's own host name and AD domain, and the room's unexpired quick adds. The agent (feature
 dns_allow_only) gets it as the agentdns config key `allow_only`, the DoH relay checks it for everybody
 (agentdns/proxy.py). The sites of the policy and the quick adds also go to the agent as `allow_only.bookmarks`: it puts
 them on the browsers' bookmarks bar, because the students can't search for them. The relay caches a device for up to 60 s, but a quick add or remove wakes the agents and clears
@@ -29,8 +29,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from smp.core.api import ORMModel
 from smp.core.context import Ctx, require
 from smp.core.errors import AppError
-from smp.core.models import Device, DeviceStatus, Organization, Room
-from smp.core.orgs import unit_of
+from smp.core.models import Device, DeviceStatus, Room
+from smp.core.orgs import School, the_school
 from smp.core.policy import effective_policies
 from smp.modules.dns import MAX_ALLOWED
 from smp.modules.dns.domains import is_public_suffix, normalize_domain
@@ -54,13 +54,12 @@ def is_allow_only(data: object) -> bool:
     return isinstance(data, dict) and data.get("mode") == "allow_only"
 
 
-def base_names(org: Organization | None) -> list[str]:
-    """What always resolves in allow_only mode: the essentials, the unit's host name (the agent never asks for it,
+def base_names(school: School | None) -> list[str]:
+    """What always resolves in allow_only mode: the essentials, the school's host name (the agent never asks for it,
     but its browser allow list needs it) and its AD domain."""
     names = list(ESSENTIALS)
-    if org is not None:
-        unit = unit_of(org)
-        for raw in (unit.hostname, unit.ad_domain):
+    if school is not None:
+        for raw in (school.hostname, school.ad_domain):
             if (name := normalize_domain(raw)) is not None and not is_public_suffix(name):
                 names.append(name)
     return names
@@ -70,8 +69,8 @@ async def allowed_and_bookmarks(db: AsyncSession, device: Device, policy_allowed
     """The names this device may resolve, and the sites for its browsers' bookmarks bar. `policy_allowed` None = the
     policy data is invalid: only the base set, no bookmarks (fail closed). Over MAX_ALLOWED the policy's own names are
     cut first, so that the base set and the teachers' additions stay. The bookmarks are the policy's own list, then the
-    room's quick adds (what the students can't search for): not the essentials, the school allowlist or the unit."""
-    names = dict.fromkeys(base_names(await db.get(Organization, device.org_id)))
+    room's quick adds (what the students can't search for): not the essentials, the school allowlist or the school."""
+    names = dict.fromkeys(base_names(await the_school(db)))
     bookmarks: dict[str, None] = {}
     if policy_allowed is not None:
         policy_allowed = list(policy_allowed)

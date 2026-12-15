@@ -8,7 +8,7 @@ Every module works in terms of these entities. The point of one product instead 
 several separate tools is that DNS, classroom, software deployment and identity all
 speak about the same Device / Room / User / Group / Policy / Schedule.
 
-    Organization (a school / "unit"; every table is scoped to one)
+    Organization (the school; every table is scoped to it)
      ├── User ──< GroupMember >── Group        (people, classes, staff lists)
      │                             └──< GroupBuilding >── Building  (none = school-wide)
      ├── RoleAssignment (user, role, optional scope: one room OR one building)
@@ -61,7 +61,7 @@ class Organization(UUIDPk, Timestamps, Base):
     slug: Mapped[str] = mapped_column(String(64), unique=True)
     name: Mapped[str] = mapped_column(String(200))
     timezone: Mapped[str] = mapped_column(String(64), default="Europe/Budapest")
-    # Modules this unit switched off (names, e.g. ["dns", "agentdns"]); empty = all on. See orgs.module_on.
+    # Modules the school switched off (names, e.g. ["dns", "agentdns"]); empty = all on. See orgs.module_on.
     disabled_modules: Mapped[list[str]] = mapped_column(JSONType, default=list, server_default=text("'[]'"))
 
 
@@ -297,7 +297,7 @@ class Device(UUIDPk, Timestamps, OrgScoped, Base):
 
     # Filled in by the agent module. agent_id is the SHA-256 fingerprint (hex) of the  # ruff: ignore[line-too-long]
     # agent's public key: the device's identity, independent of its IP address.
-    # Globally unique (not per org): a PC belongs to exactly one unit.
+    # Globally unique (not per org): a PC belongs to exactly one school.
     agent_id: Mapped[str | None] = mapped_column(String(64), unique=True)
     agent_public_key: Mapped[str | None] = mapped_column(Text)  # P-256 point, base64url  # ruff: ignore[line-too-long]
     # "fixed": the room is set by an admin (desktops). "network": the room follows the  # ruff: ignore[line-too-long]
@@ -477,7 +477,7 @@ class AuditLog(Base):
     target_id: Mapped[str | None] = mapped_column(String(64))
     details: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict)
     # The buildings the entry is about (managers of those buildings may read it). NULL:
-    # an org-level entry, for admins and unit managers only. No foreign key: history
+    # an org-level entry, for admins and school managers only. No foreign key: history
     # outlives a deleted building.
     building_ids: Mapped[list[uuid.UUID] | None] = mapped_column(ARRAY(Uuid))
     ip: Mapped[str | None] = mapped_column(String(45))

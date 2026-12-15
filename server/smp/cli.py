@@ -8,15 +8,14 @@
     smp status                        is the database reachable, is the school set up?
     smp migrate                       apply DB migrations
     smp dns-sync                      push the DNS block/allowlists to the sinkhole (install.sh does)
-    smp directory-sync [--org-slug X] sync SMP's users, groups and rooms to the Windows domain (Samba AD)
+    smp directory-sync                sync SMP's users, groups and rooms to the Windows domain (Samba AD)
     smp tunnel-seed [...]             does nothing now (kept for old scripts): the device tunnel's endpoints come from .env
     smp policies-seed --domain-join --tunnel
                                       whole-school Agent DNS + Domain join / Tunnel policies, per kind only if the school has
                                       none of that kind yet (install.sh, first-time setup)
-    smp bootstrap --org-name "X" ...  create the first org + admin (idempotent per org slug)
+    smp bootstrap --org-name "X" ...  create the school + its first admin (the school is made only once)
                   --otp               ...with a one-time password instead of a typed one
     smp create-token --name dns --perm core.policies.read --perm core.devices.read
-    (--org-slug: the school; without it, the only one)
     smp reencrypt-otps                re-encrypt stored OTPs after rotating SMP_SECRET_KEY
     smp backup encrypt|decrypt|verify database dumps with SMP_BACKUP_KEY, stdin -> stdout
     smp backup report --result ok|failed --interval daily ...   what a scheduled run did (tools/backup.sh): the home-page card
@@ -65,17 +64,6 @@ def cmd_migrate(_args) -> None:  # pyright: ignore[reportMissingParameterType, r
 EXIT_ALREADY_EXISTS = 3
 
 
-async def _org_slug(s, given: str | None) -> str:  # pyright: ignore[reportMissingParameterType]  # ruff: ignore[missing-type-function-argument]
-    """The school a command works on: --org-slug, else the only one (SMP_DEFAULT_ORG's slug while there is none yet)."""
-    from smp.core.config import get_settings  # ruff: ignore[import-outside-top-level]
-    from smp.core.orgs import the_org  # ruff: ignore[import-outside-top-level]
-
-    if given:
-        return given
-    org = await the_org(s)
-    return org.slug if org else get_settings().default_org
-
-
 async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
     """Create the school (organization) and its first admin.
 
@@ -87,6 +75,7 @@ async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-
     from datetime import timedelta  # ruff: ignore[import-outside-top-level]
 
     from smp.core import db  # ruff: ignore[import-outside-top-level]
+    from smp.core.config import get_settings  # ruff: ignore[import-outside-top-level]
     from smp.core.core_module import CoreSettings  # ruff: ignore[import-outside-top-level]
     from smp.core.db import utcnow  # ruff: ignore[import-outside-top-level]
     from smp.core.models import (  # ruff: ignore[import-outside-top-level]
@@ -97,7 +86,7 @@ async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-
         RoleAssignment,
         User,
     )
-    from smp.core.orgs import UNIT_SLUG_RE, UNIT_SLUG_RULE  # ruff: ignore[import-outside-top-level]
+    from smp.core.orgs import SLUG_RE, SLUG_RULE, the_org  # ruff: ignore[import-outside-top-level]
     from smp.core.otp import set_otp  # ruff: ignore[import-outside-top-level]
     from smp.core.passwords import password_problem  # ruff: ignore[import-outside-top-level]
     from smp.core.security import (  # ruff: ignore[import-outside-top-level]
@@ -129,11 +118,11 @@ async def _bootstrap(args) -> None:  # ruff: ignore[complex-structure, too-many-
         sys.exit(f"username rejected: {e}")
     db.init_engine()
     async with db.sessionmaker()() as s:
-        slug = await _org_slug(s, args.org_slug)
-        org = (await s.execute(select(Organization).where(Organization.slug == slug))).scalar_one_or_none()  # ruff: ignore[line-too-long]
+        org = await the_org(s)
         if org is None:
-            if not UNIT_SLUG_RE.fullmatch(slug):  # (an existing school keeps the slug it has)
-                sys.exit(f"--org-slug: {UNIT_SLUG_RULE}")
+            slug = get_settings().default_org
+            if not SLUG_RE.fullmatch(slug):  # (an existing school keeps the slug it has)
+                sys.exit(f"SMP_DEFAULT_ORG: {SLUG_RULE}")
             org = Organization(slug=slug, name=name, timezone=args.timezone)  # ruff: ignore[line-too-long]
             s.add(org)
             await s.flush()
@@ -198,8 +187,8 @@ async def _modules(args) -> None:
     from smp.core.config import get_settings  # ruff: ignore[import-outside-top-level]
     from smp.core.errors import AppError  # ruff: ignore[import-outside-top-level]
     from smp.core.features import check_toggle  # ruff: ignore[import-outside-top-level]
-    from smp.core.models import AuditLog, Organization  # ruff: ignore[import-outside-top-level]
-    from smp.core.orgs import feature_enabled, set_feature  # ruff: ignore[import-outside-top-level]
+    from smp.core.models import AuditLog  # ruff: ignore[import-outside-top-level]
+    from smp.core.orgs import feature_enabled, set_feature, the_org  # ruff: ignore[import-outside-top-level]
     from smp.modules import build_registry  # ruff: ignore[import-outside-top-level]
 
     registry = build_registry(get_settings().enabled_module_names())
@@ -212,10 +201,10 @@ async def _modules(args) -> None:
                 if change not in features:
                     sys.exit(f"unknown feature {change!r}; known: {', '.join(features)}")
                 # Locked until the commit, as the Modules page does: a switch made there meanwhile waits, or is waited for.
-                org = (await s.execute(select(Organization).where(Organization.slug == await _org_slug(s, args.org_slug))
-                                       .with_for_update())).scalar_one_or_none()
+                org = await the_org(s)
                 if org is None:
-                    sys.exit("no such school")
+                    sys.exit("no school is set up yet")
+                await s.refresh(org, with_for_update=True)
                 try:
                     details = await check_toggle(registry, s, org, change, bool(args.enable))
                 except AppError as e:
@@ -241,9 +230,9 @@ async def _modules(args) -> None:
                         await sync_org(org.id)
                     except Exception as e:  # noqa: BLE001 - the switch is saved; `smp dns-sync` retries the push
                         print(f"warning: the DNS sinkhole wasn't updated ({e}); run `smp dns-sync` once it answers")  # ruff: ignore[print]
-            o = (await s.execute(select(Organization).where(Organization.slug == await _org_slug(s, args.org_slug)))).scalar_one_or_none()
+            o = await the_org(s)
             if o is None:
-                sys.exit("no such school")
+                sys.exit("no school is set up yet")
             print(o.slug, *(f"{f}={'on' if feature_enabled(registry, o, f) else 'off'}" for f in features))  # ruff: ignore[print]
     finally:
         await db.dispose_engine()
@@ -254,13 +243,14 @@ async def _status(args) -> None:
     from sqlalchemy import func, text
 
     from smp.core import db
-    from smp.core.models import Organization, Role, RoleAssignment
+    from smp.core.models import Role, RoleAssignment
+    from smp.core.orgs import the_org
 
     db.init_engine()
     try:
         async with db.sessionmaker()() as s:
             await s.execute(text("SELECT 1"))
-            org = (await s.execute(select(Organization).where(Organization.slug == await _org_slug(s, args.org_slug)))).scalar_one_or_none()
+            org = await the_org(s)
             admins = 0
             if org is not None:
                 admins = await s.scalar(
@@ -286,13 +276,14 @@ async def _dns_sync(args) -> None:
     import httpx
 
     from smp.core import db
-    from smp.core.models import AuditLog, Organization
+    from smp.core.models import AuditLog
+    from smp.core.orgs import the_org
     from smp.modules.dns.api import env_target, push_to_sinkhole, sync_payload
 
     db.init_engine()
     try:
         async with db.sessionmaker()() as s:
-            org = (await s.execute(select(Organization).where(Organization.slug == await _org_slug(s, args.org_slug)))).scalar_one_or_none()
+            org = await the_org(s)
             if org is None:
                 print("dns-sync: school not set up yet, nothing to sync")  # ruff: ignore[print]
                 return
@@ -344,8 +335,8 @@ async def _policies_seed(args) -> None:
     from smp.core import db
     from smp.core.api.policies import AssignmentIn
     from smp.core.config import get_settings
-    from smp.core.models import AuditLog, Organization, Policy, PolicyAssignment, TargetType
-    from smp.core.orgs import module_on
+    from smp.core.models import AuditLog, Policy, PolicyAssignment, TargetType
+    from smp.core.orgs import module_on, the_org
     from smp.modules import build_registry
 
     kinds = [*(("agentdns", "domainjoin") if args.domain_join else ()), *(("tunnel",) if args.tunnel else ())]
@@ -355,7 +346,7 @@ async def _policies_seed(args) -> None:
     db.init_engine()
     try:
         async with db.sessionmaker()() as s:
-            org = (await s.execute(select(Organization).where(Organization.slug == await _org_slug(s, args.org_slug)))).scalar_one_or_none()
+            org = await the_org(s)
             if org is None:
                 sys.exit("policies-seed: school not set up yet")
             for kind in kinds:
@@ -391,7 +382,7 @@ async def _directory_sync(args) -> None:
     minutes; this is for a first fill, a restored database or a replaced DC). Exit 1 if it failed."""
     from smp.core import db
     from smp.core.config import get_settings
-    from smp.core.models import Organization
+    from smp.core.orgs import the_org
     from smp.modules import build_registry
     from smp.modules.directory.ldapconn import DirectoryError
     from smp.modules.directory.service import service
@@ -399,7 +390,7 @@ async def _directory_sync(args) -> None:
     db.init_engine()
     try:
         async with db.sessionmaker()() as s:
-            org = (await s.execute(select(Organization).where(Organization.slug == await _org_slug(s, args.org_slug)))).scalar_one_or_none()
+            org = await the_org(s)
         if org is None:
             print("directory-sync: school not set up yet, nothing to sync")  # ruff: ignore[print]
             return
@@ -504,7 +495,8 @@ def cmd_preflight(args) -> None:
 
 async def _create_token(args) -> None:
     from smp.core import db
-    from smp.core.models import ApiToken, AuditLog, Organization
+    from smp.core.models import ApiToken, AuditLog
+    from smp.core.orgs import the_org
     from smp.core.security import new_token
     from smp.modules import build_registry
 
@@ -513,10 +505,9 @@ async def _create_token(args) -> None:
         sys.exit(f"unknown permissions: {sorted(unknown)}")
     db.init_engine()
     async with db.sessionmaker()() as s:
-        slug = await _org_slug(s, args.org_slug)
-        org = (await s.execute(select(Organization).where(Organization.slug == slug))).scalar_one_or_none()
+        org = await the_org(s)
         if org is None:
-            sys.exit(f"no organization {slug!r}; run bootstrap first")
+            sys.exit("no school is set up yet; run bootstrap first")
         plain, digest = new_token("smpt")
         t = ApiToken(org_id=org.id, name=args.name, prefix=plain[:12], token_hash=digest, permissions=sorted(set(args.perm)))
         s.add(t)
@@ -533,7 +524,8 @@ async def _reencrypt_otps(_args) -> None:
     every stored one-time password and guest password, and every waiting domain-join file, with the new key."""
     from smp.core import db
     from smp.core.config import get_settings
-    from smp.core.models import AuditLog, Organization, User
+    from smp.core.models import AuditLog, User
+    from smp.core.orgs import the_org
     from smp.core.security import reencrypt_secret
     from smp.modules.domainjoin.models import DomainJoin
 
@@ -541,7 +533,7 @@ async def _reencrypt_otps(_args) -> None:
         sys.exit(problem)
     db.init_engine()
     done = unreadable = 0
-    per_unit: dict[str, Counter[str]] = {}  # org id -> what was re-encrypted there (for its audit entry)
+    counts: Counter[str] = Counter()  # what was re-encrypted (for the audit entry)
     async with db.sessionmaker()() as s:
         users = (await s.execute(
             select(User).where(User.otp_secret.is_not(None) | User.guest_password.is_not(None))
@@ -551,32 +543,29 @@ async def _reencrypt_otps(_args) -> None:
                 if (old := getattr(u, field)) is None:
                     continue
                 new = reencrypt_secret(old)
-                count = per_unit.setdefault(str(u.org_id), Counter())
                 if new is None:
                     unreadable += 1
-                    count["unreadable_passwords"] += 1
+                    counts["unreadable_passwords"] += 1
                 else:
                     setattr(u, field, new)
                     done += 1
-                    count["passwords"] += 1
+                    counts["passwords"] += 1
         # A join file not fetched yet: one the PC can't get any more is made again (domainjoin/api.py), so an unreadable
         # one is only counted.
         blobs = lost_blobs = 0
         for row in (await s.execute(select(DomainJoin).where(DomainJoin.blob_enc.is_not(None)))).scalars():
             if row.blob_enc is None:
                 continue
-            count = per_unit.setdefault(str(row.org_id), Counter())
             if (new := reencrypt_secret(row.blob_enc)) is None:
                 lost_blobs += 1
-                count["unreadable_join_files"] += 1
+                counts["unreadable_join_files"] += 1
             else:
                 row.blob_enc = new
                 blobs += 1
-                count["join_files"] += 1
-        # Every unit is told, also one that had nothing to re-encrypt: the key is the install's.
-        for org_id in (await s.execute(select(Organization.id))).scalars():
-            s.add(AuditLog(org_id=org_id, actor_type="system", actor_name="cli", action="core.secrets.reencrypt",
-                           details=dict(per_unit.get(str(org_id), Counter()))))
+                counts["join_files"] += 1
+        if (org := await the_org(s)) is not None:  # told also when there was nothing to re-encrypt
+            s.add(AuditLog(org_id=org.id, actor_type="system", actor_name="cli", action="core.secrets.reencrypt",
+                           details=dict(counts)))
         await s.commit()
     await db.dispose_engine()
     print(f"re-encrypted {done} stored password(s) with the current key")  # ruff: ignore[print]
@@ -634,25 +623,24 @@ async def _backup_report(args) -> None:
     """What tools/backup.sh did, for the admins' home-page card (smp/core/backup_status.py): stored for the school."""
     from smp.core import db  # ruff: ignore[import-outside-top-level]
     from smp.core.backup_status import record  # ruff: ignore[import-outside-top-level]
-    from smp.core.orgs import iter_orgs  # ruff: ignore[import-outside-top-level]
+    from smp.core.orgs import the_org  # ruff: ignore[import-outside-top-level]
 
     if not (args.interval or args.result):
         sys.exit("smp backup report: give --interval and/or --result")
     db.init_engine()
     try:
         async with db.sessionmaker()() as s:
-            orgs = await iter_orgs(s)
-            if not orgs:
+            org = await the_org(s)
+            if org is None:
                 sys.exit("smp backup report: no school is set up yet")
             # --at / --last-ok-at: a run told again with its own times (tools/backup.sh after a restore, whose database
             # holds what was reported before the backup was made)
             now = _report_time(args.at) or db.utcnow()
             ok_at = _report_time(args.last_ok_at)
-            for o in orgs:
-                await record(
-                    s, o.id, now, interval=args.interval, result=args.result, remote=args.remote,
-                    message=args.message, ok_at=ok_at,
-                )
+            await record(
+                s, org.id, now, interval=args.interval, result=args.result, remote=args.remote,
+                message=args.message, ok_at=ok_at,
+            )
             await s.commit()
     finally:
         await db.dispose_engine()
@@ -751,7 +739,6 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
 
     b = sub.add_parser("bootstrap", help="create the first organization and admin user")  # ruff: ignore[line-too-long]
     b.add_argument("--org-name", required=True)
-    b.add_argument("--org-slug", default=None, help="the school (default: the only one)")
     b.add_argument("--timezone", default="Europe/Budapest", type=_timezone)
     b.add_argument("--admin-username", default="admin")
     b.add_argument("--otp", action="store_true", help="give the admin a one-time password (changed at first login)")  # ruff: ignore[line-too-long]
@@ -759,7 +746,6 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     b.set_defaults(func=lambda a: asyncio.run(_bootstrap(a)))
 
     mo = sub.add_parser("modules", help="list the school's features (dns, monitoring, domain, software, shortlinks), or switch one")
-    mo.add_argument("--org-slug", default=None, help="the school (default: the only one)")
     mg = mo.add_mutually_exclusive_group()
     mg.add_argument("--enable", metavar="FEATURE", default=None)
     mg.add_argument("--disable", metavar="FEATURE", default=None)
@@ -767,11 +753,9 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     mo.set_defaults(func=lambda a: asyncio.run(_modules(a)))
 
     st = sub.add_parser("status", help="database reachable? school set up? (KEY=value lines)")  # ruff: ignore[line-too-long]
-    st.add_argument("--org-slug", default=None, help="the school (default: the only one)")
     st.set_defaults(func=lambda a: asyncio.run(_status(a)))
 
     ds = sub.add_parser("dns-sync", help="push the DNS block/allowlists to the sinkhole")  # ruff: ignore[line-too-long]
-    ds.add_argument("--org-slug", default=None, help="the school (default: the only one)")
     ds.set_defaults(func=lambda a: asyncio.run(_dns_sync(a)))
 
     # Accepted and ignored: the endpoints come from .env now (older scripts still call this).
@@ -786,11 +770,9 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     ps = sub.add_parser("policies-seed", help="make the whole-school policies the chosen features need (install.sh, first-time setup)")
     ps.add_argument("--domain-join", action="store_true", help="Agent DNS and Domain join policies")
     ps.add_argument("--tunnel", action="store_true", help="a Tunnel policy")
-    ps.add_argument("--org-slug", default=None, help="the school (default: the only one)")
     ps.set_defaults(func=lambda a: asyncio.run(_policies_seed(a)))
 
     dr = sub.add_parser("directory-sync", help="sync users, groups and rooms to the Windows domain (Samba AD)")  # ruff: ignore[line-too-long]
-    dr.add_argument("--org-slug", "--org", dest="org_slug", default=None, help="the school (default: the only one)")
     dr.set_defaults(func=lambda a: asyncio.run(_directory_sync(a)))
 
     pf = sub.add_parser("preflight", help="check configuration and database login; explain problems")  # ruff: ignore[line-too-long]
@@ -800,7 +782,6 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     t = sub.add_parser("create-token", help="create an API token for a service")
     t.add_argument("--name", required=True)
     t.add_argument("--perm", action="append", default=[], help="permission code, repeatable")  # ruff: ignore[line-too-long]
-    t.add_argument("--org-slug", default=None, help="the school (default: the only one)")
     t.set_defaults(func=lambda a: asyncio.run(_create_token(a)))
 
     r = sub.add_parser("reencrypt-otps", help="re-encrypt stored one-time passwords after rotating SMP_SECRET_KEY")  # ruff: ignore[line-too-long]

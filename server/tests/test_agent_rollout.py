@@ -85,7 +85,7 @@ async def test_only_rollout_managers_change_it_and_managers_read(app, admin, ver
         assert (await teacher.get(ROLLOUT)).status_code == 403
     async with login_as(app, admin, f"roll.um{next(_n)}", [{"role": "unit_manager"}]) as um:
         assert (await put(um, False, [room])).status_code == 200
-        # Targets of another unit or nothing at all are refused.
+        # Targets of another school or nothing at all are refused.
         assert (await put(um, False, [str(uuid.uuid4())])).status_code == 422
         assert (await put(um, False, [], [str(uuid.uuid4())])).status_code == 422
     # Not through the generic settings endpoint either: it is no module's settings.

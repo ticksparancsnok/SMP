@@ -17,7 +17,7 @@ A run (`run`) loads a snapshot of SMP, reads the directory over LDAPS in a threa
   people    POST /api/v1/directory/sync and `smp directory-sync`
 
 Runs are serialised per school (an asyncio lock in a process, a Postgres advisory lock between the
-server and the CLI). The school's domain and DC come from core/orgs.py `unit_of`: the timer runs while a domain is set.
+server and the CLI). The school's domain and DC come from core/orgs.py `the_school`: the timer runs while a domain is set.
 Nothing here raises into an event handler or the timer: a failure is logged, shown in the status, audited once (not once per retry), and tried again.
 
 Passwords (through the directory) use `ensure_user` / `ensure_users`: make sure the account
@@ -47,7 +47,7 @@ from smp.core.events import Event
 from smp.core.identity import LDAP_SOURCE
 from smp.core.models import AuditLog, Device, ModuleSetting, Organization, Room, User
 from smp.core.module import ModuleRegistry
-from smp.core.orgs import Unit, the_org, unit_of
+from smp.core.orgs import School, the_school
 from smp.core.otp import clear_otp
 from smp.core.roles import ROLE_DEFS
 from smp.modules.directory import STAFF_PERMISSION, DirectorySettings
@@ -55,7 +55,7 @@ from smp.modules.directory.desired import OU_UNASSIGNED, BuildContext, build
 from smp.modules.directory.external import sync_external
 from smp.modules.directory.ldapconn import DirectoryError, DirInfo, readiness, require_ready, service_connection
 from smp.modules.directory.ldapdir import LdapDir, LdapOpError
-from smp.modules.directory.lookup import forget_group_sids, guest_group_sid, guest_sids, staff_group_sid, unit_of_org_id
+from smp.modules.directory.lookup import directory_school, forget_group_sids, guest_group_sid, guest_sids, staff_group_sid
 from smp.modules.directory.models import KIND_OU, KIND_USER, STATE_ACTIVE, DirectoryObject
 from smp.modules.directory.snapshot import Snapshot, load_snapshot
 from smp.modules.directory.sync import MapEntry, Outcome, Reconciler, current_names
@@ -132,7 +132,7 @@ def _domainjoin_enabled(registry: ModuleRegistry | None) -> bool:
 
 
 async def _domainjoin_on(registry: ModuleRegistry | None, s: AsyncSession, org_id: uuid.UUID) -> bool:
-    """`_domainjoin_enabled`, and not switched off by this unit (a unit with Domain off looks like an install without the module)."""
+    """`_domainjoin_enabled`, and not switched off by this school (a school with Domain off looks like an install without the module)."""
     if registry is None:
         return True
     if not _domainjoin_enabled(registry):
@@ -158,9 +158,9 @@ async def load_settings(s: AsyncSession, org_id: uuid.UUID) -> DirectorySettings
     return DirectorySettings.model_validate(row.data if row else {})
 
 
-async def _unit_or_none(org_id: uuid.UUID) -> Unit | None:
+async def _school_or_none() -> School | None:
     try:
-        return await unit_of_org_id(org_id)
+        return await directory_school()
     except DirectoryError:
         return None
 
@@ -183,11 +183,11 @@ async def directory_lock(org_id: uuid.UUID) -> AsyncIterator[None]:
 
 def _work(info: DirInfo, snap: Snapshot, mapping: dict[tuple[str, str], MapEntry], staff_roles: frozenset[str],
           retention_days: int, only_users: set[str] | None, now: datetime, only_ous: set[str] | None = None,
-          unit: Unit | None = None) -> Outcome:
-    """The blocking part, in a thread: read the directory of `unit`'s DC (None: the install-wide one), compute the desired
+          school: School | None = None) -> Outcome:
+    """The blocking part, in a thread: read the directory of `school`'s DC (None: the install-wide one), compute the desired
     state, reconcile."""
     try:
-        with service_connection(unit, patient=only_users is None) as conn:  # a one-user run has a person waiting
+        with service_connection(school, patient=only_users is None) as conn:  # a one-user run has a person waiting
             ld = LdapDir(conn, info)
             tree = ld.read_tree(with_members=only_users is None)
             foreign = ld.read_foreign()
@@ -276,12 +276,12 @@ class DirectoryService:
     async def tick(self, bus: Any = None) -> None:
         """Run the sync if it is due (never run, the interval is over, or the retry time has come) and the school has an AD domain."""
         async with db.sessionmaker()() as s:
-            org = await the_org(s)
-        if org is not None and (unit := unit_of(org)).ad_domain.strip():
-            await self._tick_unit(org.id, unit, bus)
+            school = await the_school(s)
+        if school is not None and school.ad_domain.strip():
+            await self._tick_school(school.org_id, school, bus)
 
-    async def _tick_unit(self, org_id: uuid.UUID, unit: Unit, bus: Any = None) -> None:
-        if readiness(unit).info is None:
+    async def _tick_school(self, org_id: uuid.UUID, school: School, bus: Any = None) -> None:
+        if readiness(school).info is None:
             return
         st = self.state(org_id)
         if st.running or (st.next_due_at is not None and utcnow() < st.next_due_at):
@@ -291,12 +291,12 @@ class DirectoryService:
     # ------------------------------------------------------------------ events
 
     async def on_event(self, event: Event, bus: Any = None) -> None:
-        if not await self._ready(event.org_id):  # no domain, or the unit's DC is not up: nothing to do (the timer will run when it is)
+        if not await self._ready():  # no domain, or the school's DC is not up: nothing to do (the timer will run when it is)
             return
         if event.subject.startswith(("core.device.", "domainjoin.")):
             async with db.sessionmaker()() as s:
                 if not await _domainjoin_on(self.registry, s, event.org_id):
-                    return  # no domain join here (absent or switched off for the unit): devices have no computer accounts
+                    return  # no domain join here (absent or switched off for the school): devices have no computer accounts
         self.schedule(event.org_id, bus)
 
     async def on_policy_changed(self, event: Event, bus: Any = None) -> None:
@@ -307,26 +307,26 @@ class DirectoryService:
             await self.on_event(Event(subject="core.device.moved", org_id=event.org_id, payload=p), bus)
 
     async def on_settings_changed(self, event: Event, bus: Any = None) -> None:
-        if event.payload.get("module") == "directory" and await self._ready(event.org_id):
+        if event.payload.get("module") == "directory" and await self._ready():
             self.schedule(event.org_id, bus)
 
     async def on_modules_changed(self, event: Event, bus: Any = None) -> None:
-        """Domain (module domainjoin) switched on for a unit: its devices get computer accounts now, not at the next timer run.
+        """Domain (module domainjoin) switched on for a school: its devices get computer accounts now, not at the next timer run.
         Switched off, or any other feature: nothing (the sync leaves the accounts alone)."""
         mod = self.registry.get(DOMAINJOIN_MODULE) if self.registry is not None else None
-        if mod is None or event.payload.get("feature") != mod.feature or not await self._ready(event.org_id):
+        if mod is None or event.payload.get("feature") != mod.feature or not await self._ready():
             return
         async with db.sessionmaker()() as s:
             if await _domainjoin_on(self.registry, s, event.org_id):
                 self.schedule(event.org_id, bus)
 
     @staticmethod
-    async def _ready(org_id: uuid.UUID) -> bool:
-        """Is this unit's domain configured and its DC's files there?"""
+    async def _ready() -> bool:
+        """Is the school's domain configured and its DC's files there?"""
         if get_settings().external_dc:
             return False  # nothing SMP changes is written to an external AD; its sync runs on the timer
-        unit = await _unit_or_none(org_id)
-        return unit is not None and readiness(unit).info is not None
+        school = await _school_or_none()
+        return school is not None and readiness(school).info is not None
 
     def schedule(self, org_id: uuid.UUID, bus: Any = None) -> None:
         """Run soon; changes meanwhile share this run. `bus`: where `directory.synced` is published."""
@@ -382,8 +382,8 @@ class DirectoryService:
             if only_users is not None:
                 raise external_refused()
             return await self.run_external(org_id, reason=reason, registry=registry, bus=bus)
-        unit = await unit_of_org_id(org_id)  # this school's domain and DC folder, never another's
-        info = require_ready(unit)
+        school = await directory_school()
+        info = require_ready(school)
         async with db.sessionmaker()() as s:
             if not (await load_settings(s, org_id)).sync_enabled:
                 raise DirectoryError("directory.sync_disabled", "the directory sync is switched off in the settings", 409)
@@ -394,7 +394,7 @@ class DirectoryService:
             st.running = True
             try:
                 async with directory_lock(org_id):
-                    return await self._run_locked(org_id, unit, info, reason, registry, only_users, session, bus, only_ous)
+                    return await self._run_locked(org_id, school, info, reason, registry, only_users, session, bus, only_ous)
             finally:
                 st.running = False
 
@@ -402,8 +402,8 @@ class DirectoryService:
                            bus: Any = None) -> RunInfo:
         """The external DC's run: external.sync_external() reads the AD and updates SMP; nothing is written to the AD.
         Serialised and remembered like run(); the same errors (not configured, sync switched off, unreachable)."""
-        unit = await unit_of_org_id(org_id)
-        require_ready(unit)
+        school = await directory_school()
+        require_ready(school)
         async with db.sessionmaker()() as s:
             settings = await load_settings(s, org_id)
         if not settings.sync_enabled:
@@ -414,17 +414,17 @@ class DirectoryService:
             st.running = True
             try:
                 async with directory_lock(org_id):
-                    return await self._run_external_locked(org_id, unit, app, reason, settings, st)
+                    return await self._run_external_locked(org_id, school, app, reason, settings, st)
             finally:
                 st.running = False
 
-    async def _run_external_locked(self, org_id: uuid.UUID, unit: Unit, app: ExternalApp, reason: str,
+    async def _run_external_locked(self, org_id: uuid.UUID, school: School, app: ExternalApp, reason: str,
                                    settings: DirectorySettings, st: OrgState) -> RunInfo:
         started, now = time.monotonic(), utcnow()
         result: dict[str, Any] = {}
         failure: DirectoryError | None = None
         try:
-            result = await sync_external(app, unit)
+            result = await sync_external(app, school)
         except DirectoryError as e:
             failure = e
         except Exception as e:  # noqa: BLE001 - shown in the status, like any failed run
@@ -448,7 +448,7 @@ class DirectoryService:
             raise failure
         return run
 
-    async def _run_locked(self, org_id: uuid.UUID, unit: Unit, info: DirInfo, reason: str, registry: ModuleRegistry,
+    async def _run_locked(self, org_id: uuid.UUID, school: School, info: DirInfo, reason: str, registry: ModuleRegistry,
                           only_users: set[uuid.UUID] | None, session: AsyncSession | None, bus: Any = None,
                           only_ous: set[str] | None = None) -> RunInfo:
         started = time.monotonic()
@@ -471,14 +471,14 @@ class DirectoryService:
             only = {str(u) for u in only_users} if only_users is not None else None
             sids_before = await _agent_sids(org_id)
             outcome = await asyncio.to_thread(_work, info, snap, mapping, _staff_roles(registry, snap),
-                                              settings.deleted_retention_days, only, now, only_ous, unit)
+                                              settings.deleted_retention_days, only, now, only_ous, school)
             failure = outcome.fatal
             await self._persist(org_id, outcome, mapping, reason, only_users is not None, st)
             sids_after = await _agent_sids(org_id)
             sids_changed = sids_before is not None and sids_after is not None and sids_before != sids_after
             if pending and outcome.fatal is None:
                 await _clear_activated(org_id, pending, outcome)
-                await _retire_expired(org_id, unit, pending, outcome, mapping)
+                await _retire_expired(org_id, school, pending, outcome, mapping)
         except DirectoryError as e:
             failure = e
         duration = time.monotonic() - started
@@ -683,7 +683,7 @@ async def _clear_activated(org_id: uuid.UUID, pending: dict[uuid.UUID, datetime]
 OTP_RETIRED = "otp_retired"  # mapping row data: the expiry (ISO time) of the one-time password _retire_expired took away
 
 
-async def _retire_expired(org_id: uuid.UUID, unit: Unit, pending: dict[uuid.UUID, datetime], outcome: Outcome,
+async def _retire_expired(org_id: uuid.UUID, school: School, pending: dict[uuid.UUID, datetime], outcome: Outcome,
                           mapping: dict[tuple[str, str], MapEntry]) -> None:
     """A one-time password that expired before it was used must stop working in the domain too, not only in the portal
     (whose login checks the expiry): domain passwords never expire on their own, so a found login slip would still open a
@@ -722,7 +722,7 @@ async def _retire_expired(org_id: uuid.UUID, unit: Unit, pending: dict[uuid.UUID
                 if value != 0 and (changed is None or changed <= expires):
                     continue  # changed in time: an activation (_clear_activated)
                 try:
-                    await retire_expired_otp(unit, m.dn, m.guid)
+                    await retire_expired_otp(school, m.dn, m.guid)
                 except DirectoryError as e:
                     log.warning("directory: could not take away the expired one-time password of %s: %s", user.username,
                                 e.message)

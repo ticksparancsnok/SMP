@@ -21,7 +21,7 @@ INVALID_NAME = "invalid_name"  # the PC's name is not a NetBIOS name: "rename th
 JOINED_OTHER_DOMAIN = "joined_other_domain"
 TRUST_BROKEN = "trust_broken"
 FAILED = "failed"  # the domain controller failed (no blob), or the PC failed to join with the blob (blob kept)
-# Leaving the domain (the Domain switch is off for the unit, or the device is being retired). The computer account is kept.
+# Leaving the domain (the Domain switch is off for the school, or the device is being retired). The computer account is kept.
 LEAVING = "leaving"  # told to leave; the agent has not confirmed anything yet
 LEFT_PENDING_REBOOT = "left_pending_reboot"  # unjoined on the PC, waits for the restart
 LEFT = "left"  # the PC is in a workgroup

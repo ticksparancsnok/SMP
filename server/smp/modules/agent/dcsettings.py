@@ -2,11 +2,11 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Tells a unit's domain controller what the agent settings mean for its Group Policy baseline.
+"""Tells a school's domain controller what the agent settings mean for its Group Policy baseline.
 
-The DC (samba-dc/gpo.py) reads <unit jobs folder>/settings/gpo.json, e.g. {"repair_agent": false}: the "Repair the
+The DC (samba-dc/gpo.py) reads <school jobs folder>/settings/gpo.json, e.g. {"repair_agent": false}: the "Repair the
 agent at boot" setting. The DC makes the settings/ folder at each start (owned by the server's user, like requests/),
-so a unit without a DC (or with an old DC image) is skipped. The file is rewritten when the setting changes and
+so a school without a DC (or with an old DC image) is skipped. The file is rewritten when the setting changes and
 every minute while it differs from the setting (a DC that came later, a volume that was reset); a missing file means
 "on" to the DC, which is also the default.
 
@@ -34,8 +34,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core import db
-from smp.core.models import AuditLog, ModuleSetting, Organization
-from smp.core.orgs import the_org, unit_of
+from smp.core.models import AuditLog, ModuleSetting
+from smp.core.orgs import the_school
 from smp.modules.agent import AgentSettings
 
 log = logging.getLogger(__name__)
@@ -65,7 +65,7 @@ def _put(d: Path, name: str, body: bytes) -> None:
 
 
 def _write(folder: Path, repair: bool, purged: list[str]) -> bool:
-    """Write the files unless they already say so. False: no settings/ folder (no DC for this unit)."""
+    """Write the files unless they already say so. False: no settings/ folder (no DC for this school)."""
     d = folder / "settings"
     if not d.is_dir():
         return False
@@ -75,7 +75,7 @@ def _write(folder: Path, repair: bool, purged: list[str]) -> bool:
 
 
 def read_applied(folder: Path) -> bool | None:
-    """What the unit's DC says it applied of "Repair the agent at boot"; None: it has not said (or it is unreadable)."""
+    """What the school's DC says it applied of "Repair the agent at boot"; None: it has not said (or it is unreadable)."""
     try:
         with open(folder / "settings" / APPLIED_FILE, "rb") as f:
             value = json.loads(f.read(4096)).get("repair_agent")
@@ -101,30 +101,20 @@ async def purged_sids(s: AsyncSession, org_id: uuid.UUID) -> list[str]:
     return sorted(out)
 
 
-async def sync_org(org: Organization) -> None:
+async def sync_all() -> None:
     """Write the school's files. Never raises: a failure is logged and the next pass retries."""
+    async with db.sessionmaker()() as s:
+        school = await the_school(s)
+    if school is None:
+        return
     try:
         async with db.sessionmaker()() as s:
-            row = await s.get(ModuleSetting, (org.id, "agent"))
-            purged = await purged_sids(s, org.id)
+            row = await s.get(ModuleSetting, (school.org_id, "agent"))
+            purged = await purged_sids(s, school.org_id)
         repair = AgentSettings.model_validate(row.data if row else {}).repair_agent_at_boot
-        await asyncio.to_thread(_write, unit_of(org).jobs_dir, repair, purged)
+        await asyncio.to_thread(_write, school.jobs_dir, repair, purged)
     except Exception as e:  # noqa: BLE001 - the DC keeps what it has (or the default: on)
-        log.warning("agent: cannot write the DC's settings file of %s: %s", org.slug, e)
-
-
-async def sync_all() -> None:
-    async with db.sessionmaker()() as s:
-        org = await the_org(s)
-    if org is not None:
-        await sync_org(org)
-
-
-async def sync_one(org_id: uuid.UUID) -> None:
-    async with db.sessionmaker()() as s:
-        org = await s.get(Organization, org_id)
-    if org is not None:
-        await sync_org(org)
+        log.warning("agent: cannot write the DC's settings file of %s: %s", school.slug, e)
 
 
 async def loop() -> None:

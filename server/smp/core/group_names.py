@@ -26,11 +26,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from smp.core.inputs import name_key
 from smp.core.models import Group, GroupBuilding
 
-_TAG = 0x47524E4D  # "GRNM": which advisory lock of the unit this is
+_TAG = 0x47524E4D  # "GRNM": which advisory lock of the school this is
 
 
 async def lock(db: AsyncSession, org_id: uuid.UUID) -> None:
-    """Serialise the changes of the unit's group names and buildings until the commit. Take it before locking a
+    """Serialise the changes of the school's group names and buildings until the commit. Take it before locking a
     group's row: the user import holds it while it adds members (which waits for a locked group row)."""
     await db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": int.from_bytes(org_id.bytes[:8], "big", signed=True) ^ _TAG})
 
@@ -48,7 +48,7 @@ class Named:
 
 
 async def same_named(db: AsyncSession, org_id: uuid.UUID, names: set[str]) -> dict[str, list[Named]]:
-    """The unit's groups whose `name_key` is one of `names` (keys), with their buildings, oldest first."""
+    """The school's groups whose `name_key` is one of `names` (keys), with their buildings, oldest first."""
     if not names:
         return {}
     found: dict[str, list[tuple[uuid.UUID, str]]] = {}

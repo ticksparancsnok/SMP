@@ -3,7 +3,7 @@
 # Attribution required in modified versions: see NOTICE
 
 """The DNS server settings of agentdns (dns_primary / dns_secondary / unfiltered_upstream), edited through the
-generic settings route: validation (IPv4 and IPv6), per-unit values, and what the sinkhole is sent."""
+generic settings route: validation (IPv4 and IPv6), per-school values, and what the sinkhole is sent."""
 
 import json
 
@@ -155,17 +155,6 @@ async def test_a_restart_costs_one_push(app, admin, pushed):
     await put(admin, dns_primary="10.0.0.5", lan_port=5353)
     await app.state.bus.drain()
     assert len(pushed) == n + 1
-
-
-async def test_each_unit_gets_its_own(admin, pushed):
-    await put(admin, dns_primary="10.0.0.5")
-    async with db.sessionmaker()() as s:
-        other = Organization(slug="up-other", name="Other")
-        s.add(other)
-        await s.commit()
-        other_id = other.id
-    assert (await payload(await org_id())).get("upstreams") == ["10.0.0.5:53"]
-    assert "upstreams" not in await payload(other_id)
 
 
 def test_internet_dns_lists_the_normalised_servers():

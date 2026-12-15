@@ -343,11 +343,8 @@ async def test_downloads_wait_their_turn(app, admin, org, software_dir):
     package = await make_package(admin)
     await assign(admin, package)
     slots = app.state.registry.get("software").slots
-    elsewhere = slots.try_acquire(1, uuid.uuid4())  # another school's download takes none of this school's slots
     r = await signed(agent, "GET", f"/api/v1/software/agent/packages/{package['id']}")
     assert r.status_code == 200, r.text
-    assert elsewhere is not None
-    elsewhere.release()
     busy = slots.try_acquire(1, org.id)  # another computer of this school is downloading
     try:
         r = await signed(agent, "GET", f"/api/v1/software/agent/packages/{package['id']}")
@@ -415,7 +412,7 @@ async def test_reports_show_up_per_package_and_computer(app, admin, software_dir
     (entry,) = (await software_section(a1))["packages"]
     assert entry["sha256"] == new["sha256"] and entry["version"] == "24.09"
 
-    # Nonsense is refused; reports about other schools' or unknown packages are ignored.
+    # Nonsense is refused; a report about an unknown package is ignored.
     assert (await report(a1, {"package_id": package["id"], "state": "hacked"})).status_code == 422
     assert (await report(a1, {"package_id": str(uuid.uuid4()), "state": "installed"})).status_code == 204
     async with db.sessionmaker()() as s:
@@ -500,70 +497,23 @@ class _Body:
         yield self._content
 
 
-async def _other_school(content: bytes):
-    """A second school with an uploaded installer and a package using it: (org, package).
-    The test client stays in the first school (the oldest)."""
-    from smp.core.models import Organization
-    from smp.modules.software.models import SoftwarePackage
-
-    async with db.sessionmaker()() as s:
-        b = Organization(slug="school-b", name="School B")
-        s.add(b)
-        await s.flush()
-        got = await storage.receive(_Body(content), "b.msi", b.id)
-        up = SoftwareUpload(org_id=b.id, sha256=got.sha256, size=got.size, kind=got.kind, file_name=got.file_name)
-        s.add(up)
-        await s.flush()
-        pkg = SoftwarePackage(org_id=b.id, name="B's 7-Zip", upload_id=up.id)
-        s.add(pkg)
-        await s.commit()
-        return b, pkg.id
-
-
-async def test_the_same_file_in_two_schools_lands_in_two_folders(app, admin, org, software_dir):
-    package = await make_package(admin)
-    b, _ = await _other_school(MSI)
-    a_file = software_dir / str(org.id) / "files" / package["sha256"]
-    b_file = software_dir / str(b.id) / "files" / package["sha256"]
-    assert a_file.read_bytes() == MSI and b_file.read_bytes() == MSI and a_file != b_file
-    assert sorted(p.name for p in software_dir.iterdir()) == sorted([str(org.id), str(b.id)])
-
-
-async def test_deleting_in_one_school_leaves_the_others_file(app, admin, org, software_dir):
+async def test_deleting_a_package_lets_garbage_collection_remove_its_file(app, admin, org, software_dir):
     package = await make_package(admin)
     assert (await admin.delete(f"/api/v1/software/packages/{package['id']}")).status_code == 204
-    b, _ = await _other_school(MSI)
     a_file = software_dir / str(org.id) / "files" / package["sha256"]
-    b_file = software_dir / str(b.id) / "files" / package["sha256"]
     long_ago = datetime.now(UTC) - timedelta(days=2)
     async with db.sessionmaker()() as s:
         await s.execute(update(SoftwareUpload).where(SoftwareUpload.org_id == org.id).values(created_at=long_ago))
         await s.commit()
-        for f in (a_file, b_file):
-            os.utime(f, (time.time() - 7200, time.time() - 7200))
+        os.utime(a_file, (time.time() - 7200, time.time() - 7200))
         assert await storage.collect_garbage(s) == 1
-    assert not a_file.exists() and b_file.read_bytes() == MSI
+    assert not a_file.exists()
     (software_dir / "files").mkdir()  # an old-layout folder is not a school's: left alone
     (software_dir / "files" / "x").write_bytes(b"x")
     os.utime(software_dir / "files" / "x", (time.time() - 7200, time.time() - 7200))
     async with db.sessionmaker()() as s:
         await storage.collect_garbage(s)
     assert (software_dir / "files" / "x").exists()
-
-
-async def test_an_agent_cannot_fetch_another_schools_file(app, admin, org, software_dir):
-    a1, _ = await pc(app, admin, "OFFICE-PC01", None, 1)
-    b, b_package = await _other_school(storage.MSI_MAGIC + os.urandom(500))
-    # Not assigned (and not even its school's): the same answer as for a package that doesn't exist.
-    r = await signed(a1, "GET", f"/api/v1/software/agent/packages/{b_package}")
-    assert r.status_code == 404 and r.json()["code"] == "software.not_assigned"
-    # Its own school's package whose file is only in the other school's folder: missing, never served from there.
-    package = await make_package(admin, MSI)
-    await assign(admin, package)
-    (software_dir / str(org.id) / "files" / package["sha256"]).rename(software_dir / "moved")
-    (software_dir / str(b.id) / "files" / package["sha256"]).write_bytes(MSI)
-    r = await signed(a1, "GET", f"/api/v1/software/agent/packages/{package['id']}")
-    assert r.status_code == 404 and r.json()["code"] == "software.file_missing"
 
 
 async def test_a_missing_school_folder_is_not_a_crash(app, admin, org, software_dir):
@@ -670,7 +620,7 @@ async def test_free_space_is_checked_while_an_upload_arrives(org, software_dir, 
 
 
 async def test_a_school_quota_counts_what_it_stored(org, software_dir, monkeypatch):
-    monkeypatch.setattr(get_settings(), "software_unit_quota_bytes", 3 * storage.WRITE_CHUNK)
+    monkeypatch.setattr(get_settings(), "software_school_quota_bytes", 3 * storage.WRITE_CHUNK)
     with pytest.raises(storage.AppError) as e:
         await storage.receive(_Body(storage.MSI_MAGIC + b"\0" * storage.WRITE_CHUNK), "a.msi", org.id,
                               stored=2 * storage.WRITE_CHUNK + 1)

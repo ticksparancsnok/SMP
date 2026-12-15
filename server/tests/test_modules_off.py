@@ -2,8 +2,8 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""What the modules do while a unit has them switched off: the DNS sinkhole gets empty lists, DNS can't come
-back while the sinkhole is silent, the DoH relay turns the unit's PCs away, Monitoring closes its live sessions, and the
+"""What the modules do while a school has them switched off: the DNS sinkhole gets empty lists, DNS can't come
+back while the sinkhole is silent, the DoH relay turns the school's PCs away, Monitoring closes its live sessions, and the
 directory ignores domain events."""
 
 import asyncio
@@ -100,7 +100,7 @@ async def test_the_real_probe_fails_closed_without_a_sinkhole(app, org, admin, m
     await app.state.bus.drain()
 
 
-async def test_doh_relay_turns_a_device_of_an_off_unit_away(app, org, admin, sinkhole):
+async def test_doh_relay_turns_a_device_away_when_modules_are_off(app, org, admin, sinkhole):
     fake = await FakeDns().start()
     proxy = app.state.registry.get("agentdns").proxy
     proxy._devices.clear()
@@ -166,10 +166,10 @@ async def test_monitoring_off_drops_the_saved_locks(app, org, admin):
     assert (await admin.get(f"/api/v1/classroom/rooms/{room['id']}")).json()["devices"][0]["locked"] is False
 
 
-async def test_directory_ignores_domain_events_of_a_unit_with_domain_off(app, org, monkeypatch):
+async def test_directory_ignores_domain_events_when_domain_is_off(app, org, monkeypatch):
     scheduled: list[uuid.UUID] = []
 
-    async def ready_(org_id):
+    async def ready_():
         return True
 
     monkeypatch.setattr(DirectoryService, "_ready", staticmethod(ready_))
@@ -184,9 +184,9 @@ async def test_directory_ignores_domain_events_of_a_unit_with_domain_off(app, or
     assert scheduled == [org.id, org.id]  # domain on: the account follows the device
 
     async with db.sessionmaker()() as s:
-        unit = await s.get(Organization, org.id)
-        assert unit is not None
-        unit.disabled_modules = ["domainjoin"]
+        school = await s.get(Organization, org.id)
+        assert school is not None
+        school.disabled_modules = ["domainjoin"]
         await s.commit()
     scheduled.clear()
     await publish_all()
@@ -195,7 +195,7 @@ async def test_directory_ignores_domain_events_of_a_unit_with_domain_off(app, or
     assert scheduled == [org.id]  # users still sync: the directory itself stays on
 
     async with db.sessionmaker()() as s:
-        unit = await s.get(Organization, org.id)
-        assert unit is not None
-        unit.disabled_modules = []
+        school = await s.get(Organization, org.id)
+        assert school is not None
+        school.disabled_modules = []
         await s.commit()

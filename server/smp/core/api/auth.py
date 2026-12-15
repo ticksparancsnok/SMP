@@ -130,7 +130,7 @@ class MeOut(BaseModel):  # ruff: ignore[undocumented-public-class]
     room_buildings: dict[str, str] = {}
     must_change_password: bool = False
     preferences: PreferencesOut = PreferencesOut()
-    guests_available: bool = False  # the guest role can be given (the unit has SMP's own domain); the role picker hides it else
+    guests_available: bool = False  # the guest role can be given (the school has SMP's own domain); the role picker hides it else
 
 
 class PasswordChangeIn(BaseModel):  # ruff: ignore[undocumented-public-class]
@@ -294,9 +294,9 @@ async def _check_login(  # ruff: ignore[too-many-arguments, too-many-positional-
     if not ok:
         directory = request.app.state.identity_providers.get(LDAP_SOURCE)
         if refused is None and not asked_dc and (outage := getattr(directory, "login_outage", None)) is not None:
-            # A unit with a domain whose controller is down answers every failed login with the same 503, not only
+            # A school with a domain whose controller is down answers every failed login with the same 503, not only
             # those of domain accounts: else 401 against 503 would tell which names are domain accounts.
-            if (refused := await outage(org, body.password)) is not None:
+            if (refused := await outage(body.password)) is not None:
                 reason = f"{reason}; {refused.code}"
         # Counted alike whatever the answer: a 503 only for domain accounts would let their counters stand still.
         throttle.record_failure(body.username, org=org.id)
@@ -511,5 +511,5 @@ async def _me(db: AsyncSession, p, user: User | None, org, registry, app) -> MeO
         room_buildings={str(k): str(v) for k, v in p.room_buildings.items()},
         must_change_password=bool(user and user.must_change_password),
         preferences=_preferences(user),
-        guests_available=guests_available(app, org),
+        guests_available=guests_available(app),
     )

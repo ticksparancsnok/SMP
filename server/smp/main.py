@@ -254,7 +254,7 @@ def create_app(  # ruff: ignore[complex-structure, undocumented-public-function]
         m.subscribe(bus)
         for p in m.identity_providers():
             providers[p.source] = p  # pyright: ignore[reportArgumentType]
-        # A module a unit can switch off answers 404 `module.disabled` for that unit, before anything else.
+        # A module the school can switch off answers 404 `module.disabled` while it is off, before anything else.
         gate = [Depends(module_gate(m.name, m.always_open))] if m.feature else []
         if r := m.router():
             # Core routes live directly under /api/v1, module routes under /api/v1/<name>.  # ruff: ignore[line-too-long]

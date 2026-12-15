@@ -15,7 +15,7 @@
 //! saw the session. The list is kept in guest-profiles.json like the group (a boot without the server still
 //! wipes); an answer without it clears it. A SID that leaves the list (the guest was deleted on the server)
 //! becomes "pending wipe" first, so a profile of it still on the PC is wiped once. Nothing else is ever
-//! wiped. The server sends these keys whether or not Monitoring is on for the unit (a "classroom" section
+//! wiped. The server sends these keys whether or not Monitoring is on for the school (a "classroom" section
 //! with `"active": false` while it is off; an older server sent them only while it was on).
 //!
 //! Wiping (pending.rs, platform::delete_profile = DeleteProfileW): at agent start, shortly after a pending

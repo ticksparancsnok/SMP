@@ -13,7 +13,7 @@
 //!     one after the other (3 s each), cached without a TTL floor, never failure-cached;
 //!     when none answers, SERVFAIL at once (and a server that failed is skipped for 2 s,
 //!     so a name in the zone fails fast while the tunnel to the domain controller is down).
-//!  3. The **block list** (`browser_blocklist` in the config: the unit's blocked names plus the
+//!  3. The **block list** (`browser_blocklist` in the config: the school's blocked names plus the
 //!     extras of this PC's building/room/device): a name on it is answered here, on every
 //!     route, as the sinkhole answers a blocked name (A = `block_ip`, AAAA = ::1, HTTPS/SVCB
 //!     empty; made 0.0.0.0 / :: away from the LAN, like `rewrite_blocked` does), never asked

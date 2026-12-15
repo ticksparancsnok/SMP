@@ -27,7 +27,7 @@ from sqlalchemy import func, select
 from smp.core.config import get_settings
 from smp.core.context import Ctx, require
 from smp.core.errors import AppError
-from smp.core.orgs import unit_of
+from smp.core.orgs import the_school
 from smp.modules.directory import MANAGE
 from smp.modules.directory.ldapconn import DirectoryError, readiness
 from smp.modules.directory.models import (
@@ -118,7 +118,7 @@ def _run_out(r: RunInfo) -> RunOut:
 @router.get("/status", response_model=StatusOut)
 async def directory_status(ctx: Ctx = Depends(require(MANAGE))) -> StatusOut:
     settings = await load_settings(ctx.db, ctx.org_id)
-    ready = readiness(unit_of(await ctx.get_org()))  # this unit's domain and DC
+    ready = readiness(await the_school(ctx.db))  # the school's domain and DC
     st = service.state(ctx.org_id)
     counts = MappedOut()
     for kind, state, n in (await ctx.db.execute(
@@ -168,6 +168,6 @@ async def directory_sync(ctx: Ctx = Depends(require(MANAGE))) -> RunOut:
     except DirectoryError as e:
         # The code says what happened (the UI translates it); the message can carry the LDAP server's own text and
         # DNs: in the server log, not in the answer.
-        log.warning("directory: manual sync of unit %s failed: %s", ctx.org_id, e.message)
+        log.warning("directory: manual sync of school %s failed: %s", ctx.org_id, e.message)
         raise AppError(e.status, e.code, "the domain sync failed: see the server log") from e
     return _run_out(result)

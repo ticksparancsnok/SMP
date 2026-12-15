@@ -129,7 +129,7 @@ class Principal:
     room_buildings: dict[uuid.UUID, uuid.UUID] = field(default_factory=dict)
     roles: list[ScopedRole] = field(default_factory=list)
     must_change_password: bool = False
-    # Modules the principal's unit switched off: their permissions are gone, "*" included.
+    # Modules the school switched off: their permissions are gone, "*" included.
     off_modules: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
@@ -158,7 +158,7 @@ class Principal:
         return building_id is not None and perm in self.building_perms.get(building_id, frozenset())
 
     def holds_all(self, perms: frozenset[str] | set[str]) -> bool:
-        """Is every one of `perms` granted org-wide? Permissions of a module the unit
+        """Is every one of `perms` granted org-wide? Permissions of a module the school
         switched off don't count: nobody here has them."""
         return all(self.can(p) for p in perms if self._on(p))
 
@@ -247,7 +247,7 @@ class Ctx:
         return org
 
     async def module_on(self, name: str) -> bool:
-        """Is the module present and switched on for this unit (smp.core.orgs.module_on)?"""
+        """Is the module present and switched on for the school (smp.core.orgs.module_on)?"""
         return module_on(self.registry, await self.get_org(), name)
 
     # ---- settings
@@ -341,7 +341,7 @@ def client_ip(request: Request) -> str | None:
 
 
 async def _off_modules(db: AsyncSession, org_id: uuid.UUID) -> frozenset[str]:
-    org = await db.get(Organization, org_id)  # a primary-key get: no query when the unit is already loaded
+    org = await db.get(Organization, org_id)  # a primary-key get: no query when the school is already loaded
     return frozenset(org.disabled_modules or ()) if org else frozenset()
 
 
@@ -494,17 +494,17 @@ async def _principal_from_cookie(
     return await principal_for_user(db, user, registry)
 
 
-async def host_org(request: HTTPConnection, db: AsyncSession) -> Organization | None:
-    """The school (orgs.the_org; any Host name reaches it), looked up once per request."""
-    if not hasattr(request.state, "host_org"):
-        request.state.host_org = await the_org(db)
-    return request.state.host_org
+async def school_org(request: HTTPConnection, db: AsyncSession) -> Organization | None:
+    """The school's row (orgs.the_org), looked up once per request."""
+    if not hasattr(request.state, "school_org"):
+        request.state.school_org = await the_org(db)
+    return request.state.school_org
 
 
-async def _belongs_to_host(request: Request, db: AsyncSession, principal: Principal) -> bool:
+async def _is_of_the_school(request: Request, db: AsyncSession, principal: Principal) -> bool:
     """Is the principal (a user's session or an API token) of the school? A principal of a deleted
-    or other organization id is refused."""
-    org = await host_org(request, db)
+    or any other organization id is refused."""
+    org = await school_org(request, db)
     return org is not None and org.id == principal.org_id
 
 
@@ -521,7 +521,7 @@ async def get_principal(request: Request, db: AsyncSession = Depends(get_session
         )
     if principal is None:
         raise AppError(status.HTTP_401_UNAUTHORIZED, "auth.not_authenticated", "not authenticated")
-    if not await _belongs_to_host(request, db, principal):
+    if not await _is_of_the_school(request, db, principal):
         raise AppError(status.HTTP_401_UNAUTHORIZED, "auth.not_authenticated", "not authenticated")
     if principal.must_change_password and request.url.path not in _ALLOWED_DURING_PASSWORD_CHANGE:
         raise AppError(status.HTTP_403_FORBIDDEN, "auth.password_change_required", "password change required")
@@ -594,7 +594,7 @@ def module_gate(name: str, always_open: tuple[str, ...] = ()) -> Callable[..., A
     async def dep(request: HTTPConnection, db: AsyncSession = Depends(get_session)) -> None:
         if always_open and request.url.path.endswith(always_open):
             return
-        org = await host_org(request, db)
+        org = await school_org(request, db)
         if org is not None and not module_on(request.app.state.registry, org, name):
             raise module_disabled(name)
 
@@ -602,7 +602,7 @@ def module_gate(name: str, always_open: tuple[str, ...] = ()) -> Callable[..., A
 
 
 def module_disabled(name: str) -> AppError:
-    return AppError(status.HTTP_404_NOT_FOUND, "module.disabled", f"module {name!r} is switched off for this unit", module=name)
+    return AppError(status.HTTP_404_NOT_FOUND, "module.disabled", f"module {name!r} is switched off for this school", module=name)
 
 
 async def public_ctx(request: Request, db: AsyncSession = Depends(get_session)) -> Ctx:

@@ -100,7 +100,7 @@ async def test_force_retires_at_once_and_reactivate_turns_the_domain_back_on(app
     assert (await stored_row(device_id)).state == "joined"  # it never left: no new join
 
 
-async def test_domain_off_for_the_unit_retires_at_once(app, admin, dc):
+async def test_domain_off_for_the_school_retires_at_once(app, admin, dc):
     await switch(admin, "org")
     agent, device_id = await joined_pc(app, admin, "RET4")
     assert (await admin.put(FEATURE, json={"enabled": False})).status_code == 200

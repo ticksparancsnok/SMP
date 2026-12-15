@@ -50,7 +50,7 @@ class PolicyIn(BaseModel):
     name: Name
     description: FreeText = ""
     data: dict[str, Any] = {}
-    building_id: uuid.UUID | None = None  # owner; None = school-wide (unit level edits it)
+    building_id: uuid.UUID | None = None  # owner; None = school-wide (school level edits it)
 
 
 class PolicyUpdate(BaseModel):
@@ -76,9 +76,9 @@ class PolicyOut(ORMModel):
 
 class ScheduleIn(BaseModel):
     name: Name
-    timezone: str | None = None  # left out: the unit's time zone (new), or the schedule's own (replace)
+    timezone: str | None = None  # left out: the school's time zone (new), or the schedule's own (replace)
     windows: list[dict[str, Any]] = Field([], max_length=MAX_WINDOWS)
-    building_id: uuid.UUID | None = None  # owner; None = school-wide (unit level edits it)
+    building_id: uuid.UUID | None = None  # owner; None = school-wide (school level edits it)
 
     @field_validator("windows")
     @classmethod
@@ -151,10 +151,10 @@ def _validate_policy_data(ctx: Ctx, kind: str, data: dict[str, Any]) -> dict[str
 
 
 async def _require_kind_on(ctx: Ctx, kind: str) -> None:
-    """Policies of a module the unit switched off can be neither made nor changed (their rows are kept)."""
+    """Policies of a module the school switched off can be neither made nor changed (their rows are kept)."""
     if not await ctx.module_on(kind):
         raise AppError(
-            status.HTTP_422_UNPROCESSABLE_CONTENT, "module.disabled", f"module {kind!r} is switched off for this unit", module=kind
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "module.disabled", f"module {kind!r} is switched off for this school", module=kind
         )
 
 

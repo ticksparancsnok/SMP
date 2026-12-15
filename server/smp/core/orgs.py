@@ -6,7 +6,7 @@
 
 SMP is one school per stack. `the_org(db)` / `require_org(db)` return that row (the oldest, if a
 leftover second one exists); no caller looks at the Host header or reads `default_org` itself.
-`iter_orgs(db)` is for the background loops. `unit_of(org)` gives the school's host name, domain
+`the_school(db)` / `require_school(db)` give the school's host name, domain
 and DC addresses, all taken from the install-wide settings (SMP_PUBLIC_HOSTNAME, SMP_AD_DOMAIN,
 SMP_DC_IP, SMP_DC2_IP, SMP_AD_SHARE_DIR, SMP_AD_JOBS_DIR).
 """
@@ -35,10 +35,9 @@ if TYPE_CHECKING:
 SHARE_DIR_ENV, DEFAULT_SHARE_DIR = "SMP_AD_SHARE_DIR", "/dc-share"
 JOBS_DIR_ENV, DEFAULT_JOBS_DIR = "SMP_AD_JOBS_DIR", "/dc-jobs"
 
-# A new school's slug (smp bootstrap; the CLI's --org-slug).
-# A slug made before this rule is kept.
-UNIT_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
-UNIT_SLUG_RULE = "1 to 32 lower-case letters, digits and '-' (not at the start or the end)"
+# A new school's slug (smp bootstrap; SMP_DEFAULT_ORG). A slug made before this rule is kept.
+SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
+SLUG_RULE = "1 to 32 lower-case letters, digits and '-' (not at the start or the end)"
 
 
 def host_name(host: str | None) -> str:
@@ -49,11 +48,6 @@ def host_name(host: str | None) -> str:
     elif h.count(":") == 1:  # name:port (a bare IPv6 address has several colons)
         h = h.split(":", 1)[0]
     return h.rstrip(".")
-
-
-async def iter_orgs(db: AsyncSession) -> list[Organization]:
-    """Every unit, oldest first (for the background loops)."""
-    return list((await db.execute(select(Organization).order_by(Organization.created_at, Organization.slug))).scalars())
 
 
 async def the_org(db: AsyncSession) -> Organization | None:
@@ -70,12 +64,12 @@ async def require_org(db: AsyncSession, *, none_exist: Exception | None = None) 
 
 def module_on(registry: ModuleRegistry, org: Organization, name: str) -> bool:
     """Is the module in the registry (SMP_ENABLED_MODULES, the instance ceiling) and not switched off by the
-    unit? The one test behind every per-unit gate; usable outside a request (loops, event handlers)."""
+    school? The one test behind every per-school gate; usable outside a request (loops, event handlers)."""
     return registry.get(name) is not None and name not in (org.disabled_modules or ())
 
 
 def feature_enabled(registry: ModuleRegistry, org: Organization, feature: str) -> bool:
-    """A feature is on while none of its modules is in the unit's disabled list."""
+    """A feature is on while none of its modules is in the school's disabled list."""
     return not any(m.name in (org.disabled_modules or ()) for m in registry.feature_modules(feature))
 
 
@@ -110,30 +104,38 @@ async def required_by(registry: ModuleRegistry, db: AsyncSession, org: Organizat
 
 
 @dataclass(frozen=True, slots=True)
-class Unit:
+class School:
     """The school's infrastructure facts (empty string / list: not set)."""
 
     org_id: uuid.UUID
     slug: str
     hostname: str
     ad_domain: str
-    ad_netbios: str
     dc_ips: list[str]
     # The folders shared with the DC.
     share_dir: Path
     jobs_dir: Path
 
 
-def unit_of(org: Organization) -> Unit:
-    """The school's facts, from the settings (DC addresses: SMP_DC_IP, then the SMP_DC2_IP replica list)."""
+async def the_school(db: AsyncSession) -> School | None:
+    """The school's facts (org id and slug from its row, the rest from the settings: DC addresses are SMP_DC_IP,
+    then the SMP_DC2_IP replica list); None before the bootstrap."""
+    if (org := await the_org(db)) is None:
+        return None
     settings = get_settings()
-    return Unit(
+    return School(
         org_id=org.id,
         slug=org.slug,
         hostname=host_name(settings.public_hostname),
         ad_domain=settings.ad_domain,
-        ad_netbios="",
         dc_ips=[ip for ip in (settings.dc_ip.strip(), *(r.strip() for r in settings.dc2_ip.split(","))) if ip],
         share_dir=Path(os.environ.get(SHARE_DIR_ENV) or DEFAULT_SHARE_DIR),
         jobs_dir=Path(os.environ.get(JOBS_DIR_ENV) or DEFAULT_JOBS_DIR),
     )
+
+
+async def require_school(db: AsyncSession, *, none_exist: Exception | None = None) -> School:
+    """`the_school`, or `none_exist` (raised; default 503 "not bootstrapped") when the school isn't set up yet."""
+    if (school := await the_school(db)) is None:
+        raise none_exist or HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "not bootstrapped")
+    return school

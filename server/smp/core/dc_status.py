@@ -17,7 +17,7 @@ from pydantic import BaseModel
 
 from smp.core.config import get_settings
 from smp.core.module import Widget
-from smp.core.orgs import Unit
+from smp.core.orgs import School
 
 STATUS_FILE = "dc-status.json"
 MAX_BYTES = 1024 * 1024  # a handful of DCs and links is a few KB
@@ -90,21 +90,21 @@ def read_status(share_dir: Path) -> dict[str, Any] | None:
     return doc
 
 
-def mode_of(unit_dc_ips: list[str]) -> Mode:
+def mode_of(school_dc_ips: list[str]) -> Mode:
     """"external": SMP only reads a foreign AD; "none": no DC configured at all (no `domain` profile)."""
     if get_settings().external_dc:
         return "external"
-    return "samba" if unit_dc_ips or get_settings().dc_mode == "samba" else "none"
+    return "samba" if school_dc_ips or get_settings().dc_mode == "samba" else "none"
 
 
-def summarize(data: dict[str, Any] | None, unit_dc_ips: list[str], now: datetime, mode: Mode = "samba") -> DcStatusOut:
-    """The response for the file's content `data` (None: no data) of a unit whose PCs get `unit_dc_ips`."""
+def summarize(data: dict[str, Any] | None, school_dc_ips: list[str], now: datetime, mode: Mode = "samba") -> DcStatusOut:
+    """The response for the file's content `data` (None: no data) of a school whose PCs get `school_dc_ips`."""
     if mode != "samba":
         return DcStatusOut(mode=mode, state="unknown", stale=False, generated_at=None, reporter="", error="", dcs=[],
                            fsmo={}, replication=[], unpublished_ips=[])
     if data is None:
         return DcStatusOut(mode=mode, state="unknown", stale=True, generated_at=None, reporter="", error="", dcs=[],
-                           fsmo={}, replication=[], unpublished_ips=list(unit_dc_ips))
+                           fsmo={}, replication=[], unpublished_ips=list(school_dc_ips))
     generated = _time(data.get("generated_at"))
     stale = generated is None or now - generated > STALE_AFTER
     fsmo = {k: v for k, v in data["fsmo"].items() if isinstance(k, str) and isinstance(v, str)}
@@ -134,7 +134,7 @@ def summarize(data: dict[str, Any] | None, unit_dc_ips: list[str], now: datetime
         dcs.append(DcOut(
             name=name, dns_name=dns_name, site=_str(d.get("site")), ips=ips,
             roles=sorted(role for role, holder in fsmo.items() if holder.lower() == name.lower()),
-            published=any(i in unit_dc_ips for i in ips),
+            published=any(i in school_dc_ips for i in ips),
             failing=bool(({name.lower(), dns_name.lower()} - {""}) & failing_partners),
         ))
     error = _str(data.get("error"))
@@ -142,14 +142,14 @@ def summarize(data: dict[str, Any] | None, unit_dc_ips: list[str], now: datetime
     reported = {i for d in dcs for i in d.ips}
     return DcStatusOut(
         mode=mode, state=state, stale=stale, generated_at=generated, reporter=_str(data.get("reporter")), error=error,
-        dcs=dcs, fsmo=fsmo, replication=links, unpublished_ips=[ip for ip in unit_dc_ips if ip not in reported],
+        dcs=dcs, fsmo=fsmo, replication=links, unpublished_ips=[ip for ip in school_dc_ips if ip not in reported],
     )
 
 
-def status_of(unit: Unit, now: datetime) -> DcStatusOut:
+def status_of(school: School, now: datetime) -> DcStatusOut:
     """Blocking (reads the file): call it from a worker thread."""
-    mode = mode_of(unit.dc_ips)
-    return summarize(read_status(unit.share_dir) if mode == "samba" else None, unit.dc_ips, now, mode)
+    mode = mode_of(school.dc_ips)
+    return summarize(read_status(school.share_dir) if mode == "samba" else None, school.dc_ips, now, mode)
 
 
 def widget(st: DcStatusOut) -> Widget | None:

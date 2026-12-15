@@ -31,17 +31,17 @@ class DnsSettings(BaseModel):
     )
 
 
-MAX_EXTRA_BLOCKED = 500  # per policy; the browsers take 1000 entries in all (browser.BROWSER_LIST_MAX), the unit's own list comes after
+MAX_EXTRA_BLOCKED = 500  # per policy; the browsers take 1000 entries in all (browser.BROWSER_LIST_MAX), the school's own list comes after
 MAX_ALLOWED = 5000  # the agent's cap on the names of an allow-only config (agent: capabilities/dns/config.rs); the sum with the school's
 # allowlist, the essentials and the quick adds is cut to it (allowed.py)
 
 
 class DnsListPolicy(BaseModel):
     """DNS lists of a building, room or device, in one of two modes. `block` (the default): extra blocked domains on
-    top of the unit's block list (which stays as it is). `allow_only`: only `allowed` resolves, plus the school's
-    allowlist, the essentials of Windows (essentials.py), the unit's own host name and AD domain, and the sites teachers
+    top of the school's block list (which stays as it is). `allow_only`: only `allowed` resolves, plus the school's
+    allowlist, the essentials of Windows (essentials.py), the school's own host name and AD domain, and the sites teachers
     quick-added for the room (allowed.py); `blocked` is ignored. Each domain covers itself and its subdomains, like a
-    unit list entry with "include subdomains". Applied on the computers whose agent resolves through the server
+    school list entry with "include subdomains". Applied on the computers whose agent resolves through the server
     (agentdns: the policy of that kind must be on for them too); allow_only reaches the agent's resolver only if it
     reports the feature dns_allow_only, older agents get the normal filter on the LAN (the DoH relay enforces it for
     everybody). Several assignments do not add up: the winning policy of a computer (core/policy.py) is the whole
@@ -86,7 +86,7 @@ class DnsModule(Module):
         # any scope. The admin wildcard covers admins.
         Permission("dns.blocklist.read", "View the DNS blocklist and allowlist", ("teacher",), org_wide=True),
         Permission("dns.blocklist.write", "Edit the DNS blocklist and allowlist", ("teacher",), org_wide=True),
-        Permission("dns.settings.manage", "Change the DNS settings of the unit (block page language)", (UNIT_MANAGER,)),
+        Permission("dns.settings.manage", "Change the DNS settings of the school (block page language)", (UNIT_MANAGER,)),
         Permission("dns.room_allow", "Allow a site for a room during an allow-only DNS window", ("teacher",), room_scoped=True),
     )
     settings_permission = "dns.settings.manage"
@@ -208,7 +208,7 @@ class DnsModule(Module):
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def toggle_check(self, db, org, enabled: bool) -> dict:
-        """Switching DNS on is refused while the unit's sinkhole doesn't answer (PCs set to fail closed would lose DNS).
+        """Switching DNS on is refused while the school's sinkhole doesn't answer (PCs set to fail closed would lose DNS).
         Fail closed: any trouble probing counts as no answer. Switching off needs nothing."""
         if not enabled:
             return {}
@@ -219,7 +219,7 @@ class DnsModule(Module):
         except Exception:  # noqa: BLE001
             answers = False
         if not answers:
-            raise AppError(409, "dns.sinkhole_unreachable", "the DNS sinkhole of this unit doesn't answer, so DNS filtering can't be switched on")
+            raise AppError(409, "dns.sinkhole_unreachable", "the DNS sinkhole of this school doesn't answer, so DNS filtering can't be switched on")
         return {}
 
     async def dashboard(self, ctx) -> list[Widget]:

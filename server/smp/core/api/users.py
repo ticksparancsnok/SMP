@@ -169,7 +169,7 @@ async def _to_domain(ctx: Ctx, accounts: list[tuple[User, str]], *, typed: bool 
     todo = [(u, p) for u, p in accounts if u.auth_source == AuthSource.LOCAL and not u.local_only]
     if get_settings().external_dc:  # an external domain controller is read only for SMP: local users stay local
         return []
-    if directory is None or directory.directory_state(await ctx.get_org()) == "not_configured" or not todo:
+    if directory is None or directory.directory_state() == "not_configured" or not todo:
         return []
     failures = await directory.adopt(ctx.db, todo)
     if typed:
@@ -416,7 +416,7 @@ def _is_admin(user: User) -> bool:
 
 async def _lock_admins(ctx: Ctx) -> None:
     """For a change that can take an admin's powers away (roles replaced, disabled, deleted): such changes of one
-    school run one after the other (the unit's row is locked until the commit), and the caller's own roles are read
+    school run one after the other (the school's row is locked until the commit), and the caller's own roles are read
     again first. Two admins removing each other at the same moment would otherwise both succeed, though each is
     refused once the other is done; the school would be left without an admin."""
     await ctx.db.execute(select(Organization.id).where(Organization.id == ctx.org_id).with_for_update())
@@ -499,11 +499,11 @@ async def _check_username_free(ctx: Ctx, username: str) -> None:
         )
 
 
-def guests_available(app, org) -> bool:
+def guests_available(app) -> bool:
     """Guests need SMP's own domain controller (the fixed password, the profile wipe): the directory module is on, the
-    unit has a domain, and the DC is not an external one. Also what the portal reads (/auth/me) to offer the role."""
+    school has a domain, and the DC is not an external one. Also what the portal reads (/auth/me) to offer the role."""
     directory = password_directory(app)
-    return directory is not None and not get_settings().external_dc and directory.directory_state(org) != "not_configured"
+    return directory is not None and not get_settings().external_dc and directory.directory_state() != "not_configured"
 
 
 async def _grant(ctx: Ctx, acc: _Access, roles: list[RoleIn]) -> list[Assignment]:
@@ -523,7 +523,7 @@ async def _grant(ctx: Ctx, acc: _Access, roles: list[RoleIn]) -> list[Assignment
                 status.HTTP_403_FORBIDDEN, "users.role_not_grantable", f"you may not grant the {role} role", role=role
             )
         if role == role_table.GUEST:
-            if not guests_available(ctx.request.app, await ctx.get_org()):
+            if not guests_available(ctx.request.app):
                 raise AppError(
                     status.HTTP_409_CONFLICT, "users.guest_needs_smp_dc", "the guest role needs SMP's own domain controller"
                 )
@@ -568,7 +568,7 @@ def _org_perms_shrink(
     after: Iterable[tuple[str, uuid.UUID | None, uuid.UUID | None]],
 ) -> bool:
     """Do the user's org-wide permissions lose anything? Their tokens may hold any of
-    them (a token can't hold more than its creator had), so e.g. an admin made a unit
+    them (a token can't hold more than its creator had), so e.g. an admin made a school
     manager must not keep a token with core.settings.write."""
 
     def perms(roles) -> set[str]:
@@ -587,7 +587,7 @@ async def _drop_tokens(ctx: Ctx, user: User, action: str) -> None:
     """Delete the API tokens `user` created (and their child tokens) and audit which
     ones, without anything that could authenticate. Tokens are created by roles with
     core.tokens.manage, so this runs when such a user is deleted or loses any of their
-    org-wide permissions (a role removed or lowered, e.g. admin -> unit manager).
+    org-wide permissions (a role removed or lowered, e.g. admin -> school manager).
     Otherwise their tokens would keep rights the user no longer has."""
     if tokens := await delete_tokens_of(ctx, user.id):
         ctx.audit(action, user, {"username": user.username, "count": len(tokens), "tokens": tokens})
@@ -944,7 +944,7 @@ async def import_users(
     is written: use it to preview.
 
     Where the students go: a manager's import always goes to their own building(s)
-    (`building_ids` may name a subset); an admin's or unit manager's goes to the given
+    (`building_ids` may name a subset); an admin's or school manager's goes to the given
     `building_ids` (repeat the parameter), or school-wide when there are none. Classes
     the file creates belong to the same buildings."""
     assert ctx.principal is not None
@@ -1269,7 +1269,7 @@ async def set_password(user_id: uuid.UUID, body: PasswordSet, ctx: Ctx = Depends
     directory = password_directory(ctx.request.app)
     if body.password is not None:
         _check_admin_password(body.password, user.username)
-    if domain and (directory is None or directory.directory_state(await ctx.get_org()) != "ok"):
+    if domain and (directory is None or directory.directory_state() != "ok"):
         raise AppError(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "directory.unavailable",

@@ -18,7 +18,7 @@ const props = defineProps<{ buildings: Building[] }>()
 const emit = defineEmits<{ close: []; imported: [] }>()
 const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 
-// Where the imported users go. Admins and unit managers may choose none (the whole
+// Where the imported users go. Admins and school managers may choose none (the whole
 // school) or some buildings; a manager's users always go to their own buildings, all of
 // them unless a subset is chosen.
 const orgWide = can('core.users.write')

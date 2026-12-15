@@ -37,7 +37,7 @@ async def test_buildings_and_modules_cards(app, admin):
     async with login_scoped(app, "teach_b", [{"role": "teacher", "building_id": a}]) as t:
         assert (await widgets(t))["core.buildings"]["value"] == 1
 
-    # A manager sees only their own building and no Modules card; a unit manager sees both.
+    # A manager sees only their own building and no Modules card; a school manager sees both.
     async with login_scoped(app, "mgr_a", [{"role": "manager", "building_id": a}]) as m:
         mw = await widgets(m)
         assert mw["core.buildings"]["value"] == 1 and "core.modules" not in mw

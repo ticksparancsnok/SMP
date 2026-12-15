@@ -38,7 +38,7 @@ const form = reactive({
 })
 // Each role row has a scope: '' = the whole school, 'b:<id>' = a building, 'r:<id>' = a
 // room. Where a role may sit comes from the role table (format.ts); only school-wide
-// callers (admins, unit managers) may pick the whole school.
+// callers (admins, school managers) may pick the whole school.
 const orgWide = can('core.users.write')
 const mayEdit = isNew || props.user!.can_edit
 const grantable = grantableRoles()
@@ -156,7 +156,7 @@ async function save() {
       }
     } else {
       const id = props.user!.id
-      // Losing a school-wide role that may create API tokens (admin, unit manager) also
+      // Losing a school-wide role that may create API tokens (admin, school manager) also
       // deletes the tokens this user created (server-side).
       const managesTokens = (role: string, scoped: boolean) => !scoped && !!ROLE_TABLE[role as Role]?.managesTokens
       const demoted =

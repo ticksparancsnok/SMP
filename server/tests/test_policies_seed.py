@@ -70,7 +70,7 @@ async def test_a_kind_the_school_already_has_is_left_alone_and_a_rerun_changes_n
     assert all(len(a) == 1 for k, (_, a) in (await _policies()).items() if k != "agentdns")
 
 
-async def test_a_unit_with_the_feature_off_gets_no_policy(org):
+async def test_a_school_with_the_feature_off_gets_no_policy(org):
     async with db.sessionmaker()() as s:
         await s.execute(update(Organization).where(Organization.id == org.id).values(disabled_modules=["tunnel"]))
         await s.commit()

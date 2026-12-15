@@ -8,9 +8,9 @@ the files volume's permissions and the key reaches only that container.
 
 The contents never change (storage.py keeps each under its SHA-256), so the backups keep them in one **store**
 next to the dated backups, each added once: backups/scheduled/files/<name[:2]>/<name>.smpbackup, one encrypted
-stream each (smp/core/backup.py). <name> is an HMAC of the unit and the SHA-256 under SMP_BACKUP_KEY: the store
-(and its copy off the server) tells neither which unit a file belongs to nor its hash (which would let someone
-check whether a known file is there). Each dated backup gets an **index**, files-index.smpbackup: the unit and
+stream each (smp/core/backup.py). <name> is an HMAC of the school and the SHA-256 under SMP_BACKUP_KEY: the store
+(and its copy off the server) tells neither whose a file is nor its hash (which would let someone
+check whether a known file is there). Each dated backup gets an **index**, files-index.smpbackup: the school and
 SHA-256 of every content on the volume when it was made (encrypted too). A restore puts back the contents its
 index lists that the volume lacks; the clean-up of the store keeps what any remaining index lists.
 

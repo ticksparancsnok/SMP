@@ -12,8 +12,8 @@ docker-compose.yml mounts it read-only in the server):
     sync-password    the password of the `smp-sync` account; it can rotate, so it is read again
                      when a bind is refused
 
-The functions below take the school's `Unit` (core/orgs.py `unit_of`: readiness, require_ready, service_connection,
-user_bind); `None` is the install-wide settings (SMP_AD_DOMAIN, SMP_AD_SHARE_DIR), for a caller that has no unit and
+The functions below take the school's `School` (core/orgs.py `the_school`: readiness, require_ready, service_connection,
+user_bind); `None` is the install-wide settings (SMP_AD_DOMAIN, SMP_AD_SHARE_DIR), for a caller that has no school and
 for the tests. Nothing here remembers anything: every call reads the files anew.
 
 The files appear only once the DC has started. Until then the module reports "DC not ready"
@@ -50,7 +50,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from smp.core.config import get_settings
-from smp.core.orgs import Unit
+from smp.core.orgs import School
 from smp.modules.directory.ldapclient import SCOPE_SUBTREE, Connection, Endpoint, LdapConnection, LdapError
 
 log = logging.getLogger(__name__)
@@ -67,7 +67,7 @@ LOGON_RECEIVE_TIMEOUT_S = 10  # one operation of a logon check (the bind): a DC 
 # most LOGON_MAX_WAITING checks wait for one; more are answered "unavailable" at once.
 LOGON_THREADS = 4
 LOGON_MAX_WAITING = 16
-# After LOGON_FAILURES_TO_PAUSE logon checks in a row could not reach a unit's domain controller (no connection, a
+# After LOGON_FAILURES_TO_PAUSE logon checks in a row could not reach a school's domain controller (no connection, a
 # timeout), the next ones are answered "unavailable" at once for LOGON_PAUSE_S; then one is tried again.
 LOGON_FAILURES_TO_PAUSE = 3
 LOGON_PAUSE_S = 30.0
@@ -131,18 +131,18 @@ def share_dir() -> Path:
     return Path(os.environ.get(SHARE_DIR_ENV) or DEFAULT_SHARE_DIR)
 
 
-def _where(unit: Unit | None) -> tuple[Path, str]:
+def _where(school: School | None) -> tuple[Path, str]:
     """The folder the DC publishes in and the domain configured for the school (None: the install-wide settings)."""
-    if unit is None:
+    if school is None:
         return share_dir(), get_settings().ad_domain.strip().lower()
-    return unit.share_dir, unit.ad_domain.strip().lower()
+    return school.share_dir, school.ad_domain.strip().lower()
 
 
-def readiness(unit: Unit | None = None) -> Readiness:
-    """Is a domain configured (for this unit), and has its DC published everything we need? Cheap (a few stat calls)."""
-    d, configured = _where(unit)
+def readiness(school: School | None = None) -> Readiness:
+    """Is a domain configured (for this school), and has its DC published everything we need? Cheap (a few stat calls)."""
+    d, configured = _where(school)
     if not configured:
-        return Readiness("not_configured", detail="SMP_AD_DOMAIN is not set" if unit is None
+        return Readiness("not_configured", detail="SMP_AD_DOMAIN is not set" if school is None
                          else "no AD domain is set for this school (SMP_AD_DOMAIN)")
     if get_settings().external_dc:
         return _external_readiness(configured)
@@ -194,9 +194,9 @@ def _external_readiness(domain: str) -> Readiness:
     ))
 
 
-def require_ready(unit: Unit | None = None) -> DirInfo:
+def require_ready(school: School | None = None) -> DirInfo:
     """The DirInfo, or DirectoryError (directory.not_configured / directory.dc_not_ready)."""
-    r = readiness(unit)
+    r = readiness(school)
     if r.info is None:
         if r.state == "not_configured":
             raise DirectoryError("directory.not_configured", "no domain is configured (SMP_AD_DOMAIN)", 409)
@@ -270,8 +270,8 @@ CONNECT_RETRY_DELAYS_S: tuple[float, ...] = (2.0, 5.0)
 
 
 @contextmanager
-def service_connection(unit: Unit | None = None, *, patient: bool = False) -> Iterator[Connection]:
-    """A connection to the unit's DC bound as the sync account (`smp-sync@<domain>`), closed on exit. Blocking:
+def service_connection(school: School | None = None, *, patient: bool = False) -> Iterator[Connection]:
+    """A connection to the school's DC bound as the sync account (`smp-sync@<domain>`), closed on exit. Blocking:
     call it from a thread. Raises DirectoryError.
 
     The default is for a caller a person is waiting for (a user created or imported, a password reset): one attempt, a
@@ -289,7 +289,7 @@ def service_connection(unit: Unit | None = None, *, patient: bool = False) -> It
     delays = list(CONNECT_RETRY_DELAYS_S) if patient else []
     reread = False
     while True:
-        info = require_ready(unit)
+        info = require_ready(school)
         if not patient:
             info = replace(info, connect_timeout=INTERACTIVE_CONNECT_TIMEOUT_S)
         candidate = _factory(info, info.sync_upn, read_sync_password(info))
@@ -348,7 +348,7 @@ def classify_bind_failure(result: dict) -> str:
 
 
 class _Pause:
-    """Per domain controller (the unit's domain): how many logon checks in a row could not reach it, and until when the
+    """Per domain controller (the school's domain): how many logon checks in a row could not reach it, and until when the
     next ones are not even tried (LOGON_FAILURES_TO_PAUSE, LOGON_PAUSE_S). Shared by the logon threads."""
 
     def __init__(self) -> None:
@@ -385,12 +385,12 @@ _logon_pool = ThreadPoolExecutor(max_workers=LOGON_THREADS, thread_name_prefix="
 _logon_waiting = 0  # logon checks handed to _logon_pool and not finished (event loop only)
 
 
-def _dc_key(unit: Unit | None) -> str:
-    return _where(unit)[1]
+def _dc_key(school: School | None) -> str:
+    return _where(school)[1]
 
 
-def user_bind(upn: str, password: str, unit: Unit | None = None) -> str:
-    """Check a user's password against the unit's domain (the unit the user belongs to; `upn` names that domain): "ok", "must_change" (right password, but it has to be
+def user_bind(upn: str, password: str, school: School | None = None) -> str:
+    """Check a user's password against the school's domain (`upn` names that domain): "ok", "must_change" (right password, but it has to be
     changed first), "bad", "locked", "disabled" or "unavailable" (the DC can't be asked). Blocking. `upn` may also be
     the account's DN (an external DC: account_dn).
 
@@ -398,10 +398,10 @@ def user_bind(upn: str, password: str, unit: Unit | None = None) -> str:
     (LOGON_RECEIVE_TIMEOUT_S): a person waits, and a DC that hangs must not hold a logon for minutes."""
     if not upn or not password or "\x00" in password or "\x00" in upn:
         return BIND_BAD  # an empty password would be an anonymous bind, which "succeeds"
-    r = readiness(unit)
+    r = readiness(school)
     if r.info is None:
         return BIND_UNAVAILABLE
-    key = _dc_key(unit)
+    key = _dc_key(school)
     if _pause.paused(key):
         return BIND_UNAVAILABLE
     try:
@@ -437,9 +437,9 @@ async def _on_logon_thread[T](fn: Callable[..., T], *args: object, busy: T) -> T
         _logon_waiting -= 1
 
 
-async def user_bind_async(upn: str, password: str, unit: Unit | None = None) -> str:
+async def user_bind_async(upn: str, password: str, school: School | None = None) -> str:
     """user_bind() on a logon thread, for the event loop."""
-    return await _on_logon_thread(lambda: user_bind(upn, password, unit), busy=BIND_UNAVAILABLE)
+    return await _on_logon_thread(lambda: user_bind(upn, password, school), busy=BIND_UNAVAILABLE)
 
 
 def guid_filter(guid: str) -> str:
@@ -447,15 +447,15 @@ def guid_filter(guid: str) -> str:
     return "(objectGUID=" + "".join(f"\\{b:02x}" for b in uuid.UUID(guid).bytes_le) + ")"
 
 
-def account_dn(guid: str, unit: Unit | None = None) -> str | None:
-    """The DN of the account with this objectGUID in the unit's domain, looked up as the bind account; None when there is
+def account_dn(guid: str, school: School | None = None) -> str | None:
+    """The DN of the account with this objectGUID in the school's domain, looked up as the bind account; None when there is
     none (deleted). Raises DirectoryError when the DC can't be asked. Blocking.
 
     For the logon check of a user an external DC holds: the bind then names that very account. A name (`sam@domain`)
     would be resolved by the DC to whichever account has it as its userPrincipalName, or to a new account that was
     given the logon name after the one SMP knows was renamed or deleted."""
-    info = require_ready(unit)
-    with service_connection(unit) as conn:
+    info = require_ready(school)
+    with service_connection(school) as conn:
         try:
             entries = conn.search(info.base_dn, guid_filter(guid), SCOPE_SUBTREE, ["objectGUID"])
         except LdapError as e:
@@ -465,13 +465,13 @@ def account_dn(guid: str, unit: Unit | None = None) -> str | None:
         return entries[0].dn if len(entries) == 1 else None
 
 
-async def account_dn_async(guid: str, unit: Unit | None = None) -> str | None:
+async def account_dn_async(guid: str, school: School | None = None) -> str | None:
     """account_dn() on a logon thread (it is part of a logon check). Raises DirectoryError as account_dn() does, also when
     too many logon checks wait already."""
 
     def look_up() -> str | None | DirectoryError:
         try:
-            return account_dn(guid, unit)
+            return account_dn(guid, school)
         except DirectoryError as e:
             return e
 

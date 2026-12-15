@@ -393,7 +393,7 @@ async def set_teachers(
     group_id: uuid.UUID, user_ids: list[uuid.UUID], ctx: Ctx = Depends(require(GROUPS_WRITE, any_room=True))
 ):
     """Replace the group's class teachers. Only users holding a role that includes the
-    teacher's powers qualify (teacher, manager, unit manager). Class teachers can issue
+    teacher's powers qualify (teacher, manager, school manager). Class teachers can issue
     new one-time passwords to the group's students. A manager can only name users they
     can see, and teachers they can't see stay."""
     acc = _Access(ctx)

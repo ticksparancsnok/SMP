@@ -129,7 +129,7 @@ def test_name_key_ignores_case_and_unicode_form():
 # --------------------------------------------------------------------------- time zones
 
 
-async def test_schedule_time_zone_defaults_to_the_unit(admin):
+async def test_schedule_time_zone_defaults_to_the_school(admin):
     async with db.sessionmaker()() as s:
         await s.execute(update(Organization).values(timezone="Europe/Budapest"))
         await s.commit()

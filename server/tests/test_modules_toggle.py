@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Per-unit module switches (Modules page): a switched-off module looks absent for that unit."""
+"""Per-school module switches (Modules page): a switched-off module looks absent for that school."""
 
 import httpx
 import pytest
@@ -20,7 +20,7 @@ FEATURES = "/api/v1/modules/features"
 
 @pytest.fixture(autouse=True)
 def _dc_and_sinkhole(monkeypatch):
-    """A unit with a domain controller and a DNS sinkhole that answers: every feature can be switched both ways
+    """A school with a domain controller and a DNS sinkhole that answers: every feature can be switched both ways
     (the Domain switch needs a domain, switching DNS on needs the sinkhole)."""
     from smp.modules.directory import ldapconn
     from smp.modules.directory.ldapconn import Readiness
@@ -30,7 +30,7 @@ def _dc_and_sinkhole(monkeypatch):
     async def answers(target):
         return True
 
-    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("ok", INFO))
+    monkeypatch.setattr(ldapconn, "readiness", lambda school=None: Readiness("ok", INFO))
     monkeypatch.setattr(dns_api, "sinkhole_answers", answers)
 
 
@@ -136,23 +136,17 @@ async def test_always_open_path_stays_reachable(app, org, admin, anon):
     assert r.json().get("code") != "module.disabled"
 
 
-async def test_unit_manager_toggles_only_their_unit_and_manager_cannot(app, org, admin):
+async def test_unit_manager_toggles_and_manager_cannot(app, org, admin):
     building, _ = await make_building("Main")
     async with login_scoped(app, "mgr", [{"role": "manager", "building_id": building}]) as mgr:
         assert (await mgr.get(FEATURES)).status_code == 403
         assert (await toggle(mgr, "dns", False)).status_code == 403
 
-    async with db.sessionmaker()() as s:  # a leftover second organization row: its switches stay as they are
-        b = Organization(slug="b", name="School B")
-        s.add(b)
-        await s.commit()
-        b_id = b.id
-
     async with login_scoped(app, "umgr", [{"role": "unit_manager"}]) as a:
         assert (await toggle(a, "software", False)).status_code == 200
         assert [f["enabled"] for f in (await a.get(FEATURES)).json() if f["feature"] == "software"] == [False]
         assert (await a.get("/api/v1/software/packages")).status_code == 404
-    assert await disabled(org.id) == ["software"] and await disabled(b_id) == []
+    assert await disabled(org.id) == ["software"]
     async with db.sessionmaker()() as s:
         row = (await s.execute(select(AuditLog).where(AuditLog.action == "core.modules.toggle"))).scalar_one()
         assert row.org_id == org.id and row.details == {"feature": "software", "enabled": False}
@@ -251,6 +245,6 @@ async def test_hooks_refuse_and_report(app, org, admin, monkeypatch):
 @pytest.mark.parametrize("name,on", [("dns", True), ("nonexistent", False)])
 async def test_module_on_is_a_plain_function(app, org, name, on):
     async with db.sessionmaker()() as s:
-        unit = await s.get(Organization, org.id)
-        assert unit is not None
-        assert module_on(app.state.registry, unit, name) is on
+        school = await s.get(Organization, org.id)
+        assert school is not None
+        assert module_on(app.state.registry, school, name) is on

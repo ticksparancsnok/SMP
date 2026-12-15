@@ -4,12 +4,12 @@
 
 """Software endpoints (mounted at /api/v1/software).
 
-Unit managers and admins (software.packages.write, school-wide):
+School managers and admins (software.packages.write, school-wide):
     POST   /uploads?filename=...      the installer as the raw request body -> an upload
     POST   /packages                  describe it: arguments, detection, removal, restart
     PATCH  /packages/{id}             change it (another upload_id = a new version)
     DELETE /packages/{id}             only while nothing is assigned
-Managers (inside their buildings), unit managers and admins (software.assignments.write):
+Managers (inside their buildings), school managers and admins (software.assignments.write):
     POST   /assignments               package -> school / building / room / computer, install | remove
     PATCH  /assignments/{id}          switch between install and remove
     DELETE /assignments/{id}          (leaves the program on the computers: see desired.py)
@@ -441,7 +441,7 @@ async def upload(
     ctx: Ctx = Depends(require(PACKAGES_WRITE)),
 ):
     """The installer file as the raw request body (not a form). Stored once per content."""
-    # What the school's installers use already (each file once), for its quota (SMP_SOFTWARE_UNIT_QUOTA_BYTES).
+    # What the school's installers use already (each file once), for its quota (SMP_SOFTWARE_SCHOOL_QUOTA_BYTES).
     files = (select(func.max(SoftwareUpload.size).label("size")).where(SoftwareUpload.org_id == ctx.org_id)
              .group_by(SoftwareUpload.sha256).subquery())
     stored = await ctx.db.scalar(select(func.coalesce(func.sum(files.c.size), 0))) or 0

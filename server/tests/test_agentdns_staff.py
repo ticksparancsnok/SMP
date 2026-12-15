@@ -237,10 +237,10 @@ async def test_the_unfiltered_upstream_may_be_a_host_name(app, admin, monkeypatc
 
 
 @pytest.mark.usefixtures("no_sinkhole_sync")
-async def test_switching_dns_off_clears_what_the_module_remembers_for_the_unit(app, admin, monkeypatch):
+async def test_switching_dns_off_clears_what_the_module_remembers_for_the_school(app, admin, monkeypatch):
     agent, device_id = await staff_school(app, admin, monkeypatch)
     module = app.state.registry.get("agentdns")
-    module._unfiltered.clear()  # the module outlives the tests: what earlier ones left is another unit's
+    module._unfiltered.clear()  # the module outlives the tests: what earlier ones left is another school's
     module.reports.clear()
     await login(agent, "teacher")
     assert (await agent.post("/api/v1/agentdns/agent/state", {"state": "active", "route": "doh"})).status_code == 204
@@ -317,13 +317,13 @@ async def test_the_flag_is_computed_only_when_a_consumer_wants_it(app, admin, mo
     await set_exemption(admin, True)  # Monitoring wants it
     await login(agent, "teacher")
     assert await staff_flag(agent) is True
-    await switch(admin, "monitoring", False)  # ... but Monitoring is off for the unit
+    await switch(admin, "monitoring", False)  # ... but Monitoring is off for the school
     await login(agent, "teacher")
     assert await staff_flag(agent) is False
     await configure(admin, lan_address="10.1.2.3", unfiltered_upstream="127.0.0.1:5353")  # DNS wants it
     await login(agent, "teacher")
     assert await staff_flag(agent) is True
-    await switch(admin, "dns", False)  # DNS off for the unit, Monitoring off too: nobody wants it
+    await switch(admin, "dns", False)  # DNS off for the school, Monitoring off too: nobody wants it
     await agent.heartbeat(user="staff.teacher", user_sid=SID)
     assert await staff_flag(agent) is False
 
@@ -432,7 +432,7 @@ async def test_old_unfiltered_periods_are_deleted_after_the_audit_retention(app,
     await purge_unfiltered_history()
     assert await left() == ["purge-agentdns.unfiltered.stop-40", "purge-core.user.created-400"]
 
-    async with db.sessionmaker()() as s:  # a shorter retention set for the unit
+    async with db.sessionmaker()() as s:  # a shorter retention set for the school
         row = await s.scalar(select(ModuleSetting).where(ModuleSetting.org_id == org_id, ModuleSetting.module == "core"))
         if row is None:
             s.add(ModuleSetting(org_id=org_id, module="core", data={"audit_retention_days": 30}))

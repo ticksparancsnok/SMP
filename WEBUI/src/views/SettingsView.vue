@@ -18,7 +18,7 @@ import { t, tOr } from '../i18n'
 import { usePage } from '../paging'
 import { can, hasModule, session } from '../session'
 
-// A module may also name its own settings permission (unit managers get that, not core.settings.*).
+// A module may also name its own settings permission (school managers get that, not core.settings.*).
 type Mod = (typeof session.modules)[number]
 const canRead = (m: Mod) => can('core.settings.read') || (!!m.settings_permission && can(m.settings_permission))
 const canWrite = (m: Mod) => can('core.settings.write') || (!!m.settings_permission && can(m.settings_permission))
@@ -93,7 +93,7 @@ const directoryHints = computed<Record<string, string>>(() => {
   return out
 })
 
-// Whether the unit's domain controller applied "Repair the agent at boot" (a DC only answers from this version on).
+// Whether the school's domain controller applied "Repair the agent at boot" (a DC only answers from this version on).
 const dcApplied = ref<components['schemas']['DcSettingsOut'] | null>(null)
 const loadDcApplied = async () => {
   dcApplied.value = await api.get<components['schemas']['DcSettingsOut']>('/agent/dc-settings').catch(() => null)

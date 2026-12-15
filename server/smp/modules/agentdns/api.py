@@ -38,7 +38,7 @@ router = APIRouter()
 READ_DEVICES = "core.devices.read"
 CONTENT_TYPE = "application/dns-message"
 MAX_STATE = 4096  # bytes: the report is a few short fields
-MAX_REPORTS = 20_000  # devices kept in memory (AgentDnsModule.reports); when full, the biggest unit gives way
+MAX_REPORTS = 20_000  # devices kept in memory (AgentDnsModule.reports); when full, the oldest are dropped
 REPORT_GRACE = 11 * 60.0  # seconds after the server's start: the agents' 10-minute report interval and a minute more
 
 
@@ -134,8 +134,7 @@ def _first_time(request: Request) -> None:
 
 
 def _make_room(reports: dict[uuid.UUID, Reported]) -> None:
-    """Drop the oldest reports of the unit that has the most, until MAX_REPORTS are left: a unit with many PCs
-    never pushes out the reports of a smaller one."""
+    """Drop the oldest reports until MAX_REPORTS are left (taken from the org with the most reports)."""
     counts = Counter(r.org_id for r in reports.values())
     while len(reports) > MAX_REPORTS:
         biggest = counts.most_common(1)[0][0]

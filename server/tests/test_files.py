@@ -491,5 +491,5 @@ def test_the_dashboard_widget_and_settings_are_json_safe():
     from smp.modules.files import FilesSettings
 
     s = FilesSettings()
-    assert json.loads(s.model_dump_json()) == {"max_file_mb": 25, "user_quota_mb": 500, "unit_quota_gb": 0}
+    assert json.loads(s.model_dump_json()) == {"max_file_mb": 25, "user_quota_mb": 500, "school_quota_gb": 0}
     assert s.max_file_bytes == storage.MAX_FILE_BYTES_CAP

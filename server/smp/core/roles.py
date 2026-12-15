@@ -17,13 +17,13 @@ needs `if role == "manager"`. The hierarchy it describes:
     student         10  org, building         -            -
     guest            5  org                   -            -
 
-- `guest`: a shared account with a fixed password (set by an admin or unit manager, nobody
+- `guest`: a shared account with a fixed password (set by an admin or school manager, nobody
   else may change it), for the domain PCs only: no web login, no permissions, and it is the
   only role such a user has.
 
-- "org" means the whole unit (today the whole organization). A future split into an
-  instance-level admin and unit-level roles is made here: add the instance role (scope
-  "instance") above `admin` and let `admin` become a unit role.
+- "org" means the whole school (today the whole organization). A future split into an
+  instance-level admin and school-level roles is made here: add the instance role (scope
+  "instance") above `admin` and let `admin` become a school role.
 - `inherits`: the role also gets the default permissions of those roles
   (transitively), so a manager is a teacher plus the manager powers.
 - `grants`: the roles a holder may give to others, inside the holder's own scope

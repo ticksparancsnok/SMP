@@ -102,8 +102,8 @@ async def test_a_leave_section_needs_neither_the_policy_nor_a_ready_dc(app, admi
 
     assert (await domain(admin, False)).status_code == 200
     await settle(app)
-    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("dc_not_ready", detail="down"))
-    # The domain name comes from the unit now (SMP_AD_DOMAIN), or else from what the PC reported.
+    monkeypatch.setattr(ldapconn, "readiness", lambda school=None: Readiness("dc_not_ready", detail="down"))
+    # The domain name comes from the school now (SMP_AD_DOMAIN), or else from what the PC reported.
     monkeypatch.setenv("SMP_AD_DOMAIN", "School.Test")
     get_settings.cache_clear()
     try:
@@ -418,14 +418,14 @@ async def test_the_switch_is_refused_both_ways_without_a_domain_or_with_an_exter
     listed = (await admin.get("/api/v1/modules/features")).json()
     assert [f["available"] for f in listed if f["feature"] == "domain"] == [True]
 
-    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("not_configured", detail="no domain"))
+    monkeypatch.setattr(ldapconn, "readiness", lambda school=None: Readiness("not_configured", detail="no domain"))
     for enabled in (False, True):
         r = await domain(admin, enabled)
         assert r.status_code == 409 and r.json()["code"] == "module.unavailable" and r.json()["detail"] == "no domain controller"
     r = await admin.get("/api/v1/modules/features")
     assert [f["reason"] for f in r.json() if f["feature"] == "domain"] == ["no domain controller"]
 
-    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("ok", INFO))
+    monkeypatch.setattr(ldapconn, "readiness", lambda school=None: Readiness("ok", INFO))
     monkeypatch.setenv("SMP_DC_MODE", "external")
     get_settings.cache_clear()
     try:
@@ -442,7 +442,7 @@ async def test_the_switch_is_refused_both_ways_without_a_domain_or_with_an_exter
 async def test_off_is_allowed_without_a_domain_controller_while_pcs_are_joined_by_smp(app, admin, dc, monkeypatch):
     await switch(admin, "org")
     agent, device_id = await joined_pc(app, admin, "GONE1")
-    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("not_configured", detail="no domain"))
+    monkeypatch.setattr(ldapconn, "readiness", lambda school=None: Readiness("not_configured", detail="no domain"))
     r = await domain(admin, True)  # "on" stays refused
     assert r.status_code == 409 and r.json()["code"] == "module.unavailable"
     r = await domain(admin, False, dry_run=True)
@@ -457,7 +457,7 @@ async def test_off_is_allowed_without_a_domain_controller_while_pcs_are_joined_b
 async def test_off_is_refused_without_a_domain_controller_when_nothing_is_joined(app, admin, dc, monkeypatch):
     await switch(admin, "org")
     await pc(app, admin, hostname="GONE2")  # never joined: nothing to make leave
-    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("not_configured", detail="no domain"))
+    monkeypatch.setattr(ldapconn, "readiness", lambda school=None: Readiness("not_configured", detail="no domain"))
     r = await domain(admin, False)
     assert r.status_code == 409 and r.json()["code"] == "module.unavailable"
 

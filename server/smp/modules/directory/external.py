@@ -39,7 +39,7 @@ from smp.core.config import get_settings
 from smp.core.events import Event
 from smp.core.identity import LDAP_SOURCE
 from smp.core.models import AuditLog, AuthSession, ModuleSetting, RoleAssignment, User
-from smp.core.orgs import Unit
+from smp.core.orgs import School
 from smp.core.roles import STUDENT, TEACHER
 from smp.core.usernames import BUILTIN_ACCOUNTS, check_username
 from smp.modules.directory import DirectorySettings, ldapconn, lookup
@@ -135,14 +135,14 @@ def _members(ld: LdapDir, base_dn: str, group_dn: str) -> dict[str, _Person]:
 _guid_filter = ldapconn.guid_filter
 
 
-def _gone(unit: Unit, guids: list[str]) -> set[str]:
+def _gone(school: School, guids: list[str]) -> set[str]:
     """Which of these objectGUIDs name no object in the directory any more (deleted). One that can't be looked up counts
     as there: nothing is concluded from a failed read."""
     if not guids:
         return set()
-    info = ldapconn.require_ready(unit)
+    info = ldapconn.require_ready(school)
     out: set[str] = set()
-    with ldapconn.service_connection(unit, patient=True) as conn:
+    with ldapconn.service_connection(school, patient=True) as conn:
         ld = LdapDir(conn, info)
         for guid in guids:
             try:
@@ -153,11 +153,11 @@ def _gone(unit: Unit, guids: list[str]) -> set[str]:
     return out
 
 
-def _read(unit: Unit, refs: dict[str, str]) -> _Read:
-    info = ldapconn.require_ready(unit)
+def _read(school: School, refs: dict[str, str]) -> _Read:
+    info = ldapconn.require_ready(school)
     out = _Read()
     try:
-        with ldapconn.service_connection(unit, patient=True) as conn:
+        with ldapconn.service_connection(school, patient=True) as conn:
             ld = LdapDir(conn, info)
             for role, ref in refs.items():
                 if (g := _find_group(ld, info.base_dn, ref)) is None:
@@ -409,26 +409,26 @@ async def _settings(s: AsyncSession, org_id: uuid.UUID) -> DirectorySettings:
     return DirectorySettings.model_validate(row.data if row else {})
 
 
-async def sync_external(app: Any, unit: Unit) -> dict[str, Any]:
-    """One read-only sync of the unit's users and roles from its external domain controller (see the module docstring).
+async def sync_external(app: Any, school: School) -> dict[str, Any]:
+    """One read-only sync of the school's users and roles from its external domain controller (see the module docstring).
     Returns the counts for the status: users, created, updated, disabled, enabled, skipped, students, staff, errors.
     Raises DirectoryError when the directory cannot be read (nothing is changed then)."""
     async with db.sessionmaker()() as s:
-        cfg = await _settings(s, unit.org_id)
+        cfg = await _settings(s, school.org_id)
     env = get_settings()  # the installer's answers (.env) count while the Settings field is empty
     refs = {role: ref.strip() for role, ref in ((STUDENT, cfg.external_student_group or env.ext_dc_student_group),
                                                 (TEACHER, cfg.external_staff_group or env.ext_dc_staff_group))
             if ref.strip()}
-    read = await asyncio.to_thread(_read, unit, refs) if refs else _Read()
+    read = await asyncio.to_thread(_read, school, refs) if refs else _Read()
 
     async def gone(guids: list[str]) -> set[str]:
         try:
-            return await asyncio.to_thread(_gone, unit, guids)
+            return await asyncio.to_thread(_gone, school, guids)
         except Exception:  # noqa: BLE001 - nobody is disabled on a failed read; the next run asks again
             log.warning("directory: could not check whether the directory objects of %d users still exist", len(guids),
                         exc_info=True)
             return set()
 
-    counts = await _apply(app, unit.org_id, refs, read, gone if refs else None)
+    counts = await _apply(app, school.org_id, refs, read, gone if refs else None)
     counts["errors"] = read.errors
     return counts

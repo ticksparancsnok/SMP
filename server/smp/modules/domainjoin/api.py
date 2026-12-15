@@ -76,7 +76,7 @@ async def _enabled_device(s, found) -> Device:
 
 
 async def _reporting_device(s, found) -> Device:
-    """The agent's device for a report: approved (ACTIVE with a key). Not the unit's Domain switch: a PC that is leaving
+    """The agent's device for a report: approved (ACTIVE with a key). Not the school's Domain switch: a PC that is leaving
     must be heard while the feature is off. (The policy is checked by the caller, which knows the state reported.)"""
     device = await s.get(Device, found.id)
     if device is None or device.org_id != found.org_id or device.status != DeviceStatus.ACTIVE or device.agent_public_key is None:

@@ -267,7 +267,7 @@ class ClassroomModule(Module):
             log.exception("classroom: could not replace a deleted user's name on the locks")
 
     async def close_sessions(self, org_id: uuid.UUID) -> None:
-        """Monitoring was switched off for a unit: end its live watches and remote control sessions at once (the
+        """Monitoring was switched off for a school: end its live watches and remote control sessions at once (the
         control WebSocket notices and audits its own end). The PCs drop their lock and capture with their config, and
         the saved locks are deleted, so switching Monitoring on again locks nobody."""
         from sqlalchemy import delete
@@ -317,7 +317,7 @@ class ClassroomModule(Module):
         return section
 
     async def agent_config_off(self, db: AsyncSession, device) -> dict[str, Any] | None:
-        """Monitoring is off for the unit: nothing is watched, locked or controlled, but the PC still wipes guests'
+        """Monitoring is off for the school: nothing is watched, locked or controlled, but the PC still wipes guests'
         profiles, so the guest keys still come, in a section that is otherwise off. No guest keys: no section."""
         guest = await _guest_config(db, device.org_id)
         return {"active": False} | guest if guest else None

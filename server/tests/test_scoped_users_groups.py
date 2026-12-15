@@ -3,7 +3,7 @@
 # Attribution required in modified versions: see NOTICE
 
 """Users and groups under the scoped roles: a manager works inside their building(s), a
-unit manager covers the school but not the admins, an admin everything."""
+school manager covers the school but not the admins, an admin everything."""
 
 import io
 
@@ -338,7 +338,7 @@ async def test_tokens_die_when_a_unit_manager_is_demoted(app, admin):
     assert (await admin.put(f"{U}/{um['id']}/roles", json=[{"role": "unit_manager"}, {"role": "teacher"}])).status_code == 200
     async with bearer(mine["token"]) as c:
         assert (await c.get(U)).status_code == 200
-    # a manager can't mint tokens: the unit manager's die with the role
+    # a manager can't mint tokens: the school manager's die with the role
     assert (await admin.put(f"{U}/{um['id']}/roles", json=[{"role": "manager", "building_id": A}])).status_code == 200
     async with bearer(mine["token"]) as c:
         assert (await c.get(U)).status_code == 401
@@ -348,7 +348,7 @@ async def test_tokens_die_when_a_unit_manager_is_demoted(app, admin):
 
 
 async def test_tokens_die_when_an_admin_is_lowered_to_unit_manager(app, admin):
-    """A unit manager still manages tokens, but an admin's token may hold what a unit
+    """A school manager still manages tokens, but an admin's token may hold what a school
     manager doesn't (module settings): lowering the role drops them; raising keeps them."""
     async with login_scoped(app, "adm.low", [{"role": "admin"}]) as a:
         uid = (await a.get("/api/v1/auth/me")).json()["id"]
@@ -479,7 +479,7 @@ async def test_manager_groups(app, admin):
         assert [u["username"] for u in (await m.get(f"{G}/{ga['id']}/members")).json()] == ["sA"]  # sB is hidden ...
         assert (await m.put(f"{G}/{ga['id']}/members", json=[])).status_code == 200
         assert [u["username"] for u in (await admin.get(f"{G}/{ga['id']}/members")).json()] == ["sB"]  # ... and kept
-        # teachers: a manager (and a unit manager) qualify, a student doesn't
+        # teachers: a manager (and a school manager) qualify, a student doesn't
         peer = await mk(admin, "peer", [{"role": "manager", "building_id": A}])
         r = await m.put(f"{G}/{ga['id']}/teachers", json=[peer["id"]])
         assert r.status_code == 200 and [t["username"] for t in r.json()] == ["peer"]

@@ -4,8 +4,8 @@
 
 """Installer files on the server's disk, and handing them out without flooding the network.
 
-Layout under SMP_SOFTWARE_DIR (a Docker volume in the stack), one folder per school
-(unit) so that schools sharing one SMP stack never share files or bytes:
+Layout under SMP_SOFTWARE_DIR (a Docker volume in the stack), one folder named after
+the school's org_id:
 
     <org_id>/files/<sha256>        every installer the school uploaded, once per content
     <org_id>/incoming/<id>.part    uploads still arriving
@@ -184,14 +184,14 @@ def _check_room(base: Path, me: int, quota: int, stored: int, writing: int = 0) 
 async def receive(request: Upload, file_name: str, org_id: uuid.UUID, stored: int = 0) -> Received:
     """Store the request body as an installer in the school's folder. Raises AppError for anything that isn't
     one (checked by extension AND content), too large, no room on the disk, or more than the school's quota
-    (SMP_SOFTWARE_UNIT_QUOTA_BYTES; `stored`: the bytes its installers use already)."""
+    (SMP_SOFTWARE_SCHOOL_QUOTA_BYTES; `stored`: the bytes its installers use already)."""
     base = org_root(org_id)
     name = clean_file_name(file_name)
     kind, magic = KINDS.get(Path(name).suffix.lower(), (None, b""))
     if not name or kind is None:
         raise _bad_file()
     limit = get_settings().software_max_upload_bytes
-    quota = get_settings().software_unit_quota_bytes
+    quota = get_settings().software_school_quota_bytes
     declared = int(request.headers.get("content-length") or 0)
     if declared > limit:
         raise _too_large(limit)
@@ -330,8 +330,7 @@ def _remove_unused_in(base: Path, keep: set[str] | None) -> int:
 
 class DownloadSlots:
     """How many computers download installers right now (one server process), counted
-    per `key`: per school (unit), so that one school's downloads never use up another's
-    slots (each school's limit is its own setting, for its own network).
+    per `key` (the school's org_id; the limit is the school's own setting, for its own network).
 
     Everything here runs on the event loop thread, so no lock is needed. A lease that
     was never released (a response that never started streaming) expires after

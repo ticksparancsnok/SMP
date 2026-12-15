@@ -42,7 +42,7 @@ GARBAGE_EVERY_S = 6 * 3600
 class FilesSettings(BaseModel):
     max_file_mb: int = Field(25, ge=1, le=25, description="Largest file a user can upload (MB, at most 25)")
     user_quota_mb: int = Field(500, ge=1, le=1_000_000, description="How much each user's files may use together (MB)")
-    unit_quota_gb: int = Field(0, ge=0, le=1_000_000,
+    school_quota_gb: int = Field(0, ge=0, le=1_000_000,
                                description="How much all users' files of this school may use together (GB, 0: no limit)")
 
     @property
@@ -56,8 +56,8 @@ class FilesSettings(BaseModel):
         return self.user_quota_mb * 1024**2
 
     @property
-    def unit_quota_bytes(self) -> int:
-        return self.unit_quota_gb * 1024**3
+    def school_quota_bytes(self) -> int:
+        return self.school_quota_gb * 1024**3
 
 
 async def settings_for(db: AsyncSession, org_id) -> FilesSettings:

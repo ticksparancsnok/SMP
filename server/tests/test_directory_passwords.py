@@ -78,7 +78,7 @@ class Dc(FakeDC):
         entry["unicodePwd"] = [f'"{password}"'.encode("utf-16-le")]
         entry["pwdLastSet"] = [pwd_last_set.encode()]
 
-    def user_bind(self, upn: str, password: str, unit=None) -> str:
+    def user_bind(self, upn: str, password: str, school=None) -> str:
         self.binds.append(upn)
         if self.unreachable:
             return ldapconn.BIND_UNAVAILABLE

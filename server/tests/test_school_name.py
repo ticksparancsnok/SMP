@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Settings -> Core -> school name renames the unit (Organization.name); reading it shows the unit's real name."""
+"""Settings -> Core -> school name renames the school (Organization.name); reading it shows the school's real name."""
 
 from sqlalchemy import select
 
@@ -15,7 +15,7 @@ async def _org_name(slug: str = "default") -> str:
         return (await s.execute(select(Organization.name).where(Organization.slug == slug))).scalar_one()
 
 
-async def test_saving_the_school_name_renames_the_unit(admin, org):
+async def test_saving_the_school_name_renames_the_school(admin, org):
     settings = (await admin.get("/api/v1/modules/core/settings")).json()
     r = await admin.put("/api/v1/modules/core/settings", json={**settings, "school_name": "  Uj Iskola  "})
     assert r.status_code == 200, r.text
@@ -29,7 +29,7 @@ async def test_saving_the_school_name_renames_the_unit(admin, org):
     assert rename.details == {"old": "Test School", "new": "Uj Iskola"} and rename.target_type == "organization"
 
 
-async def test_reading_shows_the_units_name_even_when_the_stored_copy_drifted(admin, org):
+async def test_reading_shows_the_schools_name_even_when_the_stored_copy_drifted(admin, org):
     async with db.sessionmaker()() as s:
         s.add(ModuleSetting(org_id=org.id, module="core", data={"school_name": "Old Copy"}))
         await s.commit()
@@ -64,12 +64,3 @@ async def test_school_name_is_validated(admin):
     assert r.status_code == 422 and r.json()["code"] == "core.school_name_too_long"
     assert (await admin.put("/api/v1/modules/core/settings", json={"school_name": "y" * 200})).status_code == 200
     assert await _org_name() == "y" * 200
-
-
-async def test_a_rename_touches_only_the_own_org(admin, org):
-    async with db.sessionmaker()() as s:  # a leftover second organization row stays as it is
-        s.add(Organization(slug="other", name="Other School"))
-        await s.commit()
-    r = await admin.put("/api/v1/modules/core/settings", json={"school_name": "Renamed"})
-    assert r.status_code == 200
-    assert await _org_name() == "Renamed" and await _org_name("other") == "Other School"

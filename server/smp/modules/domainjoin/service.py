@@ -27,7 +27,7 @@ from smp.core import db
 from smp.core.config import get_settings
 from smp.core.events import Event
 from smp.core.models import AuditLog, Device, DeviceStatus, Organization, Policy, PolicyAssignment, Room
-from smp.core.orgs import Unit, the_org, unit_of
+from smp.core.orgs import School, the_school
 from smp.core.security import encrypt_secret
 from smp.modules.directory import ldapconn
 from smp.modules.directory.ldapconn import DirectoryError
@@ -83,7 +83,7 @@ async def computer_ou(s, device: Device) -> str:
 
 
 async def building_ids_of(s, device: Device) -> list[uuid.UUID] | None:
-    """The buildings an audit entry about this device is about (None: an entry for admins and unit managers)."""
+    """The buildings an audit entry about this device is about (None: an entry for admins and school managers)."""
     if device.room_id is None:
         return None
     building_id = await s.scalar(select(Room.building_id).where(Room.id == device.room_id))
@@ -176,35 +176,35 @@ class DomainJoinService:
         if not await self._anything_to_do():
             return
         async with db.sessionmaker()() as s:
-            org = await the_org(s)
-        if org is not None:
-            await self._run_unit(org.id, unit_of(org))
+            school = await the_school(s)
+        if school is not None:
+            await self._run_school(school.org_id, school)
 
-    async def _run_unit(self, org_id: uuid.UUID, unit: Unit) -> None:
+    async def _run_school(self, org_id: uuid.UUID, school: School) -> None:
         # Housekeeping (blobs nobody fetched, restart leftovers) is the same whether or not the DC is there. A school
         # without a domain has nothing to provision: it gets that and no more.
-        await self._housekeeping(org_id, unit)
+        await self._housekeeping(org_id, school)
         if await self._sync_leaves(org_id):
-            return  # Domain is off for this unit: nothing is provisioned, PCs leave
+            return  # Domain is off for this school: nothing is provisioned, PCs leave
         settings = get_settings()
         if settings.external_dc and not settings.external_join:
             return  # an external domain controller is read only for SMP: no computer accounts, no join blobs
         # (an external DC with joins: the helper container answers the queue, and its ext-info.json shows it has read the AD)
-        if not dcqueue.dir_present(unit) or ldapconn.readiness(unit).info is None or (
-                settings.external_join and dcqueue.ext_info(unit) is None):
+        if not dcqueue.dir_present(school) or ldapconn.readiness(school).info is None or (
+                settings.external_join and dcqueue.ext_info(school) is None):
             return  # no domain controller (yet): nothing to ask
         todo = await self._plan(org_id)
         for i in range(0, len(todo), BATCH):
-            outcomes = await asyncio.gather(*(self._provision(d, unit) for d in todo[i:i + BATCH]))
+            outcomes = await asyncio.gather(*(self._provision(d, school) for d in todo[i:i + BATCH]))
             if outcomes.count("timeout") == len(outcomes):
                 # The DC answers none of them: asking for the rest now would only wait for as long.
-                log.warning("domainjoin: the domain controller of %s did not answer; the rest waits for the next pass", unit.slug)
+                log.warning("domainjoin: the domain controller of %s did not answer; the rest waits for the next pass", school.slug)
                 break
 
     async def _sync_leaves(self, org_id: uuid.UUID) -> bool:
         """Bring every row in line with whether its PC must leave the domain (Domain off, or the device is being retired):
         PCs that must leave are started on it; PCs that no longer must are turned back (rejoin). Returns True when the
-        unit has Domain off."""
+        school has Domain off."""
         woken: list[uuid.UUID] = []
         async with db.sessionmaker()() as s:
             org = await s.get(Organization, org_id)
@@ -251,7 +251,7 @@ class DomainJoinService:
                     return True
         return False
 
-    async def _housekeeping(self, org_id: uuid.UUID, unit: Unit) -> None:
+    async def _housekeeping(self, org_id: uuid.UUID, school: School) -> None:
         """Requests a restart interrupted, blobs nobody fetched in time, results nobody waits for."""
         async with db.sessionmaker()() as s:
             # A pass is serialised, so a row still "provisioning" is left over from a stopped server.
@@ -269,7 +269,7 @@ class DomainJoinService:
                 audit(s, device, "domainjoin.expired", {"hostname": device.hostname, "machine_name": row.machine_name},
                       await building_ids_of(s, device))
             await s.commit()
-        await dcqueue.sweep_results(self._inflight, unit=unit)
+        await dcqueue.sweep_results(self._inflight, school=school)
 
     async def _plan(self, org_id: uuid.UUID) -> list[uuid.UUID]:
         """Make rows for the PCs that need one and return the devices to ask the DC about."""
@@ -323,7 +323,7 @@ class DomainJoinService:
 
     @staticmethod
     async def _name_holder(s, device: Device) -> uuid.UUID | None:
-        """Another PC of the unit that holds the domain account named like `device` now, or is being given it: its account
+        """Another PC of the school that holds the domain account named like `device` now, or is being given it: its account
         is in use (or about to be), so it must never be reset and handed to `device` (a PC renamed to another's name).
         A PC that left the domain, or was retired (a dead PC, retired at once with force: it never leaves by itself), no
         longer holds its account: a replacement PC with its name may take it over. That retire is the manager's way out
@@ -345,8 +345,8 @@ class DomainJoinService:
             return None
         return row.computer_sid if row.computer_dn.split(",", 1)[0].upper() == f"CN={name}".upper() else None
 
-    async def _provision(self, device_id: uuid.UUID, unit: Unit | None = None) -> str:
-        """Ask the DC (the queue) of `unit` for one PC's blob. Returns "ok", "failed" or "timeout". Never raises."""
+    async def _provision(self, device_id: uuid.UUID, school: School | None = None) -> str:
+        """Ask the DC (the queue) of `school` for one PC's blob. Returns "ok", "failed" or "timeout". Never raises."""
         claimed: tuple[uuid.UUID, str] | None = None
         try:
             async with db.sessionmaker()() as s:
@@ -391,7 +391,7 @@ class DomainJoinService:
             try:
                 # owner: the DC tags an account it makes with it, so this PC (and no other) can get it again
                 # when the answer is lost (a timeout) and the server never learnt the account's SID.
-                result = await dcqueue.run_job(name, ou_dn, reuse, self._inflight, unit, expect_sid=expect_sid,
+                result = await dcqueue.run_job(name, ou_dn, reuse, self._inflight, school, expect_sid=expect_sid,
                                                owner=str(device_id))
             except dcqueue.JobTimeout as e:
                 await self._failed(device_id, str(e), True)  # it may have made the account anyway

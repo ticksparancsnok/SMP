@@ -74,7 +74,7 @@ def test_card_states():
     assert all(isinstance(v, (int, float, str)) for v in ok.data.values())
 
 
-async def test_report_cli_stores_the_outcome_for_every_unit(org):
+async def test_report_cli_stores_the_outcome_for_every_school(org):
     assert smp("backup", "report").returncode != 0  # needs something to say
     assert smp("backup", "report", "--interval", "monthly").returncode != 0
 
@@ -102,7 +102,7 @@ async def test_report_cli_stores_the_outcome_for_every_unit(org):
 
     from smp.core.models import AuditLog
 
-    async with db.sessionmaker()() as s:  # every report is in the unit's audit log, without the message
+    async with db.sessionmaker()() as s:  # every report is in the school's audit log, without the message
         rows = (await s.execute(select(AuditLog).where(AuditLog.action == "core.backup.report").order_by(AuditLog.id))).scalars().all()
     assert [a.details for a in rows] == [{"interval": "daily"}, {"interval": "daily", "result": "ok", "remote": "failed"},
                                          {"result": "failed"}]

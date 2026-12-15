@@ -36,13 +36,13 @@ from smp.core.config import get_settings
 from smp.core.db import sessionmaker, utcnow
 from smp.core.identity import LDAP_SOURCE
 from smp.core.models import User
-from smp.core.orgs import Unit
+from smp.core.orgs import School
 from smp.core.roles import is_guest
 from smp.modules.directory import ldapconn
 from smp.modules.directory.ldapclient import MODIFY_REPLACE, SCOPE_BASE, Connection, LdapError
 from smp.modules.directory.ldapconn import DirectoryError, encode_password
 from smp.modules.directory.ldapdir import parse_entry, parse_guid, read_pwd_last_set
-from smp.modules.directory.lookup import account_of_user, unit_of_org_id, upn_of
+from smp.modules.directory.lookup import account_of_user, directory_school, upn_of
 from smp.modules.directory.models import KIND_USER, STATE_ACTIVE, DirectoryObject
 from smp.modules.directory.service import directory_lock, ensure_users, external_refused
 
@@ -142,20 +142,20 @@ def _check_guid(conn: Connection, dn: str, guid: str) -> None:
         raise _NoSuchObject
 
 
-def _reset_one(unit: Unit, dn: str, guid: str, password: str, *, must_change: bool, unlock: bool) -> int | None:
+def _reset_one(school: School, dn: str, guid: str, password: str, *, must_change: bool, unlock: bool) -> int | None:
     """Returns pwdLastSet after the reset when the account is not left "must change" (else None)."""
-    with ldapconn.service_connection(unit) as conn:
+    with ldapconn.service_connection(school) as conn:
         _check_guid(conn, dn, guid)
         _reset(conn, dn, password, must_change=must_change, unlock=unlock)
         return None if must_change else read_pwd_last_set(conn, dn)
 
 
-def _reset_many(unit: Unit, items: list[tuple[str, str, str, bool]]) -> list[tuple[DirectoryError | None, int | None]]:
-    """One connection (to the unit's DC) for many accounts (an import; `must_change` False for a guest), each item
+def _reset_many(school: School, items: list[tuple[str, str, str, bool]]) -> list[tuple[DirectoryError | None, int | None]]:
+    """One connection (to the school's DC) for many accounts (an import; `must_change` False for a guest), each item
     (dn, objectGUID, password, must_change): per account the error where it didn't work, else None and pwdLastSet (when
     not "must change")."""
     out: list[tuple[DirectoryError | None, int | None]] = []
-    with ldapconn.service_connection(unit) as conn:
+    with ldapconn.service_connection(school) as conn:
         for dn, guid, password, must_change in items:
             try:
                 _check_guid(conn, dn, guid)
@@ -180,8 +180,8 @@ def filetime_to_datetime(value: int) -> datetime | None:
         return None
 
 
-def _read_set_at(unit: Unit, dn: str, guid: str) -> datetime | None:
-    with ldapconn.service_connection(unit) as conn:
+def _read_set_at(school: School, dn: str, guid: str) -> datetime | None:
+    with ldapconn.service_connection(school) as conn:
         _check_guid(conn, dn, guid)
         value = read_pwd_last_set(conn, dn)
     return filetime_to_datetime(value) if value is not None else None
@@ -192,25 +192,25 @@ async def password_set_at(user: User) -> datetime | None:
     logon, or the user has no account. Raises DirectoryError when the domain can't be asked."""
     async with sessionmaker()() as s:
         found = await account_of_user(s, user)
-        unit = await unit_of_org_id(user.org_id, s)
+        school = await directory_school(s)
     if found is None:
         return None
-    return await asyncio.to_thread(_read_set_at, unit, *found)
+    return await asyncio.to_thread(_read_set_at, school, *found)
 
 
-def _retire_one(unit: Unit, dn: str, guid: str, password: str) -> None:
-    with ldapconn.service_connection(unit) as conn:
+def _retire_one(school: School, dn: str, guid: str, password: str) -> None:
+    with ldapconn.service_connection(school) as conn:
         _check_guid(conn, dn, guid)
         _reset(conn, dn, password, must_change=True, unlock=False)
 
 
-async def retire_expired_otp(unit: Unit, dn: str, guid: str) -> None:
+async def retire_expired_otp(school: School, dn: str, guid: str) -> None:
     """Take away a one-time password that expired: the account gets a random password nobody knows, still "must change at
     next logon", so neither the old login slip nor a password chosen with it at a PC works any more. Called by the sync
     (service.py) under its lock. Raises DirectoryError."""
     from smp.modules.directory.sync import random_password
 
-    await asyncio.to_thread(_retire_one, unit, dn, guid, random_password())
+    await asyncio.to_thread(_retire_one, school, dn, guid, random_password())
 
 
 # --------------------------------------------------------------------------- the account
@@ -262,7 +262,7 @@ async def _record(db, user: User, data: dict) -> None:
 
 async def _reset_account(db, user: User, password: str, *, must_change: bool, unlock: bool) -> None:
     dn, guid = await _account(db, user)
-    unit = await unit_of_org_id(user.org_id, db)
+    school = await directory_school(db)
     guest = is_guest(ra.role for ra in user.roles)
 
     async def reset(dn: str, guid: str) -> None:
@@ -271,7 +271,7 @@ async def _reset_account(db, user: User, password: str, *, must_change: bool, un
         # change would "restore" the old one and record it as SMP's.
         async with directory_lock(user.org_id), sessionmaker()() as s:
             set_at = utcnow()
-            last_set = await asyncio.to_thread(_reset_one, unit, dn, guid, password, must_change=must_change, unlock=unlock)
+            last_set = await asyncio.to_thread(_reset_one, school, dn, guid, password, must_change=must_change, unlock=unlock)
             if guest:
                 await _record_guest_password(s, user, last_set)
             await _record(s, user, {PWD_SET_AT: set_at.isoformat()})
@@ -303,8 +303,8 @@ async def change_password(db, user: User, old: str, new: str) -> None:
     Raises WrongPassword, AccountLocked, PasswordRejected, or another DirectoryError."""
     _refuse_external()
     _check_domain_user(user)
-    unit = await unit_of_org_id(user.org_id, db)
-    match await ldapconn.user_bind_async(upn_of(user, unit), old, unit):
+    school = await directory_school(db)
+    match await ldapconn.user_bind_async(upn_of(user, school), old, school):
         case ldapconn.BIND_OK | ldapconn.BIND_MUST_CHANGE:
             pass
         case ldapconn.BIND_LOCKED:
@@ -347,10 +347,10 @@ async def adopt_users(db, accounts: Sequence[tuple[User, str]]) -> list[tuple[Us
     if not todo:
         return failed
     try:
-        unit = await unit_of_org_id(todo[0][0].org_id, db)
+        school = await directory_school(db)
         async with directory_lock(todo[0][0].org_id):  # not while a sync moves accounts (see the module docstring)
             results = await asyncio.to_thread(
-                _reset_many, unit, [(*accounts_of[str(u.id)], p, not is_guest(ra.role for ra in u.roles)) for u, p in todo])
+                _reset_many, school, [(*accounts_of[str(u.id)], p, not is_guest(ra.role for ra in u.roles)) for u, p in todo])
     except DirectoryError as e:
         return failed + [(u, e) for u, _ in todo]
     for (user, _), (error, last_set) in zip(todo, results, strict=True):

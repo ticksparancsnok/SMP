@@ -63,7 +63,7 @@ async def dashboard(ctx: Ctx = Depends(get_ctx)):
 
 @router.get("/modules")
 async def list_modules(ctx: Ctx = Depends(get_ctx)) -> list[dict[str, Any]]:
-    """Manifests of the modules enabled for this unit. The UI builds its navigation from
+    """Manifests of the modules enabled for the school. The UI builds its navigation from
     ui_routes, filtered by the permissions returned from /auth/me."""
     org = await ctx.get_org()
     return [m.manifest() for m in ctx.registry if module_on(ctx.registry, org, m.name)]
@@ -109,19 +109,19 @@ async def _feature_out(ctx: Ctx, feature: str) -> FeatureOut:
 
 @router.get("/modules/features", response_model=list[FeatureOut])
 async def list_features(ctx: Ctx = Depends(require("core.modules.manage"))):
-    """The switchable features of this unit (only those with a module on this server)."""
+    """The switchable features of the school (only those with a module on this server)."""
     features = dict.fromkeys(m.feature for m in ctx.registry if m.feature)
     return [await _feature_out(ctx, f) for f in features]
 
 
-# The path parameter is called `name`, like the module name of /modules/{name}/settings, which tests/test_unit_isolation.py
-# treats as install-wide (the same in every unit): a feature is not a per-unit object either.
+# The path parameter is called `name`, like the module name of /modules/{name}/settings: a feature is not a per-school
+# object.
 @router.put("/modules/features/{name}", response_model=FeatureToggleOut)
 async def toggle_feature(name: str, body: FeatureToggleIn, ctx: Ctx = Depends(require("core.modules.manage"))):
-    """Switch a feature on or off for the caller's own unit. Off: its modules look absent (routes 404
+    """Switch a feature on or off for the school. Off: its modules look absent (routes 404
     `module.disabled`, no permissions, nav, policies or agent config); the data stays."""
     feature = name
-    # The unit's row is locked until the commit and read again: switches running in parallel are made one after the
+    # The school's row is locked until the commit and read again: switches running in parallel are made one after the
     # other, each checked (needs, needed by) against the other's result, instead of one undoing the other.
     org = (await ctx.db.execute(
         select(Organization).where(Organization.id == ctx.org_id).with_for_update().execution_options(populate_existing=True)
@@ -133,7 +133,7 @@ async def toggle_feature(name: str, body: FeatureToggleIn, ctx: Ctx = Depends(re
         ctx.emit("core.modules.changed", {"org_id": str(org.id), "feature": feature})
         # Before the commit, whose event publishing awaits: a watcher pass running meanwhile must not announce it again.
         # (A failed commit leaves the watcher believing in a switch that didn't happen: one spurious announcement.)
-        note_switch(org.id, feature, body.enabled)
+        note_switch(feature, body.enabled)
         await ctx.commit()
     return FeatureToggleOut(**(await _feature_out(ctx, feature)).model_dump(), details=details)
 
@@ -151,7 +151,7 @@ async def _settings_model(ctx: Ctx, name: str):
 
 def settings_access(core_perm: str):
     """Dependency: core.settings.read/write, or the module's own settings_permission (it only ever
-    reaches the caller's unit: settings are stored per ctx.org_id). Unknown module: 404 as before."""
+    reaches the school: settings are stored per ctx.org_id). Unknown module: 404 as before."""
 
     async def dep(name: str, ctx: Ctx = Depends(get_ctx)) -> Ctx:
         mod = ctx.registry.get(name)
@@ -167,7 +167,7 @@ def settings_access(core_perm: str):
 async def get_module_settings(name: str, ctx: Ctx = Depends(settings_access("core.settings.read"))) -> dict[str, Any]:
     await _settings_model(ctx, name)
     data = (await ctx.settings(name)).model_dump(mode="json")
-    if name == "core":  # the school's name lives in the unit itself (Organization.name); the stored copy may lag
+    if name == "core":  # the school's name lives in the school itself (Organization.name); the stored copy may lag
         data["school_name"] = (await ctx.get_org()).name
     return data
 
@@ -182,7 +182,7 @@ async def put_module_settings(
     assert mod is not None  # _settings_model answered 404 for an unknown module
     row = await ctx.db.get(ModuleSetting, (ctx.org_id, name))
     stored = dict(row.data or {}) if row is not None else {}
-    if name == "core":  # the school's name is the unit's own (below): the stored copy may lag
+    if name == "core":  # the school's name is the school's own (below): the stored copy may lag
         stored.pop("school_name", None)
     body = {**stored, **body}
     await mod.validate_settings(ctx.db, ctx.org_id, body)
@@ -193,7 +193,7 @@ async def put_module_settings(
     if row is None:
         row = ModuleSetting(org_id=ctx.org_id, module=name)
         ctx.db.add(row)
-    if name == "core":  # saving the school name renames this unit (and only this one); left out = unchanged
+    if name == "core":  # saving the school name renames the school; left out = unchanged
         org = await ctx.get_org()
         new_name = str(body["school_name"]).strip() if "school_name" in body else org.name
         data["school_name"] = new_name
@@ -271,7 +271,7 @@ async def create_token(body: TokenIn, ctx: Ctx = Depends(require("core.tokens.ma
 @router.delete("/tokens/{token_id}", status_code=204)
 async def revoke_token(token_id: uuid.UUID, ctx: Ctx = Depends(require("core.tokens.manage"))):
     t = await ctx.get(ApiToken, token_id)
-    # Below an admin, only tokens that hold nothing the caller lacks (a unit manager
+    # Below an admin, only tokens that hold nothing the caller lacks (a school manager
     # must not be able to disable an admin's token).
     p = ctx.principal
     assert p is not None

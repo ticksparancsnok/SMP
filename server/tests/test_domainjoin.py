@@ -93,7 +93,7 @@ async def dc(tmp_path, monkeypatch, app):
     jobs = tmp_path / "dc-jobs"
     fake = FakeDC(jobs)
     monkeypatch.setenv("SMP_AD_JOBS_DIR", str(jobs))
-    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("ok", INFO))
+    monkeypatch.setattr(ldapconn, "readiness", lambda school=None: Readiness("ok", INFO))
     monkeypatch.setattr(dcqueue, "POLL_S", 0.02)
     monkeypatch.setattr(dcqueue, "TIMEOUT_S", 5.0)
     fake.ou_calls = []
@@ -248,11 +248,11 @@ async def test_nothing_without_a_policy_a_dc_or_a_ready_directory(app, admin, dc
     assert await row_of(device_id) is None and dc.seen == [] and await section(app, agent) is None  # no policy
 
     await switch(admin, "org")
-    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("not_configured", detail="SMP_AD_DOMAIN is not set"))
+    monkeypatch.setattr(ldapconn, "readiness", lambda school=None: Readiness("not_configured", detail="SMP_AD_DOMAIN is not set"))
     await settle(app)
     assert await row_of(device_id) is None and dc.seen == [] and await section(app, agent) is None  # no domain
 
-    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("ok", INFO))
+    monkeypatch.setattr(ldapconn, "readiness", lambda school=None: Readiness("ok", INFO))
     monkeypatch.setenv("SMP_AD_JOBS_DIR", str(dc.jobs / "missing"))
     await settle(app)
     assert await row_of(device_id) is None and dc.seen == []  # no DC queue on this install
@@ -573,9 +573,9 @@ async def test_section_absent_when_off_pending_or_retired(app, admin, monkeypatc
     agent, device_id = await pc(app, admin, hostname="SECTION2")
     a = await switch(admin, "org")
     assert await section(app, agent) is not None
-    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("dc_not_ready", detail="no info.json"))
+    monkeypatch.setattr(ldapconn, "readiness", lambda school=None: Readiness("dc_not_ready", detail="no info.json"))
     assert await section(app, agent) is None  # the directory is not ready
-    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("ok", INFO))
+    monkeypatch.setattr(ldapconn, "readiness", lambda school=None: Readiness("ok", INFO))
     async with db.sessionmaker()() as s:
         device = await s.get(Device, uuid.UUID(device_id))
         assert device is not None
@@ -596,7 +596,7 @@ async def test_netbios_falls_back_to_the_domain_label(app, admin, monkeypatch):
     agent, _ = await pc(app, admin, hostname="SECTION3")
     await switch(admin, "org")
     from dataclasses import replace
-    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("ok", replace(INFO, netbios="", domain="school.example.org")))
+    monkeypatch.setattr(ldapconn, "readiness", lambda school=None: Readiness("ok", replace(INFO, netbios="", domain="school.example.org")))
     s = await section(app, agent)
     assert s is not None
     assert s["netbios"] == "SCHOOL" and s["domain"] == "school.example.org"
@@ -848,7 +848,7 @@ async def test_retry_permission_and_scope(app, admin, dc):
 
     async with login_scoped(app, "mgr-a", [{"role": "manager", "building_id": ba}]) as mgr:
         assert (await mgr.post(url(in_b))).status_code == 404  # another building's: it is not there for them
-        assert (await mgr.post(url(nowhere))).status_code == 404  # unit level: needs an org-wide grant
+        assert (await mgr.post(url(nowhere))).status_code == 404  # school level: needs an org-wide grant
         assert (await mgr.post(url(uuid.uuid4()))).status_code == 404
         r = await mgr.post(url(in_a))
         assert r.status_code == 200, r.text

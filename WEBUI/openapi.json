@@ -7,7 +7,7 @@
    "name": "AGPL-3.0-or-later",
    "identifier": "AGPL-3.0-or-later"
   },
-  "version": "1.1.3 D"
+  "version": "1.1.4 C"
  },
  "paths": {
   "/api/v1/auth/login": {
@@ -555,7 +555,7 @@
      "users"
     ],
     "summary": "Import Users",
-    "description": "Create students from an .xlsx (body = the raw file). Each gets their own\none-time password (download them with GET /users/credentials.xlsx) and must choose\na password at first login; usernames that already exist are skipped. Any invalid\nrow rejects the whole file (422, detail = ImportResult). With dry_run=true nothing\nis written: use it to preview.\n\nWhere the students go: a manager's import always goes to their own building(s)\n(`building_ids` may name a subset); an admin's or unit manager's goes to the given\n`building_ids` (repeat the parameter), or school-wide when there are none. Classes\nthe file creates belong to the same buildings.",
+    "description": "Create students from an .xlsx (body = the raw file). Each gets their own\none-time password (download them with GET /users/credentials.xlsx) and must choose\na password at first login; usernames that already exist are skipped. Any invalid\nrow rejects the whole file (422, detail = ImportResult). With dry_run=true nothing\nis written: use it to preview.\n\nWhere the students go: a manager's import always goes to their own building(s)\n(`building_ids` may name a subset); an admin's or school manager's goes to the given\n`building_ids` (repeat the parameter), or school-wide when there are none. Classes\nthe file creates belong to the same buildings.",
     "operationId": "import_users_api_v1_users_import_post",
     "parameters": [
      {
@@ -1269,7 +1269,7 @@
      "groups"
     ],
     "summary": "Set Teachers",
-    "description": "Replace the group's class teachers. Only users holding a role that includes the\nteacher's powers qualify (teacher, manager, unit manager). Class teachers can issue\nnew one-time passwords to the group's students. A manager can only name users they\ncan see, and teachers they can't see stay.",
+    "description": "Replace the group's class teachers. Only users holding a role that includes the\nteacher's powers qualify (teacher, manager, school manager). Class teachers can issue\nnew one-time passwords to the group's students. A manager can only name users they\ncan see, and teachers they can't see stay.",
     "operationId": "set_teachers_api_v1_groups__group_id__teachers_put",
     "parameters": [
      {
@@ -2910,7 +2910,7 @@
      "platform"
     ],
     "summary": "List Modules",
-    "description": "Manifests of the modules enabled for this unit. The UI builds its navigation from\nui_routes, filtered by the permissions returned from /auth/me.",
+    "description": "Manifests of the modules enabled for the school. The UI builds its navigation from\nui_routes, filtered by the permissions returned from /auth/me.",
     "operationId": "list_modules_api_v1_modules_get",
     "responses": {
      "200": {
@@ -2937,7 +2937,7 @@
      "platform"
     ],
     "summary": "List Features",
-    "description": "The switchable features of this unit (only those with a module on this server).",
+    "description": "The switchable features of the school (only those with a module on this server).",
     "operationId": "list_features_api_v1_modules_features_get",
     "responses": {
      "200": {
@@ -2963,7 +2963,7 @@
      "platform"
     ],
     "summary": "Toggle Feature",
-    "description": "Switch a feature on or off for the caller's own unit. Off: its modules look absent (routes 404\n`module.disabled`, no permissions, nav, policies or agent config); the data stays.",
+    "description": "Switch a feature on or off for the school. Off: its modules look absent (routes 404\n`module.disabled`, no permissions, nav, policies or agent config); the data stays.",
     "operationId": "toggle_feature_api_v1_modules_features__name__put",
     "parameters": [
      {
@@ -4728,7 +4728,7 @@
      "agent"
     ],
     "summary": "Dc Settings",
-    "description": "Whether the unit's domain controller has applied the \"Repair the agent at boot\" setting (Settings, agent card).",
+    "description": "Whether the school's domain controller has applied the \"Repair the agent at boot\" setting (Settings, agent card).",
     "operationId": "dc_settings_api_v1_agent_dc_settings_get",
     "responses": {
      "200": {

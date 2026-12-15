@@ -47,7 +47,7 @@ def test_compose_fallbacks_are_the_servers_defaults() -> None:
 # Documented in server/README.md but on purpose not passed by docker-compose.yml: the README says so.
 NOT_IN_DOCKER = {
     "SMP_DB_ECHO",  # logs every statement with its values: debugging only
-    "SMP_DEFAULT_ORG",  # the CLI's unit before any exists; `smp bootstrap` names it
+    "SMP_DEFAULT_ORG",  # the CLI's school before any exists; `smp bootstrap` names it
     "SMP_CORS_ORIGINS",  # the bundled nginx serves the UI and the API from one origin
     "SMP_SESSION_COOKIE_NAME",
 }

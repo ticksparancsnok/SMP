@@ -342,7 +342,7 @@ write_status() {
 apply_peers() {
     f=$1
     if jq -e 'type == "object" and has("units")' "$f" > /dev/null 2>&1; then
-        reason="peers.json v2 (several units) is not supported any more: this gateway serves one school"
+        reason="peers.json v2 (several schools) is not supported any more: this gateway serves one school"
         return 1
     fi
     jq -e '

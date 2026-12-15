@@ -50,7 +50,7 @@ async def test_scan_skips_a_switch_the_web_route_announced(app, org):
     registry, bus = app.state.registry, Bus()
     await features.scan(registry, bus, first=True)
     await cli_switch(registry, org.id, "shortlinks", False)
-    features.note_switch(org.id, "shortlinks", False)  # what platform.py does for its own switch
+    features.note_switch("shortlinks", False)  # what platform.py does for its own switch
     assert await features.scan(registry, bus) == 0
 
 

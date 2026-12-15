@@ -189,15 +189,15 @@ async def test_managers_cannot_upload_or_change_packages_unit_managers_can(app, 
         assert (await manager.patch(f"/api/v1/software/packages/{package['id']}", json={"name": "x"})).status_code == 403
         assert (await manager.delete(f"/api/v1/software/packages/{package['id']}")).status_code == 403
         assert (await manager.get("/api/v1/software/packages")).status_code == 200  # they can read them
-    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as unit:
-        mine = await make_package(unit, content=b"MZ" + b"\x01" * 3000, file_name="tool.exe",
+    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as school_mgr:
+        mine = await make_package(school_mgr, content=b"MZ" + b"\x01" * 3000, file_name="tool.exe",
                                   detection={"type": "file", "path": "C:\\tool.exe"})
-        assert (await unit.patch(f"/api/v1/software/packages/{mine['id']}", json={"name": "Tool 2"})).status_code == 200
-        school = await assign(unit, mine, "org")
+        assert (await school_mgr.patch(f"/api/v1/software/packages/{mine['id']}", json={"name": "Tool 2"})).status_code == 200
+        school = await assign(school_mgr, mine, "org")
         assert school.status_code == 201  # school-wide too
-        assert (await assign(unit, mine, "building", b1)).status_code == 201
-        assert (await unit.delete(f"/api/v1/software/packages/{mine['id']}")).status_code == 409  # still assigned
-        assert (await unit.delete(f"/api/v1/software/assignments/{school.json()['id']}")).status_code == 204
+        assert (await assign(school_mgr, mine, "building", b1)).status_code == 201
+        assert (await school_mgr.delete(f"/api/v1/software/packages/{mine['id']}")).status_code == 409  # still assigned
+        assert (await school_mgr.delete(f"/api/v1/software/assignments/{school.json()['id']}")).status_code == 204
 
 
 async def test_assignment_lists_hide_other_buildings(app, admin, software_dir):
@@ -225,8 +225,8 @@ async def test_assignment_lists_hide_other_buildings(app, admin, software_dir):
     async with login_scoped(app, "teacher1", [{"role": "teacher", "building_id": b1}]) as teacher:
         assert len((await teacher.get(url)).json()) == 4
         assert (await assign(teacher, package, "building", b1)).status_code == 403
-    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as unit:
-        assert len((await unit.get(url)).json()) == 7
+    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as school_mgr:
+        assert len((await school_mgr.get(url)).json()) == 7
 
 
 async def test_managers_see_the_status_of_their_buildings_computers_only(app, admin, software_dir):
@@ -340,11 +340,11 @@ async def test_unit_managers_handle_every_request_without_choosing_a_room(app, a
     one, two = new_agent(app, "PC-ONE"), new_agent(app, "PC-TWO")
     await join(one, "Main")
     await join(two)
-    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as unit:
-        assert {r["hostname"] for r in (await unit.get(REQUESTS)).json()} == {"PC-ONE", "PC-TWO"}
-        assert (await approve_as(unit, two, room_mode="fixed")).status_code == 200  # no room needed
-        (req,) = (await unit.get(REQUESTS)).json()
-        assert (await unit.post(f"{REQUESTS}/{req['id']}/reject")).status_code == 204
+    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as school_mgr:
+        assert {r["hostname"] for r in (await school_mgr.get(REQUESTS)).json()} == {"PC-ONE", "PC-TWO"}
+        assert (await approve_as(school_mgr, two, room_mode="fixed")).status_code == 200  # no room needed
+        (req,) = (await school_mgr.get(REQUESTS)).json()
+        assert (await school_mgr.post(f"{REQUESTS}/{req['id']}/reject")).status_code == 204
 
 
 async def test_managers_take_over_and_reset_only_their_buildings_computers(app, admin):
@@ -431,9 +431,9 @@ async def test_the_install_command_for_admins_has_an_optional_building(app, admi
     r = await admin.get("/api/v1/agent/install-command", params={"building_id": b1})
     assert r.json()["command"] == f"smp-agent.exe install --server http://test --building {b1}"
     assert (await admin.get("/api/v1/agent/install-command", params={"building_id": str(uuid.uuid4())})).status_code == 404
-    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as unit:
-        assert (await unit.get("/api/v1/agent/install-command")).json()["building_id"] is None
-        assert (await unit.get("/api/v1/agent/install-command", params={"building_id": b1})).status_code == 200
+    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as school_mgr:
+        assert (await school_mgr.get("/api/v1/agent/install-command")).json()["building_id"] is None
+        assert (await school_mgr.get("/api/v1/agent/install-command", params={"building_id": b1})).status_code == 200
 
 
 async def test_the_install_command_uses_the_host_the_request_came_to(app, admin):
