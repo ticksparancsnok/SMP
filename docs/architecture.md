@@ -72,7 +72,7 @@ assignment of one of them to a user or a group would reach nobody: the API refus
 This gives you:
 - **Default policy**: org assignment, priority 0.
 - **Lesson-time policy**: room assignment + schedule.
-- **Exam mode**: room assignments for several kinds (dns + classroom) with `priority: 100`, `ends_at`, and the same `label`. Room-scoped teachers are allowed to create these for their own rooms.
+- **Exam mode**: room assignments for `dns` policies with `priority: 100`, `ends_at`, and the same `label`. Room-scoped teachers are allowed to create these for their own rooms. Housekeeping deletes an assignment one day after its `ends_at` (audited as `core.policy.unassign`).
 - **Building policy**: a building assignment covers every room of that building; a building's manager can set one without touching the rest of the school.
 
 `PolicyAssignment.target_id` points at different tables, so it has no foreign key. Deleting a building, room, device, group or user therefore removes the assignments that target it in the same transaction (`remove_assignments_for()`). A schedule that assignments still use can't be deleted (409), because removing it would silently turn "only during lessons" into "always". Deleting a policy removes its assignments one by one, each audited (`core.policy.unassign`, reason `policy deleted`) with the buildings of its target, so the managers of those buildings see it; the `core.policy.delete` entry counts them (`removed_assignments`).

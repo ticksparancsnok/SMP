@@ -21,7 +21,19 @@ from sqlalchemy.exc import DBAPIError
 from smp.core import db, housekeeping
 from smp.core.api import users as users_api
 from smp.core.inputs import contains_pattern, name_key
-from smp.core.models import AuditLog, AuthSession, Device, ModuleSetting, Organization, Role, RoleAssignment, User
+from smp.core.models import (
+    AuditLog,
+    AuthSession,
+    Device,
+    ModuleSetting,
+    Organization,
+    Policy,
+    PolicyAssignment,
+    Role,
+    RoleAssignment,
+    TargetType,
+    User,
+)
 from smp.core.passwords import password_problem
 from smp.core.xlsx_users import HEADERS, XLSX_MIME, read_users
 from tests.conftest import login_scoped, make_building
@@ -320,7 +332,7 @@ async def test_housekeeping_purges_expired_sessions_and_old_audit_rows(org, admi
         s.add(AuditLog(org_id=org.id, actor_type="system", action="core.test.old", at=now - timedelta(days=31)))
         s.add(AuditLog(org_id=org.id, actor_type="system", action="core.test.new", at=now - timedelta(days=29)))
         await s.commit()
-    sessions, audit = await housekeeping.purge(now)
+    sessions, _, audit = await housekeeping.purge(now)
     assert sessions >= 1 and audit == 1
     assert await audit_rows("core.test.old") == []
     assert len(await audit_rows("core.test.new")) == 1
@@ -328,6 +340,32 @@ async def test_housekeeping_purges_expired_sessions_and_old_audit_rows(org, admi
     async with db.sessionmaker()() as s:
         with pytest.raises(DBAPIError):  # outside the job the log stays append-only
             await s.execute(text("DELETE FROM audit_log"))
+
+
+async def test_housekeeping_deletes_policy_assignments_a_day_after_they_end(org):
+    now = datetime.now(UTC)
+    building_id, (room_id,) = await make_building("Main", ["A1"])
+    async with db.sessionmaker()() as s:
+        policy = Policy(org_id=org.id, kind="dns", name="Exam", data={})
+        s.add(policy)
+        await s.flush()
+        for label, ends_at in (("old", now - timedelta(hours=25)), ("recent", now - timedelta(hours=1)), ("open", None)):
+            s.add(
+                PolicyAssignment(
+                    org_id=org.id, policy_id=policy.id, target_type=TargetType.ROOM, target_id=uuid.UUID(room_id),
+                    label=label, ends_at=ends_at,
+                )
+            )
+        await s.commit()
+    assert (await housekeeping.purge(now))[1] == 1
+    async with db.sessionmaker()() as s:
+        left = set((await s.execute(select(PolicyAssignment.label))).scalars())
+    assert left == {"recent", "open"}
+    (row,) = await audit_rows("core.policy.unassign")
+    assert row.actor_name == "housekeeping" and row.details["expired"] is True and row.details["label"] == "old"
+    assert row.building_ids == [uuid.UUID(building_id)]
+    assert (await housekeeping.purge(now))[1] == 0  # nothing left to delete, nothing audited twice
+    assert len(await audit_rows("core.policy.unassign")) == 1
 
 
 def test_retention_days_falls_back_to_the_default():

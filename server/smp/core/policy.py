@@ -31,7 +31,9 @@ from sqlalchemy.orm import contains_eager
 from smp.core.context import Ctx, Principal
 from smp.core.db import utcnow
 from smp.core.models import (
+    Building,
     Device,
+    Group,
     GroupBuilding,
     GroupMember,
     Organization,
@@ -41,7 +43,16 @@ from smp.core.models import (
     Room,
     Schedule,
     TargetType,
+    User,
 )
+
+TARGET_MODELS = {
+    TargetType.BUILDING: Building,
+    TargetType.ROOM: Room,
+    TargetType.GROUP: Group,
+    TargetType.DEVICE: Device,
+    TargetType.USER: User,
+}
 
 SPECIFICITY = {
     TargetType.ORG: 0,
@@ -296,3 +307,30 @@ async def remove_assignments_for(ctx: Ctx, target_type: TargetType, target_id: u
     )
     assert isinstance(result, CursorResult)  # what a DELETE statement returns
     return result.rowcount or 0
+
+
+async def assignment_buildings(db: AsyncSession, target_type: TargetType, obj: Any) -> list[uuid.UUID] | None:
+    """The buildings an assignment is about (so their managers see it in the audit
+    log): the target's building(s); None (org-level entry) for the org or when unknown."""
+    if obj is None:
+        return None
+    ids: set[uuid.UUID | None] = set()
+    if target_type == TargetType.BUILDING:
+        ids.add(obj.id)
+    elif target_type == TargetType.ROOM:
+        ids.add(obj.building_id)
+    elif target_type == TargetType.DEVICE:
+        if obj.room_id is not None:
+            ids.add(await db.scalar(select(Room.building_id).where(Room.id == obj.room_id)))
+    elif target_type == TargetType.GROUP:
+        ids.update(await db.scalars(select(GroupBuilding.building_id).where(GroupBuilding.group_id == obj.id)))
+    elif target_type == TargetType.USER:
+        rows = await db.execute(
+            select(RoleAssignment.building_id, Room.building_id)
+            .outerjoin(Room, Room.id == RoleAssignment.room_id)
+            .where(RoleAssignment.user_id == obj.id)
+        )
+        for direct, via_room in rows:
+            ids.update((direct, via_room))
+    found = sorted(i for i in ids if i is not None)
+    return found or None
