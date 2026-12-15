@@ -24,7 +24,7 @@ through a WebSocket between browser and server; the PC sends frames and fetches 
 input with signed HTTP requests (remote.py, api.py). Sessions live in memory and end
 with the WebSocket. A locked PC can't be controlled, and locking ends control.
 
-Staff sessions (Phase S, staff_session.py): with the setting `staff_exemption` on, a PC
+Staff sessions (staff_session.py): with the setting `staff_exemption` on, a PC
 where a staff member is logged in (`device.staff_session`, set from the heartbeat) gets
 no lock, no monitoring and no remote control; room locks skip it and stay stored for
 its other users. Off by default. The decision is the directory module's (directory/staff.py):
@@ -269,7 +269,7 @@ class ClassroomModule(Module):
     async def close_sessions(self, org_id: uuid.UUID) -> None:
         """Monitoring was switched off for a unit: end its live watches and remote control sessions at once (the
         control WebSocket notices and audits its own end). The PCs drop their lock and capture with their config, and
-        the saved locks are deleted, so switching Monitoring on again locks nobody (decision D-L2)."""
+        the saved locks are deleted, so switching Monitoring on again locks nobody."""
         from sqlalchemy import delete
 
         from smp.core import db as database

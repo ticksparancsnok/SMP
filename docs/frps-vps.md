@@ -73,7 +73,7 @@ auth.tokenSource.file.path = "/etc/frp/token"
 
 # Remote TCP/UDP ports a client may open. The HTTPS route needs none, so only a
 # port the firewall does not open is listed (whether an empty list would mean
-# "none" is unverified). For the WireGuard phase, see "Later phases".
+# "none" is unverified). For the device tunnel's WireGuard port, see "The device tunnel's UDP port".
 allowPorts = [
   { single = 7001 },
 ]
@@ -225,9 +225,9 @@ Also: SSH with keys only (`PasswordAuthentication no`), automatic security updat
 
 `auth.token` is the only key to the VPS: a client holding it can register any hostname while the school's own `frpc` is not connected (it still could not read the traffic or present a valid certificate, but it could break the route). Keep the token in `.env` and `/etc/frp/token` only and rotate it if it leaks (see "Operating it").
 
-## Later phases (not needed now)
+## The device tunnel's UDP port (not needed now)
 
-Phase 4 of the domain/tunnel plan (the device tunnel, WireGuard; see `docs/tunnel-gateway.md`) needs one public **UDP** port, and only for PCs outside the school's network. It is optional: leave it out and the tunnel works inside the school only. To offer it:
+The device tunnel (WireGuard; see `docs/tunnel-gateway.md`) needs one public **UDP** port, and only for PCs outside the school's network. It is optional: leave it out and the tunnel works inside the school only. To offer it:
 
 - Pick one UDP port (for example 7002; any free port you allow) and put it into the school's `.env` as `SMP_WG_PUBLIC_UDP_PORT=7002`. With the compose profiles `frp` and `tunnel` enabled, `frpc` then registers a second proxy (`type = "udp"`, `remotePort` = that value) that forwards the VPS's UDP port to the `wg` gateway. Empty (the default) registers nothing.
 - On the VPS add exactly that port to `allowPorts` (`{ single = 7002 }`, or a small range), restart `frps`, and allow it **as UDP** in both firewalls (the provider's and the instance's), e.g. `ufw allow 7002/udp`. Nothing else changes: do not open a wider range than you use.
@@ -283,7 +283,7 @@ Do this from a machine **outside the school and not the VPS**, before you change
 5. **The real client address reaches SMP.** From that outside machine, make one failed sign-in on the portal (`--resolve` as above, or the browser). In SMP, open the audit log as an administrator and find the `core.auth.login_failed` entry: its address (the `ip` of the entry) must be the outside machine's public address, not the VPS's and not a `172.x` docker address. If you see the VPS or docker address, the PROXY-protocol path is not working: don't switch real users.
 6. **From inside the school** the same sign-in appears with the PC's LAN address (the LAN listener on 443 is separate and never trusts a PROXY header).
 
-Only after these pass, point the public hostname's DNS record (DNS only) at the VPS. Moving an existing deployment that already uses a Cloudflare tunnel is a separate procedure, planned for later in the roadmap (`docs/plans/domain-tunnel-roadmap.md`, section 10); don't do it from this page, and never serve a self-signed certificate on a hostname that PC agents already pinned.
+Only after these pass, point the public hostname's DNS record (DNS only) at the VPS. If the PCs already reach SMP under this hostname another way (for example a Cloudflare tunnel), don't move the record from this page: the agents pinned that route's certificate. Never serve a self-signed certificate on a hostname that PC agents already pinned.
 
 ## Operating it
 

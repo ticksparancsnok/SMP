@@ -1,248 +1,149 @@
 # 3. Online mode
 
-In online mode, **every PC and every person reaches SMP over the internet**, through a
-small public server (the VPS). Nothing depends on the school's own network. This page
-shows what runs, how a request travels, and what happens day to day.
+*Part of the [SMP software chart](README.md). Words like **VPS**, **public route** and
+**tunnel** are explained there.*
 
-Read the [component overview](README.md) first if a name below is new. The other modes:
-[1. Local](1-local-mode.md) and [2. Hybrid](2-hybrid-mode.md).
+In online mode, **every PC and every person reaches SMP over the internet**, through a small
+public server (the **VPS**). Nothing depends on the school's own network.
 
-## When to choose online mode
+## When to choose it
 
-- SMP runs **away from the school**: for example, on a server in a data centre, not
-  in the school building.
-- The PCs are **mostly off-site** (home, other buildings), so a school network is not
-  the place they usually are.
-- You do not want SMP to depend on anything at the school: no server room, no router
-  settings.
+- SMP runs **away from the school**, for example on a server in a data centre.
+- The PCs are **mostly off-site** (home, other buildings).
+- You want nothing at the school: no server room, no router settings.
 
-If most PCs sit on the school network, [hybrid mode](2-hybrid-mode.md) keeps them on
-the fast local path and uses the internet only as a fallback.
+Most PCs on the school network? Use [hybrid mode](2-hybrid-mode.md). Everything in the
+building? Use [local mode](1-local-mode.md).
 
-## The picture: one school
+## The picture
+
+The numbers match the steps in
+[The public route](#the-public-route-step-by-step).
 
 ![Online mode with one school: PCs and browsers anywhere, the VPS, and the SMP host](../images/online-single-unit.svg)
 
-The numbered circles match the steps in [The public route](#the-public-route-step-by-step).
-
 ## What runs
 
-| Where | What | Role in online mode |
-|---|---|---|
-| Each PC | **smp-agent.exe** (SMP), with ⚠️ **Third-party** boringtun and Wintun | Reaches SMP by its public name. Signs every request with the PC's own key. Filters DNS itself. Opens the tunnel when it needs the domain. |
-| VPS | ⚠️ **Third-party** `frps` | The public front door. Takes connections on the internet and hands them to the SMP host **without opening them**. |
-| SMP host | ⚠️ **Third-party** `frpc` | Dials **out** to the VPS and carries the public traffic back in. Not used with the [direct route](#without-a-vps-the-direct-route). |
-| SMP host | ⚠️ **Third-party** `nginx` (SMP's configuration) | Ends HTTPS with your certificate. Only web entry. |
-| SMP host | **server** (SMP) | Rules, users, devices, audit log, web UI. |
-| SMP host | ⚠️ **Third-party** `db` (PostgreSQL) | All of SMP's data. |
-| SMP host | **dns-sinkhole** (SMP plugin on ⚠️ **third-party** CoreDNS) | Holds the block lists. In online mode it is reached by the tunnel and DNS over HTTPS, not from a school network. |
-| SMP host | **wg** (SMP scripts around ⚠️ **third-party** kernel WireGuard) | Ends the PCs' tunnels. Lets a PC reach only the domain controller and DNS. |
-| SMP host | ⚠️ **Third-party** `samba-dc` (Samba AD, chrony), SMP's setup scripts | The Windows domain, if the school uses one. |
-| SMP host | ⚠️ **Third-party** `acme` (lego) | Gets and renews the Let's Encrypt certificate (if you chose it). |
-| Internet | ⚠️ **Third-party** Let's Encrypt and Cloudflare DNS | Issue the certificate and hold your DNS names. |
+| Where | What | Third-party | Job |
+|---|---|---|---|
+| Each PC | **smp-agent.exe** | ✗ | Reaches SMP by its public name, signs every request with its own key, filters DNS itself. |
+| VPS | `frps` | ✓ frp | The public front door. Hands connections to the SMP host without opening them. |
+| SMP host | `frpc` | ✓ frp | Dials **out** to the VPS and carries public traffic back in. |
+| SMP host | `nginx` | ✓ nginx | Ends HTTPS with your certificate. The only web entry. |
+| SMP host | **server** | ✗ | Rules, users, devices, audit log, web UI. |
+| SMP host | `db` | ✓ PostgreSQL | All of SMP's data. |
+| SMP host | **dns-sinkhole** | ✓ CoreDNS + SMP plugin | Holds the block lists. PCs reach it by tunnel or DNS over HTTPS. |
+| SMP host | **wg** | ✓ WireGuard + SMP scripts | Ends the PCs' tunnels. PCs reach only the domain controller and DNS. |
+| SMP host | `samba-dc` | ✓ Samba AD + SMP scripts | The Windows domain, if you use one. |
+| SMP host | `acme` | ✓ lego | Gets and renews the Let's Encrypt certificate, if chosen. |
 
 ## The public route, step by step
 
-This is the way every request takes, from a browser or a PC to the server.
+1. **The VPS accepts the connection** on port 443. `frps` reads only the name asked for.
+2. **`frps` passes it on**, still encrypted, down the link `frpc` opened from the SMP host
+   (port 7000, shared token).
+3. **`frpc` hands it to nginx** on an internal port that is never published. The visitor's
+   real address is kept for login limits and the audit log.
+4. **nginx ends HTTPS** with your certificate and passes the request to the server.
 
-1. **The VPS accepts the connection.** The PC or browser connects to the VPS on port 443.
-   `frps` looks at the name it asked for (the "SNI") and picks the right school.
-2. **`frps` passes it on.** It sends the still-encrypted bytes down the link that `frpc`
-   opened from the SMP host to the VPS (port 7000, protected by a shared token).
-3. **`frpc` hands it to nginx.** It uses an internal port (8443) that is never published
-   outside the host. It adds the client's real address, so SMP's login limits and audit
-   log see the real person, not the VPS.
-4. **nginx ends HTTPS** with your certificate and gives the plain request to the server
-   (port 8000, also internal).
-
-The VPS firewall opens only: 22 (your admin address), 7000/tcp, 443/tcp, and one UDP port
-for the tunnel. There is no port 80.
+VPS firewall: SSH (22, only from you), 7000/tcp, 443/tcp, and one UDP port for the tunnel.
+No port 80.
 
 ### Without a VPS: the direct route
 
-frp is not required. If the SMP host can be reached from the internet by itself (a
-public IP address of its own, or a router forwarding ports to it), answer `direct` to
-the installer's "Public route" question (`SMP_PUBLIC_ROUTE=direct`):
+Skip this if you use a VPS. It is for a host reachable from the internet by itself (its own public
+IP, or a router that forwards ports to it).
 
-1. The public hostname's DNS record points at the host's own public address.
-2. Only TCP 443 and, for the tunnel, the WireGuard UDP port (51820 by default) are
-   forwarded or opened. **Never ports 53 or 80.**
-3. Connections arrive at nginx's normal port 443. `frpc` doesn't run, there is no
-   separate 8443 listener, and the `SMP_FRP_*` settings are ignored.
+1. Answer `direct` to the installer's "Public route" question.
+2. Point the public hostname's DNS record at the host's public address.
+3. Open or forward **only** TCP 443 (and UDP 51820 for the tunnel). **Never port 53 or 80.**
 
-Steps 1 to 3 above then collapse into one: the client connects straight to nginx. The
-rest of this page is unchanged, except that wherever it says "the VPS", read "the host's
-internet connection".
+`frpc` does not run. Everything else stays the same. Where it says "the VPS", read "the
+host's internet connection".
 
-## Setting it up (the short version)
+## Setting it up
 
-`install.sh` asks "Access mode" and you answer **online**. It then asks for:
+Answer **online** to "Access mode". Set up the VPS first: [docs/frps-vps.md](../../docs/frps-vps.md).
 
 | Question | What to give |
 |---|---|
-| Public hostname | The name people and PCs will use. Its DNS record must be **"DNS only"** and point at the VPS. Never put it behind Cloudflare's proxy (the orange cloud): that would end HTTPS at Cloudflare. |
+| Public hostname | The name people and PCs use. Its DNS record points at the VPS and must be **DNS only**. Never use Cloudflare's proxy (the orange cloud): it would end HTTPS at Cloudflare. |
 | frp server address and port | The VPS and its port (default 7000). |
-| frp token | The `auth.token` you set on the VPS. |
-| Verify frps's certificate | Optional; turn it on once the VPS has a certificate. |
-| Certificate | **manual** (you provide the files), or **Let's Encrypt through Cloudflare**: needs an e-mail address and a Cloudflare token that may only edit DNS on the one zone. |
+| frp token | The `auth.token` from the VPS. |
+| Verify frps's certificate | Optional. Turn it on once the VPS has a certificate. |
+| Certificate | **manual** (your files) or **Let's Encrypt through Cloudflare** (needs an e-mail and a Cloudflare token for one zone). |
 
-The certificate must be one that browsers and agents trust. A self-signed certificate is
-refused on the public name. Setting up the VPS side is in
-[frps-vps.md](../../docs/frps-vps.md).
+The certificate must be one browsers and agents already trust. A self-signed one is refused
+on the public name.
 
-## How everyday things work
+## Day to day: what differs from local mode
 
-### Opening the web UI
+Only what is different from [local mode](1-local-mode.md) is listed. Everything else works the same, over the public route.
 
-1. A teacher opens the school's public name in a browser.
-2. The request takes the public route above and reaches the server.
-3. The server checks the login and the permissions and answers over the same route.
-
-### Enrolling a PC
-
-1. On the PC, an administrator runs `smp-agent.exe install --server <public hostname>`.
-2. The agent creates its own key and asks to join. Every later request is **signed with
-   that key**: there are no passwords or tokens on the PC.
-3. An administrator approves it on the Devices page.
-
-In **Settings → Device agents** leave "Server address on the school network" empty. With
-only the public route set, the PCs always use the internet: that is what makes the
-install *online* rather than *hybrid*.
-
-### Staying in touch (heartbeat)
-
-Each agent keeps one request open to the server (a "long poll", about 25 seconds). When
-there is news (a lock, a setting change, a software job) the server answers at once. If
-the request fails, the agent retries and backs off.
-
-### Filtering DNS
-
-In online mode the PCs are not on the SMP host's network, so they can't use the sinkhole
-as their normal DNS server.
-Filtering is done **on the PC**, by the agent:
-
-1. The agent runs a small resolver on the PC itself (127.0.0.1).
-2. For each lookup it tries the routes in order: through the **tunnel** to the gateway
-   (which forwards to the sinkhole), and if that is not available, **DNS over HTTPS** to
-   the server through the public route (the server forwards it to the sinkhole).
-3. Names of the Windows domain go to the domain controller.
-4. If neither route works, the policy decides: **fail open** (names still resolve) or
-   **fail closed** (they do not).
-
-Two limits to know:
-
-- A blocked name away from the school **cannot show the "this site is blocked" page**. The
-  browser just sees a failure. The block page works on a school network only.
-- To help, the agent also gives Chrome and Edge the school's blocked domains as a browser
-  policy.
-
-### Changing the block list
-
-1. An administrator edits the list in the web UI.
-2. The server saves it in the database and pushes the full list to the sinkhole.
-3. From then on the sinkhole answers with the new list, whichever way the PC reaches it.
-
-### Watching, locking and remote control
-
-All of it goes through the VPS:
-
-- **Watching screens:** pictures are sent only while a teacher is watching (small and
-  frequent, larger when a single screen is enlarged), and kept in the server's memory only.
-- **Lock:** set on the server and delivered through the heartbeat. If SMP cannot be
-  reached, the lock ends (it is built to fail open, so an outage can never leave a room
-  unusable).
-- **Remote control:** the teacher's browser talks to the server; the agent sends screen
-  pictures and fetches input over signed requests.
-
-### Software deployment
-
-1. An administrator uploads an installer to the server.
-2. Each PC downloads it from the server over a signed request. Downloads resume if they
-   break, and by default only a few run at the same time.
-
-**The VPS's bandwidth is the limit.** Every installer, screen picture and update goes
-through it. Check the internet speed of the shape you rent, not only its CPU. (For
-example, Oracle's free shape is listed at up to 50 Mbps.)
-
-### Updating the agents
-
-The server offers each PC the current agent version. The PC downloads it, swaps itself
-and checks it started. If the new version does not come up within a few minutes, it
-rolls back to the old one.
+- **Web UI, heartbeat, monitoring, lock, remote control, agent updates:** the same as local
+  mode. The lock **fails open**: if SMP cannot be reached, the lock ends.
+- **Enrolling:** run `smp-agent.exe install --server <public hostname>`. Leave **Settings →
+  Device agents → "Server address on the school network"** empty. That is what makes the
+  install *online* instead of *hybrid*.
+- **DNS filtering:** PCs are not on the SMP host's network, so the agent filters on the PC.
+  It tries the tunnel first, then DNS over HTTPS. If neither works, a setting decides: fail
+  open or fail closed.
+- **Block page:** away from school a blocked name just fails; the "this site is blocked"
+  page works on a school network only. The agent also puts the block list into Chrome and
+  Edge as a browser policy.
+- **Software:** installers go through the VPS. **The VPS's internet bandwidth is the limit**
+  for installers, screens and updates. Check it, not only the CPU.
+- **Windows domain:** PCs reach the domain controller through the tunnel. The DC is not
+  reachable from any LAN. See below.
+- **Certificates:** with Let's Encrypt, `acme` renews through Cloudflare DNS. With `manual`,
+  you replace the files before they expire.
+- **Backups:** `tools/backup.sh` saves the database and the DC, encrypted, into
+  `backups/scheduled/` on the SMP host. Copy them somewhere else yourself.
 
 ### Windows domain over the tunnel
 
-When the school uses a Windows domain, the PCs reach the domain controller through the
-tunnel, because they are not on its network.
+1. Set `SMP_WG_PUBLIC_UDP_PORT` in `.env` (for example 7002).
+2. Enter the same port under **Settings → Device tunnel → "Public port (UDP)"**.
+3. Allow it in `frps` and open it as **UDP** in both VPS firewalls (the provider's and the
+   instance's).
 
-- **The tunnel.** `SMP_WG_PUBLIC_UDP_PORT` in `.env` (for example 7002) makes `frpc`
-  register that UDP port on the VPS, so traffic flows from the VPS to `frpc`, then to the
-  `wg` gateway. Enter the same port as **Public port (UDP)** under **Settings → Device
-  tunnel**. The
-  port must be allowed in `frps` and opened as **UDP** in both VPS firewalls (the
-  provider's and the instance's). frp carries these packets inside its TCP link, so
-  behaviour under heavy load or loss is not tested.
-- **PCs join the tunnel themselves.** Each PC creates its own WireGuard key and registers
-  it with the server (a signed request). It gets its own address in the tunnel network
-  (default 10.77.0.0/16; the gateway is `.1`, the domain controller `.2`). When a PC is
-  removed, it is cut off within about 5 seconds. The tunnel reaches only the domain
-  controller and DNS; PC-to-PC traffic is dropped.
-- **Directory sync.** The server copies users, classes and rooms to the domain controller
-  inside the Docker network, after changes and every 15 minutes. It can only write to
-  SMP's own part of the domain.
-- **Domain join.** The server asks the domain controller to create the computer account.
-  The PC then fetches its join data over a signed HTTPS request, through the public
-  route, and joins. A joined PC also needs the Agent DNS policy.
-- **Logons.** Kerberos, LDAP and file traffic go over the tunnel; the domain controller
-  also supplies the time. Windows remembers up to 50 logons per PC, so someone who has
-  signed in before can still sign in without the tunnel.
-- By default the domain controller is **not reachable from any LAN**: only through the
-  tunnel and from the Docker network. The domain name (default `ad.<public hostname>`)
-  must differ from the web name.
+Each PC makes its own tunnel key, so nothing is shared. The tunnel reaches only the domain
+controller and DNS. The domain name (default `ad.<public hostname>`) must differ from the
+web name. UDP through frp is not tested under heavy load or packet loss.
 
-### Certificates
+Details: [docs/tunnel-gateway.md](../../docs/tunnel-gateway.md) and
+[docs/domain-controller.md](../../docs/domain-controller.md).
 
-With Let's Encrypt, `acme` gets a certificate through Cloudflare DNS and renews it before
-the 90 days end. nginx picks up the new one within a minute. With the manual option, you
-replace the files before they expire.
+## Several sites
 
-### Backups
-
-A timer runs `tools/backup.sh`. It saves the database and the domain controller, encrypted with the key in `.env`, into `backups/scheduled/`.
-The copies **stay on the SMP host**. Copying them somewhere else is up to you.
+Keep **one install** and use
+**Buildings**. Every site uses the public route.
 
 ## When something is down
 
 | What is down | What people notice |
 |---|---|
-| **The VPS** | Nobody can reach SMP: no web UI, no new requests from any PC. Blocking falls back to the DNS policy (fail open or fail closed). Users who signed in to Windows before can still sign in on cached logons. |
-| **The SMP host** | The same as the VPS being down. The VPS stays up but has nothing to forward to. |
-| **A PC's internet** | That PC loses SMP. Locks end, because they are built to fail open. |
-| **The server restarts** | A short break. Agents retry with growing delays and reconnect. Locks are stored on the server and come back. The DNS sinkhole keeps its own copy of the block lists, so filtering through it keeps working during the restart. |
+| **The VPS** | Nobody reaches SMP. Blocking follows the DNS policy (fail open or closed). Windows cached logons still work. |
+| **The SMP host** | The same. The VPS has nothing to forward to. |
+| **A PC's internet** | That PC loses SMP. Locks end. |
+| **The server restarts** | A short break. Agents reconnect. Locks come back. The sinkhole keeps filtering. |
 
-An agent that cannot reach SMP for 15 minutes is restarted by a watchdog on the PC. The
-restarted agent starts unlocked and locks again once the server tells it to.
+An agent with no contact for 15 minutes is restarted by its watchdog.
 
 ## Security notes
 
-- **HTTPS ends on the SMP host, never on the VPS.** The VPS sees only encrypted bytes, the
-  name asked for, the client's address and how much traffic there is. It holds no
-  certificate. Someone who takes over the VPS can stop the route, but cannot read or
-  change what travels over it.
-- **One shared token** (`auth.token`) lets `frpc` use the VPS. Keep it private and put
-  it only in `.env` (file permissions `600`). With frps's own certificate and verification
-  turned on, `frpc` only sends the token to the real VPS.
-- **The Cloudflare token** should be allowed to edit DNS on **one zone only**.
+- **The VPS cannot read traffic.** HTTPS ends on the SMP host. The VPS holds no certificate.
+  Someone who takes it over can stop the route, but not read or change what passes.
+- **The frp token** (`auth.token`) lets `frpc` use the VPS. Keep it only in `.env`
+  (permissions `600`). Turn on verification of frps's certificate when you can.
+- **The Cloudflare token** should edit DNS on **one zone only**.
 - **Every PC has its own key.** There is no shared secret on the PCs.
-
-More: [security.md](../../docs/security.md).
 
 ## Where to read more
 
-- [Software chart](README.md): the components and the words used here
-- [1. Local mode](1-local-mode.md) and [2. Hybrid mode](2-hybrid-mode.md)
-- [frps-vps.md](../../docs/frps-vps.md): setting up the VPS
-- [tunnel-gateway.md](../../docs/tunnel-gateway.md): the WireGuard tunnel
-- [domain-controller.md](../../docs/domain-controller.md): the Windows domain
-- [architecture.md](../../docs/architecture.md): how the server is built
-- [security.md](../../docs/security.md)
+- [Software chart](README.md), [1. Local mode](1-local-mode.md), [2. Hybrid mode](2-hybrid-mode.md)
+- [docs/frps-vps.md](../../docs/frps-vps.md): setting up the VPS
+- [docs/tunnel-gateway.md](../../docs/tunnel-gateway.md): the WireGuard tunnel
+- [docs/domain-controller.md](../../docs/domain-controller.md): the Windows domain
+- [docs/security.md](../../docs/security.md): what the public route exposes
+- [docs/architecture.md](../../docs/architecture.md): how the server is built

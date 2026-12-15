@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""staff skip DNS filtering: from the agentdns policies to one unit-wide switch (D-L4)
+"""staff skip DNS filtering: from the agentdns policies to one unit-wide switch
 
 The flag `staff_unfiltered` of agentdns policies is replaced by the dns module's setting of the same name (Settings,
 DNS content filtering). The setting is unit-wide, the flag counted only where its policy won. So the switch goes on

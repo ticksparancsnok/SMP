@@ -2,20 +2,20 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Directory sync (Phase 7): SMP -> the school's Windows domain (Samba AD), over LDAPS.
+"""Directory sync: SMP -> the school's Windows domain (Samba AD), over LDAPS.
 
 SMP is the source of truth, and the sync is one-way. Everything below OU=SMP of the domain is
 generated from SMP and overwritten when someone edits it by hand; nothing outside OU=SMP is ever touched
-(the layout is docs/plans/domain-tunnel-roadmap.md section 14.1):
+(the layout, also in docs/directory.md):
 
     users        every SMP user except those flagged `local_only` (the bootstrap admin): OU=Staff for
                  anyone with the directory.staff_session permission, OU=Students for anyone else with a
                  role, OU=Disabled (account disabled) for a user with no role. A new account gets a
-                 random password nobody knows and "must change at next logon" (Phase 8 sets real ones).
+                 random password nobody knows and "must change at next logon" (passwords.py sets real ones).
     groups       one security group per SMP group (class); generated role groups (SMP-Teachers, ...,
                  SMP-Staff) and, per building, B<hex>-<Role>s. They mirror their members exactly: a
                  member added by hand is removed.
-    computers    OUs for buildings and rooms. Computer accounts are made by the domain-join phase (module domainjoin)
+    computers    OUs for buildings and rooms. Computer accounts are made by the domain join (module domainjoin)
                  in the room OUs; the sync adopts them, moves them with their device's room, and disables and
                  purges the account of a deleted device
     deleted      a user deleted in SMP is disabled, renamed (freeing the logon name) and moved to

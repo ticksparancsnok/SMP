@@ -30,7 +30,7 @@ ruff check smp tests
 mypy ..             # the whole repository, with the typing extra
 ```
 
-GitHub Actions runs the same three (`.github/workflows/server.yml`) on every push to `main` and the version branches, and on every pull request.
+GitHub Actions runs the same three (`.github/workflows/server.yml`) on every push to `main` and on every pull request.
 
 The test database is dropped and recreated each run, and the migrations are applied to it, so the migrations get tested too.
 
@@ -64,75 +64,8 @@ smp/
                     | directory-sync | create-token | reencrypt-otps | backup | openapi | serve (`smp --help`)
 ```
 
-See `../docs/architecture.md` and `../docs/writing-a-module.md`.
-
-## DNS sinkhole module
-
-The `dns` module provides control-plane blocklist management under:
-
-```text
-GET    /api/v1/dns/blocklist?q=…&limit=…&offset=…   one page: {items, total}
-POST   /api/v1/dns/blocklist
-DELETE /api/v1/dns/blocklist/{entry_id}
-POST   /api/v1/dns/blocklist/imports                 hosts file (raw body, max 50 MB) -> job, 202
-GET    /api/v1/dns/blocklist/imports/{id}            state, progress, counts (poll it)
-GET    /api/v1/dns/blocklist/imports/{id}/domains    ?kind=new|existing|skipped: preview, paged
-POST   /api/v1/dns/blocklist/imports/{id}/confirm    add the new domains (in the background)
-DELETE /api/v1/dns/blocklist/imports/{id}            forget it (not while saving)
-GET    /api/v1/dns/allowlist
-POST   /api/v1/dns/allowlist
-DELETE /api/v1/dns/allowlist/{entry_id}
-GET    /api/v1/dns/check?domain=…        would this be blocked now, and by what
-GET    /api/v1/dns/status
-```
-
-Manual entries set `addedBy` server-side from the authenticated principal. Hosts
-imports set `addedBy` to `imported by: <username>`. Clients cannot send or
-override `addedBy`.
-
-Imports are background jobs (`smp/modules/dns/imports.py`), so a big list (StevenBlack's
-hosts file: 76k domains) never stalls the rest of SMP: checking runs in a worker thread,
-saving COPYs the domains into a temporary table and adds them with one
-`INSERT ... ON CONFLICT DO NOTHING`, and the job reports its progress for the UI. Jobs
-live in the server process's memory and belong to the user who started them. With 76k
-domains already listed, adding or deleting one entry still re-sends the whole list, but
-Postgres builds that JSON itself, so it costs the event loop nothing.
-
-After a successful database transaction, the API sends the complete blocklist to
-the Go sinkhole:
-
-```text
-POST /api/blocklist/sync
-Authorization: Bearer <SMP_DNS_SYNC_TOKEN>
-```
-
-The Go service stores the synchronized state in memory and writes
-`blocklist.json`. DNS request handling does not access PostgreSQL or the control
-plane hot path.
-
-Configuration:
-
-```text
-SMP_DNS_SINKHOLE_URL=http://127.0.0.1:8080
-SMP_DNS_SYNC_TOKEN=<shared secret>
-```
-
-In Docker Compose the sinkhole is available as `http://dns-sinkhole:8080`.
-Set the same `SMP_DNS_SYNC_TOKEN` value in the server and
-`DNS_SYNC_TOKEN` environment of the Go service. The Docker stack hands both the
-`SMP_DNS_SYNC_TOKEN` of `.env` as a file instead (the `dns_sync_token` secret:
-`secrets/dns_sync_token`, written by `install.sh`, read through
-`SMP_DNS_SYNC_TOKEN_FILE` and `DNS_SYNC_TOKEN_FILE`), so it is not in `docker inspect`;
-after changing it in `.env`, run `./install.sh --local`. Every `/api/blocklist/*` endpoint of the Go
-service requires this token; without one configured its API is disabled.
-`GET /api/v1/dns/status` reports `sync_configured: true` only when the sinkhole
-is reachable **and** accepts the token.
-
-Apply the database migration with:
-
-```sh
-smp migrate
-```
+See [architecture.md](../docs/architecture.md), [writing-a-module.md](../docs/writing-a-module.md),
+and for the `dns` module (blocklist API, sync to the Go sinkhole) [dns-sinkhole.md](../docs/dns-sinkhole.md).
 
 ## Configuration (environment)
 

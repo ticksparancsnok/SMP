@@ -313,7 +313,7 @@ class Device(UUIDPk, Timestamps, OrgScoped, Base):
     # None: the agent hasn't sent a heartbeat since it was approved.
     agent_capabilities: Mapped[list[Any] | None] = mapped_column(JSONType)
     # A staff member (a user with directory.staff_session) is logged in at this PC, so the
-    # classroom module's screen lock, monitoring and remote control are off for it (Phase S).
+    # classroom module's screen lock, monitoring and remote control are off for it.
     # Set only by the heartbeat, only while the classroom setting staff_exemption is on.
     staff_session: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     # How the agent reaches the server, as it reports in each heartbeat: "lan" or "public"

@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Agent DNS (Phase 5, server side): settings, the per-target policy, the "agentdns" section of
+"""Agent DNS (server side): settings, the per-target policy, the "agentdns" section of
 the agent's config, and the DNS-over-HTTPS endpoint (signed query in, the sinkhole's answer out)
 against a fake sinkhole (UDP and TCP) running in the test."""
 

@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Staff sessions on shared PCs (Phase S, docs/plans/domain-tunnel-roadmap.md; moved here from classroom,
+"""Staff sessions on shared PCs (moved here from classroom,
 so DNS doesn't depend on Monitoring; docs/architecture.md, "Staff detection").
 
 While a staff member (a user with `directory.staff_session`) is logged in at a PC, `device.staff_session` is
@@ -42,7 +42,7 @@ log = logging.getLogger(__name__)
 # not matching any user's objectSid.
 DOMAIN_USER_SID_RE = re.compile(r"S-1-5-21-\d{1,10}-\d{1,10}-\d{1,10}-\d{1,10}")
 # The consumers of the flag: (the modules that must be on for the unit, the (module, setting field) pairs that must
-# all be set for it to want the flag). Classroom is Monitoring; DNS needs its switch and the unfiltered server (D-L4).
+# all be set for it to want the flag). Classroom is Monitoring; DNS needs its switch and the unfiltered server.
 CONSUMERS = (
     (("classroom",), (("classroom", "staff_exemption"),)),
     (("dns", "agentdns"), (("dns", "staff_unfiltered"), ("agentdns", "unfiltered_upstream"))),
@@ -101,9 +101,9 @@ async def decide(db: AsyncSession, registry: ModuleRegistry, device: Device, use
 
     The agent's `user_sid`, if it is a domain user's SID, is matched against the objectSid of an SMP user
     (lookup.py); that user is staff when their principal has `directory.staff_session` (any teacher-or-higher
-    assignment anywhere, O7). Everything else is False: a local account, an unknown SID, a missing SID (an agent
-    from before Phase S), a disabled user, a PC without a domain. `user_name` is never matched against SMP
-    usernames: a bare account name is spoofable (roadmap section 6 / 11).
+    assignment anywhere). Everything else is False: a local account, an unknown SID, a missing SID (an agent
+    from before staff sessions), a disabled user, a PC without a domain. `user_name` is never matched against SMP
+    usernames: a bare account name is spoofable.
     """
     return await staff_for_sid(db, registry, device.org_id, user_sid)
 

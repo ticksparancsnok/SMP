@@ -5,8 +5,8 @@
 //! The device tunnel: a WireGuard tunnel (boringtun, in this process) from this PC to the
 //! school's `wg` gateway, over a virtual network adapter (Wintun on Windows). Approved
 //! PCs reach the domain controller, DNS and the block page through it, from the school
-//! network or from anywhere (Phase 4 of docs/plans/domain-tunnel-roadmap.md; the
-//! gateway is docs/tunnel-gateway.md).
+//! network or from anywhere (docs/agent.md, "Device tunnel";
+//! the gateway is docs/tunnel-gateway.md).
 //!
 //! Off unless the server's config has a `tunnel` section with `"enabled": true`
 //! (config.rs has the format). With no section: the tunnel is stopped, the adapter

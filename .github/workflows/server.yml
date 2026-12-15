@@ -4,7 +4,7 @@ name: Server checks
 # The tests also read files outside server/ (Version.toml, install.sh, tools/), so there is no path filter.
 on:
   push:
-    branches: [main, "v*"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

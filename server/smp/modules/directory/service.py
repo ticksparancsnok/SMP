@@ -20,8 +20,8 @@ Runs are serialised per school (an asyncio lock in a process, a Postgres advisor
 server and the CLI). The school's domain and DC come from core/orgs.py `unit_of`: the timer runs while a domain is set.
 Nothing here raises into an event handler or the timer: a failure is logged, shown in the status, audited once (not once per retry), and tried again.
 
-Phase 8 (passwords through the directory) uses `ensure_user` / `ensure_users`: make sure the account
-exists now, and learn its DN. Phase 9 (the domain join) uses `computer_ou_dn`: make sure the OU a device's computer
+Passwords (through the directory) use `ensure_user` / `ensure_users`: make sure the account
+exists now, and learn its DN. The domain join uses `computer_ou_dn`: make sure the OU a device's computer
 account belongs in exists now, and learn its DN.
 """
 
@@ -371,11 +371,11 @@ class DirectoryService:
         sync switched off) or the run could not be done at all; a run that went through but had trouble with some objects
         returns a RunInfo with ok False and the errors.
 
-        `only_users`: only the fixed OUs and these users (Phase 8 needs the account of a user just made). `session`: the
+        `only_users`: only the fixed OUs and these users (passwords.py needs the account of a user just made). `session`: the
         caller's, for reading the snapshot, so that its uncommitted changes (the user just created) are seen. `bus`: the
         event bus to publish `directory.synced` on (none: no event; the service keeps no bus of its own, as there may be
         several apps in one process, in tests). `only_ous`: with `only_users`, also these building/room OUs (by key) and their
-        parents (Phase 9 needs the OU of a room now).
+        parents (the domain join needs the OU of a room now).
 
         External domain controller: a full run is the read-only sync (run_external), a partial one (a write) is refused."""
         if get_settings().external_dc:
@@ -490,7 +490,7 @@ class DirectoryService:
             error_code=failure.code if failure else None, counts=outcome.counts if outcome else {},
         )
         st.last_run = info_out
-        if only_users is None:  # a one-user run (Phase 8) must not postpone the full reconcile, nor count as one
+        if only_users is None:  # a one-user run must not postpone the full reconcile, nor count as one
             st.error_runs = 0 if ok or failure is not None else st.error_runs + 1
             st.next_due_at = utcnow() + next_delay(ok, failure is not None, st.error_runs, settings.reconcile_interval_minutes)
         if outcome is not None and only_users is None:
@@ -569,7 +569,7 @@ class DirectoryService:
         except Exception:
             log.exception("directory: could not audit a failure")
 
-    # ------------------------------------------------------------------ Phase 8
+    # ------------------------------------------------------------------ passwords
 
     async def ensure_users(self, session: AsyncSession, users: Sequence[User], registry: ModuleRegistry | None = None) -> dict[uuid.UUID, str]:
         """Make sure each of these users has its account in the directory right now; returns user id -> DN.
@@ -604,7 +604,7 @@ class DirectoryService:
     async def ensure_user(self, session: AsyncSession, user: User, registry: ModuleRegistry | None = None) -> str:
         return (await self.ensure_users(session, [user], registry))[user.id]
 
-    # ------------------------------------------------------------------ Phase 9
+    # ------------------------------------------------------------------ domain join
 
     async def computer_ou_dn(self, session: AsyncSession, device: Device, registry: ModuleRegistry | None = None) -> str:
         """The DN of the OU the device's computer account belongs in, created first if needed (the room's OU under its building
@@ -758,12 +758,12 @@ def _uuids(values: list[str] | None) -> list[uuid.UUID] | None:
     return [uuid.UUID(v) for v in values] if values else None
 
 
-# One service per process: the module, the CLI and Phase 8's helpers all share its locks and status.
+# One service per process: the module, the CLI and the password helpers all share its locks and status.
 service = DirectoryService()
 
 
 async def ensure_user(db_session: AsyncSession, user: User, registry: ModuleRegistry | None = None) -> str:
-    """The DN of the user's account in the domain, created (or brought up to date) first if needed (Phase 8)."""
+    """The DN of the user's account in the domain, created (or brought up to date) first if needed."""
     return await service.ensure_user(db_session, user, registry)
 
 

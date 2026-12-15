@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Device tunnel (Phase 4, server side): settings, the per-target switch, a PC registering its
+"""Device tunnel (server side): settings, the per-target switch, a PC registering its
 WireGuard key, the config it gets, and the peers.json the gateway reads (revocation by
 regeneration). The gateway itself is simulated with files in a temporary directory."""
 
@@ -220,7 +220,7 @@ def test_the_domain_controller_is_always_a_destination(monkeypatch):
     unit = unit_of(Organization(id=uuid.uuid4(), slug="default", name="x"))
     assert destinations.rules(allowed_destinations(s, unit)) == ["10.77.0.2,any,any", "10.77.0.2,udp,53"]
     assert destinations.routes(allowed_destinations(s, unit)) == ["10.77.0.2/32"]
-    monkeypatch.setattr(get_settings(), "dc2_ip", "192.168.1.9")  # tunnel PCs use the first DC only (D-R2)
+    monkeypatch.setattr(get_settings(), "dc2_ip", "192.168.1.9")  # tunnel PCs use the first DC only
     assert destinations.routes(allowed_destinations(s, unit_of(Organization(id=uuid.uuid4(), slug="default", name="x")))) == ["10.77.0.2/32"]
 
 

@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Offline domain join (Phase 9, server side): the policy, the NetBIOS name check, the file queue to the
+"""Offline domain join (server side): the policy, the NetBIOS name check, the file queue to the
 domain controller (a fake DC task reads requests/ and writes results/ in a temporary directory), the blob
 encrypted at rest, the agent's config section and signed endpoints, report transitions with their audit
 entries, expiry, the status list's scoping and the manager's retry."""
@@ -284,7 +284,7 @@ async def test_pcs_are_joined_only_once_their_agent_reports_the_capability(app, 
     assert len(dc.seen) == 1
 
 
-# --------------------------------------------------------------------------- the name check (P9-3)
+# --------------------------------------------------------------------------- the name check
 
 
 async def test_invalid_names_are_not_joined(app, admin, dc):

@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Phase 8: passwords of domain users live in Samba AD (ldap identity provider, one-time passwords, resets).
+"""Passwords of domain users live in Samba AD (ldap identity provider, one-time passwords, resets).
 
 The domain controller is the fake of test_directory_support.py. Its password handling is
 imitated here: `unicodePwd` as the service account wrote it, `pwdLastSet` 0 = "must change", and a bind as a

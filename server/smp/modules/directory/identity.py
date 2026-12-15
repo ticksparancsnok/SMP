@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""The "ldap" identity provider (Phase 8): domain users log in to SMP with their domain password.
+"""The "ldap" identity provider: domain users log in to SMP with their domain password.
 
 Login checks the password by binding to the domain controller as the user (ldapconn.user_bind), so the
 same password works in the portal and at the Windows logon screen, and a wrong guess counts towards the

@@ -27,7 +27,7 @@ class DnsSettings(BaseModel):
     staff_unfiltered: bool = Field(
         False,
         description="Staff members (permission agentdns.unfiltered) logged in at a computer with agent DNS resolve "
-        "unfiltered, through the Agent DNS setting unfiltered_upstream (empty there = off). Unit-wide (D-L4)",
+        "unfiltered, through the Agent DNS setting unfiltered_upstream (empty there = off). School-wide",
     )
 
 

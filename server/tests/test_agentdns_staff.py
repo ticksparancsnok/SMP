@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Staff exempt from DNS filtering: the dns switch `staff_unfiltered` (D-L4), the setting `unfiltered_upstream`, the permission
+"""Staff exempt from DNS filtering: the dns switch `staff_unfiltered`, the setting `unfiltered_upstream`, the permission
 agentdns.unfiltered, the PC's config, the proxy's choice of upstream and the audit entry."""
 
 import socket
@@ -79,7 +79,7 @@ async def test_staff_config_is_doh_only_and_students_see_the_same_as_before(app,
 
 @pytest.mark.usefixtures("no_sinkhole_sync")
 async def test_a_staff_session_lifts_the_browsers_block_list(app, admin, monkeypatch):
-    """D-L3: the browser policy blocks before DNS is asked, so staff go without it; it is back after the logoff."""
+    """The browser policy blocks before DNS is asked, so staff go without it; it is back after the logoff."""
     agent, _ = await staff_school(app, admin, monkeypatch)
     await block(admin, "friv.com")
     await settle(app)
@@ -282,7 +282,7 @@ async def test_audit_entry_when_a_pc_switches_to_or_from_unfiltered(app, admin, 
     assert [e.action for e in await entries()] == ["agentdns.unfiltered.start", "agentdns.unfiltered.stop"]
 
 
-# --------------------------------------------------------------------------- independent of Monitoring (D17)
+# --------------------------------------------------------------------------- independent of Monitoring
 
 FEATURES = "/api/v1/modules/features"
 

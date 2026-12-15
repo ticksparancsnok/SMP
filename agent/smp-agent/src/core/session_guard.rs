@@ -2,7 +2,7 @@
 // License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 // Attribution required in modified versions: see NOTICE
 
-//! The session guard (shared PCs, see docs/plans/domain-tunnel-roadmap.md, Phase S).
+//! The session guard (shared PCs, see docs/architecture.md, "Staff detection").
 //!
 //! When the server decides what a PC does (lock, screen pictures, remote control) it
 //! decides for the user who is logged in at that moment, and says so in the
@@ -18,7 +18,7 @@
 //! case-insensitively, like Windows does). So the guard can only ever hold something
 //! off, never switch something on; and it fails open, like the lock does.
 //!
-//! The offline staff check (Phase S step 2): with the staff exemption on, the section also
+//! The offline staff check (staff sessions, step 2): with the staff exemption on, the section also
 //! carries `"staff_group_sid"`, the objectSid of the directory's SMP-Staff group. A config
 //! with no `session_user` was made while nobody was logged in (the login screen), so when
 //! somebody is logged in now it is stale, e.g. the server wasn't reachable at logon. If that

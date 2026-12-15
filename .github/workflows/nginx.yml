@@ -5,7 +5,7 @@ name: Nginx checks
 # limits, certificates (self-signed, real, reloaded) and the PROXY-protocol listener for frpc.
 on:
   push:
-    branches: [main, "v*"]
+    branches: [main]
     paths:
       - nginx/**
       - .github/workflows/nginx.yml

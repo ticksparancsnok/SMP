@@ -6,7 +6,7 @@
 
 """Domain join with an external domain controller (SMP_EXT_DC_JOIN=on): the helper container answers the same file
 queue as the Samba DC (the fake DC of test_domainjoin.py stands in for it), the account goes in the one configured
-OU, and SMP writes nothing to the external AD. Without SMP_EXT_DC_JOIN nothing changes (the D15 behaviour)."""
+OU, and SMP writes nothing to the external AD. Without SMP_EXT_DC_JOIN nothing changes (PCs are joined by hand)."""
 
 import json
 import uuid

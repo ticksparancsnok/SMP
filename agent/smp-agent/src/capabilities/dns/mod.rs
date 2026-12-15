@@ -4,7 +4,7 @@
 
 //! The agent's DNS resolver: a forwarding resolver on 127.0.0.1:53 and [::1]:53 (UDP and
 //! TCP) that sends every lookup of the PC to the school's sinkhole, so that site blocking
-//! works at school and away from it (Phase 5 of docs/plans/domain-tunnel-roadmap.md, D8).
+//! works at school and away from it (docs/agent.md, "DNS resolver").
 //! It tries the sinkhole directly on the LAN, then through the device tunnel, then over
 //! DNS-over-HTTPS to the SMP server, and keeps a cache.
 //!

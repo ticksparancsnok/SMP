@@ -22,7 +22,7 @@
 #  - A missing, half-written or invalid peers.json is ignored: the last good state stays
 #    (logged once per change). A bad "allow" entry is skipped and logged.
 #  - No NAT, with two exceptions: traffic that leaves the Docker host for the LAN (masqueraded,
-#    see SMP_WG_LAN_VIA in nft-ruleset.sh) and DNS (Phase 5). A peer's UDP/TCP port 53 query to the
+#    see SMP_WG_LAN_VIA in nft-ruleset.sh) and DNS. A peer's UDP/TCP port 53 query to the
 #    gateway's own tunnel address is DNATed to SMP_WG_DNS_UPSTREAM (default
 #    dns-sinkhole:1053) and masqueraded, for that flow only (the sinkhole has no route
 #    back to the tunnel subnet). The upstream NAME is resolved by docker's DNS at start and
@@ -31,7 +31,7 @@
 #    per change). It does not depend on peers.json. SMP_WG_DNS_UPSTREAM set but EMPTY
 #    switches the feature off: no nat rules at all. Every other destination container
 #    needs a route to the tunnel subnet via this container (docs/tunnel-gateway.md).
-#  - Domain controller route (Phase 6): when SMP_DC_IP is set, the PCs reach the Samba DC at
+#  - Domain controller route: when SMP_DC_IP is set, the PCs reach the Samba DC at
 #    that ONE address. The gateway keeps a host route `SMP_DC_IP/32 via <address of the
 #    SMP_WG_DC_HOST container>` (default samba-dc, resolved by docker's DNS at start and on
 #    every poll, like the DNS upstream). SMP_DC_IP is the DC's address INSIDE the tunnel
@@ -114,7 +114,7 @@ if [ -n "$dns_up" ]; then
     host_check "$dns_host" || misconfigured "SMP_WG_DNS_UPSTREAM '$dns_up': $host_err"
 fi
 
-# Domain controller (Phase 6): SMP_DC_IP set = the DC's single address for the PCs; empty or
+# Domain controller: SMP_DC_IP set = the DC's single address for the PCs; empty or
 # unset = the feature is off. SMP_WG_DC_HOST is the DC container's name (default samba-dc).
 dc_ip=${SMP_DC_IP:-}
 dc_host=${SMP_WG_DC_HOST:-samba-dc}

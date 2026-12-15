@@ -70,7 +70,7 @@ class DomainJoin(UUIDPk, Timestamps, OrgScoped, Base):
     # The next request may find the account already there (an earlier try may have made it
     # without us getting the answer, or a person pressed "retry"): ask the DC to reuse it.
     reuse: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
-    # Trust repair (P9-4): the PC was told to leave (and, once it has left, to join again with its account) because its
+    # Trust repair: the PC was told to leave (and, once it has left, to join again with its account) because its
     # trust was broken. Counts as "leave wanted" until it left; cleared when it is `left` and the join is requested.
     repairing: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     # Counts the admin's "retry leaving" presses; the leave section carries it (when > 0) so an agent that never saw the

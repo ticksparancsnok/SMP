@@ -23,7 +23,7 @@
 //! Dropping the device ends the session and closes the adapter, which removes it with
 //! its address and routes.
 //!
-//! Compile-checked only so far: this needs a test on a real PC (see agent/README.md).
+//! Compile-checked only so far: this needs a test on a real PC (see docs/agent.md, "Device tunnel").
 
 use std::ffi::c_void;
 use std::io;

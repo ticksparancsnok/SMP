@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Staff sessions on shared PCs (Phase S step 1): the opt-in setting, the device flag, and
+"""Staff sessions on shared PCs (step 1): the opt-in setting, the device flag, and
 what it switches off (screen lock, monitoring, remote control).
 
 Step 1 never decides that anybody is staff (directory/staff.py decide() is constant False), so
@@ -68,7 +68,7 @@ def teacher(app, admin, room: dict, name: str = "teacher.s"):
 
 async def test_setting_off_changes_nothing(app, admin):
     room, (pc,) = await setup_room(app, admin, n=1)
-    assert (await admin.get(SETTINGS)).json()["staff_exemption"] is False  # off by default (D9)
+    assert (await admin.get(SETTINGS)).json()["staff_exemption"] is False  # off by default
     await set_exemption(admin, False)
     # An agent that reports its SID: still not staff, and no session_user in the config.
     r = await pc.heartbeat(user="tanar1", user_sid=SID)
@@ -93,7 +93,7 @@ async def test_setting_off_changes_nothing(app, admin):
 async def test_heartbeat_with_and_without_user_sid(app, admin):
     room, (pc,) = await setup_room(app, admin, n=1)
     await set_exemption(admin, True)
-    old = await pc.heartbeat(user="diak01")  # an agent from before Phase S: no user_sid
+    old = await pc.heartbeat(user="diak01")  # an agent from before staff sessions: no user_sid
     assert old.status_code == 200
     new = await pc.heartbeat(user="diak01", user_sid=SID)
     assert new.status_code == 200
@@ -381,7 +381,7 @@ async def test_local_unknown_and_missing_sids_are_not_staff_and_names_never_matc
     # a local account (or a domain user SMP doesn't know) named exactly like the teacher: its SID is not on file
     await pc.heartbeat(user="dom.teacher2", user_sid="S-1-5-21-9-8-7-1001")
     assert await staff_flag(pc) is False
-    # same for the name written as DOMAIN\user, and for no SID at all (an agent from before Phase S)
+    # same for the name written as DOMAIN\user, and for no SID at all (an agent from before staff sessions)
     await pc.heartbeat(user="AD\\dom.teacher2", user_sid=f"{DOM}-9999")
     assert await staff_flag(pc) is False
     await pc.heartbeat(user="dom.teacher2")

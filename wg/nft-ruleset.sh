@@ -43,7 +43,7 @@
 #    may start a connection toward a PC;
 #  - a packet from wg0 whose source is not a current peer's address is dropped (wg's
 #    AllowedIPs already pins each key to its address; this is the second lock);
-#  - no NAT, with TWO exceptions: LAN destinations (SMP_WG_LAN_VIA above) and the DNS flow (Phase 5). A peer's udp/tcp 53 query to the
+#  - no NAT, with TWO exceptions: LAN destinations (SMP_WG_LAN_VIA above) and the DNS flow. A peer's udp/tcp 53 query to the
 #    gateway's own address is DNATed to DNS_TARGET and, for that flow only, masqueraded
 #    (the sinkhole has no route back to the tunnel subnet). It is forwarded like any
 #    other packet: the anti-spoofing rule and the wg0 -> wg0 drop come first, and the

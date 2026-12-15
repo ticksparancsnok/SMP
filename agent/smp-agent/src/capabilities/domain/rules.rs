@@ -16,7 +16,7 @@ pub fn is_home_edition(edition_id: &str) -> bool {
     id.starts_with("core") || id.contains("home")
 }
 
-/// May this computer name be joined? (P9-3: a name that doesn't fit is never changed
+/// May this computer name be joined? (A name that doesn't fit is never changed
 /// for the user.) The same rule as the server and the DC's provisioning queue: 1 to 15
 /// letters, digits and `-`, not only digits, no `-` at either end (`_` is not valid in DNS).
 pub fn valid_computer_name(name: &str) -> bool {
@@ -63,7 +63,7 @@ pub fn in_night_window(local_minute: u16, nightly: u16) -> bool {
     (local_minute % 1440 + 1440 - nightly % 1440) % 1440 < NIGHT_WINDOW_MINUTES
 }
 
-/// P9-2: restart as soon as nobody is logged on; with someone logged on, only in the
+/// Restart as soon as nobody is logged on; with someone logged on, only in the
 /// nightly window and only if every session is locked or abandoned. Never while someone works.
 pub fn may_restart_now(sessions: &[UserSession], local_minute: u16, nightly: u16) -> bool {
     sessions.is_empty() || (in_night_window(local_minute, nightly) && sessions.iter().all(session_is_idle))

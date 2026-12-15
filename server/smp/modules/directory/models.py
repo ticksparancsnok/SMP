@@ -37,7 +37,7 @@ class DirectoryObject(UUIDPk, Timestamps, OrgScoped, Base):
     __table_args__ = (
         UniqueConstraint("org_id", "kind", "smp_key"),
         UniqueConstraint("org_id", "object_guid"),
-        Index("ix_directory_objects_object_sid", "org_id", "object_sid"),  # Phase S: user by SID
+        Index("ix_directory_objects_object_sid", "org_id", "object_sid"),  # user by SID (staff detection)
     )
 
     kind: Mapped[str] = mapped_column(String(16))

@@ -3,7 +3,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""The domain controller's provisioning queue (offline domain join, roadmap Phase 9).
+"""The domain controller's provisioning queue (offline domain join).
 
 Started by entrypoint.sh (`dc-jobs.py serve`) once per container start, in the background
 next to Samba. The SMP server and this process talk through the shared volume `dcjobs-tmpfs`

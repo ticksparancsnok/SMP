@@ -4,7 +4,7 @@
 
 """The desired state: what the directory under OU=SMP should look like, computed from a snapshot of SMP.
 
-Pure: no database, no LDAP. The layout is the one of roadmap section 14.1:
+Pure: no database, no LDAP. The layout is the one in docs/directory.md, "Layout":
 
     OU=SMP
     +- OU=Users: OU=Staff | OU=Students | OU=Guests | OU=Disabled

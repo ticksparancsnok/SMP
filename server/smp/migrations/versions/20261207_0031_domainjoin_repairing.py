@@ -4,7 +4,7 @@
 
 """domain_joins.repairing: a PC whose broken trust is being repaired
 
-A repair (P9-4) is a leave followed by a join that reuses the computer account. The flag keeps the leave wanted until
+A repair is a leave followed by a join that reuses the computer account. The flag keeps the leave wanted until
 the PC has left, and tells the service to request the join then.
 
 Revision ID: 0031_domainjoin_repairing

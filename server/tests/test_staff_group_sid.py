@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Phase S step 2: the classroom config carries the objectSid of the SMP-Staff group (the agent's offline check)."""
+"""Staff sessions, step 2: the classroom config carries the objectSid of the SMP-Staff group (the agent's offline check)."""
 
 import uuid
 

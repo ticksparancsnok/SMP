@@ -495,7 +495,7 @@ async def test_the_timer_runs_when_due_and_retries_after_a_failure(app, org, dc,
     assert st.last_run is last
 
 
-# --------------------------------------------------------------------------- ensure_user (Phase 8)
+# --------------------------------------------------------------------------- ensure_user
 
 
 async def test_ensure_user_creates_that_account_now(app, org, dc):  # noqa: F811
@@ -778,7 +778,7 @@ async def test_nothing_outside_the_managed_ou_is_touched_by_a_full_life_cycle(ap
     assert all(is_below(dn, SMP_OU) for _, dn in dc.writes) and BASE in SMP_OU
 
 
-# --------------------------------------------------------------------------- computer accounts (Phase 9)
+# --------------------------------------------------------------------------- computer accounts (domain join)
 #
 # What the directory module relies on from the domainjoin module (not built when these tests were written, so a stand-in is
 # used): the table `domain_joins` with the columns device_id, state, computer_dn, machine_name (a device has a managed

@@ -3,7 +3,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""The domain controller's baseline Group Policy (roadmap Phase 10).
+"""The domain controller's baseline Group Policy.
 
 Four SMP-MANAGED group policy objects (GPOs), made and kept equal to SMP's baseline here:
 
@@ -45,7 +45,7 @@ stopped (the start) and running (the retries, until the directory sync has made 
   too; the end of the string is link order 1). Other links, their order, and the link options an
   admin set (disabled, enforced) are never changed. A GPO that is in the list stays: an admin who unlinks
   it or disables the link keeps it that way until the next container start, which links it again.
-- Local administrators (O9): GptTmpl.inf puts the groups SMP-Admins and SMP-UnitManagers
+- Local administrators: GptTmpl.inf puts the groups SMP-Admins and SMP-UnitManagers
   (OU=Roles,OU=SMP) into the PCs' local group Administrators, by SID (see the docs). They exist
   only after the directory sync's first run, so `settle` reports 3 until both are there.
 - Profiles of purged users: the server lists the SIDs of the user accounts it deleted for good lately in

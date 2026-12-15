@@ -2,14 +2,14 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Offline domain join through the agent (Phase 9): approved PCs join the school's Windows domain
+"""Offline domain join through the agent: approved PCs join the school's Windows domain
 without anyone touching them.
 
   policy     kind "domainjoin": whether approved PCs join, for an org, building, room or device
              (the usual most-specific-wins resolution; no assignment = off), and the nightly time
-             a PC reboots at when someone stays logged on (P9-1, P9-2)
+             a PC reboots at when someone stays logged on
   service    for each approved PC the policy applies to and agentdns applies to (without its resolver the
-             PC can't find the domain; until then the state shown is needs_agent_dns): check its name is a NetBIOS name (P9-3),
+             PC can't find the domain; until then the state shown is needs_agent_dns): check its name is a NetBIOS name,
              ask the domain controller (dcqueue.py: a file queue, the DC runs `net offlinejoin
              provision` with the PC's room OU) for an offline-join blob, keep it encrypted, wake
              the agent. Failures are retried with a growing delay (service.py)
@@ -21,9 +21,9 @@ without anyone touching them.
 
 The computer account itself is the directory module's: it adopts the account the DC made and moves
 it when the PC changes room. A rename of the PC after joining is ignored (Windows keeps the account).
-A broken trust (the agent reports `trust_broken`) is repaired on a person's order (P9-4, api.py `/repair`): the PC is told to
+A broken trust (the agent reports `trust_broken`) is repaired on a person's order (api.py `/repair`): the PC is told to
 leave, then joins again with its account (`DomainJoin.repairing` keeps the leave wanted until it has left; service.py).
-Roadmap: section 9 Phase 9, section 14.2.
+See docs/domainjoin.md.
 
 Nothing happens unless a domain is configured, the DC is ready and a "domainjoin" policy is assigned.
 """
@@ -64,7 +64,7 @@ _NETBIOS_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$")
 
 
 def valid_netbios_name(name: str) -> bool:
-    """P9-3: 1-15 of letters, digits and hyphens, no hyphen at either end, not only digits."""
+    """1-15 of letters, digits and hyphens, no hyphen at either end, not only digits."""
     return _NETBIOS_RE.fullmatch(name) is not None and not name.isdigit()
 
 
@@ -200,8 +200,8 @@ class DomainJoinModule(Module):
     description = "Joins approved computers to the school's Windows domain through their agents"
     # Building-level (neither room_scoped nor org_wide): a manager of one building acts on that
     # building's computers only. Reading the status needs core.devices.read, as the Devices list.
-    # The roadmap (14.2) calls it domain.join.manage, but the registry requires a module's
-    # permissions to start with the module's name, which the config section and policy kind fix.
+    # It is not called domain.join.manage: the registry requires a module's permissions to
+    # start with the module's name, which the config section and policy kind fix.
     permissions = (
         Permission(MANAGE, "Retry the domain join and repair the domain trust of computers", ("manager",)),
     )
@@ -312,7 +312,7 @@ class DomainJoinModule(Module):
 
     async def feature_available(self, db: AsyncSession, org: Organization) -> str | None:
         if get_settings().external_dc and not get_settings().external_join:
-            # D15: the external domain's own admins join the PCs. Locked both ways: "off" would make PCs that were
+            # By default the external domain's own admins join the PCs. Locked both ways: "off" would make PCs that were
             # joined to that domain by hand leave it. The UI tells this case apart by the word "external".
             return "the PCs are joined to the external domain controller by its own admins"
         if ldapconn.readiness(unit_of(org)).state == "not_configured":

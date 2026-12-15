@@ -5,7 +5,7 @@ name: Agent checks
 # release build and as `cargo-docker` in agent/README.md. No formatting check.
 on:
   push:
-    branches: [main, "v*"]
+    branches: [main]
     paths:
       - agent/**
       - Version.toml  # build.rs reads [agent] version from it

@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""What the modules do while a unit has them switched off (Phase 4): the DNS sinkhole gets empty lists, DNS can't come
+"""What the modules do while a unit has them switched off: the DNS sinkhole gets empty lists, DNS can't come
 back while the sinkhole is silent, the DoH relay turns the unit's PCs away, Monitoring closes its live sessions, and the
 directory ignores domain events."""
 
@@ -160,7 +160,7 @@ async def test_monitoring_off_drops_the_saved_locks(app, org, admin):
         await asyncio.sleep(0.05)
     assert [e["details"] for e in unlocks] == [{"count": 1, "reason": "monitoring switched off"}]
 
-    # on again: the lock went with the switch, so the PC is not locked again (D-L2)
+    # on again: the lock went with the switch, so the PC is not locked again
     assert (await toggle(admin, "monitoring", True)).status_code == 200
     assert "lock" not in (await pc.heartbeat()).json()["config"]["classroom"]
     assert (await admin.get(f"/api/v1/classroom/rooms/{room['id']}")).json()["devices"][0]["locked"] is False

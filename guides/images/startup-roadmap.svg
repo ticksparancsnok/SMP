@@ -30,7 +30,7 @@
 
     <rect x="434" y="56" width="122" height="110" rx="10" fill="#e8f0fe" stroke="#1a56db" stroke-width="2"/>
     <circle cx="456" cy="80" r="13" fill="#1a56db"/><text x="456" y="85" font-size="13" font-weight="700" fill="#ffffff" text-anchor="middle">4</text>
-    <text x="476" y="85" font-size="14" font-weight="700" fill="#1e3a8a">The unit</text>
+    <text x="476" y="85" font-size="14" font-weight="700" fill="#1e3a8a">Your school</text>
     <text x="446" y="114">buildings, rooms,</text><text x="446" y="131">DNS for the PCs</text><text x="446" y="153" fill="#475569">section 4.2</text>
 
     <line x1="557" y1="111" x2="571" y2="111" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>

@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Staff sessions on shared PCs, the classroom side (Phase S, docs/plans/domain-tunnel-roadmap.md).
+"""Staff sessions on shared PCs, the classroom side (docs/architecture.md, "Staff detection").
 
 While a staff member (a user with `directory.staff_session`) is logged in at a PC, the screen lock, screen
 monitoring and remote control are off for that PC. Who is staff is decided by the directory module

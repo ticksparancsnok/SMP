@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""The file queue to the domain controller's provisioning helper (docs/plans/domain-tunnel-roadmap.md, Phase 9).
+"""The file queue to the domain controller's provisioning helper (docs/domainjoin.md).
 
 A volume shared with the DC (env SMP_AD_JOBS_DIR, default /dc-jobs; the DC mounts it read-write, the server too).
 Every function below takes the school's `Unit` (core/orgs.py `unit_of(org)`; `jobs_dir` is that folder), or `None`

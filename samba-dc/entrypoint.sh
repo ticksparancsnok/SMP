@@ -180,7 +180,7 @@ if [ "$role" = replica ]; then
     case ", $peers, " in *", $primary_ip, "*) ;; *) peers="$primary_ip${peers:+, $peers}" ;; esac
 fi
 
-# Account lockout (roadmap Phase 8): after THRESHOLD wrong passwords an account is locked for
+# Account lockout: after THRESHOLD wrong passwords an account is locked for
 # MINUTES (and the count restarts after MINUTES). A short lock and a high threshold, so that
 # guessing cannot keep a whole class locked out. Threshold 0 = no lockout.
 lockout_threshold=${SMP_AD_LOCKOUT_THRESHOLD:-20}
@@ -817,7 +817,7 @@ fi
 
 # ---- baseline Group Policy ----------------------------------------------------------
 
-# gpo.py (roadmap Phase 10) works on the database and SYSVOL directly, like everything above:
+# gpo.py works on the database and SYSVOL directly, like everything above:
 # it makes the SMP-managed GPOs equal to the baseline (nothing is written when they already
 # are) and links them to their OUs. The OUs and the SMP-Admins / SMP-UnitManagers groups are
 # the SMP server's, made by its directory sync, which may run long after this start: exit
@@ -865,7 +865,7 @@ chrony_pid=$!
 sleep 1
 [ -d "/proc/$chrony_pid" ] || misconfigured "chronyd (the time service) did not start (see above)"
 
-# The provisioning queue (offline domain join, Phase 9): dc-jobs.py polls /dc-jobs/requests
+# The provisioning queue (offline domain join): dc-jobs.py polls /dc-jobs/requests
 # every 2 seconds and runs `net offlinejoin provision` as smp-sync for each valid request. It
 # waits for Samba itself. Only when the dcjobs-tmpfs volume is mounted (docker-compose.yml). If it
 # stops (it should not), it is started again after a minute. See "The provisioning queue" in

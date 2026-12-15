@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Agent DNS everywhere (Phase 5, server side): the sinkhole's filtering follows the PC.
+"""Agent DNS everywhere (server side): the sinkhole's filtering follows the PC.
 
 The agent runs a small resolver on 127.0.0.1 and sends the PC's lookups to the sinkhole
 (the school's DNS server, CoreDNS in `dns-sinkhole`) by the first route that works:
@@ -46,7 +46,7 @@ This module is the control plane for that:
              alone; dns/browser.py says what is in the list and how big it may be)
   doh        POST /api/v1/agentdns/agent/query (api.py, proxy.py): a signed DNS query in,
              the sinkhole's answer out
-  staff      with the dns module's switch `staff_unfiltered` (Settings, DNS content filtering; D-L4) and the
+  staff      with the dns module's switch `staff_unfiltered` (Settings, DNS content filtering) and the
              setting `unfiltered_upstream`, a PC where a staff
              member with the permission agentdns.unfiltered is logged in (device.staff_session, directory
              module) resolves through DoH only and the server forwards its queries to `unfiltered_upstream`
@@ -60,7 +60,7 @@ design (the only effect is the same public DNS answer; the replay guard of the o
 endpoints is too heavy for a lookup per click). The signature and clock-skew checks stay.
 Query names are logged at DEBUG only and nothing is written to the database per query.
 
-Roadmap: D8, O3, section 9 Phase 5. The DNS lists themselves stay global (the `dns` module);
+The DNS lists themselves stay global (the `dns` module);
 this module only moves the PC's lookups to them.
 """
 
@@ -307,7 +307,7 @@ class AgentDnsPolicy(BaseModel):
         "anyway). Off: the program is only named in the computer's DNS status, and the agent keeps trying. Services "
         "are never stopped",
     )
-    # `staff_unfiltered` used to be here; it is the dns module's unit-wide setting now (D-L4, migration 0028).
+    # `staff_unfiltered` used to be here; it is the dns module's unit-wide setting now (migration 0028).
     # Old policy data that still has it is ignored.
 
 
@@ -408,7 +408,7 @@ async def _tunnel_gateway(db: AsyncSession, device: Device) -> str | None:
 
 async def unfiltered_target(db: AsyncSession, registry, device: Device, settings: AgentDnsSettings) -> tuple[str, int] | None:
     """Where this PC's queries go unfiltered, or None (filtered). Every condition must hold: the dns module's
-    switch `staff_unfiltered` (D-L4), the setting `unfiltered_upstream`, a staff session (the directory module sets device.staff_session from the user's SID and keeps
+    switch `staff_unfiltered`, the setting `unfiltered_upstream`, a staff session (the directory module sets device.staff_session from the user's SID and keeps
     device -> SID in memory) and the permission of that user. An unknown user, a restart before the next
     heartbeat, or a missing directory module all mean None. Independent of Monitoring (the classroom module)."""
     if not (settings.unfiltered_upstream and device.staff_session) or registry is None:
@@ -671,7 +671,7 @@ class AgentDnsModule(Module):
         section["lists_version"] = self.browser_lists.version(device.org_id)  # additive: old agents ignore it
         if org is not None and (rule := ad_rule(org, tunnel=gateway is not None)) is not None:
             section["rules"] = [rule]
-        # The browsers' block list is the school list too: a staff PC goes without it (D-L3). The agent clears its
+        # The browsers' block list is the school list too: a staff PC goes without it. The agent clears its
         # browser policy when the field is missing, and it comes back with the next config after the logoff.
         browser = await self.browser_lists.get(device.org_id)
         entries, truncated = list(browser.entries), browser.truncated
@@ -749,7 +749,7 @@ AD_MAX_SERVERS = 4  # the agent's MAX_RULE_SERVERS: a rule with more fails its c
 
 
 def ad_rule(org: Organization, tunnel: bool = False) -> dict[str, Any] | None:
-    """Names under the unit's AD domain go to its domain controllers (Phase 6), never to the sinkhole.
+    """Names under the unit's AD domain go to its domain controllers, never to the sinkhole.
     Off unless the domain and at least one DC address are valid. Every valid DC is listed, in order: the
     agent tries the next when one does not answer (the replicas are the school LAN's failover, see
     docs/domain-controller.md "Second domain controller"); at most AD_MAX_SERVERS. A PC with the tunnel on (`tunnel`)

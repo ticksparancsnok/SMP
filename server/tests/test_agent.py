@@ -78,7 +78,7 @@ class FakeAgent:
             "config_version": self.config_version, "wait": wait, "platform": platform,
             **({"address": self.address} if self.address else {}),
             **({"capabilities": capabilities} if capabilities is not None else {}),
-            **({"user_sid": user_sid} if user_sid is not None else {}),  # absent from agents before Phase S
+            **({"user_sid": user_sid} if user_sid is not None else {}),  # absent from agents before staff sessions
             **({"user_local_admin": user_local_admin} if user_local_admin is not None else {}),  # absent from older agents
             **({"route": route} if route is not None else {}),  # absent while the agent has no LAN address
             **({"update_failed": update_failed} if update_failed is not None else {}),  # absent: no failed update
@@ -616,7 +616,7 @@ async def test_an_online_pc_isnt_taken_over_by_mistake(app, admin):
     assert entry["details"]["replaced_online_agent"] is True
 
 
-# --------------------------------------------------------------------------- hybrid HTTPS (Phase 3)
+# --------------------------------------------------------------------------- hybrid HTTPS
 
 AGENT_SETTINGS = "/api/v1/modules/agent/settings"
 

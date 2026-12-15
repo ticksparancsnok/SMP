@@ -455,7 +455,7 @@ impl Engine {
         self.retry_delay
     }
 
-    /// The join (`leave`: the unjoin) is done and waits for a restart: do it when P9-2 allows.
+    /// The join (`leave`: the unjoin) is done and waits for a restart: do it when the restart rule allows (`may_restart_now`).
     fn restart_step(&mut self, now: Instant, saved: Saved, leave: bool) -> Duration {
         let Some(config) = self.config.clone() else { return IDLE };
         let mut with_flag = saved.clone();

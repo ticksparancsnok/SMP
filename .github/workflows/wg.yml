@@ -9,7 +9,7 @@ name: Tunnel gateway checks
 #   reachability at each step; a second gateway tests the LAN-mode DC.
 on:
   push:
-    branches: [main, "v*"]
+    branches: [main]
     paths:
       - wg/**
       - .github/workflows/wg.yml

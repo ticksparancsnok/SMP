@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""The username rule of roadmap O5: ASCII letters, digits and . _ - ; 1-64 characters; no '@';
+"""The username rule: ASCII letters, digits and . _ - ; 1-64 characters; no '@';
 no leading or trailing dot, no '..'. The unit rule, the API and the XLSX import."""
 
 import pytest

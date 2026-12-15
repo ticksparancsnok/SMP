@@ -9,7 +9,7 @@ name: Domain controller checks
 # that a two-controller backup is only restored with --rebuild. Its Python is also linted by the server workflow (mypy over the whole repository).
 on:
   push:
-    branches: [main, "v*"]
+    branches: [main]
     paths:
       - samba-dc/**
       - .github/workflows/samba-dc.yml
