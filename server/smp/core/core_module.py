@@ -25,6 +25,7 @@ from smp.core.api import (
     policies,
     rooms,
     users,
+    versions,
 )
 from smp.core.context import Ctx
 from smp.core.dashboard import core_widgets
@@ -99,6 +100,7 @@ class CoreModule(Module):  # ruff: ignore[undocumented-public-class]
         UiRoute("/audit", "Audit log", "📜", "core.audit.read", "admin"),
         UiRoute("/modules", "Modules", "🧩", "core.modules.manage", "admin"),
         UiRoute("/settings", "Settings", "⚙️", "core.settings.view", "admin"),
+        UiRoute("/versions", "Versions", "🔖", "core.settings.read", "admin"),
     )
 
     events = (
@@ -152,6 +154,6 @@ class CoreModule(Module):  # ruff: ignore[undocumented-public-class]
 
     def router(self) -> APIRouter:  # ruff: ignore[no-self-use, undocumented-public-method]
         r = APIRouter()
-        for sub in (auth, users, groups, buildings, rooms, devices, policies, platform, domain_controllers):
+        for sub in (auth, users, groups, buildings, rooms, devices, policies, platform, domain_controllers, versions):
             r.include_router(sub.router)
         return r

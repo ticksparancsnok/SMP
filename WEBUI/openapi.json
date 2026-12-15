@@ -7,7 +7,7 @@
    "name": "AGPL-3.0-or-later",
    "identifier": "AGPL-3.0-or-later"
   },
-  "version": "1.1.4 C"
+  "version": "1.1.4 E"
  },
  "paths": {
   "/api/v1/auth/login": {
@@ -3412,6 +3412,28 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/DcStatusOut"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/versions": {
+   "get": {
+    "tags": [
+     "versions"
+    ],
+    "summary": "Versions",
+    "description": "The versions of this install and the newer release GitHub offers, if any (administrators).",
+    "operationId": "versions_api_v1_versions_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/VersionsOut"
         }
        }
       }
@@ -12524,6 +12546,60 @@
     "title": "UpdateFailedOut",
     "description": "The agent update that failed to come up on the PC, as its agent reports it; only while SMP still offers that\nbuild. gave_up: the PC stopped trying it (until another build is offered, or the offer is withdrawn and made\nagain)."
    },
+   "UpdateOut": {
+    "properties": {
+     "tag": {
+      "type": "string",
+      "title": "Tag"
+     },
+     "version": {
+      "type": "string",
+      "title": "Version"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "major",
+       "minor",
+       "patch"
+      ],
+      "title": "Kind"
+     },
+     "url": {
+      "type": "string",
+      "title": "Url"
+     },
+     "published_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Published At"
+     },
+     "components": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object",
+      "title": "Components"
+     }
+    },
+    "type": "object",
+    "required": [
+     "tag",
+     "version",
+     "kind",
+     "url",
+     "published_at",
+     "components"
+    ],
+    "title": "UpdateOut"
+   },
    "UserCreate": {
     "properties": {
      "username": {
@@ -12968,6 +13044,62 @@
      "type"
     ],
     "title": "ValidationError"
+   },
+   "VersionsOut": {
+    "properties": {
+     "running": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object",
+      "title": "Running"
+     },
+     "update": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/UpdateOut"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "checked_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Checked At"
+     },
+     "error": {
+      "anyOf": [
+       {
+        "type": "string",
+        "enum": [
+         "unreachable",
+         "bad_response"
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Error"
+     }
+    },
+    "type": "object",
+    "required": [
+     "running",
+     "update",
+     "checked_at",
+     "error"
+    ],
+    "title": "VersionsOut"
    },
    "WatchDevice": {
     "properties": {

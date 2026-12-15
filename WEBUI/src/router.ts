@@ -27,6 +27,7 @@ const router = createRouter({
       component: () => import('./views/DomainControllersView.vue'),
       meta: { perm: 'core.settings.read' },
     },
+    { path: '/versions', component: () => import('./views/VersionsView.vue'), meta: { perm: 'core.settings.read' } },
     { path: '/modules', component: () => import('./views/ModulesView.vue'), meta: { perm: 'core.modules.manage' } },
     { path: '/settings', component: () => import('./views/SettingsView.vue'), meta: { perm: 'core.settings.view' } },
     {

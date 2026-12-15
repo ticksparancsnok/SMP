@@ -111,3 +111,4 @@ export interface Manifest {
 export type RoomAllowedItem = S['RoomAllowedItem']
 export type RoomAllowed = S['RoomAllowedOut']
 export type DcStatus = S['DcStatusOut']
+export type Versions = S['VersionsOut']

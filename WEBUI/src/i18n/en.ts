@@ -54,7 +54,6 @@ const en = {
 
   // ------------------------------------------------------------ app shell & navigation
   'app.menu': 'Menu',
-  'app.versions': 'Server {server} · web UI {ui}',
   'app.load_failed': "Can't reach the server right now ({error}). Trying again…",
   'app.retry': 'Try again',
   'nav.section.overview': 'Overview',
@@ -1671,6 +1670,27 @@ const en = {
   'audit.action.files.folder.create': 'Folder created',
   'audit.action.files.folder.delete': 'Folder deleted',
   'audit.action.files.move': 'File or folder moved',
+
+  // ------------------------------------------------------------ versions
+  'nav./versions': 'Versions',
+  'versions.subtitle': 'What runs on this install, and whether GitHub has a newer release. This page only shows the status: it does not update anything.',
+  'versions.component': 'Component',
+  'versions.running': 'Running',
+  'versions.available': 'Available',
+  'versions.name.release': 'Release',
+  'versions.name.server': 'Server',
+  'versions.name.WEBUI': 'Web interface',
+  'versions.name.agent': 'Agent (school computers)',
+  'versions.name.Site-blocker': 'Site blocker',
+  'versions.up_to_date': 'You run the newest release.',
+  'versions.update.major': 'A new major release is available: {version}.',
+  'versions.update.minor': 'A new release is available: {version}.',
+  'versions.update.patch': 'A fix for your release is available: {version}.',
+  'versions.published': 'Published {at}',
+  'versions.notes': 'Release notes',
+  'versions.error.unreachable': "Couldn't check for updates: GitHub can't be reached from this server.",
+  'versions.error.bad_response': "Couldn't check for updates: GitHub's answer could not be used.",
+  'versions.checked': 'Checked {at}. The check runs when you open this page, at most every few hours.',
 } satisfies Record<string, Message>
 
 export default en

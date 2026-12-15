@@ -900,6 +900,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Versions
+         * @description The versions of this install and the newer release GitHub offers, if any (administrators).
+         */
+        get: operations["versions_api_v1_versions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/shortlinks/links": {
         parameters: {
             query?: never;
@@ -4374,6 +4394,26 @@ export interface components {
             /** Reason */
             reason: string;
         };
+        /** UpdateOut */
+        UpdateOut: {
+            /** Tag */
+            tag: string;
+            /** Version */
+            version: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "major" | "minor" | "patch";
+            /** Url */
+            url: string;
+            /** Published At */
+            published_at: string | null;
+            /** Components */
+            components: {
+                [key: string]: string;
+            };
+        };
         /** UserCreate */
         UserCreate: {
             /** Username */
@@ -4533,6 +4573,18 @@ export interface components {
             input?: unknown;
             /** Context */
             ctx?: Record<string, never>;
+        };
+        /** VersionsOut */
+        VersionsOut: {
+            /** Running */
+            running: {
+                [key: string]: string;
+            };
+            update: components["schemas"]["UpdateOut"] | null;
+            /** Checked At */
+            checked_at: string | null;
+            /** Error */
+            error: ("unreachable" | "bad_response") | null;
         };
         /**
          * WatchDevice
@@ -6813,6 +6865,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DcStatusOut"];
+                };
+            };
+        };
+    };
+    versions_api_v1_versions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VersionsOut"];
                 };
             };
         };

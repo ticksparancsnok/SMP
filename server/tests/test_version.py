@@ -134,3 +134,10 @@ def test_no_component_keeps_its_own_version():
     assert "version" not in tomllib.loads((ROOT / "agent" / "Cargo.toml").read_text())["workspace"]["package"]
     assert "version" not in tomllib.loads((ROOT / "agent" / "smp-agent" / "Cargo.toml").read_text())["package"]
     assert "__version__ = " not in (ROOT / "server" / "smp" / "__init__.py").read_text()
+
+
+def test_sort_key_orders_like_version_sh():
+    ordered = ["1.0.2", "1.0.2 A", "1.0.2 B", "1.0.3", "1.1.0", "2.0.0"]
+    assert sorted(ordered, key=version.sort_key) == ordered
+    with pytest.raises(ValueError, match="not like"):
+        version.sort_key("1.0")
