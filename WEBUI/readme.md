@@ -26,7 +26,7 @@ npm test             # component tests (vitest, jsdom): src/**/*.test.ts
 
 `npm run build` typechecks and writes `dist/`. The server Docker image runs it and serves the result.
 
-The UI version is not in `package.json`. `vite.config.ts` reads `[WEBUI]` from `../Version.toml` and compiles it in as `__SMP_WEBUI_VERSION__` (declared in `src/env.d.ts`). The sidebar tooltip shows it next to the server's version.
+The UI version is not in `package.json`. `vite.config.ts` reads `[WEBUI]` from `../Version.toml` and compiles it in as `__SMP_WEBUI_VERSION__` (declared in `src/env.d.ts`). The Versions page shows it next to the other components' versions.
 
 ## Layout
 

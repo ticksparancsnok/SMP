@@ -53,7 +53,6 @@ const hu: Dictionary = {
 
   // ------------------------------------------------------------ app shell & navigation
   'app.menu': 'Menü',
-  'app.versions': 'Szerver: {server} · webes felület: {ui}',
   'app.load_failed': 'A szerver most nem érhető el ({error}). Újrapróbálom…',
   'app.retry': 'Újra',
   'nav.section.overview': 'Áttekintés',
@@ -1659,6 +1658,27 @@ const hu: Dictionary = {
   'audit.action.files.folder.create': 'Mappa létrehozva',
   'audit.action.files.folder.delete': 'Mappa törölve',
   'audit.action.files.move': 'Fájl vagy mappa áthelyezve',
+
+  // ------------------------------------------------------------ versions
+  'nav./versions': 'Verziók',
+  'versions.subtitle': 'Mi fut ezen a telepítésen, és van-e újabb kiadás a GitHubon. Ez az oldal csak az állapotot mutatja: nem frissít semmit.',
+  'versions.component': 'Összetevő',
+  'versions.running': 'Fut',
+  'versions.available': 'Elérhető',
+  'versions.name.release': 'Kiadás',
+  'versions.name.server': 'Szerver',
+  'versions.name.WEBUI': 'Webes felület',
+  'versions.name.agent': 'Ügynök (iskolai gépek)',
+  'versions.name.Site-blocker': 'Oldal blokkoló',
+  'versions.up_to_date': 'A legújabb kiadást futtatod.',
+  'versions.update.major': 'Új főverzió érhető el: {version}.',
+  'versions.update.minor': 'Új kiadás érhető el: {version}.',
+  'versions.update.patch': 'Javítás érhető el a kiadásodhoz: {version}.',
+  'versions.published': 'Megjelent: {at}',
+  'versions.notes': 'Kiadási jegyzet',
+  'versions.error.unreachable': 'A frissítések ellenőrzése nem sikerült: a szerver nem éri el a GitHubot.',
+  'versions.error.bad_response': 'A frissítések ellenőrzése nem sikerült: a GitHub válasza nem használható.',
+  'versions.checked': 'Ellenőrizve: {at}. Az ellenőrzés az oldal megnyitásakor fut, legfeljebb néhány óránként.',
 }
 
 export default hu

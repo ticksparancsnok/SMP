@@ -49,6 +49,12 @@ out). `--force` reinstalls or downgrades whatever the versions say. Before chang
 anything it checks that Docker can reach the package registries the rebuild downloads
 from (PyPI, npm, Rust crates, Go modules); without internet access it stops there.
 
+**Versions page (administrators).** Menu "Versions" shows:
+- the version of each component that runs here (release, server, web interface, agent, site blocker);
+- the newest GitHub release, if it is newer, with the version each component gets in it, and a link to its release notes.
+
+It only shows the status: update with `./upgrade.sh`. The server asks GitHub when an admin opens the page and keeps the answer for 6 hours (15 minutes after a failed check). With no internet the page says so and the rest works.
+
 **PostgreSQL 19 (from 1.1.3 D).** Up to 1.1.3 C the database was PostgreSQL 17, in the volume
 `<project>_pgdata`. PostgreSQL can't open an older major version's files, so 1.1.3 D keeps the
 database in a new volume, `<project>_dbdata`, and the first `./upgrade.sh` (or `./install.sh`) to it

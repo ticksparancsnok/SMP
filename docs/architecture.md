@@ -19,8 +19,8 @@ Every version number lives in `Version.toml` in the repository root, one section
 
 | Component | Reads it | Where it shows |
 |---|---|---|
-| server | `smp/version.py` at startup (`SMP_VERSION_FILE`, else the nearest `Version.toml` above the package; the image sets `/app/Version.toml`) | API docs, `/healthz`, the core module's version (sidebar), the pip metadata (`pyproject.toml` is `dynamic`, `1.0.2 C` becomes `1.0.2+c`) |
-| web UI | `vite.config.ts` at build time, as `__SMP_WEBUI_VERSION__` | sidebar tooltip, next to the server's |
+| server | `smp/version.py` at startup (`SMP_VERSION_FILE`, else the nearest `Version.toml` above the package; the image sets `/app/Version.toml`) | API docs, `/healthz`, the Versions page, the pip metadata (`pyproject.toml` is `dynamic`, `1.0.2 C` becomes `1.0.2+c`) |
+| web UI | `vite.config.ts` at build time, as `__SMP_WEBUI_VERSION__` | Versions page |
 | agent | `smp-agent/build.rs` at build time, as `SMP_AGENT_VERSION` (`Cargo.toml` has no version) | `smp-agent --version`, heartbeats (Devices), `smp-agent.version` beside the download |
 | DNS sinkhole | its Dockerfile, via `go build -ldflags -X` | startup log, `/api/blocklist/status` |
 
