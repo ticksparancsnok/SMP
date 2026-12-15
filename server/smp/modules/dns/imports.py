@@ -23,7 +23,7 @@ States: checking -> ready -> (confirm) saving -> syncing -> done; or failed.
             transaction.
   syncing   the sinkhole gets the full lists (api.sync_org: off the event loop too).
 
-An import that would take the unit's blocklist over MAX_BLOCKLIST_ENTRIES fails (when checking, and again when
+An import that would take the school's blocklist over MAX_BLOCKLIST_ENTRIES fails (when checking, and again when
 saving). What an import added can be removed as a whole (api.py, /blocklist/import-batches): its rows share
 `added_by` and `added_at`.
 
@@ -51,7 +51,7 @@ from smp.modules.dns.domains import by_domain, is_public_suffix, match, parse_ho
 from smp.modules.dns.models import DnsAllowlistEntry, DnsBlocklistEntry
 
 MAX_IMPORT_BYTES = 50 * 1024 * 1024  # nginx allows 64 MB; the biggest common lists are ~10 MB
-# Entries a unit's blocklist may hold in all (hand-added and imported). The sinkhole gets the whole list in every sync,
+# Entries a school's blocklist may hold in all (hand-added and imported). The sinkhole gets the whole list in every sync,
 # about 200 bytes an entry (500 000: ~100 MB, built in the server's memory), so a list that grows without a bound
 # would at some point be refused by the sinkhole and stop every later change from reaching it. The big public lists
 # are 100-300 000 domains.
@@ -224,7 +224,7 @@ async def save(job: ImportJob, actor: Actor, bus, sync_org) -> None:
             assert pg is not None
             assert pg.is_in_transaction()
             # Checked again here: the list may have grown since the check (another import, hand-added entries).
-            # The lock makes two imports of the unit that are saved at once count each other's rows.
+            # The lock makes two imports of the school that are saved at once count each other's rows.
             await pg.execute("SELECT pg_advisory_xact_lock(hashtext('dns_import'), hashtext($1))", str(job.org_id))
             entries = await pg.fetchval(
                 f"SELECT count(*) FROM {DnsBlocklistEntry.__tablename__} WHERE org_id = $1", job.org_id)

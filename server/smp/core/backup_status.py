@@ -6,8 +6,8 @@
 
 The server can't see backups/ (not mounted), so tools/backup.sh tells it: `smp backup report` runs in a
 one-off server container at the end of every run and stores the outcome here, in the ModuleSetting row
-BACKUP_KEY of every unit (the backups are the install's, so each unit's admins see the same outcome; why a run failed
-only the install's own unit's, see cli.py _backup_report)."""
+BACKUP_KEY of the school (the backups are the install's; why a run failed is shown to
+the school's admins, see cli.py _backup_report)."""
 
 from datetime import datetime, timedelta
 from typing import Any
@@ -46,7 +46,7 @@ async def record(
         if remote:
             d["remote"] = remote
     row.data = d  # (a new dict: the JSON column notices it)
-    # The report in the unit's audit log (not the message: it can name the remote and other units' controllers)
+    # The report in the school's audit log (not the message: it can name the remote and controllers)
     details = {k: v for k, v in (("interval", interval), ("result", result), ("remote", remote)) if v}
     db.add(AuditLog(org_id=org_id, actor_type="system", actor_name="cli", action="core.backup.report", details=details))
 

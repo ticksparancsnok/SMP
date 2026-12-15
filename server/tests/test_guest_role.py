@@ -128,7 +128,7 @@ async def test_external_mode_refuses_the_guest_role(app, admin, dc, monkeypatch)
     assert r.status_code == 409 and r.json()["code"] == "users.guest_needs_smp_dc"
 
 
-async def test_guests_need_a_domain_of_the_unit(app, admin):
+async def test_guests_need_a_domain_of_the_school(app, admin):
     assert get_settings().ad_domain == ""  # no domain: no guests, and the portal is told so
     assert (await admin.get("/api/v1/auth/me")).json()["guests_available"] is False
     r = await admin.post(U, json={"username": "gast", "password": GUEST_PW, "roles": [{"role": "guest"}]})
@@ -225,8 +225,8 @@ async def test_a_password_set_during_a_reconcile_is_not_restored_away(app, admin
     loop = asyncio.get_running_loop()
     pending: list[concurrent.futures.Future] = []
 
-    def reset_with_a_real_stamp(unit, dn, guid, password, **kw):  # the fake always answers -1: give the reset a stamp that differs
-        real_reset(unit, dn, guid, password, **kw)
+    def reset_with_a_real_stamp(school, dn, guid, password, **kw):  # the fake always answers -1: give the reset a stamp that differs
+        real_reset(school, dn, guid, password, **kw)
         dc.raw(dn)["pwdLastSet"] = [b"134200000000000000"]
         return 134200000000000000
 

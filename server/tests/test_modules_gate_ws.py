@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""The per-unit module gate on WebSocket routes, and the unit lookups of one request."""
+"""The per-school module gate on WebSocket routes, and the school lookups of one request."""
 
 import asyncio
 
@@ -35,7 +35,7 @@ async def test_websocket_of_a_switched_off_module_is_refused(app, org, admin):
 
 
 async def test_effective_policies_does_not_select_the_loaded_organization_again(app, org):
-    """The identity map answers a primary-key get of the unit the request already loaded (_off_modules): no extra SELECT."""
+    """The identity map answers a primary-key get of the school the request already loaded (_off_modules): no extra SELECT."""
     seen: list[str] = []
 
     def count(conn, cursor, statement, *a):

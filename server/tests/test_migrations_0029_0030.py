@@ -68,7 +68,7 @@ def test_0029_and_0030_on_old_data():
         await audit("old.loose_device", "device", loose_dev, old)
         await audit("old.school_policy", "policy", pol_school, old)
         await audit("old.gone_room", "room", gone, old)
-        await audit("old.other_org", "room", room, old, o=other_org)  # the room is another unit's
+        await audit("old.other_org", "room", room, old, o=other_org)  # the room is another school's
         await audit("old.not_a_uuid", "building", "abc", old)
         await audit("old.no_target", None, None, old)
         await audit("old.module", "module", "dns", old)

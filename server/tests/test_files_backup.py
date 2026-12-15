@@ -59,7 +59,7 @@ def volume(tmp_path):
     base = tmp_path / "files"
     put(base, ORG_A, b"essay")
     put(base, ORG_A, b"notes")
-    put(base, ORG_B, b"essay")  # the same content in another unit: its own entry
+    put(base, ORG_B, b"essay")  # the same content in another school: its own entry
     (base / ORG_A / "incoming").mkdir()
     (base / ORG_A / "incoming" / "x.part").write_bytes(b"half an upload")
     (base / ".restore-id").write_text("r")

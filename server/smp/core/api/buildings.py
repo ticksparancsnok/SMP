@@ -6,7 +6,7 @@
 
 Reading is scoped: a building manager (or teacher) sees only their own buildings, and
 another building answers 404 as if it didn't exist. Creating, renaming and deleting
-needs the org-wide core.buildings.write (unit managers and admins)."""
+needs the org-wide core.buildings.write (school managers and admins)."""
 
 import uuid
 

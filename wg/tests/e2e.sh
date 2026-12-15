@@ -14,7 +14,7 @@
 # Everything it creates is named wgm-*; it is all removed at the end.
 #
 # Story: one gateway container; a v1 peers.json (one PC, one DC, one DNS stub) is applied, a
-# file of the removed several-units format (v2) is refused with the last good state kept, then
+# file of the removed several-schools format (v2) is refused with the last good state kept, then
 # a v1 file is applied again. Packets are sent from the PC and the outcome is checked. A second
 # gateway tests the LAN-mode DC.
 set -u
@@ -156,12 +156,12 @@ expect "v1: DNS to the gateway address reaches the sinkhole (masqueraded)" 0 -- 
 [ "$(jq -r .dc_route "$T/shared/status.json")" != null ] && ok "v1: status dc_route set" || bad "v1: status dc_route"
 [ "$(jq -c .ports "$T/shared/status.json")" = '{"lan":51999,"public_udp":51888,"route":"frp"}' ] && ok "status: ports (published LAN/public UDP port, route)" || bad "status ports: $(jq -c .ports "$T/shared/status.json")"
 
-# ---- 2. a v2 file (several units) is refused, the last good state stays ------------------
+# ---- 2. a v2 file (several schools) is refused, the last good state stays ------------------
 
 echo "== a v2 file is refused"
 jq -n '{version: 2, port: 51820, units: [{id: "a", subnet: "10.77.1.0/24", gateway_address: "10.77.1.1", peers: [], allow: []}]}' > "$T/peers.new"; publish
-for _ in $(seq 1 15); do docker logs wgm-gw 2>&1 | grep -q "ignoring .*peers.json v2 (several units) is not supported" && break; sleep 1; done
-docker logs wgm-gw 2>&1 | grep -q "ignoring .*peers.json v2 (several units) is not supported" && ok "refusal logged" || bad "refusal not logged"
+for _ in $(seq 1 15); do docker logs wgm-gw 2>&1 | grep -q "ignoring .*peers.json v2 (several schools) is not supported" && break; sleep 1; done
+docker logs wgm-gw 2>&1 | grep -q "ignoring .*peers.json v2 (several schools) is not supported" && ok "refusal logged" || bad "refusal not logged"
 [ "$(jq -r .peers_version "$T/shared/status.json")" = 1 ] && ok "version 1 stays in force" || bad "refused file was applied"
 expect "v1 PC still works (ping)" 0 -- ping_ok wgm-p0 10.77.0.1
 expect "v1 PC still reaches the DC" 0 -- tcp_banner wgm-p0 10.77.0.2 dc0

@@ -5,7 +5,7 @@
 """The file queue to the domain controller's provisioning helper (docs/domainjoin.md).
 
 A volume shared with the DC (env SMP_AD_JOBS_DIR, default /dc-jobs; the DC mounts it read-write, the server too).
-Every function below takes the school's `Unit` (core/orgs.py `unit_of(org)`; `jobs_dir` is that folder), or `None`
+Every function below takes the school's `School` (core/orgs.py `the_school(db)`; `jobs_dir` is that folder), or `None`
 for the install-wide folder (the tests). The layout of the folder:
 
     requests/<id>.json   written by the server: {"machine_name", "ou_dn", "reuse", "owner"} and, when the PC's own account is
@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from smp.core.orgs import Unit
+from smp.core.orgs import School
 
 log = logging.getLogger(__name__)
 
@@ -78,22 +78,22 @@ class JobResult:
     warning: str | None = None
 
 
-def jobs_dir(unit: Unit | None = None) -> Path:
-    """The unit's queue folder (None: the install-wide SMP_AD_JOBS_DIR)."""
-    return unit.jobs_dir if unit is not None else Path(os.environ.get(JOBS_DIR_ENV) or DEFAULT_JOBS_DIR)
+def jobs_dir(school: School | None = None) -> Path:
+    """The school's queue folder (None: the install-wide SMP_AD_JOBS_DIR)."""
+    return school.jobs_dir if school is not None else Path(os.environ.get(JOBS_DIR_ENV) or DEFAULT_JOBS_DIR)
 
 
-def dir_present(unit: Unit | None = None) -> bool:
+def dir_present(school: School | None = None) -> bool:
     """False: no DC queue (no `domain` profile, or the DC has not started: it makes requests/ and results/ at
     each start, and the server can't make them): nothing is provisioned."""
-    return (jobs_dir(unit) / "requests").is_dir()
+    return (jobs_dir(school) / "requests").is_dir()
 
 
-def ext_info(unit: Unit | None = None) -> dict[str, str] | None:
+def ext_info(school: School | None = None) -> dict[str, str] | None:
     """<jobs>/ext-info.json, which the external-DC helper writes once it has read the domain's NetBIOS name from the AD
     ({"domain", "netbios", "computers_ou"}). None while it is missing, garbled, or has no usable "netbios"."""
     try:
-        doc = json.loads((jobs_dir(unit) / "ext-info.json").read_text(encoding="utf-8"))
+        doc = json.loads((jobs_dir(school) / "ext-info.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(doc, dict) or not isinstance(doc.get("netbios"), str) or not doc["netbios"].strip():
@@ -160,12 +160,12 @@ def _sweep(jobs: Path, keep: frozenset[str], older_than_s: float) -> int:
     return removed
 
 
-async def sweep_results(keep: set[str], older_than_s: float = 10.0, unit: Unit | None = None) -> int:
+async def sweep_results(keep: set[str], older_than_s: float = 10.0, school: School | None = None) -> int:
     """`keep`: the ids being waited for (uuids). A result for one of them is taken
     within a poll (POLL_S); any other one is an answer nobody will read (it came after the time-out, or before a
     restart), with a join blob in it: deleted at the next pass once it is `older_than_s` old (a DC still writing it
     gets that long)."""
-    return await asyncio.to_thread(_sweep, jobs_dir(unit), frozenset(keep), older_than_s)
+    return await asyncio.to_thread(_sweep, jobs_dir(school), frozenset(keep), older_than_s)
 
 
 def _parse(doc: dict[str, Any], machine_name: str) -> JobResult:
@@ -189,12 +189,12 @@ def _parse(doc: dict[str, Any], machine_name: str) -> JobResult:
     )
 
 
-async def run_job(machine_name: str, ou_dn: str, reuse: bool, inflight: set[str], unit: Unit | None = None, *,
+async def run_job(machine_name: str, ou_dn: str, reuse: bool, inflight: set[str], school: School | None = None, *,
                   expect_sid: str | None = None, owner: str | None = None) -> JobResult:
-    """Queue one request in the unit's queue and wait for its result there. `inflight` holds the ids being waited for (so
+    """Queue one request in the school's queue and wait for its result there. `inflight` holds the ids being waited for (so
     the sweep leaves their results alone). Raises JobFailed, JobTimeout or JobUnavailable."""
     job_id = uuid.uuid4().hex
-    jobs = jobs_dir(unit)  # fixed now: the request and its answer are in the same folder
+    jobs = jobs_dir(school)  # fixed now: the request and its answer are in the same folder
     inflight.add(job_id)
     try:
         try:

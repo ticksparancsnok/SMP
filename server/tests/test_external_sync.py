@@ -20,7 +20,7 @@ from sqlalchemy import select
 
 from smp.core import db
 from smp.core.models import AuditLog, AuthSession, ModuleSetting, RoleAssignment, User
-from smp.core.orgs import unit_of
+from smp.core.orgs import the_school
 from smp.modules.directory import ldapconn, lookup
 from smp.modules.directory.external import sync_external
 from smp.modules.directory.ldapclient import Entry
@@ -117,10 +117,10 @@ class FakeAD:
 def ad(monkeypatch, tmp_path):
     fake = FakeAD()
     info = DirInfo("ad.test", BASE, "AD", "smp-sync", f"OU=SMP,{BASE}", "ldaps://dc.ad.test:636", str(tmp_path / "ca"), str(tmp_path / "pw"))
-    monkeypatch.setattr(ldapconn, "readiness", lambda unit=None: Readiness("ok", info))
+    monkeypatch.setattr(ldapconn, "readiness", lambda school=None: Readiness("ok", info))
 
     @contextmanager
-    def connect(unit=None, *, patient=False):
+    def connect(school=None, *, patient=False):
         yield fake.connection()
 
     monkeypatch.setattr(ldapconn, "service_connection", connect)
@@ -145,7 +145,10 @@ async def settings(org, student: str = "Students", staff: str = "Staff") -> None
 
 
 async def sync(org, bus: Bus | None = None) -> dict:
-    return await sync_external(SimpleNamespace(bus=bus), unit_of(org))
+    async with db.sessionmaker()() as s:
+        school = await the_school(s)
+    assert school is not None
+    return await sync_external(SimpleNamespace(bus=bus), school)
 
 
 async def get_user(name: str) -> User | None:
@@ -490,7 +493,7 @@ async def test_an_unreachable_directory_raises_and_changes_nothing(app, org, ad,
     await sync(org)
 
     @contextmanager
-    def down(unit=None, *, patient=False):
+    def down(school=None, *, patient=False):
         raise DirectoryError("directory.unavailable", "cannot reach the domain controller")
         yield
 

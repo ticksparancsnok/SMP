@@ -105,7 +105,7 @@ async def test_the_allowed_set_is_the_union_of_policy_allowlist_essentials_and_q
         base = set(base_names(None))
     assert got["lab"] == base | {"school.example", "policy.example", "quick.example"}  # the expired one is not in it
     assert got["other"] == base | {"school.example", "policy.example"}  # the quick add is for the lab only
-    # the bookmarks: the policy's sites, then the room's quick adds; not the essentials, the school allowlist or the unit
+    # the bookmarks: the policy's sites, then the room's quick adds; not the essentials, the school allowlist or the school
     assert marks == {"lab": ("policy.example", "quick.example"), "other": ("policy.example",)}
 
 

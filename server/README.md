@@ -79,7 +79,7 @@ container (with the defaults below), and the rows that say **not in Docker** are
 | `SMP_BACKUP_KEY` / `SMP_BACKUP_KEY_FILE` | none | only for `smp backup` (database backups of `upgrade.sh`); see `docs/security.md` |
 | `SMP_DATABASE_URL` / `SMP_DATABASE_PASSWORD_FILE` | `postgresql+asyncpg://smp:smp@localhost:5432/smp` / none | the file holds the password of the URL's user and replaces the one in the URL (the Docker stack: the `smp_db_password` secret, from `SMP_DB_PASSWORD` in `.env`) |
 | `SMP_DB_ECHO` | `false` | log every SQL statement (debugging; not in Docker: it would log the values too) |
-| `SMP_DEFAULT_ORG` | `default` | the school's slug the `smp` commands use while the database has no school yet (e.g. `smp bootstrap`); not in Docker (`smp bootstrap --org-slug` names it there) |
+| `SMP_DEFAULT_ORG` | `default` | the school's slug the `smp` commands use while the database has no school yet (e.g. `smp bootstrap`); not in Docker (the slug there is `default`) |
 | `SMP_COOKIE_SECURE` | `true` | set `false` only for http dev |
 | `SMP_SESSION_TTL_HOURS` | `12` | a session ends this long after it began, used or not |
 | `SMP_SESSION_IDLE_MINUTES` | `60` | a session nobody used for this long ends (background refreshes of an open page don't count); `0` = only `SMP_SESSION_TTL_HOURS` |
@@ -96,7 +96,7 @@ container (with the defaults below), and the rows that say **not in Docker** are
 | `SMP_AGENT_DOWNLOAD_DIR` | none | folder with `smp-agent.exe` (+ `smp-agent.version`) offered at `/downloads/smp-agent.exe`; the Docker image builds it and sets this |
 | `SMP_SOFTWARE_DIR` | none | where uploaded installers are kept (the `softwaredata` volume in the Docker stack); unset = uploads are refused (503) |
 | `SMP_SOFTWARE_MAX_UPLOAD_BYTES` | `8589934592` (8 GiB) | largest installer that can be uploaded; nginx passes that endpoint through without its own limit |
-| `SMP_SOFTWARE_UNIT_QUOTA_BYTES` | `0` (no limit) | the most the school's installers may use together |
+| `SMP_SOFTWARE_SCHOOL_QUOTA_BYTES` | `0` (no limit) | the most the school's installers may use together |
 | `SMP_PUBLIC_HOSTNAME` / `SMP_PUBLIC_PORT` | none / `443` | the public name (and its HTTPS port) the install command enrols agents with (hybrid / online installs; `install.sh` writes them) |
 | `SMP_CORS_ORIGINS` | none | only if the UI is served from another origin (not in Docker: nginx serves both from one) |
 | `SMP_UI_DIR` | none | serve the built web UI (`WEBUI/dist`) at `/`; set in the Docker image |

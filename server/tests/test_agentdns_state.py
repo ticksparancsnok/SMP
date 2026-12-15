@@ -76,8 +76,8 @@ async def test_a_missing_report_is_awaited_only_while_it_could_still_come(app, a
 
 
 
-def test_a_full_report_store_makes_room_in_the_biggest_unit(monkeypatch):
-    """The reports are bounded in all; a unit with many PCs gives way first, so a small unit keeps its reports."""
+def test_a_full_report_store_makes_room_in_the_biggest_school(monkeypatch):
+    """The reports are bounded in all; a school with many PCs gives way first, so a small school keeps its reports."""
     import uuid
     from datetime import UTC, datetime
 

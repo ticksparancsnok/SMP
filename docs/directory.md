@@ -124,7 +124,7 @@ Audit actions written by the module (all actor "system", name "directory"): `dir
 
 ## CLI
 
-`smp directory-sync [--org-slug SLUG]` (alias `--org`): one sync now, for a first fill, a restored database or a replaced DC. It prints the counts and what it wrote (`nothing to change` when nothing), notes on stderr. Exit codes: **0** done; **1** failed: no domain configured, DC not ready, sync switched off, DC unreachable, or some objects could not be synced (each printed as `error:`). An org that is not set up yet prints a note and exits 0.
+`smp directory-sync`: one sync now, for a first fill, a restored database or a replaced DC. It prints the counts and what it wrote (`nothing to change` when nothing), notes on stderr. Exit codes: **0** done; **1** failed: no domain configured, DC not ready, sync switched off, DC unreachable, or some objects could not be synced (each printed as `error:`). Before the school is set up it prints a note and exits 0.
 
 ## How it connects
 

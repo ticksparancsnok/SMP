@@ -229,7 +229,7 @@ async def sync_payload(s: AsyncSession, org_id: uuid.UUID) -> SyncPayload:
     Public-suffix blocklist entries (legacy rows) are never sent."""
     org = await s.get(Organization, org_id)
     if org is not None and "dns" in (org.disabled_modules or ()):
-        # DNS filtering is switched off for the unit: empty lists make its sinkhole a plain forwarder (DHCP may still point at it).
+        # DNS filtering is switched off for the school: empty lists make its sinkhole a plain forwarder (DHCP may still point at it).
         n_block, block_json, n_allow, allow_json = 0, "[]", 0, "[]"
     else:
         row = (await s.execute(_SYNC_SQL, {"org": org_id, "suffixes": list(plain_public_suffixes())})).one()
@@ -355,7 +355,7 @@ _sync_locks: dict[uuid.UUID, asyncio.Lock] = {}
 # is owed. Missing: unknown (the server just started), so the first resync_all pushes.
 _pushed: dict[uuid.UUID, tuple[int, int, str, tuple[str, ...]] | None] = {}
 RESYNC_S = 60.0  # how often resync_all looks at the sinkholes: one small GET each while nothing is wrong
-# Units whose sinkhole refused their lists as too big -> their counts then (list_counts). resync_all does not build and
+# Per org_id, the counts when the school's sinkhole refused its lists as too big (list_counts). resync_all does not build and
 # send them again until the counts change: a change of the lists (or of their size) is needed for a different answer.
 _too_large: dict[uuid.UUID, tuple[int, int]] = {}
 
@@ -366,7 +366,7 @@ _COUNT_SQL = text("""
 
 
 async def list_counts(s: AsyncSession, org_id: uuid.UUID) -> tuple[int, int]:
-    """How many rows the unit's blocklist and allowlist have (cheap, unlike sync_payload)."""
+    """How many rows the school's blocklist and allowlist have (cheap, unlike sync_payload)."""
     n_block, n_allow = (await s.execute(_COUNT_SQL, {"org": org_id})).one()
     return int(n_block), int(n_allow)
 
@@ -385,7 +385,7 @@ async def sync_org(org_id: uuid.UUID) -> None:
             _pushed[org_id] = None  # resync_all retries; the sinkhole keeps its old lists until then
             if e.response.status_code == status.HTTP_413_CONTENT_TOO_LARGE:
                 _too_large[org_id] = counts
-                log.error("DNS sinkhole of unit %s refused its lists as too big (%d blocklist entries): it keeps its "
+                log.error("DNS sinkhole of school %s refused its lists as too big (%d blocklist entries): it keeps its "
                           "older lists until imports are removed", org_id, payload.entries)
                 raise SyncTooLarge(str(e)) from e
             raise
@@ -441,7 +441,7 @@ async def _resync_one(org: Organization) -> None:
 # (a slow or stalled sinkhole) goes on in the background, and a failed one is repeated by resync_all within a minute.
 SYNC_WAIT_S = 10.0
 _edit_locks: dict[uuid.UUID, asyncio.Lock] = {}
-# Per unit, the push for edits that has not started yet: edits made while an earlier push still runs share it (it reads
+# Per school, the push for edits that has not started yet: edits made while an earlier push still runs share it (it reads
 # the lists when its turn comes, so it carries all of them), instead of queueing one push each behind a slow sinkhole.
 _waiting: dict[uuid.UUID, asyncio.Task[None]] = {}
 _running: set[asyncio.Task[None]] = set()  # pushes nobody waits for any more (kept until done)
@@ -476,7 +476,7 @@ async def sync_sinkhole(ctx: Ctx) -> None:
     task = push_soon(ctx.org_id)
     done, _ = await asyncio.wait({task}, timeout=SYNC_WAIT_S)
     if not done:
-        log.info("DNS sinkhole of unit %s is slow: the list change was saved and is pushed in the background", ctx.org_id)
+        log.info("DNS sinkhole of school %s is slow: the list change was saved and is pushed in the background", ctx.org_id)
         return
     try:
         task.result()

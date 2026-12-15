@@ -57,7 +57,7 @@ lacks "LAN NAT off when unset" "$tmp/v1-dns.nft" 'chain lan_snat'
 if SMP_WG_LAN_VIA=bogus sh "$gen" 10.77.0.1 "$fx/v1-peers" "$fx/v1-allow" > /dev/null 2>&1; then bad "bad SMP_WG_LAN_VIA accepted"; else ok "bad SMP_WG_LAN_VIA refused"; fi
 
 # Never reachable (SMP_WG_DENY: the Docker host's addresses and the other DCs): one drop before the
-# allow entries, after the DNS accept, without the unit's own DC address; off when unset
+# allow entries, after the DNS accept, without the school's own DC address; off when unset
 deny='172.31.0.1,192.168.1.20,192.168.1.30,10.77.1.2,192.168.1.20'
 SMP_WG_DENY=$deny SMP_DC_IP=192.168.1.30 sh "$gen" 10.77.0.1 "$fx/v1-peers" "$fx/v1-allow" 172.31.0.9:1053 > "$tmp/deny1.nft" 2> /dev/null
 has "v1 deny: one drop, no duplicates, own DC left out" "$tmp/deny1.nft" 'iifname "wg0" ip daddr { 172.31.0.1, 192.168.1.20, 10.77.1.2 } drop'
@@ -76,7 +76,7 @@ if SMP_WG_DENY=10.0.0.0/8 sh "$gen" 10.77.0.1 "$fx/v1-peers" "$fx/v1-allow" > /d
 
 # ---- 3. refused input --------------------------------------------------------------
 
-# the several-units mode is gone: --units is a usage error now
+# the several-schools mode is gone: --units is a usage error now
 if sh "$gen" --units "$tmp/units.spec" > /dev/null 2> "$tmp/err"; then bad "--units accepted"; else ok "--units refused ($(head -1 "$tmp/err"))"; fi
 
 # ---- nft syntax check (when the host allows it) ---------------------------------------

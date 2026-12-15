@@ -315,7 +315,7 @@ SMP has five roles, from most to least powerful:
 | Role | Can do |
 |---|---|
 | **Admin** | Everything, including settings. |
-| **Unit manager** | Runs the whole school: users, buildings, rooms, computers, software. |
+| **School manager** | Runs the whole school: users, buildings, rooms, computers, software. |
 | **Manager** | Runs one building (or several). |
 | **Teacher** | Sees and controls the computers in their rooms. |
 | **Student** | Signs in, nothing else. With the domain: logs on to the PCs. |

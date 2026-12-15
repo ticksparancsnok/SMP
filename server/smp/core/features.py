@@ -2,14 +2,13 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Per-unit feature switches: the checks before a switch (shared by the web route and `smp modules`) and the
+"""Per-school feature switches: the checks before a switch (shared by the web route and `smp modules`) and the
 watcher that announces switches made from another process (the CLI) on the event bus."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import uuid
 from typing import TYPE_CHECKING, Any
 
 from fastapi import status
@@ -18,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from smp.core import db
 from smp.core.errors import AppError
 from smp.core.events import Event, EventBus
-from smp.core.orgs import feature_enabled, iter_orgs, missing_requirements, required_by
+from smp.core.orgs import feature_enabled, missing_requirements, required_by, the_org
 
 if TYPE_CHECKING:
     from smp.core.models import Organization
@@ -26,15 +25,15 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-WATCH_S = 5.0  # how often the watcher reads the units' switches
+WATCH_S = 5.0  # how often the watcher reads the school's switches
 CHANGED = "core.modules.changed"
 
-# What the watcher saw last: (unit, feature) -> on. The web route updates it when it announces a switch itself.
-_seen: dict[tuple[uuid.UUID, str], bool] = {}
+# What the watcher saw last: feature -> on. The web route updates it when it announces a switch itself.
+_seen: dict[str, bool] = {}
 
 
 async def check_toggle(registry: ModuleRegistry, session: AsyncSession, org: Organization, feature: str, enabled: bool) -> dict[str, Any]:
-    """Every check before a unit's feature is switched; raises AppError to refuse. Returns what the modules'
+    """Every check before the school's feature is switched; raises AppError to refuse. Returns what the modules'
     `toggle_check` hooks report (`details`: the Domain warning counts). Changes nothing."""
     mods = registry.feature_modules(feature)
     if not mods:
@@ -59,25 +58,25 @@ async def check_toggle(registry: ModuleRegistry, session: AsyncSession, org: Org
     return details
 
 
-def note_switch(org_id: uuid.UUID, feature: str, enabled: bool) -> None:
+def note_switch(feature: str, enabled: bool) -> None:
     """The web route announced this switch: the watcher must not announce it again."""
-    _seen[(org_id, feature)] = enabled
+    _seen[feature] = enabled
 
 
 async def scan(registry: ModuleRegistry, bus: EventBus, *, first: bool = False) -> int:
-    """One pass: publish `core.modules.changed` for each (unit, feature) whose state differs from the last pass
+    """One pass: publish `core.modules.changed` for each feature whose state differs from the last pass
     (none on the `first` pass, which only records). Returns how many it published."""
     features = dict.fromkeys(m.feature for m in registry if m.feature)
     async with db.sessionmaker()() as s:
-        orgs = await iter_orgs(s)
+        org = await the_org(s)
     sent = 0
-    for org in orgs:
+    if org is not None:
         for f in features:
             now = feature_enabled(registry, org, f)
-            if _seen.get((org.id, f), now) != now and not first:
+            if _seen.get(f, now) != now and not first:
                 await bus.publish(Event(subject=CHANGED, org_id=org.id, payload={"org_id": str(org.id), "feature": f}))
                 sent += 1
-            _seen[(org.id, f)] = now
+            _seen[f] = now
     return sent
 
 
@@ -90,5 +89,5 @@ async def watch(registry: ModuleRegistry, bus: EventBus) -> None:
             await scan(registry, bus, first=first)
             first = False
         except Exception:  # noqa: BLE001 - a missed pass is made up for by the next
-            log.exception("modules: watching the unit switches failed")
+            log.exception("modules: watching the school switches failed")
         await asyncio.sleep(WATCH_S)

@@ -43,8 +43,8 @@ SCHOOL_NAME_MAX = 200  # Organization.name is a String(200)
 
 
 class CoreSettings(BaseModel):  # ruff: ignore[undocumented-public-class]
-    # The school's name: saving it renames the unit (Organization.name, which the portal and `smp status` show),
-    # and reading it gives the unit's current name (api/platform.py). The stored copy is only a mirror.
+    # The school's name: saving it renames the school (Organization.name, which the portal and `smp status` show),
+    # and reading it gives the school's current name (api/platform.py). The stored copy is only a mirror.
     school_name: str = ""
     audit_retention_days: int = Field(365, ge=30, le=3650)
     otp_valid_days: int = Field(
@@ -82,7 +82,7 @@ class CoreModule(Module):  # ruff: ignore[undocumented-public-class]
         Permission("core.settings.write", "Change module settings", ADMIN),
         # Shows the Settings page; what is on it depends on core.settings.* or the module's settings_permission.
         Permission("core.settings.view", "Open the Settings page", UNIT_MANAGER),
-        Permission("core.modules.manage", "Switch features on and off for the unit", UNIT_MANAGER),
+        Permission("core.modules.manage", "Switch features on and off for the school", UNIT_MANAGER),
         Permission("core.tokens.manage", "Create and revoke API tokens", UNIT_MANAGER),
     )
 
@@ -121,14 +121,14 @@ class CoreModule(Module):  # ruff: ignore[undocumented-public-class]
         EventSubject("core.device.deleted", "Device deleted"),
         EventSubject("core.policy.changed", "Anything that may change effective policies"),  # ruff: ignore[line-too-long]
         EventSubject("core.settings.changed", "A module's settings were changed"),  # ruff: ignore[line-too-long]
-        EventSubject("core.modules.changed", "A unit switched a feature on or off"),
+        EventSubject("core.modules.changed", "The school switched a feature on or off"),
     )
 
     settings_model = CoreSettings
     _housekeeper: asyncio.Task[None] | None = None
 
     async def startup(self) -> None:  # ruff: ignore[undocumented-public-method]
-        # Expired sessions and audit entries past the unit's retention (smp/core/housekeeping.py).
+        # Expired sessions and audit entries past the school's retention (smp/core/housekeeping.py).
         self._housekeeper = asyncio.create_task(housekeeping.loop(), name="core-housekeeping")
 
     async def shutdown(self) -> None:  # ruff: ignore[undocumented-public-method]
@@ -138,7 +138,7 @@ class CoreModule(Module):  # ruff: ignore[undocumented-public-class]
             await asyncio.gather(task, return_exceptions=True)
 
     async def validate_settings(self, db: AsyncSession, org_id: uuid.UUID, body: dict[str, Any]) -> None:  # ruff: ignore[no-self-use, undocumented-public-method]
-        if "school_name" not in body:  # left out: the unit keeps its name
+        if "school_name" not in body:  # left out: the school keeps its name
             return
         name = body["school_name"]
         if not isinstance(name, str) or not name.strip():

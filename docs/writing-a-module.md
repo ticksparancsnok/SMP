@@ -181,7 +181,7 @@ Give the **lowest** role that should have it. Roles inherit (`server/smp/core/ro
 | `unit_manager` | manager (the school's own manager) |
 | `admin` | everything, always |
 
-- `("teacher",)` means teachers, managers, unit managers and admins.
+- `("teacher",)` means teachers, managers, school managers and admins.
 - No default role means admin only. Never list `admin`.
 - `student` gets nothing unless you list it. Think twice.
 - `guest` (a shared account for domain PCs) has no permissions and no web login.
@@ -384,7 +384,7 @@ async def test_teacher_makes_and_deletes_a_link(app, admin, anon):
 Test these:
 
 - the allowed role works, a role without the permission gets 403 (a student), anonymous gets 401
-- for building or room permissions: a manager of the building, a manager of **another** building (sees and changes nothing), a unit manager, a teacher in one room
+- for building or room permissions: a manager of the building, a manager of **another** building (sees and changes nothing), a school manager, a teacher in one room
 - every error code you raise
 - `test_access_sweep.py` already calls every route as anonymous and as a student, and `test_openapi.py` checks `WEBUI/openapi.json`. A new route that forgets its permission fails there.
 

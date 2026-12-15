@@ -4,7 +4,7 @@
 
 """The users' files on the server's disk, and the rules for their names.
 
-Layout under SMP_FILES_DIR (a Docker volume in the stack), one folder per school (unit):
+Layout under SMP_FILES_DIR (a Docker volume in the stack), one folder named after the school's org_id:
 
     <org_id>/blobs/<sha256[:2]>/<sha256>   file contents, once per content (two users saving the same
                                            worksheet store it once; quotas still count it for each)

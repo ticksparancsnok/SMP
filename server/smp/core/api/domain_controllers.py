@@ -10,7 +10,7 @@ from fastapi.concurrency import run_in_threadpool
 from smp.core import dc_status
 from smp.core.context import Ctx, require
 from smp.core.db import utcnow
-from smp.core.orgs import unit_of
+from smp.core.orgs import require_school
 
 router = APIRouter(tags=["domain-controllers"])
 
@@ -18,5 +18,5 @@ router = APIRouter(tags=["domain-controllers"])
 @router.get("/domain-controllers", response_model=dc_status.DcStatusOut)
 async def domain_controllers(ctx: Ctx = Depends(require("core.settings.read"))):
     """What the primary DC last reported (empty lists with mode "external" or "none")."""
-    unit = unit_of(await ctx.get_org())
-    return await run_in_threadpool(dc_status.status_of, unit, utcnow())
+    school = await require_school(ctx.db)
+    return await run_in_threadpool(dc_status.status_of, school, utcnow())

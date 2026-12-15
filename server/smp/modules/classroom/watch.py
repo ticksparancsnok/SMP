@@ -84,7 +84,7 @@ class WatchRegistry:
         return gone
 
     def drop_org(self, org_id: uuid.UUID) -> list[tuple[uuid.UUID, Viewer]]:
-        """Remove every viewer of a unit (Monitoring switched off); returns them (for the audit log)."""
+        """Remove every viewer of a school (Monitoring switched off); returns them (for the audit log)."""
         gone = []
         for room_id in list(self._rooms):
             viewers = self._rooms[room_id]

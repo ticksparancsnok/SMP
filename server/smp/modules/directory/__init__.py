@@ -76,7 +76,7 @@ class DirectoryModule(Module):
     title = "Domain directory"
     description = "Keeps the school's Windows domain (Samba AD) in step with SMP's users, classes, roles and rooms"
     # Neither room_scoped nor org_wide ("building-level"), like software.packages.write: the endpoints ask for it
-    # org-wide, so only a unit manager or an admin gets in (a building manager does not).
+    # org-wide, so only a school manager or an admin gets in (a building manager does not).
     permissions = (
         Permission(MANAGE, "See the state of the domain directory sync and run it", ("unit_manager",)),
         # Not a power to use but a property of who is logged in at a PC: while such a user is (staff.py), the PC's
@@ -130,7 +130,7 @@ class DirectoryModule(Module):
             await self.service.on_modules_changed(event, bus)
 
         bus.subscribe("core.modules.changed", on_modules_changed)
-        # What staff.py remembers per unit (wanted() answers, domain sessions) follows the unit's switches and settings.
+        # What staff.py remembers per school (wanted() answers, domain sessions) follows the school's switches and settings.
         for subject in ("core.settings.changed", "core.modules.changed"):
             bus.subscribe(subject, self.staff.config_changed)
 

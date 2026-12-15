@@ -43,7 +43,7 @@ from smp.core.config import get_settings
 from smp.core.errors import AppError
 from smp.core.models import Device, DeviceStatus, Organization
 from smp.core.module import EventSubject, Module, Permission
-from smp.core.orgs import unit_of
+from smp.core.orgs import School, the_school
 from smp.core.policy import effective_policies
 from smp.modules.directory import ldapconn
 from smp.modules.domainjoin import dcqueue
@@ -82,7 +82,7 @@ class DomainJoinPolicy(BaseModel):
 
 async def domainjoin_policy(db: AsyncSession, device: Device, *, even_if_off: bool = False) -> DomainJoinPolicy | None:
     """The policy that applies to this device, or None when joining is off for it (no matching assignment included).
-    `even_if_off`: look as if the Domain module were switched on for the unit."""
+    `even_if_off`: look as if the Domain module were switched on for the school."""
     effective = await effective_policies(
         db, device.org_id, device=device, kinds={KIND}, even_if_off=frozenset({KIND}) if even_if_off else frozenset()
     )
@@ -110,9 +110,9 @@ async def agentdns_applies(db: AsyncSession, device: Device) -> bool:
     return await agentdns_enabled(db, device) is not None
 
 
-def ext_netbios(org: Organization) -> str | None:
+def ext_netbios(school: School) -> str | None:
     """With joins to an external domain: the NetBIOS name the helper read from the AD (<jobs>/ext-info.json), else None."""
-    if not get_settings().external_join or (info := dcqueue.ext_info(unit_of(org))) is None:
+    if not get_settings().external_join or (info := dcqueue.ext_info(school)) is None:
         return None
     return info["netbios"].strip()
 
@@ -126,20 +126,20 @@ def initial_state(device: Device) -> str:
 
 
 def domain_off(org: Organization) -> bool:
-    """Did the unit switch the Domain feature off? (Read from the column: the module is in the registry whenever this
+    """Did the school switch the Domain feature off? (Read from the column: the module is in the registry whenever this
     code runs, so this is what core.orgs.module_on would answer.)"""
     return KIND in (org.disabled_modules or ())
 
 
 def leave_wanted_for(org: Organization, device: Device, row: DomainJoin | None = None) -> bool:
-    """Must the PC leave: it is being retired, its unit has Domain off, or (given its row) its trust is being repaired."""
+    """Must the PC leave: it is being retired, its school has Domain off, or (given its row) its trust is being repaired."""
     return (device.status == DeviceStatus.ACTIVE and device.agent_public_key is not None
             and (device.retiring_at is not None or domain_off(org) or (row is not None and row.repairing)))
 
 
 async def leave_wanted(db: AsyncSession, device: Device, row: DomainJoin | None = None) -> bool:
     """Must this PC leave the domain: it is approved (a retired or unapproved PC can't be told anything) and it is
-    being retired (`retiring_at`), its unit has Domain off, or its trust is being repaired (`row.repairing`).
+    being retired (`retiring_at`), its school has Domain off, or its trust is being repaired (`row.repairing`).
     The one place that decides."""
     if device.status != DeviceStatus.ACTIVE or device.agent_public_key is None:
         return False
@@ -254,14 +254,15 @@ class DomainJoinModule(Module):
         same section. "blob": a provisioned blob waits to be fetched. A PC being retired gets the leave section instead."""
         if device.status != DeviceStatus.ACTIVE or device.agent_public_key is None:
             return None
-        org = await db.get(Organization, device.org_id)  # the PC's own unit: its domain, its DC's files
-        if org is None:
+        org = await db.get(Organization, device.org_id)
+        school = await the_school(db)  # its domain, its DC's files
+        if org is None or school is None:
             return None
         row = (await db.execute(select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
         if leave_wanted_for(org, device, row) or (row is not None and row.state == m.LEFT_PENDING_REBOOT):
             # (the second: a leave that was cancelled after the PC unjoined: it still has to report `left` first)
-            return await self._leave_section(db, device, org, row)
-        if (info := ldapconn.readiness(unit_of(org)).info) is None:
+            return await self._leave_section(db, device, org, school, row)
+        if (info := ldapconn.readiness(school).info) is None:
             return None
         if (policy := await domainjoin_policy(db, device)) is None:
             return None
@@ -276,31 +277,32 @@ class DomainJoinModule(Module):
         return {
             "enabled": True,
             "domain": info.domain,
-            "netbios": ext_netbios(org) or info.netbios or info.domain.split(".")[0].upper(),
+            "netbios": ext_netbios(school) or info.netbios or info.domain.split(".")[0].upper(),
             "state": state,
             "blob": blob,
             "reboot": {"nightly": policy.nightly_reboot},
         }
 
     async def agent_config_off(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:
-        """The unit has Domain off: a PC that is (or may be) joined is told to leave; the rest gets nothing."""
+        """The school has Domain off: a PC that is (or may be) joined is told to leave; the rest gets nothing."""
         org = await db.get(Organization, device.org_id)
+        school = await the_school(db)
         row = (await db.execute(select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
-        if org is None or not leave_wanted_for(org, device, row):
+        if org is None or school is None or not leave_wanted_for(org, device, row):
             return None
-        return await self._leave_section(db, device, org, row)
+        return await self._leave_section(db, device, org, school, row)
 
     @staticmethod
-    async def _leave_section(db: AsyncSession, device: Device, org: Organization, row: DomainJoin | None) -> dict[str, Any] | None:
+    async def _leave_section(db: AsyncSession, device: Device, org: Organization, school: School, row: DomainJoin | None) -> dict[str, Any] | None:
         """`leave: true`, no blob. Needs neither a ready DC nor the policy: the unjoin is local-only. The agent only has
         to know which domain it is to leave (a PC joined to another domain is left alone)."""
         if row is None or row.state not in m.NEEDS_LEAVE:
             return None  # nothing to leave: left already, or never joined (the next pass settles those rows as left)
-        info = ldapconn.readiness(unit_of(org)).info
-        domain = info.domain if info else unit_of(org).ad_domain or row.reported_domain
+        info = ldapconn.readiness(school).info
+        domain = info.domain if info else school.ad_domain or row.reported_domain
         if not domain:
             return None
-        netbios = ext_netbios(org) or (info.netbios if info else None) or domain.split(".")[0].upper()
+        netbios = ext_netbios(school) or (info.netbios if info else None) or domain.split(".")[0].upper()
         nightly = policy.nightly_reboot if (policy := await domainjoin_policy(db, device)) else DomainJoinPolicy().nightly_reboot
         section: dict[str, Any] = {
             "enabled": True, "domain": domain, "netbios": netbios, "state": row.state, "blob": False, "leave": True,
@@ -315,13 +317,13 @@ class DomainJoinModule(Module):
             # By default the external domain's own admins join the PCs. Locked both ways: "off" would make PCs that were
             # joined to that domain by hand leave it. The UI tells this case apart by the word "external".
             return "the PCs are joined to the external domain controller by its own admins"
-        if ldapconn.readiness(unit_of(org)).state == "not_configured":
+        if ldapconn.readiness(await the_school(db)).state == "not_configured":
             return "no domain controller"
         return None
 
     async def toggle_check(self, db: AsyncSession, org: Organization, enabled: bool) -> dict[str, Any]:
         """Refused while the feature is unavailable, except "off" without a domain controller while PCs are joined by
-        SMP: a unit whose DC files disappeared must still be able to make them leave (the unjoin is local on the PC).
+        SMP: a school whose DC files disappeared must still be able to make them leave (the unjoin is local on the PC).
         With an external DC "off" stays refused. Otherwise: how many PCs the switch will move."""
         reason = await self.feature_available(db, org)
         rows = (await db.execute(select(DomainJoin.state, Device).join(

@@ -15,7 +15,7 @@ from sqlalchemy import select
 from smp.core import db
 from smp.core.config import get_settings
 from smp.core.models import ModuleSetting, Organization
-from smp.core.orgs import Unit
+from smp.core.orgs import School
 from smp.modules.tunnel import TunnelSettings, resolve, wg
 from tests.test_tunnel import SETTINGS, gateway_status, pc, svc, switch, tunnel_section, tunnel_section_of
 from tests.test_tunnel_problems import FRP, gw
@@ -35,8 +35,8 @@ def gateway_dir(tmp_path, monkeypatch, app):
     return d
 
 
-def unit(hostname: str = "smp.school.hu") -> Unit:
-    return Unit(uuid.uuid4(), "main", hostname, "", "", [], Path("/dc-share"), Path("/dc-jobs"))
+def school(hostname: str = "smp.school.hu") -> School:
+    return School(uuid.uuid4(), "main", hostname, "", [], Path("/dc-share"), Path("/dc-jobs"))
 
 
 def status(lan: int | None = None, public_udp: int | None = None, route: str | None = None) -> wg.GatewayStatus:
@@ -48,64 +48,64 @@ def status(lan: int | None = None, public_udp: int | None = None, route: str | N
 
 def test_nothing_known_gives_no_endpoints_and_the_default_port(monkeypatch):
     monkeypatch.setattr(get_settings(), "sinkhole_ip", "")
-    v = resolve(TunnelSettings(), unit(), wg.GatewayStatus())
+    v = resolve(TunnelSettings(), school(), wg.GatewayStatus())
     assert (v.lan, v.public, v.port, v.public_port) == ("", "", 51820, 51820)
     assert (v.auto_lan_source, v.auto_public_source, v.auto_port_source, v.auto_public_port_source) == (None, None, "default", "port")
 
 
 def test_the_lan_endpoint_is_the_servers_address_from_env(monkeypatch):
     monkeypatch.setattr(get_settings(), "sinkhole_ip", f" {LAN_IP} ")
-    v = resolve(TunnelSettings(), unit(), wg.GatewayStatus())
+    v = resolve(TunnelSettings(), school(), wg.GatewayStatus())
     assert v.lan == v.auto_lan == LAN_IP and v.auto_lan_source == "env"
-    assert resolve(TunnelSettings(endpoint_lan="10.1.1.1"), unit(), wg.GatewayStatus()).lan == "10.1.1.1"  # an override wins
+    assert resolve(TunnelSettings(endpoint_lan="10.1.1.1"), school(), wg.GatewayStatus()).lan == "10.1.1.1"  # an override wins
     monkeypatch.setattr(get_settings(), "sinkhole_ip", "not an address!")  # a bad .env value is ignored, not fatal
-    assert resolve(TunnelSettings(), unit(), wg.GatewayStatus()).lan == ""
+    assert resolve(TunnelSettings(), school(), wg.GatewayStatus()).lan == ""
 
 
 @pytest.mark.parametrize("mode, public", [("", ""), ("local", ""), ("hybrid", "smp.school.hu"), ("ONLINE", "smp.school.hu")])
 def test_the_public_endpoint_needs_a_public_route(monkeypatch, mode, public):
     monkeypatch.setenv("SMP_ACCESS_MODE", mode)
-    v = resolve(TunnelSettings(), unit(), wg.GatewayStatus())
+    v = resolve(TunnelSettings(), school(), wg.GatewayStatus())
     assert v.public == public and v.auto_public == public
-    assert resolve(TunnelSettings(endpoint_public="Other.Example.org"), unit(), wg.GatewayStatus()).public == "other.example.org"
+    assert resolve(TunnelSettings(endpoint_public="Other.Example.org"), school(), wg.GatewayStatus()).public == "other.example.org"
 
 
 def test_the_public_endpoint_is_the_public_host_name(monkeypatch):
     monkeypatch.setenv("SMP_ACCESS_MODE", "hybrid")
-    v = resolve(TunnelSettings(), unit("base.smp.tools"), wg.GatewayStatus())
+    v = resolve(TunnelSettings(), school("base.smp.tools"), wg.GatewayStatus())
     assert v.public == "base.smp.tools" and v.auto_public_source == "env"
-    assert resolve(TunnelSettings(), unit(""), wg.GatewayStatus()).public == ""  # no name known: no public route
+    assert resolve(TunnelSettings(), school(""), wg.GatewayStatus()).public == ""  # no name known: no public route
 
 
 def test_the_port_is_the_gateways_then_env_then_the_default(monkeypatch):
-    assert resolve(TunnelSettings(), unit(), status(lan=41820)).port == 41820
-    assert resolve(TunnelSettings(), unit(), status(lan=41820)).auto_port_source == "gateway"
+    assert resolve(TunnelSettings(), school(), status(lan=41820)).port == 41820
+    assert resolve(TunnelSettings(), school(), status(lan=41820)).auto_port_source == "gateway"
     monkeypatch.setenv("SMP_WG_PORT", "42000")
-    assert resolve(TunnelSettings(), unit(), wg.GatewayStatus()).port == 42000  # an old gateway tells nothing
-    assert resolve(TunnelSettings(), unit(), status(lan=41820)).port == 41820  # the gateway wins over .env
-    assert resolve(TunnelSettings(port=40000), unit(), status(lan=41820)).port == 40000  # an override wins
+    assert resolve(TunnelSettings(), school(), wg.GatewayStatus()).port == 42000  # an old gateway tells nothing
+    assert resolve(TunnelSettings(), school(), status(lan=41820)).port == 41820  # the gateway wins over .env
+    assert resolve(TunnelSettings(port=40000), school(), status(lan=41820)).port == 40000  # an override wins
     monkeypatch.setenv("SMP_WG_PORT", "70000")  # unusable: ignored
-    v = resolve(TunnelSettings(), unit(), wg.GatewayStatus())
+    v = resolve(TunnelSettings(), school(), wg.GatewayStatus())
     assert (v.port, v.auto_port_source) == (51820, "default")
 
 
 def test_the_public_port_follows_the_frp_route_else_the_port():
     frp = status(lan=51820, public_udp=41820, route="frp")
-    v = resolve(TunnelSettings(), unit(), frp)
+    v = resolve(TunnelSettings(), school(), frp)
     assert (v.public_port, v.auto_public_port_source) == (41820, "gateway")
-    assert resolve(TunnelSettings(public_port=443), unit(), frp).public_port == 443  # an override wins
+    assert resolve(TunnelSettings(public_port=443), school(), frp).public_port == 443  # an override wins
     for route in ("direct", "local", None):  # the router forwards what it likes: the same as the port
-        v = resolve(TunnelSettings(), unit(), status(lan=51820, public_udp=41820, route=route))
+        v = resolve(TunnelSettings(), school(), status(lan=51820, public_udp=41820, route=route))
         assert (v.public_port, v.auto_public_port_source) == (51820, "port")
     # without a public UDP port the public side uses the (effective) port, an overridden one included
-    assert resolve(TunnelSettings(port=40000), unit(), status(lan=51820, route="frp")).public_port == 40000
+    assert resolve(TunnelSettings(port=40000), school(), status(lan=51820, route="frp")).public_port == 40000
 
 
 def test_settings_stored_before_keep_their_values_as_overrides():
     # a row saved by the old form or the installer holds every field, the default port included
     row = {"endpoint_lan": "192.168.1.10", "endpoint_public": "x.example.org", "port": 51820, "public_port": None,
            "subnet": "10.77.0.0/16", "keepalive": 25, "allowed_destinations": []}
-    v = resolve(TunnelSettings.model_validate(row), unit(), status(lan=41820, public_udp=41821, route="frp"))
+    v = resolve(TunnelSettings.model_validate(row), school(), status(lan=41820, public_udp=41821, route="frp"))
     assert (v.lan, v.public, v.port, v.public_port) == ("192.168.1.10", "x.example.org", 51820, 41821)
     assert TunnelSettings.model_validate({}).port is None  # no stored value: automatic
 

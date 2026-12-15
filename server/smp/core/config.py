@@ -8,7 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pydantic import field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
@@ -41,8 +41,8 @@ class Settings(BaseSettings):
     database_password_file: str = ""
     db_echo: bool = False
 
-    # Slug of the school the CLI works on when --org-slug is not given and there is no organization
-    # yet (smp bootstrap). Requests never use it (smp/core/orgs.py).
+    # Slug `smp bootstrap` gives the school when there is no organization yet. Requests never use
+    # it (smp/core/orgs.py).
     default_org: str = "default"
 
     session_ttl_hours: int = 12
@@ -90,7 +90,9 @@ class Settings(BaseSettings):
     # to this server for that one endpoint, so this is the limit that counts.
     software_max_upload_bytes: int = 8 * 1024**3
     # The most the school's installers may use together (bytes); 0 = no limit.
-    software_unit_quota_bytes: int = 0
+    # shortcut: the old name SMP_SOFTWARE_UNIT_QUOTA_BYTES still works; drop it once no install sets it.
+    software_school_quota_bytes: int = Field(0, validation_alias=AliasChoices(
+        "SMP_SOFTWARE_SCHOOL_QUOTA_BYTES", "SMP_SOFTWARE_UNIT_QUOTA_BYTES"))
     # Cloud folders (files module): where users' files are kept (a volume in the Docker stack). Unset =
     # uploads are refused (503). The size limits are the module's settings. See smp/modules/files/storage.py.
     files_dir: str | None = None

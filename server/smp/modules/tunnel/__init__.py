@@ -46,9 +46,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core.config import get_settings
-from smp.core.models import Device, DeviceStatus, ModuleSetting, Organization
+from smp.core.models import Device, DeviceStatus, ModuleSetting
 from smp.core.module import Module
-from smp.core.orgs import Unit, unit_of
+from smp.core.orgs import School, require_school
 from smp.core.policy import effective_policies
 from smp.modules.tunnel import allocator, destinations, wg
 
@@ -172,7 +172,7 @@ def _env_port() -> int | None:
     return int(raw) if raw.isdigit() and 1 <= int(raw) <= 65535 else None
 
 
-def resolve(settings: TunnelSettings, unit: Unit, gw: wg.GatewayStatus) -> Resolved:
+def resolve(settings: TunnelSettings, school: School, gw: wg.GatewayStatus) -> Resolved:
     """The effective values: a setting that is set wins, an empty one is automatic.
       lan          SMP_SINKHOLE_IP (this server's LAN address)
       public       the school's public host name (SMP_PUBLIC_HOSTNAME), only with SMP_ACCESS_MODE
@@ -183,7 +183,7 @@ def resolve(settings: TunnelSettings, unit: Unit, gw: wg.GatewayStatus) -> Resol
     change while the gateway restarts."""
     auto_lan = _auto_host(get_settings().sinkhole_ip)
     mode = os.environ.get("SMP_ACCESS_MODE", "").strip().lower()
-    auto_public = _auto_host(unit.hostname) if mode in PUBLIC_MODES else ""
+    auto_public = _auto_host(school.hostname) if mode in PUBLIC_MODES else ""
     ports = gw.ports
     if ports is not None and ports.lan is not None:
         auto_port, port_source = ports.lan, "gateway"
@@ -213,8 +213,8 @@ def resolve(settings: TunnelSettings, unit: Unit, gw: wg.GatewayStatus) -> Resol
 
 
 async def resolved_values(db: AsyncSession, org_id, gw: wg.GatewayStatus | None = None) -> Resolved:
-    """`resolve` for one unit: its settings, its public name, and the gateway's status."""
-    return resolve(await load_settings(db, org_id), await unit_for(db, org_id), gw if gw is not None else wg.read_status())
+    """`resolve` for one school: its settings, its public name, and the gateway's status."""
+    return resolve(await load_settings(db, org_id), await require_school(db), gw if gw is not None else wg.read_status())
 
 
 class TunnelPolicy(BaseModel):
@@ -229,24 +229,17 @@ async def load_settings(db: AsyncSession, org_id) -> TunnelSettings:
     return TunnelSettings.model_validate(row.data if row else {})
 
 
-async def unit_for(db: AsyncSession, org_id) -> Unit:
-    """The unit's infrastructure facts (smp/core/orgs.py)."""
-    org = await db.get(Organization, org_id)
-    assert org is not None  # every caller holds a row that references it
-    return unit_of(org)
-
-
 async def effective_subnet(db: AsyncSession, org_id) -> ipaddress.IPv4Network:
     """The school's tunnel network: the configured `subnet`, else the default."""
     row = await db.get(ModuleSetting, (org_id, "tunnel"))
     return allocator.parse_subnet(TunnelSettings.model_validate(row.data if row else {}).subnet)
 
 
-def allowed_destinations(settings: TunnelSettings, unit: Unit) -> list[str]:
-    """What tunnel PCs may reach: the admin's list plus the unit's domain controller, when it has one.
+def allowed_destinations(settings: TunnelSettings, school: School) -> list[str]:
+    """What tunnel PCs may reach: the admin's list plus the school's domain controller, when it has one.
     Tunnel PCs use the first DC only (docs/domain-controller.md "Second domain controller"): a second DC lives on
     the school LAN, out of the tunnel's reach."""
-    return destinations.with_domain_controller(settings.allowed_destinations, unit.dc_ips[0] if unit.dc_ips else "")
+    return destinations.with_domain_controller(settings.allowed_destinations, school.dc_ips[0] if school.dc_ips else "")
 
 
 async def tunnel_enabled(db: AsyncSession, device: Device) -> bool:
@@ -308,9 +301,9 @@ class TunnelModule(Module):
             return None
         settings = await load_settings(db, device.org_id)
         net = await effective_subnet(db, device.org_id)
-        unit = await unit_for(db, device.org_id)
+        school = await require_school(db)
         gw = wg.read_status()
-        values = resolve(settings, unit, gw)
+        values = resolve(settings, school, gw)
         endpoints = [
             {"kind": kind, "host": host, "port": port}
             for kind, host, port in (("lan", values.lan, values.port), ("public", values.public, values.public_port))
@@ -324,7 +317,7 @@ class TunnelModule(Module):
             "gateway_public_key": gateway_key,
             "endpoints": endpoints,
             "allowed_ips": list(dict.fromkeys([f"{allocator.gateway_address(net)}/32",
-                                               *destinations.routes(allowed_destinations(settings, unit))])),
+                                               *destinations.routes(allowed_destinations(settings, school))])),
             "keepalive": settings.keepalive,
         }
         from smp.modules.tunnel.models import TunnelPeer

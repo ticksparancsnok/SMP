@@ -16,8 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core import db as core_db
 from smp.core.config import get_settings
-from smp.core.models import Device, Organization, RoleAssignment, User
-from smp.core.orgs import Unit, unit_of
+from smp.core.models import Device, RoleAssignment, User
+from smp.core.orgs import School, require_school
 from smp.core.roles import GUEST
 from smp.modules.directory import naming
 from smp.modules.directory.desired import STAFF_GROUP_KEY
@@ -35,25 +35,22 @@ def forget_group_sids(org_id: uuid.UUID) -> None:
     _guest_group_sids.pop(org_id, None)
 
 
-async def unit_of_org_id(org_id: uuid.UUID, session: AsyncSession | None = None) -> Unit:
-    """The unit (core/orgs.py) of the school with this id: its AD domain and the folders shared with its DC. `session`:
-    the caller's, if it has one (else a short one of our own: the login check has none). Raises DirectoryError
-    `directory.not_configured` when there is no such school."""
+async def directory_school(session: AsyncSession | None = None) -> School:
+    """The school (core/orgs.py): its AD domain and the folders shared with its DC. `session`: the caller's, if it
+    has one (else a short one of our own: the login check has none). Raises DirectoryError
+    `directory.not_configured` before the school is set up."""
+    err = DirectoryError("directory.not_configured", "no such school", 409)
     if session is not None:
-        org = await session.get(Organization, org_id)
-    else:
-        async with core_db.sessionmaker()() as s:
-            org = await s.get(Organization, org_id)
-    if org is None:
-        raise DirectoryError("directory.not_configured", "no such school", 409)
-    return unit_of(org)
+        return await require_school(session, none_exist=err)
+    async with core_db.sessionmaker()() as s:
+        return await require_school(s, none_exist=err)
 
 
-def upn_of(user: User, unit: Unit | None = None) -> str:
+def upn_of(user: User, school: School | None = None) -> str:
     """The user's userPrincipalName, `username@<AD domain>`: what the user types to log on, and what
-    ldapconn.user_bind() wants. For a username made under the current rule it is simply that. `unit`: the user's
-    own unit (unit_of_org_id(user.org_id)), whose domain it is; None: the install-wide SMP_AD_DOMAIN."""
-    domain = unit.ad_domain if unit is not None else get_settings().ad_domain
+    ldapconn.user_bind() wants. For a username made under the current rule it is simply that. `school`: the
+    school (directory_school()), whose domain it is; None: the install-wide SMP_AD_DOMAIN."""
+    domain = school.ad_domain if school is not None else get_settings().ad_domain
     return naming.upn_of_username(user.username, domain.strip().lower())
 
 

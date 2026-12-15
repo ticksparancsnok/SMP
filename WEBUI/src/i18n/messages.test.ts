@@ -41,8 +41,8 @@ describe('translations of server keys', () => {
   it('counts every role on the users card', () => {
     locale.value = 'en'
     const hint = t('widget.core.users.hint', { admin: 1, unit_manager: 2, manager: 1, teacher: 3 })
-    expect(hint).toBe('1 admin · 2 unit managers · 1 manager · 3 teachers')
+    expect(hint).toBe('1 admin · 2 school managers · 1 manager · 3 teachers')
     locale.value = 'hu'
-    expect(t('widget.core.users.hint', { unit_manager: 2, manager: 1 })).toBe('2 unit menedzser · 1 menedzser')
+    expect(t('widget.core.users.hint', { unit_manager: 2, manager: 1 })).toBe('2 iskolavezető · 1 menedzser')
   })
 })

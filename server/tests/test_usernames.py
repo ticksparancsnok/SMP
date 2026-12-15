@@ -3,7 +3,7 @@
 # Attribution required in modified versions: see NOTICE
 
 """The username rule: ASCII letters, digits and . _ - ; 1-64 characters; no '@';
-no leading or trailing dot, no '..'. The unit rule, the API and the XLSX import."""
+no leading or trailing dot, no '..'. The rule itself, the API and the XLSX import."""
 
 import pytest
 

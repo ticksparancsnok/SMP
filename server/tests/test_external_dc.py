@@ -15,7 +15,7 @@ from smp.core import db
 from smp.core.config import Settings, get_settings
 from smp.core.events import Event
 from smp.core.models import AuthSource, Organization, RoleAssignment, User
-from smp.core.orgs import unit_of
+from smp.core.orgs import the_school
 from smp.modules.directory import ldapconn, passwords
 from smp.modules.directory import service as dirservice
 from smp.modules.directory.identity import LdapIdentityProvider
@@ -198,8 +198,8 @@ def ext(app, org, ext_env, monkeypatch):
     """The app with an external DC, and a sync_external that counts its calls."""
     calls: list[str] = []
 
-    async def fake_sync(a, unit):
-        calls.append(unit.slug)
+    async def fake_sync(a, school):
+        calls.append(school.slug)
         return {"users": 3, "label": "x"}
 
     monkeypatch.setattr(dirservice, "sync_external", fake_sync)
@@ -233,7 +233,7 @@ async def test_status_says_why_the_settings_are_unusable(app, admin, org, ext, m
 
 
 async def test_sync_failure_is_shown_and_retried(app, admin, org, ext, monkeypatch):
-    async def broken(a, unit):
+    async def broken(a, school):
         raise DirectoryError("directory.unavailable", "cannot reach the domain controller: down")
 
     monkeypatch.setattr(dirservice, "sync_external", broken)
@@ -308,7 +308,7 @@ async def test_new_local_users_are_not_pushed_and_domain_users_are_not_reset(app
     r = await admin.post(f"/api/v1/users/{local_id}/password", json={})
     assert r.status_code == 200 and r.json()["one_time_password"] and r.json()["warnings"] == []
     # the directory user logs in with the AD password and cannot change it here
-    monkeypatch.setattr(ldapconn, "user_bind", lambda upn, password, unit=None: ldapconn.BIND_OK)
+    monkeypatch.setattr(ldapconn, "user_bind", lambda upn, password, school=None: ldapconn.BIND_OK)
     async with make_client(app) as c:
         r = await c.post("/api/v1/auth/login", json={"username": "ad.diak", "password": "whatever"})
         assert r.status_code == 200, r.text
@@ -329,13 +329,13 @@ async def test_a_synced_user_logs_in_as_the_account_found_by_its_guid(app, org, 
     found: dict[str, object] = {guid: dn}
     binds: list[str] = []
 
-    def account_dn(g, unit=None):
+    def account_dn(g, school=None):
         value = found[g]
         if isinstance(value, DirectoryError):
             raise value
         return value
 
-    def user_bind(principal, password, unit=None):
+    def user_bind(principal, password, school=None):
         binds.append(principal)
         return ldapconn.BIND_OK
 
@@ -363,7 +363,8 @@ async def test_domain_join_provisions_nothing(app, org, ext, monkeypatch):
 
     monkeypatch.setattr(service, "_plan", plan)
     async with db.sessionmaker()() as s:
-        unit = unit_of((await s.execute(select(Organization))).scalar_one())
+        school = await the_school(s)
+    assert school is not None
     monkeypatch.setattr("smp.modules.domainjoin.service.dcqueue.dir_present", lambda u: True)
-    await service._run_unit(org.id, unit)
+    await service._run_school(org.id, school)
     assert planned == []

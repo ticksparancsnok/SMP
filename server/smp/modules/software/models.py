@@ -33,7 +33,7 @@ from smp.core.models import JSONType
 
 class SoftwareUpload(UUIDPk, OrgScoped, Base):
     """One uploaded installer. The bytes live in SMP_SOFTWARE_DIR/<org_id>/files/<sha256>
-    (shared by identical uploads of the same school only, never between schools); a row
+    (shared by identical uploads only); a row
     nobody's package uses is removed at the first clean-up a day after the upload
     (storage.collect_garbage: at server start and after each upload)."""
 

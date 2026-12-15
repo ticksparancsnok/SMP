@@ -11,7 +11,7 @@ from datetime import timedelta
 import pytest
 
 from smp.core import db
-from smp.core.models import AuditLog, Organization
+from smp.core.models import AuditLog
 from smp.modules.agent import dcsettings
 from tests.conftest import login_as
 
@@ -28,7 +28,7 @@ def read(jobs):
     return json.loads((jobs / "settings" / "gpo.json").read_text())
 
 
-async def test_a_unit_without_a_dc_folder_is_skipped(org, jobs):
+async def test_a_school_without_a_dc_folder_is_skipped(org, jobs):
     await dcsettings.sync_all()
     assert not (jobs / "settings").exists()  # the DC makes the folder; the server never does
 
@@ -50,9 +50,6 @@ async def test_the_sids_of_users_purged_lately_reach_the_dc(org, jobs):
                         target_type="user", target_id="u", details=details, at=now - timedelta(days=days))
 
     async with db.sessionmaker()() as s:
-        other = Organization(slug="other", name="Other School")
-        s.add(other)
-        await s.flush()
         s.add_all([
             purge(org.id, {"sid": sid(1105)}),
             purge(org.id, {"sid": sid(1105)}, days=3),                          # the same SID twice: once
@@ -62,10 +59,9 @@ async def test_the_sids_of_users_purged_lately_reach_the_dc(org, jobs):
             purge(org.id, {"sid": "S-1-5-21-1-2-3-1003\" -x"}),                 # not a SID: left out
             purge(org.id, {"sid": sid(1004)}, action="directory.computer.purge"),  # a PC, not a user
             purge(org.id, {"sid": sid(1005)}, action="directory.user.disable"),
-            purge(other.id, {"sid": sid(1006)}),                               # another unit's
         ])
         await s.commit()
-    await dcsettings.sync_org(org)
+    await dcsettings.sync_all()
     assert purged(jobs) == {"sids": [sid(1001), sid(1105)]}
     assert read(jobs) == {"repair_agent": True}  # gpo.json stays as it was: an older DC reads at most 4 KiB of it
     assert not list((jobs / "settings").glob(".*"))
@@ -83,7 +79,7 @@ async def test_the_purged_list_is_bounded(org, jobs, monkeypatch):
             for rid in (1001, 1002, 1003)
         ])
         await s.commit()
-    await dcsettings.sync_org(org)
+    await dcsettings.sync_all()
     assert purged(jobs) == {"sids": ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"]}  # the newest
 
 

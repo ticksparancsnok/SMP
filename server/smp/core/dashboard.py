@@ -14,7 +14,7 @@ from smp.core.context import Ctx, Principal
 from smp.core.db import utcnow
 from smp.core.models import AuditLog, Building, Device, Group, PolicyAssignment, RoleAssignment, Room, User
 from smp.core.module import Widget, WidgetItem
-from smp.core.orgs import feature_enabled, unit_of
+from smp.core.orgs import feature_enabled, require_school
 from smp.core.policy import assignment_scope
 
 # A device is online while its agent reports; agents check in at least every ~25 s
@@ -23,7 +23,7 @@ from smp.core.policy import assignment_scope
 ONLINE_WINDOW = timedelta(seconds=90)
 ROLE_LABELS = {
     "admin": ("admin", "admins"),
-    "unit_manager": ("unit manager", "unit managers"),
+    "unit_manager": ("school manager", "school managers"),
     "manager": ("manager", "managers"),
     "teacher": ("teacher", "teachers"),
     "student": ("student", "students"),
@@ -180,7 +180,7 @@ async def core_widgets(ctx: Ctx) -> list[Widget]:
         )
 
     if p.can("core.settings.read"):  # the Samba DC's replication health (not for an external DC)
-        unit = unit_of(await ctx.get_org())
-        if card := dc_status.widget(await run_in_threadpool(dc_status.status_of, unit, now)):
+        school = await require_school(ctx.db)
+        if card := dc_status.widget(await run_in_threadpool(dc_status.status_of, school, now)):
             out.append(card)
     return out

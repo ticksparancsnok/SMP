@@ -26,7 +26,7 @@
 # other domain controllers, SMP_DC_PEERS). Masqueraded traffic arrives there with the Docker
 # host's own LAN address, which those hosts trust (a replica DC accepts every port from it).
 # Dropped after the DNS accept (a DNATed DNS flow may still go to such an address) and before
-# the allow entries; the unit's own DC address (SMP_DC_IP) is never denied.
+# the allow entries; the school's own DC address (SMP_DC_IP) is never denied.
 # Unset or empty: no such rule (the output is as before). A bad entry is a usage error (exit 2).
 #
 # An invalid allow entry is skipped (fewer rights is the safe side) and reported on

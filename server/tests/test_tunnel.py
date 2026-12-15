@@ -21,8 +21,8 @@ from sqlalchemy import select
 
 from smp.core import db
 from smp.core.config import get_settings
-from smp.core.models import AuditLog, Device, Organization
-from smp.core.orgs import unit_of
+from smp.core.models import AuditLog, Device
+from smp.core.orgs import the_school
 from smp.modules.agent.api import agent_config
 from smp.modules.tunnel import TunnelSettings, allocator, allowed_destinations, destinations, service, wg
 from smp.modules.tunnel.models import TunnelPeer
@@ -190,9 +190,9 @@ async def test_settings_defaults_and_validation(admin):
 
 
 async def test_only_admins_edit_the_settings(app, admin):
-    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as unit:
-        assert (await unit.put(SETTINGS, json={"port": 1234})).status_code == 403
-        assert (await unit.get("/api/v1/tunnel/gateway")).status_code == 403
+    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as school_mgr:
+        assert (await school_mgr.put(SETTINGS, json={"port": 1234})).status_code == 403
+        assert (await school_mgr.get("/api/v1/tunnel/gateway")).status_code == 403
 
 
 def test_pool_arithmetic():
@@ -210,18 +210,23 @@ def test_pool_arithmetic():
     assert destinations.routes(["10.0.0.5", "10.0.0.5,udp,53", "10.1.0.0/24"]) == ["10.0.0.5/32", "10.1.0.0/24"]
 
 
-def test_the_domain_controller_is_always_a_destination(monkeypatch):
+async def test_the_domain_controller_is_always_a_destination(org, monkeypatch):
     assert destinations.with_domain_controller(["10.0.0.5"], "") == ["10.0.0.5"]
     assert destinations.with_domain_controller(["10.0.0.5"], " 10.77.0.2 ") == ["10.0.0.5", "10.77.0.2"]
     for bad in ("10.77.0.0/24", "dc.example", "fd00::2", "10.77.0.2,tcp,389"):
         assert destinations.with_domain_controller([], bad) == []
     monkeypatch.setattr(get_settings(), "dc_ip", "10.77.0.2")  # SMP_DC_IP: in the gateway's allow list and the PCs' routes
     s = TunnelSettings(allowed_destinations=["10.77.0.2,udp,53"])
-    unit = unit_of(Organization(id=uuid.uuid4(), slug="default", name="x"))
-    assert destinations.rules(allowed_destinations(s, unit)) == ["10.77.0.2,any,any", "10.77.0.2,udp,53"]
-    assert destinations.routes(allowed_destinations(s, unit)) == ["10.77.0.2/32"]
+    async with db.sessionmaker()() as session:
+        school = await the_school(session)
+    assert school is not None
+    assert destinations.rules(allowed_destinations(s, school)) == ["10.77.0.2,any,any", "10.77.0.2,udp,53"]
+    assert destinations.routes(allowed_destinations(s, school)) == ["10.77.0.2/32"]
     monkeypatch.setattr(get_settings(), "dc2_ip", "192.168.1.9")  # tunnel PCs use the first DC only
-    assert destinations.routes(allowed_destinations(s, unit_of(Organization(id=uuid.uuid4(), slug="default", name="x")))) == ["10.77.0.2/32"]
+    async with db.sessionmaker()() as session:
+        school = await the_school(session)
+    assert school is not None
+    assert destinations.routes(allowed_destinations(s, school)) == ["10.77.0.2/32"]
 
 
 # --------------------------------------------------------------------------- the switch (policy)
@@ -665,8 +670,8 @@ async def test_status_list_follows_the_devices_list(app, admin, gateway_dir):
         assert set(await status_of(manager)) == {d2}
     async with login_scoped(app, "teacher1", [{"role": "teacher", "room_id": r1}]) as teacher:
         assert set(await status_of(teacher)) == {d1}
-    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as unit:
-        assert set(await status_of(unit)) == {d1, d2, d0}
+    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as school_mgr:
+        assert set(await status_of(school_mgr)) == {d1, d2, d0}
     async with login_scoped(app, "student1", [{"role": "student"}]) as student:
         assert (await student.get("/api/v1/tunnel/status")).status_code == 403
     async with make_client(app) as anon:

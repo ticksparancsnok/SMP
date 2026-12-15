@@ -7,9 +7,9 @@
 AgentHub: heartbeats long-poll. An agent whose config hasn't changed waits here
 until something that could change it happens (a policy, setting or device changed,
 a teacher started watching a room, ...) or the wait times out. A change is announced
-for one unit (school), for one computer, or for everyone (no unit known): only the
-heartbeats it can concern wake up, so a busy school doesn't make every other school's
-computers rebuild their configs. Generations count changes, so a change between
+for the school, for one computer, or for everyone (no school known): only the
+heartbeats it can concern wake up, so a change for one computer doesn't make every
+computer rebuild its config. Generations count changes, so a change between
 "computed the config" and "started waiting" isn't lost.
 
 ReplayGuard: remembers recently seen request signatures so a captured request
@@ -27,7 +27,7 @@ from collections.abc import Hashable
 
 log = logging.getLogger(__name__)
 
-_ALL = "all"  # the key of changes that concern every unit
+_ALL = "all"  # the key of changes that concern every computer
 
 
 class AgentHub:
@@ -38,7 +38,7 @@ class AgentHub:
 
     @property
     def generation(self) -> int:
-        """How many changes were announced so far, for any unit or computer."""
+        """How many changes were announced so far, for any computer."""
         return self._total
 
     @staticmethod
@@ -52,13 +52,13 @@ class AgentHub:
         return keys
 
     def generation_for(self, org_id: uuid.UUID | None, device_id: uuid.UUID | None = None) -> int:
-        """The changes so far that concern this computer of this unit (a sum of counters that only grow)."""
+        """The changes so far that concern this computer of this school (a sum of counters that only grow)."""
         return sum(self._generations.get(k, 0) for k in self._keys(org_id, device_id))
 
     def notify(self, org_id: uuid.UUID | None = None, device_id: uuid.UUID | None = None) -> None:
         """Something agents' configs depend on changed: wake the waiting heartbeats it concerns. `device_id`: only
-        that computer's config changed; else `org_id`: that unit's computers; neither: every computer.
-        (Coarse on purpose within a unit: recomputing a config is a couple of small queries.)"""
+        that computer's config changed; else `org_id`: that school's computers; neither: every computer.
+        (Coarse on purpose within a school: recomputing a config is a couple of small queries.)"""
         key: Hashable = ("device", device_id) if device_id is not None else ("org", org_id) if org_id is not None else _ALL
         self._total += 1
         self._generations[key] = self._generations.get(key, 0) + 1

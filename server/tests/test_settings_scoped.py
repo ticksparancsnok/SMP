@@ -2,13 +2,11 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""A module can name a permission (`settings_permission`) that lets a unit manager read and change THAT
-module's settings of their own unit (dns, agentdns), and nothing else of /settings."""
+"""A module can name a permission (`settings_permission`) that lets a school manager read and change THAT
+module's settings of their own school (dns, agentdns), and nothing else of /settings."""
 
 import pytest
 
-from smp.core import db
-from smp.core.models import Organization
 from smp.modules.dns import api as dns_api
 from tests.conftest import login_as, login_scoped, make_building
 
@@ -40,7 +38,7 @@ async def test_a_unit_manager_reads_and_writes_dns_and_agentdns_settings(app, ad
         assert (await um.get(url("agentdns"))).json()["dns_primary"] == "10.0.0.5:53"
         # The same data the admin sees.
         assert (await admin.get(url("agentdns"))).json()["dns_primary"] == "10.0.0.5:53"
-        # The change is audited and attributed to the unit manager.
+        # The change is audited and attributed to the school manager.
         entries = (await admin.get("/api/v1/audit", params={"action": "core.settings.update"})).json()
         assert {e["target_id"] for e in entries} >= {"dns", "agentdns"}
         # The page itself is open to them: manifest names the permissions, /auth/me lists the route permission.
@@ -85,17 +83,7 @@ async def test_managers_and_teachers_get_403_and_admin_is_unchanged(app, admin):
         assert (await admin.put(url(module), json=(await admin.get(url(module))).json())).status_code == 200
 
 
-async def test_a_unit_manager_only_changes_their_own_unit(app, org, tmp_path):
-    async with db.sessionmaker()() as s:  # a leftover second organization row stays untouched
-        b = Organization(slug="b", name="School B")
-        s.add(b)
-        await s.commit()
-        b_id = b.id
-
+async def test_a_unit_manager_can_change_the_settings(app, org, tmp_path):
     async with login_scoped(app, "umgr", [{"role": "unit_manager"}]) as a:
         assert (await a.put(url("agentdns"), json={"dns_primary": "10.0.0.5"})).status_code == 200
         assert (await a.get(url("agentdns"))).json()["dns_primary"] == "10.0.0.5:53"
-    async with db.sessionmaker()() as s:
-        from smp.core.models import ModuleSetting
-
-        assert (await s.get(ModuleSetting, (b_id, "agentdns"))) is None

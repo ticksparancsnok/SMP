@@ -84,7 +84,7 @@ async def _building(ctx: Ctx, building_id: uuid.UUID | None) -> Building | None:
 def _check_subnets(ctx: Ctx) -> None:
     """Subnets map IP addresses to rooms school-wide (devices whose room follows the
     network, DNS, agents without a room): a broad subnet on one room would pull other
-    buildings' machines into it. So only an org-wide grant (unit managers, admins)
+    buildings' machines into it. So only an org-wide grant (school managers, admins)
     may set them; building managers manage their rooms without them."""
     if not ctx.principal.can("core.rooms.write"):  # type: ignore[union-attr]
         raise AppError(

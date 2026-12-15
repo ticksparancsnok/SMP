@@ -30,7 +30,7 @@ from smp.core import db
 from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import AuditLog, Device, DeviceStatus, Room
-from smp.core.orgs import the_org
+from smp.core.orgs import require_school, the_org
 from smp.modules.tunnel import (
     allocator,
     allowed_destinations,
@@ -39,7 +39,6 @@ from smp.modules.tunnel import (
     load_settings,
     resolve,
     tunnel_enabled,
-    unit_for,
     wg,
 )
 from smp.modules.tunnel.models import TunnelPeer
@@ -121,7 +120,7 @@ async def check_settings(body: dict[str, Any]) -> None:
 async def make_plan(s, org_id: uuid.UUID) -> Plan:
     """The school's peers.json (v1)."""
     settings = await load_settings(s, org_id)
-    unit = await unit_for(s, org_id)
+    school = await require_school(s)
     net = await effective_subnet(s, org_id)
     rows = (await s.execute(
         select(TunnelPeer, Device, Room.building_id)
@@ -144,9 +143,9 @@ async def make_plan(s, org_id: uuid.UUID) -> Plan:
     doc = {
         "subnet": str(net),
         "gateway_address": str(allocator.gateway_address(net)),
-        "port": resolve(settings, unit, wg.read_status()).port,  # informational for the gateway
+        "port": resolve(settings, school, wg.read_status()).port,  # informational for the gateway
         "peers": [{"public_key": p.public_key, "address": p.address} for p in peers],
-        "allow": destinations.rules(allowed_destinations(settings, unit)),
+        "allow": destinations.rules(allowed_destinations(settings, school)),
     }
     return Plan(doc, peers, skipped, org_id)
 
@@ -158,7 +157,7 @@ class TunnelService:
         self._queued = False
         self._task: asyncio.Task[None] | None = None
         self._published: dict[str, Any] | None = None  # peers.json as last written (or read at the first render)
-        self._known: dict[str, tuple[uuid.UUID | None, uuid.UUID | None, tuple[uuid.UUID, ...]]] | None = None  # key -> unit, device, buildings
+        self._known: dict[str, tuple[uuid.UUID | None, uuid.UUID | None, tuple[uuid.UUID, ...]]] | None = None  # key -> school, device, buildings
         self._gateway_key: str | None = None
         self._last_sync = 0.0
 

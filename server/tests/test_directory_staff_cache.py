@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""staff.py's per-unit memory: the wanted() answer is cached until the unit's settings or modules change, and the domain sessions
+"""staff.py's per-school memory: the wanted() answer is cached until the school's settings or modules change, and the domain sessions
 are kept only while a consumer wants them."""
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from tests.test_staff_session import set_exemption
 SID = "S-1-5-21-11-22-33-1105"
 
 
-async def test_wanted_is_cached_until_the_unit_changes(app, admin):
+async def test_wanted_is_cached_until_the_school_changes(app, admin):
     room, (pc,) = await setup_room(app, admin, n=1)
     async with db.sessionmaker()() as s:
         org_id = (await s.execute(select(Device.org_id))).scalars().first()
@@ -49,7 +49,7 @@ async def test_sessions_are_dropped_when_no_consumer_wants_them_any_more(app, ad
     await app.state.bus.drain()
     tracker.domain_sessions[device.id] = (device.org_id, SID)
     other = uuid.uuid4()
-    tracker.domain_sessions[other] = (uuid.uuid4(), SID)  # another unit's PC
+    tracker.domain_sessions[other] = (uuid.uuid4(), SID)  # another school's PC
     await app.state.bus.publish(Event(subject="core.modules.changed", org_id=device.org_id, payload={"feature": "monitoring"}))
     await app.state.bus.drain()
     assert device.id in tracker.domain_sessions  # still wanted

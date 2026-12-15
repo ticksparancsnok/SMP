@@ -5,7 +5,7 @@
 """Buildings and scoped roles in the policy, audit, token and dashboard endpoints:
 building-level policy resolution, owner buildings of policies/schedules, who may assign
 what to which target, the scoped assignment list, the building-filtered audit log, token
-rules for unit managers and the manager's dashboard."""
+rules for school managers and the manager's dashboard."""
 
 import uuid
 from datetime import timedelta
@@ -123,7 +123,7 @@ async def test_manager_policies_and_schedules(app, admin):
     async with login_scoped(app, "mgr_a", [{"role": "manager", "building_id": a}]) as m:
         own = await new_policy(m, "a-only", building_id=a, blocked=["x"])
         assert own["building_id"] == a
-        await new_policy(m, "school-2", expect=403)  # school-wide: unit level only
+        await new_policy(m, "school-2", expect=403)  # school-wide: school level only
         await new_policy(m, "b-2", building_id=b, expect=403)
         await new_policy(m, "dup", building_id=a)
         await new_policy(m, "dup", building_id=a, expect=409)  # same name in the same building
@@ -171,7 +171,7 @@ async def test_manager_policies_and_schedules(app, admin):
         assert "b-only" not in {p["name"] for p in (await t.get(f"{API}/policies")).json()}
         await new_policy(t, "t", building_id=a, expect=403)
 
-    # Unit manager: school-wide and every building.
+    # School manager: school-wide and every building.
     async with login_scoped(app, "unit", [{"role": "unit_manager"}]) as u:
         await new_policy(u, "u-school")
         await new_policy(u, "u-b", building_id=b)
@@ -203,7 +203,7 @@ async def test_manager_assignment_rules(app, admin):
         await assign(m, school, "building", b, expect=403)
         await assign(m, school, "room", rb, expect=403)
         await assign(m, school, "device", dev_b["id"], expect=403)
-        await assign(m, school, "device", dev_free["id"], expect=403)  # in no room: unit level
+        await assign(m, school, "device", dev_free["id"], expect=403)  # in no room: school level
         await assign(m, school, "org", expect=403)
         # Policies of the own building yes, another building's no; same for schedules.
         await assign(m, pol_a, "building", a)
@@ -231,7 +231,7 @@ async def test_manager_assignment_rules(app, admin):
         await assign(t, school, "room", ra)
         await assign(t, pol_a, "room", ra, expect=403)
 
-    # A unit manager may do all of it.
+    # A school manager may do all of it.
     async with login_scoped(app, "unit", [{"role": "unit_manager"}]) as u:
         await assign(u, school, "org", expect=201)
         await assign(u, pol_b, "building", b)

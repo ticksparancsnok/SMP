@@ -20,6 +20,7 @@ from sqlalchemy import select, update
 from smp.core import db
 from smp.core.config import get_settings
 from smp.core.models import Device, Organization
+from smp.core.orgs import School, the_school
 from smp.modules.agent import AgentModule
 from smp.modules.agent.api import agent_config
 from smp.modules.agent.crypto import MAX_SKEW_SECONDS
@@ -244,9 +245,9 @@ async def test_only_admins_and_unit_managers_edit_the_settings(app, admin):
     async with login_as(app, admin, "teacher1", [{"role": "teacher"}]) as teacher:
         assert (await teacher.put(SETTINGS, json={"lan_port": 53})).status_code == 403
         assert (await teacher.get(SETTINGS)).status_code == 403
-    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as unit:  # agentdns.settings.manage
-        assert (await unit.put(SETTINGS, json={"lan_port": 53})).status_code == 200
-        assert (await unit.get(SETTINGS)).status_code == 200
+    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as school_mgr:  # agentdns.settings.manage
+        assert (await school_mgr.put(SETTINGS, json={"lan_port": 53})).status_code == 200
+        assert (await school_mgr.get(SETTINGS)).status_code == 200
 
 
 # --------------------------------------------------------------------------- the policy
@@ -711,8 +712,8 @@ async def test_status_list_follows_the_devices_list(app, admin):
         assert set(await status_of(manager)) == {d2}
     async with login_scoped(app, "teacher1", [{"role": "teacher", "room_id": r1}]) as teacher:
         assert set(await status_of(teacher)) == {d1}
-    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as unit:
-        assert set(await status_of(unit)) == {d1, d2, d0}
+    async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as school_mgr:
+        assert set(await status_of(school_mgr)) == {d1, d2, d0}
     async with login_scoped(app, "student1", [{"role": "student"}]) as student:
         assert (await student.get(STATUS)).status_code == 403
     async with make_client(app) as anon:
@@ -724,7 +725,6 @@ async def test_no_timed_agent_dns_while_computers_join_the_domain(app, admin):
     refused while Domain join is assigned, and Domain join is refused while such an Agent DNS assignment exists."""
     from datetime import timedelta
 
-    from smp.core.models import Organization
 
     schedule = await admin.post("/api/v1/schedules", json={
         "name": "School hours", "windows": [{"days": [0, 1, 2, 3, 4], "start": "08:00", "end": "16:00"}]})
@@ -783,47 +783,50 @@ async def test_status_for_the_computers_asked_for(app, admin):
 # --------------------------------------------------------------------------- the AD rule (SMP_AD_DOMAIN, SMP_DC_IP, SMP_DC2_IP)
 
 
-def school() -> Organization:
-    return Organization(id=uuid.uuid4(), slug="b", name="B")
+async def school() -> School:
+    async with db.sessionmaker()() as s:
+        found = await the_school(s)
+    assert found is not None
+    return found
 
 
-def test_the_rule_lists_both_dcs_of_the_school(monkeypatch):
+async def test_the_rule_lists_both_dcs_of_the_school(org, monkeypatch):
     s = get_settings()
     monkeypatch.setattr(s, "ad_domain", "AD.School.hu.")
     monkeypatch.setattr(s, "dc_ip", "10.77.0.2")
     monkeypatch.setattr(s, "dc2_ip", "")
-    assert ad_rule(school()) == {"zone": "ad.school.hu", "servers": ["10.77.0.2"]}
+    assert ad_rule(await school()) == {"zone": "ad.school.hu", "servers": ["10.77.0.2"]}
     monkeypatch.setattr(s, "dc2_ip", "192.168.1.9")
-    assert ad_rule(school()) == {"zone": "ad.school.hu", "servers": ["10.77.0.2", "192.168.1.9"]}
-    assert ad_rule(school(), tunnel=True) == {"zone": "ad.school.hu", "servers": ["10.77.0.2"]}  # the tunnel's DC only
+    assert ad_rule(await school()) == {"zone": "ad.school.hu", "servers": ["10.77.0.2", "192.168.1.9"]}
+    assert ad_rule(await school(), tunnel=True) == {"zone": "ad.school.hu", "servers": ["10.77.0.2"]}  # the tunnel's DC only
     monkeypatch.setattr(s, "dc2_ip", "10.77.0.2")  # the same twice: once
-    rule = ad_rule(school())
+    rule = ad_rule(await school())
     assert rule is not None and rule["servers"] == ["10.77.0.2"]
     monkeypatch.setattr(s, "dc2_ip", "not an ip")  # a bad one is dropped, the good one stays
-    rule = ad_rule(school())
+    rule = ad_rule(await school())
     assert rule is not None and rule["servers"] == ["10.77.0.2"]
     monkeypatch.setattr(s, "dc_ip", "")  # only the second: still a rule
     monkeypatch.setattr(s, "dc2_ip", "192.168.1.9")
-    rule = ad_rule(school())
+    rule = ad_rule(await school())
     assert rule is not None and rule["servers"] == ["192.168.1.9"]
 
 
-def test_several_replicas_are_listed_in_order_up_to_the_agents_limit(monkeypatch):
+async def test_several_replicas_are_listed_in_order_up_to_the_agents_limit(org, monkeypatch):
     s = get_settings()
     monkeypatch.setattr(s, "ad_domain", "ad.school.hu")
     monkeypatch.setattr(s, "dc_ip", "10.77.0.2")
     monkeypatch.setattr(s, "dc2_ip", " 192.168.1.9, 192.168.1.10,,")  # spaces and stray commas are fine
-    assert ad_rule(school())["servers"] == ["10.77.0.2", "192.168.1.9", "192.168.1.10"]  # type: ignore[index]
-    assert ad_rule(school(), tunnel=True)["servers"] == ["10.77.0.2"]  # type: ignore[index]
+    assert ad_rule(await school())["servers"] == ["10.77.0.2", "192.168.1.9", "192.168.1.10"]  # type: ignore[index]
+    assert ad_rule(await school(), tunnel=True)["servers"] == ["10.77.0.2"]  # type: ignore[index]
     monkeypatch.setattr(s, "dc2_ip", "192.168.1.9,192.168.1.10,192.168.1.11,192.168.1.12")
-    assert ad_rule(school())["servers"] == ["10.77.0.2", "192.168.1.9", "192.168.1.10", "192.168.1.11"]  # type: ignore[index]
+    assert ad_rule(await school())["servers"] == ["10.77.0.2", "192.168.1.9", "192.168.1.10", "192.168.1.11"]  # type: ignore[index]
 
 
-def test_no_usable_domain_or_dc_means_no_rule(monkeypatch):
+async def test_no_usable_domain_or_dc_means_no_rule(org, monkeypatch):
     s = get_settings()
     monkeypatch.setattr(s, "dc2_ip", "")
     for domain, ip in (("", "10.77.0.2"), ("ad.school.hu", ""), ("local", "10.77.0.2"), ("a..b", "10.77.0.2"),
                        ("ad.school.hu", "127.0.0.1"), ("ad.school.hu", "dc")):
         monkeypatch.setattr(s, "ad_domain", domain)
         monkeypatch.setattr(s, "dc_ip", ip)
-        assert ad_rule(school()) is None, (domain, ip)
+        assert ad_rule(await school()) is None, (domain, ip)

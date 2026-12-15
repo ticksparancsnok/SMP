@@ -76,7 +76,7 @@ async def settle(app) -> None:
 
 
 def last_run(org_id: uuid.UUID) -> service_mod.RunInfo:
-    """The unit's last directory run: there must have been one."""
+    """The school's last directory run: there must have been one."""
     run = service.state(org_id).last_run
     assert run is not None
     return run
@@ -641,7 +641,7 @@ async def test_status_error_state_and_unreachable_dc(app, org, admin, dc):  # no
 
 async def test_who_may_use_the_api(app, org, admin, dc):  # noqa: F811
     bid, _ = await make_building("Main")
-    # admin and unit manager: in
+    # admin and school manager: in
     assert (await admin.get(STATUS)).status_code == 200
     async with login_scoped(app, "unit1", [{"role": "unit_manager"}]) as um:
         assert (await um.get(STATUS)).status_code == 200
@@ -702,12 +702,9 @@ async def test_cli_exit_codes(app, org, tmp_path):
     # the DC has not published its files yet
     r = cli(SMP_AD_SHARE_DIR=str(tmp_path / "empty"))
     assert r.returncode == 1 and "not ready" in r.stderr
-    # school not set up: nothing to do, not an error
-    r = cli("--org-slug", "no-such-school", SMP_AD_SHARE_DIR=str(tmp_path / "empty"))
-    assert r.returncode == 0 and "not set up" in r.stdout
     # a run that works (against the fake DC, in the subprocess)
     await mk_user(org, "anna", "student")
-    r = cli("--org", "default", driver="ok")
+    r = cli(driver="ok")
     assert r.returncode == 0, r.stderr
     assert "2 user(s)" in r.stdout and "add" in r.stdout
     assert any(k.startswith("user:") for k in await rows(org))
@@ -1142,7 +1139,7 @@ def test_permission_and_staff_definition_come_from_the_role_table(app):
     assert staff == {"admin", "unit_manager", "manager", "teacher"}  # "staff" is the directory.staff_session permission
 
 
-# --------------------------------------------------------------------------- events from the unit's switches, SIDs for the agents
+# --------------------------------------------------------------------------- events from the school's switches, SIDs for the agents
 
 
 async def test_switching_the_domain_feature_on_syncs_at_once(app, org, dc):  # noqa: F811

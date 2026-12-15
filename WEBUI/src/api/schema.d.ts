@@ -211,7 +211,7 @@ export interface paths {
          *     is written: use it to preview.
          *
          *     Where the students go: a manager's import always goes to their own building(s)
-         *     (`building_ids` may name a subset); an admin's or unit manager's goes to the given
+         *     (`building_ids` may name a subset); an admin's or school manager's goes to the given
          *     `building_ids` (repeat the parameter), or school-wide when there are none. Classes
          *     the file creates belong to the same buildings.
          */
@@ -380,7 +380,7 @@ export interface paths {
         /**
          * Set Teachers
          * @description Replace the group's class teachers. Only users holding a role that includes the
-         *     teacher's powers qualify (teacher, manager, unit manager). Class teachers can issue
+         *     teacher's powers qualify (teacher, manager, school manager). Class teachers can issue
          *     new one-time passwords to the group's students. A manager can only name users they
          *     can see, and teachers they can't see stay.
          */
@@ -754,7 +754,7 @@ export interface paths {
         };
         /**
          * List Modules
-         * @description Manifests of the modules enabled for this unit. The UI builds its navigation from
+         * @description Manifests of the modules enabled for the school. The UI builds its navigation from
          *     ui_routes, filtered by the permissions returned from /auth/me.
          */
         get: operations["list_modules_api_v1_modules_get"];
@@ -775,7 +775,7 @@ export interface paths {
         };
         /**
          * List Features
-         * @description The switchable features of this unit (only those with a module on this server).
+         * @description The switchable features of the school (only those with a module on this server).
          */
         get: operations["list_features_api_v1_modules_features_get"];
         put?: never;
@@ -796,7 +796,7 @@ export interface paths {
         get?: never;
         /**
          * Toggle Feature
-         * @description Switch a feature on or off for the caller's own unit. Off: its modules look absent (routes 404
+         * @description Switch a feature on or off for the school. Off: its modules look absent (routes 404
          *     `module.disabled`, no permissions, nav, policies or agent config); the data stays.
          */
         put: operations["toggle_feature_api_v1_modules_features__name__put"];
@@ -1448,7 +1448,7 @@ export interface paths {
         };
         /**
          * Dc Settings
-         * @description Whether the unit's domain controller has applied the "Repair the agent at boot" setting (Settings, agent card).
+         * @description Whether the school's domain controller has applied the "Repair the agent at boot" setting (Settings, agent card).
          */
         get: operations["dc_settings_api_v1_agent_dc_settings_get"];
         put?: never;

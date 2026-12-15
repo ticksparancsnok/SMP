@@ -140,7 +140,7 @@ def _exists() -> AppError:
     return AppError(status.HTTP_409_CONFLICT, "files.exists", "a file or folder of that name exists already")
 
 
-def _over_quota(scope: Literal["user", "unit"], quota: int) -> AppError:
+def _over_quota(scope: Literal["user", "school"], quota: int) -> AppError:
     return AppError(status.HTTP_507_INSUFFICIENT_STORAGE, "files.quota_exceeded",
                     f"this would use more than the {quota // 1024**2} MB allowed", scope=scope, quota_bytes=quota)
 
@@ -226,11 +226,11 @@ async def _check_quota(s: AsyncSession, org_id: uuid.UUID, space: FileSpace, gro
         return
     if space.used_bytes + growth > settings.user_quota_bytes:
         raise _over_quota("user", settings.user_quota_bytes)
-    if settings.unit_quota_bytes:
+    if settings.school_quota_bytes:
         total = await s.scalar(select(func.coalesce(func.sum(FileSpace.used_bytes), 0))
                                .where(FileSpace.org_id == org_id)) or 0
-        if total + growth > settings.unit_quota_bytes:
-            raise _over_quota("unit", settings.unit_quota_bytes)
+        if total + growth > settings.school_quota_bytes:
+            raise _over_quota("school", settings.school_quota_bytes)
 
 
 def _revive(s: AsyncSession, row: FileEntry | None, org_id: uuid.UUID, owner_id: uuid.UUID, path: str) -> FileEntry:

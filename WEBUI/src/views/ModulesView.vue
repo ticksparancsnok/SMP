@@ -83,7 +83,7 @@ async function ask(f: Feature, ev: Event) {
   error.value = ''
   dialogError.value = ''
   if (f.feature === 'domain') {
-    // Either direction changes every PC of the unit: show the counts first.
+    // Either direction changes every PC of the school: show the counts first.
     busy.value = true
     try {
       const r = await put(f.feature, enabled, true)
@@ -128,7 +128,7 @@ const missing = (f: Feature) => f.requires_missing ?? []
 // requires_missing holds module names: show the title of the feature each one belongs to.
 const moduleFeatures = (mods: string[]) => [...new Set(mods.map((m) => features.value.find((x) => x.modules.includes(m))?.feature ?? m))]
 const missingTitles = (f: Feature) => names(moduleFeatures(missing(f)))
-// Locked: can't switch on while unavailable. Off stays possible (the server decides: a unit whose DC files are gone
+// Locked: can't switch on while unavailable. Off stays possible (the server decides: a school whose DC files are gone
 // can still make the PCs leave), except for Domain with an external DC, where hand-joined PCs would leave.
 const locked = (f: Feature) => (!f.available && (!f.enabled || externalDc(f))) || (f.enabled && !!requiredBy(f).length)
 const counts = (n: number | undefined) => (n === undefined ? t('modules.domain.unknown') : String(n))

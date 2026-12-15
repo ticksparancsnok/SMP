@@ -153,7 +153,7 @@ services:
       # database, so database backups stay small; upgrade.sh doesn't back them up).
       SMP_SOFTWARE_DIR: /app/data/software
       SMP_SOFTWARE_MAX_UPLOAD_BYTES: ${SMP_SOFTWARE_MAX_UPLOAD_BYTES:-8589934592}
-      SMP_SOFTWARE_UNIT_QUOTA_BYTES: ${SMP_SOFTWARE_UNIT_QUOTA_BYTES:-0}
+      SMP_SOFTWARE_SCHOOL_QUOTA_BYTES: ${SMP_SOFTWARE_SCHOOL_QUOTA_BYTES:-${SMP_SOFTWARE_UNIT_QUOTA_BYTES:-0}}
       # My files (cloud folders): the users' own files, also on their own volume. Their limits
       # (per file, per user, per school) are in Settings -> My files.
       SMP_FILES_DIR: /app/data/files

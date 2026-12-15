@@ -5,7 +5,7 @@
 -->
 <script setup lang="ts">
 // Staged agent rollout: new builds go to the pilot computers first, then to everyone.
-// Read-only without agent.rollout.manage (managers see the state, unit managers change it).
+// Read-only without agent.rollout.manage (managers see the state, school managers change it).
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api, errorText } from '../api/client'
 import type { components } from '../api/schema'

@@ -57,21 +57,26 @@ def test_preflight_reports_a_broken_external_dc(org):
 
 async def test_bootstrap_with_otp_then_status(app, org):
     await _empty_tables()  # the school this test makes is the only one
-    before = smp("status", "--org-slug", "cli-school")
+    before = smp("status")
     assert before.returncode == 0 and kv(before.stdout)["bootstrapped"] == "no"
+    r = smp("directory-sync")  # no school yet: nothing to do, not an error
+    assert r.returncode == 0 and "not set up" in r.stdout
 
-    r = smp("bootstrap", "--otp", "--machine", "--org-slug", "cli-school",
-            "--org-name", "Teszt Gimnázium és Kollégium", "--admin-username", "igazgato")
+    r = smp("bootstrap", "--otp", "--org-name", "X", "--admin-username", "igazgato", SMP_DEFAULT_ORG="Not A Slug")
+    assert r.returncode != 0 and "SMP_DEFAULT_ORG" in r.stderr
+
+    r = smp("bootstrap", "--otp", "--machine", "--org-name", "Teszt Gimnázium és Kollégium", "--admin-username", "igazgato",
+            SMP_DEFAULT_ORG="cli-school")
     assert r.returncode == 0, r.stderr
     out = kv(r.stdout)
     assert out["SMP_ADMIN_USERNAME"] == "igazgato" and out["SMP_SCHOOL_NAME"] == "Teszt Gimnázium és Kollégium"
     assert len(out["SMP_ADMIN_OTP"]) == 14 and out["SMP_ADMIN_OTP_VALID_UNTIL"]
 
-    after = kv(smp("status", "--org-slug", "cli-school").stdout)
+    after = kv(smp("status").stdout)
     assert after["bootstrapped"] == "yes" and after["school_name"] == "Teszt Gimnázium és Kollégium" and after["admins"] == "1"
 
     # running it again doesn't touch the existing admin (install.sh re-runs rely on this)
-    again = smp("bootstrap", "--otp", "--machine", "--org-slug", "cli-school", "--org-name", "X", "--admin-username", "igazgato")
+    again = smp("bootstrap", "--otp", "--machine", "--org-name", "X", "--admin-username", "igazgato", SMP_DEFAULT_ORG="cli-school")
     assert again.returncode == 3 and "already exists" in again.stderr
 
     # the one-time password works once, and forces a password change
@@ -88,7 +93,7 @@ async def test_bootstrap_with_otp_then_status(app, org):
 
 
 def test_bootstrap_rejects_empty_school_name(org):
-    r = smp("bootstrap", "--otp", "--org-slug", "cli-empty", "--org-name", "   ")
+    r = smp("bootstrap", "--otp", "--org-name", "   ")
     assert r.returncode != 0 and "can't be empty" in r.stderr
 
 
@@ -253,7 +258,7 @@ async def test_reencrypt_otps_moves_stored_passwords_to_the_new_key(org):
 
 
 async def test_modules_runs_the_toggle_checks(org):
-    """`smp modules --enable dns` refuses like the web route while the unit's sinkhole doesn't answer."""
+    """`smp modules --enable dns` refuses like the web route while the school's sinkhole doesn't answer."""
     domain = smp("modules", "--enable", "domain")  # no domain controller here: the module's own check refuses
     assert domain.returncode != 0 and "domain controller" in domain.stderr
     assert smp("modules", "--disable", "dns").returncode == 0

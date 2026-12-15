@@ -127,7 +127,7 @@ async def effective_policies(
     even_if_off: frozenset[str] = frozenset(),
     at: datetime | None = None,
 ) -> dict[str, EffectivePolicy]:
-    """The winning policy per kind for a target. Kinds of a module the unit switched off are skipped, unless
+    """The winning policy per kind for a target. Kinds of a module the school switched off are skipped, unless
     listed in `even_if_off` (the "what would happen if it were on" questions)."""
     at = at or utcnow()
     if device is not None:
