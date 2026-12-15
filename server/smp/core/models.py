@@ -385,8 +385,8 @@ class TargetType(enum.StrEnum):
 
 class PolicyAssignment(UUIDPk, Timestamps, OrgScoped, Base):
     """Applies a policy to a target, optionally only during a schedule and/or a fixed
-    time range. "Exam mode" for a room = several assignments (dns, classroom, ...)
-    with the same label, a high priority and an ends_at."""
+    time range. "Exam mode" for a room = dns assignments with the same label, a high
+    priority and an ends_at; they are deleted one day after the ends_at."""
 
     __tablename__ = "policy_assignments"
     __table_args__ = (Index("ix_policy_assignments_target", "org_id", "target_type", "target_id"),)

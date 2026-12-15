@@ -18,16 +18,16 @@ from smp.core.models import (
     Building,
     Device,
     Group,
-    GroupBuilding,
     Policy,
     PolicyAssignment,
-    RoleAssignment,
     Room,
     Schedule,
     TargetType,
     User,
 )
 from smp.core.policy import (
+    TARGET_MODELS,
+    assignment_buildings,
     assignment_scope,
     effective_policies,
     emit_policy_changed,
@@ -281,7 +281,7 @@ async def delete_policy(policy_id: uuid.UUID, ctx: Ctx = Depends(require("core.p
     for a in assignments:
         target: Any = None
         if a.target_type != TargetType.ORG and a.target_id is not None:
-            target = await ctx.db.get(_TARGET_MODELS[TargetType(a.target_type)], a.target_id)
+            target = await ctx.db.get(TARGET_MODELS[TargetType(a.target_type)], a.target_id)
             if target is not None and target.org_id != ctx.org_id:
                 target = None
         ctx.audit(
@@ -289,7 +289,7 @@ async def delete_policy(policy_id: uuid.UUID, ctx: Ctx = Depends(require("core.p
             a,
             {"policy_id": str(p.id), "policy_name": p.name, "kind": p.kind, "target_type": a.target_type,
              "target_id": _str_or_none(a.target_id), "reason": "policy deleted"},
-            building_ids=await _audit_buildings(ctx, TargetType(a.target_type), target),
+            building_ids=await assignment_buildings(ctx.db, TargetType(a.target_type), target),
         )
         await ctx.db.delete(a)
     ctx.audit("core.policy.delete", p, {"kind": p.kind, "name": p.name, "removed_assignments": len(assignments)})
@@ -375,14 +375,6 @@ async def delete_schedule(
 
 # --------------------------------------------------------------------------- assignments
 
-_TARGET_MODELS = {
-    TargetType.BUILDING: Building,
-    TargetType.ROOM: Room,
-    TargetType.GROUP: Group,
-    TargetType.DEVICE: Device,
-    TargetType.USER: User,
-}
-
 
 async def _assigner(ctx: Ctx = Depends(get_ctx)) -> Ctx:
     """Gate for the assignment endpoints: some assign grant (rooms) or a policy-write
@@ -412,7 +404,7 @@ async def _check_assign(
     404; only an org-wide grant may remove it."""
     obj: Any = None
     if target_type != TargetType.ORG and target_id is not None:
-        model = _TARGET_MODELS[target_type]
+        model = TARGET_MODELS[target_type]
         obj = await ctx.db.get(model, target_id)
         if obj is None or obj.org_id != ctx.org_id:
             obj = None
@@ -451,33 +443,6 @@ def _check_usable(ctx: Ctx, policy: Policy, schedule: Schedule | None) -> None:
     and those of their own buildings (see _may_use)."""
     if not _may_use(ctx, policy.building_id) or (schedule is not None and not _may_use(ctx, schedule.building_id)):
         raise _deny("core.policies.assign")
-
-
-async def _audit_buildings(ctx: Ctx, target_type: TargetType, obj: Any) -> list[uuid.UUID] | None:
-    """The buildings an assignment is about (so their managers see it in the audit
-    log): the target's building(s); None (org-level entry) for the org or when unknown."""
-    if obj is None:
-        return None
-    ids: set[uuid.UUID | None] = set()
-    if target_type == TargetType.BUILDING:
-        ids.add(obj.id)
-    elif target_type == TargetType.ROOM:
-        ids.add(obj.building_id)
-    elif target_type == TargetType.DEVICE:
-        if obj.room_id is not None:
-            ids.add(await ctx.db.scalar(select(Room.building_id).where(Room.id == obj.room_id)))
-    elif target_type == TargetType.GROUP:
-        ids.update(await ctx.db.scalars(select(GroupBuilding.building_id).where(GroupBuilding.group_id == obj.id)))
-    elif target_type == TargetType.USER:
-        rows = await ctx.db.execute(
-            select(RoleAssignment.building_id, Room.building_id)
-            .outerjoin(Room, Room.id == RoleAssignment.room_id)
-            .where(RoleAssignment.user_id == obj.id)
-        )
-        for direct, via_room in rows:
-            ids.update((direct, via_room))
-    found = sorted(i for i in ids if i is not None)
-    return found or None
 
 
 @router.get("/policy-assignments", response_model=list[AssignmentOut])
@@ -588,7 +553,7 @@ async def create_assignment(body: AssignmentIn, ctx: Ctx = Depends(_assigner)):
         "core.policy.assign",
         a,
         {**body.model_dump(mode="json"), "policy_name": policy.name, "kind": policy.kind},
-        building_ids=await _audit_buildings(ctx, body.target_type, target),
+        building_ids=await assignment_buildings(ctx.db, body.target_type, target),
     )
     emit_policy_changed(ctx, assignment_id=a.id, kind=policy.kind, target_type=a.target_type, target_id=a.target_id)
     await ctx.commit()
@@ -606,7 +571,7 @@ async def delete_assignment(assignment_id: uuid.UUID, ctx: Ctx = Depends(_assign
         a,
         {"policy_id": str(a.policy_id), "policy_name": a.policy.name, "kind": a.policy.kind, "target_type": a.target_type,
          "target_id": _str_or_none(a.target_id), "label": a.label},
-        building_ids=await _audit_buildings(ctx, TargetType(a.target_type), target),
+        building_ids=await assignment_buildings(ctx.db, TargetType(a.target_type), target),
     )
     emit_policy_changed(ctx, assignment_id=a.id, kind=a.policy.kind, target_type=a.target_type, target_id=a.target_id)
     await ctx.db.delete(a)

@@ -354,6 +354,9 @@ async function saveSchedule() {
 
 // ---------------------------------------------------------------- assignment dialog
 const assignOpen = ref(false)
+// The exam preset offers only DNS policies (block / allow-only lists): the other kinds make no sense for an exam.
+const examMode = ref(false)
+const dnsPolicies = computed(() => policies.value.filter((p) => p.kind === 'dns'))
 const aForm = reactive({
   policy_id: '',
   target_type: 'room' as TargetType,
@@ -434,12 +437,15 @@ async function openAssign() {
     label: '',
   })
   resetTarget()
+  examMode.value = false
   aError.value = ''
   assignOpen.value = true
 }
 
 /** Preset: high-priority override for a room that ends after `minutes`. */
 function examPreset(minutes: number) {
+  examMode.value = true
+  if (policyOf(aForm.policy_id)?.kind !== 'dns') aForm.policy_id = dnsPolicies.value[0]!.id
   aForm.target_type = 'room'
   aForm.priority = 100
   aForm.label = t('policies.exam_label')
@@ -738,7 +744,7 @@ async function saveAssign() {
   <Modal v-if="assignOpen" :title="t('policies.new_assignment_title')" wide @close="assignOpen = false">
     <form class="stack" @submit.prevent="saveAssign">
       <div v-if="aError" class="alert err">{{ aError }}</div>
-      <div class="row">
+      <div v-if="dnsPolicies.length" class="row">
         <span class="muted small">{{ t('policies.quick') }}</span>
         <button type="button" class="ghost small" @click="examPreset(45)">{{ t('policies.exam', { minutes: 45 }) }}</button>
         <button type="button" class="ghost small" @click="examPreset(90)">{{ t('policies.exam', { minutes: 90 }) }}</button>
@@ -746,7 +752,7 @@ async function saveAssign() {
       <div class="field">
         <label for="pol-f8">{{ t('policies.policy') }}</label>
         <select id="pol-f8" v-model="aForm.policy_id" required>
-          <option v-for="p in policies" :key="p.id" :value="p.id">{{ p.name }} ({{ p.kind }})</option>
+          <option v-for="p in examMode ? dnsPolicies : policies" :key="p.id" :value="p.id">{{ p.name }} ({{ p.kind }})</option>
         </select>
       </div>
       <div class="row">

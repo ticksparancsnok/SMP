@@ -64,3 +64,22 @@ describe('PoliciesView "In effect"', () => {
     wrapper.unmount()
   })
 })
+
+describe('PoliciesView exam preset', () => {
+  it('offers only DNS policies', async () => {
+    const tunnel = { ...policy, id: 'p2', kind: 'tunnel', name: 'VPN' }
+    api.get.mockImplementation((path: string) => Promise.resolve(path === '/policies' ? [tunnel, policy] : []))
+    const Modal = { template: '<div><slot /></div>' }
+    const wrapper = mount(PoliciesView, { global: { stubs: { Modal, Pager: true, RemotePicker: true, SchemaForm: true } } })
+    await flushPromises()
+    await wrapper.findAll('button').find((b) => b.text() === t('policies.new_assignment'))!.trigger('click')
+    await flushPromises()
+    const options = () => wrapper.findAll('#pol-f8 option').map((o) => o.attributes('value'))
+    expect(options()).toEqual(['p2', 'p1'])
+
+    await wrapper.findAll('button').find((b) => b.text() === t('policies.exam', { minutes: 45 }))!.trigger('click')
+    expect(options()).toEqual(['p1'])
+    expect((wrapper.find('#pol-f8').element as HTMLSelectElement).value).toBe('p1')
+    wrapper.unmount()
+  })
+})
