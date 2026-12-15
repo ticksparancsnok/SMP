@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Device tunnel (Phase 4): a WireGuard tunnel from each approved PC to the school's gateway.
+"""Device tunnel: a WireGuard tunnel from each approved PC to the school's gateway.
 
 The gateway is a separate container; this module is the control plane:
 
@@ -20,7 +20,7 @@ The gateway is a separate container; this module is the control plane:
 There is no revoke step: peers.json is always rendered from the current state, listing only
 peers whose device is approved (active, with an identity) and has the tunnel switched on.
 Removing a device, resetting its identity, un-approving it or switching the policy off drops
-the peer at the next render (which every relevant event triggers). Roadmap: D4, §9 Phase 4.
+the peer at the next render (which every relevant event triggers).
 
 Where the endpoints and ports come from: .env owns this server's LAN address (SMP_SINKHOLE_IP) and the
 school's public name (SMP_PUBLIC_HOSTNAME), the gateway its ports (status.json).
@@ -244,7 +244,7 @@ async def effective_subnet(db: AsyncSession, org_id) -> ipaddress.IPv4Network:
 
 def allowed_destinations(settings: TunnelSettings, unit: Unit) -> list[str]:
     """What tunnel PCs may reach: the admin's list plus the unit's domain controller, when it has one.
-    Tunnel PCs use the first DC only (docs/domain-controller.md "Second domain controller", D-R2): a second DC lives on
+    Tunnel PCs use the first DC only (docs/domain-controller.md "Second domain controller"): a second DC lives on
     the school LAN, out of the tunnel's reach."""
     return destinations.with_domain_controller(settings.allowed_destinations, unit.dc_ips[0] if unit.dc_ips else "")
 

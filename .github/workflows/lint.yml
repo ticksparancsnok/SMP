@@ -10,7 +10,7 @@ name: Shell and compose checks
 # - compose: `docker compose config -q` on each file set install.sh puts into COMPOSE_FILE, all profiles on.
 on:
   push:
-    branches: [main, "v*"]
+    branches: [main]
     paths:
       - "**.sh"
       - "**.envsh"

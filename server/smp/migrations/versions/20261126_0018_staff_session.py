@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""devices: staff session flag (Phase S, shared student/teacher PCs)
+"""devices: staff session flag (shared student/teacher PCs)
 
 Revision ID: 0018_staff_session
 Revises: 0017_buildings

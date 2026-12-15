@@ -30,7 +30,7 @@
 //! never touched (below). (A proxy bypasses the DNS filter anyway: names are resolved there.)
 //!
 //! Opera reads no machine policy (no key to write): nothing is added for it. Nor for browsers
-//! that ignore these keys (Opera GX, Yandex, Firefox forks, Tor Browser): see agent/README.md.
+//! that ignore these keys (Opera GX, Yandex, Firefox forks, Tor Browser): see docs/agent.md, "What the filter can't catch".
 //!
 //! The school's block list for the browsers (`apply_blocklist`): a site that is blocked by DNS
 //! alone and speaks HTTPS with HSTS shows the browser's certificate error, not SMP's block

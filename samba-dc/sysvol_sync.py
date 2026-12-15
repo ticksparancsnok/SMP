@@ -3,7 +3,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""SYSVOL between two domain controllers (roadmap Phase 11, second domain controller).
+"""SYSVOL between two domain controllers (second domain controller).
 
 Samba replicates the directory between controllers but NOT SYSVOL (group policy files, logon
 scripts), and the image has no rsync. So SYSVOL goes ONE WAY, from the primary to the replica:

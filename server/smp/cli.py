@@ -229,7 +229,7 @@ async def _modules(args) -> None:
                 s.add(AuditLog(org_id=org.id, actor_type="system", actor_name="cli", action="core.modules.toggle",
                                target_type="organization", target_id=str(org.id),
                                details={"feature": change, "enabled": bool(args.enable)}))
-                if change == "monitoring" and not args.enable:  # no event from here: drop the saved locks now (D-L2)
+                if change == "monitoring" and not args.enable:  # no event from here: drop the saved locks now
                     from smp.modules.classroom.models import ClassroomLock  # ruff: ignore[import-outside-top-level]
 
                     await s.execute(delete(ClassroomLock).where(ClassroomLock.org_id == org.id))

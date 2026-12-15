@@ -459,7 +459,7 @@ class HeartbeatIn(BaseModel):
     address: str | None = Field(default=None, max_length=64)
     # What this agent can do (its capabilities' names); every 1.1.x agent sends it.
     capabilities: list[Annotated[str, Field(max_length=32)]] | None = Field(default=None, max_length=32)
-    # The console user's Windows SID (Phase S step 2: matched against the directory user's
+    # The console user's Windows SID (staff sessions, step 2: matched against the directory user's
     # objectSid, directory/staff.py); None from agents that don't report it. Not stored on
     # the device: it is decided on again at every heartbeat, and the directory module keeps the
     # last one in memory for the re-check after a role change.
@@ -523,7 +523,7 @@ async def agent_config(registry, s: AsyncSession, device: Device, platform: str 
             config["agent"]["uninstall"] = True  # also changes the version, which wakes the agent's long poll
     elif (offer := await update_offer(settings, platform, device, await rollout_settings(s, device.org_id))) is not None:
         config["agent"]["update"] = offer
-    if settings.lan_address:  # hybrid HTTPS: the agent tries this first (Phase 3); no key = public route only
+    if settings.lan_address:  # hybrid HTTPS: the agent tries this first; no key = public route only
         config["agent"]["routes"] = {"lan": {"host": settings.lan_address, "port": settings.lan_port}}
     org = await s.get(Organization, device.org_id)
     for m in registry:
@@ -567,7 +567,7 @@ async def heartbeat(request: Request):
         device.observed_ip = observed
         device.logged_in_user = body.user or None
         device.logged_in_sid = ((body.user_sid or "").strip().upper() or None) if body.user else None
-        # Phase S: is the user a staff member (directory module; skipped when it isn't installed)? Computed only
+        # Is the user a staff member (directory module; skipped when it isn't installed)? Computed only
         # while Monitoring or DNS wants it for the unit.
         if (directory := registry.get("directory")) is not None:
             staff_changed = await directory.staff.update(

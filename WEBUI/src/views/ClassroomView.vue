@@ -282,7 +282,7 @@ function isOnline(d: ScreenDevice): boolean {
   return (live.value[d.id] ?? d).online
 }
 
-/** A staff member is logged in (Phase S): no lock, picture or remote control for this PC. Wins over "locked". */
+/** A staff member is logged in: no lock, picture or remote control for this PC. Wins over "locked". */
 function isStaff(d: ScreenDevice): boolean {
   return (live.value[d.id] ?? d).staff_session && isOnline(d)
 }

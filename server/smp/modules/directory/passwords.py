@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""Passwords of domain users (Phase 8): SMP sets them in Samba AD through its service account.
+"""Passwords of domain users: SMP sets them in Samba AD through its service account.
 
 A domain user's password lives only in the domain (User.auth_source == "ldap", password_hash empty). SMP
 never sees the NT hash: it sends the new password over LDAPS as `unicodePwd` (a "reset" by the service

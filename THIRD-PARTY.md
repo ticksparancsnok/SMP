@@ -7,7 +7,7 @@ tunnel** of the Windows agent (`agent/smp-agent/src/capabilities/tunnel/`) bring
 one library compiled into `smp-agent.exe`, and one prebuilt binary that the exe carries
 and loads at run time; and the list of trusted root certificates compiled into the
 agent (webpki-roots, under a data licence). Not legal advice; the maintainer may still have the Wintun
-point read by a lawyer (roadmap, section 6).
+point read by a lawyer.
 
 ## boringtun (compiled into smp-agent.exe)
 

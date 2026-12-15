@@ -482,7 +482,7 @@ def test_room_move_is_one_modify_dn_and_children_follow(dc):
     lab = next(r for r in sim.snap.rooms if r.name == "Lab 1")
     annex = next(b for b in sim.snap.buildings if b.name == "Annex")
     lab_dn = f"OU=Lab 1,OU=Main,{COMPUTERS}"
-    pc = f"CN=PC-01,{lab_dn}"  # a computer account Phase 9 will have put there
+    pc = f"CN=PC-01,{lab_dn}"  # a computer account the domain join will have put there
     dc.add_entry(pc, {"objectClass": ["top", "computer"], "sAMAccountName": "PC-01$",
                                     "objectGUID": [uuid.uuid4().bytes_le], "objectSid": [sid_bytes(3000)]})
     guid = sim.entry("ou", f"r:{lab.id}").guid
@@ -1113,7 +1113,7 @@ async def test_user_bind_async_runs_in_a_thread(dc):
     assert seen == [False] and threading.current_thread() is threading.main_thread()
 
 
-# --------------------------------------------------------------------------- computer accounts (Phase 9)
+# --------------------------------------------------------------------------- computer accounts (domain join)
 
 WS_TRUST = 0x1000  # userAccountControl of a workstation account
 

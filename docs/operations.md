@@ -448,7 +448,7 @@ another build, or when you switch automatic updates off and on again (or take th
 of the pilots and back). **Delete** on a PC's row, `smp-agent.exe uninstall` and the **Uninstall** button of
 the Start-menu entry **SMP Agent** remove it completely: the PC leaves SMP's domain, gets its own DNS
 back, the agent and its files go, and SMP removes the device and its computer account (**Retire**
-keeps the agent). See [agent/README.md](../agent/README.md).
+keeps the agent). See [agent.md](agent.md).
 
 ## Software
 

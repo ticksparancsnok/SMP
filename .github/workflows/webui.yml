@@ -9,7 +9,7 @@ name: Web UI checks
 #   committed; openapi.json itself comes from `smp openapi`, see WEBUI/readme.md).
 on:
   push:
-    branches: [main, "v*"]
+    branches: [main]
     paths:
       - WEBUI/**
       - Version.toml

@@ -2,8 +2,8 @@
 // License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 // Attribution required in modified versions: see NOTICE
 
-//! Joining the school's Active Directory domain by itself (Phase 9 of
-//! docs/plans/domain-tunnel-roadmap.md). Off unless the server's config has a
+//! Joining the school's Active Directory domain by itself (docs/agent.md,
+//! "Domain join"; docs/domainjoin.md). Off unless the server's config has a
 //! `domainjoin` section with `"enabled": true` (config.rs has the format).
 //!
 //! The flow, for an approved PC the server wants in the domain:

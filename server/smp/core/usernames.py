@@ -2,7 +2,7 @@
 # License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
 # Attribution required in modified versions: see NOTICE
 
-"""The rule for a new username (roadmap O5), one place for the API, the XLSX import and
+"""The rule for a new username, one place for the API, the XLSX import and
 the bootstrap CLI.
 
 Letters A-Z a-z (no accents), digits and `. _ -`; 1 to 64 characters; not starting or

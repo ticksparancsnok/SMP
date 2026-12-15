@@ -1,6 +1,6 @@
 # The domain controller (`samba-dc`)
 
-Phase 6 of `docs/plans/domain-tunnel-roadmap.md`. Opt-in: nothing here runs unless the compose profile `domain` is enabled.
+Directory sync is in [directory.md](directory.md), domain join in [domainjoin.md](domainjoin.md). Opt-in: nothing here runs unless the compose profile `domain` is enabled.
 
 ## What it is
 
@@ -144,7 +144,7 @@ LDAP over plain 389 stays on (Windows needs it) but Samba requires signing there
 
 ## Service account and the share with the server
 
-SMP's server manages the school's accounts in the domain (directory sync, Phase 7; passwords, Phase 8) through one service account, **`smp-sync`**, made and kept by the DC's entrypoint. At every start (after the password policy, before Samba starts) it makes sure that this exists, so a restored backup, a changed `.env` or a lost share volume is put right by a restart. A failure here only logs a warning (`smp-dc: ... NOT ready`): the domain and the PCs' logons keep working.
+SMP's server manages the school's accounts in the domain (directory sync and passwords; see `docs/directory.md`) through one service account, **`smp-sync`**, made and kept by the DC's entrypoint. At every start (after the password policy, before Samba starts) it makes sure that this exists, so a restored backup, a changed `.env` or a lost share volume is put right by a restart. A failure here only logs a warning (`smp-dc: ... NOT ready`): the domain and the PCs' logons keep working.
 
 **What `smp-sync` is.** A normal user in `CN=Users` (outside `OU=SMP` on purpose, so SMP's sync can never delete or move its own account), member of no privileged group, password never expires, not lockable (below). Rights, tested over LDAPS:
 
@@ -212,7 +212,7 @@ docker compose --profile domain exec samba-dc samba-tool user unlock <username>
 
 ## The provisioning queue (offline domain join)
 
-Phase 9. To join a PC to the domain without any connection to the DC at join time, the SMP server needs a **computer account in the PC's room OU** and an **offline-join file** (the `djoin` blob). The server does not talk to Samba's RPC itself: it asks the DC through a small file queue on a second shared volume, like the gateway's `peers.json`. The worker is `samba-dc/dc-jobs.py`, started by the entrypoint next to Samba (in the background; restarted after a minute if it ever stops). It only runs when the volume is mounted.
+To join a PC to the domain without any connection to the DC at join time, the SMP server needs a **computer account in the PC's room OU** and an **offline-join file** (the `djoin` blob). The server does not talk to Samba's RPC itself: it asks the DC through a small file queue on a second shared volume, like the gateway's `peers.json`. The worker is `samba-dc/dc-jobs.py`, started by the entrypoint next to Samba (in the background; restarted after a minute if it ever stops). It only runs when the volume is mounted.
 
 A PC is only provisioned (and only offered its blob) while an Agent DNS policy applies to it: without the agent's resolver Windows asks the LAN sinkhole, which has no AD zone, so no domain user could log on. Until then the join shows `needs_agent_dns`, and it goes on by itself once the policy is assigned. A PC that is already joined is not touched. For the same reason the Agent DNS policy must keep applying once the PC is joined: while a Domain join policy is assigned (and the Domain feature is on), an Agent DNS assignment with a schedule or an end date is refused (`agentdns.timed_with_domain_join`), and so is assigning Domain join while such an Agent DNS assignment exists. Timed Agent DNS assignments made before this check stay as they are: delete them and assign Agent DNS without a schedule if the school's PCs are joined.
 
@@ -242,7 +242,7 @@ A PC is only provisioned (and only offered its blob) while an Agent DNS policy a
 {"ok": false, "error": "<one line, English, no secrets>"}
 ```
 
-`savefile_b64` is the file `net offlinejoin provision savefile=...` writes, **byte for byte**: UTF-16LE text with a byte-order mark (`FF FE`), and inside it the ODJ blob in base64. That is the file `djoin /requestodj /loadfile` takes (Phase 0 proved it). A caller that wants the raw blob (for `NetRequestOfflineDomainJoin`) decodes the UTF-16 text and then the base64 inside it. The server polls `results/<id>.json` (the DC answers within about 2 to 4 seconds), reads it, **deletes it**, and keeps the blob no longer than the join needs. `machine_name` is echoed as the request wrote it (AD compares names without regard to case; for a reused account the stored upper/lower case stays). `dn` and `sid` are read back from the domain, so they are the account's truth (after a reuse it may be another room than before: see below).
+`savefile_b64` is the file `net offlinejoin provision savefile=...` writes, **byte for byte**: UTF-16LE text with a byte-order mark (`FF FE`), and inside it the ODJ blob in base64. That is the file `djoin /requestodj /loadfile` takes. A caller that wants the raw blob (for `NetRequestOfflineDomainJoin`) decodes the UTF-16 text and then the base64 inside it. The server polls `results/<id>.json` (the DC answers within about 2 to 4 seconds), reads it, **deletes it**, and keeps the blob no longer than the join needs. `machine_name` is echoed as the request wrote it (AD compares names without regard to case; for a reused account the stored upper/lower case stays). `dn` and `sid` are read back from the domain, so they are the account's truth (after a reuse it may be another room than before: see below).
 
 **What the DC does** (a request at a time, in file-name order, polling every 2 seconds; while Samba is not yet answering on port 389, requests wait):
 
@@ -281,7 +281,7 @@ docker compose logs samba-dc | grep 'jobs:'
 
 ## Group Policy baseline
 
-Phase 10. At every start the DC makes **four SMP-managed Group Policy objects (GPOs)** equal to SMP's baseline and links them to the OUs the SMP server's directory sync makes. The work is `samba-dc/gpo.py` (called by the entrypoint); the scripts the PCs run are `samba-dc/gpo/*.ps1`.
+At every start the DC makes **four SMP-managed Group Policy objects (GPOs)** equal to SMP's baseline and links them to the OUs the SMP server's directory sync makes. The work is `samba-dc/gpo.py` (called by the entrypoint); the scripts the PCs run are `samba-dc/gpo/*.ps1`.
 
 **Windows behaviour is not lab-tested yet.** What is verified (below) is the DC side: the GPOs, their files and permissions in SYSVOL, the links, and that Samba parses the policy files. That a Windows PC then applies them (and the two startup scripts do their job on one) is still to be tested in the lab.
 
@@ -390,7 +390,7 @@ How it works and why not `samba-tool domain backup restore`: that command always
 
 Limits to know:
 
-- **Everything since the backup is lost**: accounts created, passwords changed, groups, join state. Windows PCs change their machine password about every 30 days; a PC whose password changed after the backup no longer matches ("trust relationship failed") and must be joined again. After a restore, let SMP re-sync the directory (Phase 7) before anything else.
+- **Everything since the backup is lost**: accounts created, passwords changed, groups, join state. Windows PCs change their machine password about every 30 days; a PC whose password changed after the backup no longer matches ("trust relationship failed") and must be joined again. After a restore, let SMP re-sync the directory before anything else.
 - **One controller only.** The restore keeps the DC's identity and does not reset the replication invocation ID, which is right for a single DC. With a second DC ("Second domain controller") `dc-restore` **refuses**, for the volume and for a backup that knew two DCs: the old copy would roll back the replication state and corrupt the domain. A lost replica is re-joined; a total loss is rebuilt with `dc-restore --rebuild` (see "Restore with two controllers").
 - **SYSVOL's Windows permissions are rebuilt from the database** (`samba-tool ntacl sysvolreset`) rather than copied, so manual changes to SYSVOL permissions are not kept. The files themselves (group policy, scripts) are.
 - The restore reads the stream into the container's temporary storage first: it needs free space about the size of the backup there, and room for the unpacked backup in the volume (see above).
@@ -463,7 +463,7 @@ It never makes anything that SMP owns:
 - **No provisioning.** It joins; it never creates a domain of its own (a wrong password or no route to the first DC is `NOT STARTED`, not a new domain).
 - **No SMP service account, no share, no provisioning queue, no tunnel route.** These are in the domain or only on the first DC.
 - **No password or lockout policy, no Group Policy.** They are part of the domain and arrive by replication; the baseline GPOs are made by the first DC.
-- **Samba's own self-signed LDAPS certificate**, not SMP's CA. The CA's private key stays on the first DC (a second copy would be a second place to lose it), and the SMP server only talks to the first DC.
+- **Not the first DC's CA.** The replica makes its own CA and LDAPS certificate (see "LDAPS and the certificate" above); the first DC's CA key stays on the first DC (a second copy would be a second place to lose it), and the SMP server only talks to the first DC.
 - **SYSVOL is pulled** from the first DC every 60 seconds (`samba-dc/sysvol_sync.py`). Samba does not replicate SYSVOL by itself. The first DC writes a stamp file (a checksum of SYSVOL) once its content has been still for 30 seconds, and after every Group Policy change. The replica copies SYSVOL as its own machine account, accepts the copy only if it matches the stamp (before and after), waits until the GPOs it needs are in its own database, replaces its files and rebuilds the Windows permissions (`samba-tool ntacl sysvolreset`). On any failure it changes nothing and logs it once per change. The stamp only runs when `SMP_DC_PEERS` is set on the first DC.
 - **Administer Group Policy on the first DC only.** A change made on the replica is overwritten by the next pull.
 
@@ -611,7 +611,7 @@ Unattended: `SMP_DC_MODE=external` in the `--answers` file, with `SMP_AD_DOMAIN`
 
 **Built, but not yet tested against a real Windows DC.** The delegation snippet below was never run on one; it is a draft. Test it on a lab domain first.
 
-By default PCs are joined to an external domain by hand (decision D15 in `docs/architecture.md`). A school can opt in so that SMP joins them, with the same Domain join policy and offline-join flow as with SMP's own DC (`docs/domainjoin.md`); the agents need no change. The installer asks "Let SMP join PCs to this domain?" (default no) and then for the full DN of the computers OU, e.g. `OU=SMP Computers,DC=school,DC=lan`. Yes writes `SMP_EXT_DC_JOIN=on` and `SMP_EXT_DC_COMPUTERS_OU` into `.env`, and adds `docker-compose.ext-join.yml` to `COMPOSE_FILE`; no writes `SMP_EXT_DC_JOIN=off` and leaves that file out (switching to no removes it again). Without it no join container exists and the external DC stays read-only, exactly as before.
+By default SMP does not join PCs to an external domain: its own admins join them by hand. A school can opt in so that SMP joins them, with the same Domain join policy and offline-join flow as with SMP's own DC (`docs/domainjoin.md`); the agents need no change. The installer asks "Let SMP join PCs to this domain?" (default no) and then for the full DN of the computers OU, e.g. `OU=SMP Computers,DC=school,DC=lan`. Yes writes `SMP_EXT_DC_JOIN=on` and `SMP_EXT_DC_COMPUTERS_OU` into `.env`, and adds `docker-compose.ext-join.yml` to `COMPOSE_FILE`; no writes `SMP_EXT_DC_JOIN=off` and leaves that file out (switching to no removes it again). Without it no join container exists and the external DC stays read-only, exactly as before.
 
 How it works: a small helper container `ext-join` (the `samba-dc` image, run as `/smp/dc-jobs.py serve-external`, no Samba daemon, no published port, read-only, all capabilities dropped but three) answers the same `/dc-jobs` queue as `samba-dc`. It creates or resets the computer account in the OU and builds the offline-join blob with Samba's `net` against the school's DC, with the bind account's password from `secrets/ext_dc/bind_password`. The server never runs `net`; it only holds the account name and password file as before.
 
@@ -684,4 +684,4 @@ Add-ADGroupMember 'Protected Users' smp-read    # required
 
 ## Not covered here
 
-SMP's side of the offline join (the `domainjoin` module and the agent, Phase 9; only the DC's queue is here), SMP's side of the directory sync (the `directory` module, Phase 7; only the account and its share are here), passwords through LDAP (Phase 8), the agent resolver sending the AD zone to the DC, and Windows clients in general (the DC has been tested with Samba's own tools, not with a Windows PC).
+SMP's side of the offline join (the `domainjoin` module and the agent, `docs/domainjoin.md`; only the DC's queue is here), SMP's side of the directory sync (the `directory` module, `docs/directory.md`; only the account and its share are here), passwords through LDAP, the agent resolver sending the AD zone to the DC, and Windows clients in general (the DC has been tested with Samba's own tools, not with a Windows PC).

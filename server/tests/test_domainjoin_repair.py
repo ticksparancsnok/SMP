@@ -3,7 +3,7 @@
 # Attribution required in modified versions: see NOTICE
 
 # ruff: noqa: F811  (the imported `dc` fixture is asked for by name, as in test_domainjoin)
-"""Domain trust repair (P9-4): a `trust_broken` PC is told to leave, then joins again reusing its account."""
+"""Domain trust repair: a `trust_broken` PC is told to leave, then joins again reusing its account."""
 
 from sqlalchemy import select
 

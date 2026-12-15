@@ -9,10 +9,10 @@
 
 **One self-hosted platform for managing a school's computers.**
 Site blocking, users and classes, classroom screens, software deployment and a Windows
-domain, all from one web page, running on your own server.
+domain, all from one web page, on your own server.
 
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.3-informational)](Version.toml)
+[![Version](https://img.shields.io/badge/version-1.1.4-informational)](Version.toml)
 [![Server: Docker Compose](https://img.shields.io/badge/server-Docker%20Compose-2496ED)](docker-compose.yml)
 [![Agent: Windows 10/11](https://img.shields.io/badge/agent-Windows%2010%2F11-0078D6)](agent/README.md)
 
@@ -29,22 +29,21 @@ domain, all from one web page, running on your own server.
 
 | | Feature | In short |
 |---|---|---|
-| 🚫 | **Site blocking** | The school's DNS filter, with a block page. With the agent it keeps filtering when a laptop goes home. |
-| 👥 | **Users and classes** | Import students from Excel, hand out one-time passwords, and give staff roles for the whole school, a building or a room. |
-| 🖥️ | **Classroom monitoring** | Teachers see their room's screens live, lock them with a message, or take remote control of one PC. |
-| 📦 | **Software deployment** | Upload an `.msi` or `.exe` once; the PCs of a school, building or room install it by themselves. |
-| 🪟 | **Windows domain** | A built-in domain controller (Samba AD). PCs join it by themselves, and SMP keeps its accounts and groups in step. |
-| 🌍 | **Works away from school** | PCs and staff reach SMP from home through a small VPS, or through the school's own public IP. |
-| 💾 | **Safe upgrades and backups** | Encrypted scheduled backups (with an optional copy to B2, S3, SFTP, Google Drive, ... via rclone), and upgrades that roll back by themselves if something fails. |
+| 🚫 | **Site blocking** | The school's DNS filter, with a block page. The agent keeps it on when a laptop goes home. |
+| 👥 | **Users and classes** | Import students from Excel, hand out one-time passwords, give staff roles for the school, a building or a room. |
+| 🖥️ | **Classroom monitoring** | Teachers see their room's screens live, lock them with a message, or control one PC. |
+| 📦 | **Software deployment** | Upload an `.msi` or `.exe` once. The PCs install it by themselves. |
+| 🪟 | **Windows domain** | A built-in domain controller (Samba AD). PCs join it by themselves. |
+| 🌍 | **Works away from school** | PCs and staff reach SMP from home through a small VPS or the school's public IP. |
+| 💾 | **Safe upgrades and backups** | Encrypted scheduled backups, optional copy to B2, S3, SFTP, Google Drive (rclone). Upgrades roll back by themselves on failure. |
 | 🔗 | **Link shortener** | Short links for teachers. |
 
-Everything runs on a server you control. The Windows agent is built by that server
-and downloaded from it, so nothing about your school passes through anyone else.
+Everything runs on your own server. It builds the Windows agent, and the PCs download it from there.
 
 ## 🚀 Quick start
 
 **You need:** a Linux server with a fixed address on the school network, Docker with the
-Compose plugin (and buildx, for faster builds), `curl` or `wget`, 4 GB RAM and 32 GB of free disk.
+Compose plugin (and buildx, for faster builds), `curl` or `wget`, 4 GB RAM, 32 GB free disk.
 
 ```sh
 mkdir -p /opt/smp && cd /opt/smp
@@ -52,20 +51,21 @@ curl -fsSLO https://raw.githubusercontent.com/ticksparancsnok/SMP/main/install.s
 bash install.sh
 ```
 
-**On Windows** (Docker Desktop, Linux containers): install [Git for Windows](https://git-scm.com/download/win)
-(its bash runs the same scripts), make an empty folder such as `C:\smp`, save
-[install.cmd](https://raw.githubusercontent.com/ticksparancsnok/SMP/main/install.cmd) into it and
-double-click it. `upgrade.cmd` and `uninstall.cmd` in that folder do the same for `./upgrade.sh`
-and `./uninstall.sh`. Each run limits the folder (it holds `.env` with the passwords and keys) to
-your account, the administrators and SYSTEM; if Windows refuses that, run it once as administrator.
-Not on Windows: scheduled backups (no systemd or cron; run
-`tools/backup.sh` yourself) and the domain controller on the LAN (Windows itself holds its ports).
-
-The installer asks a few questions, builds and starts SMP, and ends by printing the
+The installer asks a few questions, builds and starts SMP, then prints the
 administrator's **one-time password**. Sign in with it at the address it shows.
 
-👉 **First time?** Follow the [**startup guide**](guides/startup-guide.md). It covers
-the prerequisites, every installer question, and setting up your school step by step.
+**First time?** Follow the [startup guide](guides/startup-guide.md): prerequisites, every question, first setup.
+
+**On Windows** (Docker Desktop, Linux containers):
+
+1. Install [Git for Windows](https://git-scm.com/download/win). Its bash runs the same scripts.
+2. Make an empty folder, for example `C:\smp`.
+3. Save [install.cmd](https://raw.githubusercontent.com/ticksparancsnok/SMP/main/install.cmd) into it and double-click it.
+
+`upgrade.cmd` and `uninstall.cmd` in that folder replace `./upgrade.sh` and `./uninstall.sh`.
+The folder holds `.env`, so each run limits it to your account, the administrators and SYSTEM
+(if Windows refuses, run once as administrator).
+Not on Windows: scheduled backups (run `tools/backup.sh` yourself) and the domain controller on the LAN.
 
 > [!WARNING]
 > Keep a copy of `.env` and `secrets/` **away from the server**. Without `.env` the
@@ -75,48 +75,41 @@ the prerequisites, every installer question, and setting up your school step by 
 
 | Mode | Who reaches SMP | Needs |
 |---|---|---|
-| **local** | Devices on the school network only | Nothing extra. The default. |
-| **hybrid** | The school network first; the internet when away | A public route: a VPS running frp, or a public IP at the school |
-| **online** | Everyone over the internet | A public route, as above |
+| [**local**](guides/software-chart/1-local-mode.md) | Devices on the school network only | Nothing extra. The default. |
+| [**hybrid**](guides/software-chart/2-hybrid-mode.md) | School network first, internet when away | A public route: a VPS running frp, or a public IP |
+| [**online**](guides/software-chart/3-online-mode.md) | Everyone, over the internet | A public route, as above |
 
-Not sure? Start with **local**: everything inside the school works the same in every
-mode. The [software chart](guides/software-chart/README.md) shows each mode in pictures.
+Not sure? Start with **local**. Everything inside the school works the same in every mode.
 
 ## 📚 Documentation
 
-**Guides**: start here.
+**Guides**
 
-| Guide | What it covers |
-|---|---|
-| [Startup guide](guides/startup-guide.md) | From an empty server to a working school: prerequisites, install, first configuration. |
-| [Software chart](guides/software-chart/README.md) | Every component, which ones are third-party, and how they talk to each other. |
-| [Local](guides/software-chart/1-local-mode.md) · [Hybrid](guides/software-chart/2-hybrid-mode.md) · [Online](guides/software-chart/3-online-mode.md) | Each access mode, operation by operation, for one school and for several (one stack each). |
+- [Startup guide](guides/startup-guide.md): from an empty server to a working school.
+- [Software chart](guides/software-chart/README.md): every component and how they talk.
 
-**Reference**: the details.
+**Reference**
 
-| Document | What it covers |
-|---|---|
-| [Operations](docs/operations.md) | Installing, updating, backups, access modes, certificates, DNS, agents, software. |
-| [Security](docs/security.md) | The operator checklist and the security review decisions. |
-| [VPS for the public route](docs/frps-vps.md) | Setting up `frps` on the VPS for hybrid and online mode. |
-| [Domain controller](docs/domain-controller.md) | The Windows domain: settings, backups, a second controller. |
-| [Directory sync](docs/directory.md) · [Domain join](docs/domainjoin.md) | How SMP fills the domain and how PCs join it. |
-| [Tunnel gateway](docs/tunnel-gateway.md) | The WireGuard tunnel that brings PCs back to school. |
-| [Architecture](docs/architecture.md) | Design decisions, data model, policies and permissions. |
-| [Writing a module](docs/writing-a-module.md) | Adding a feature: backend module and UI page. |
+- [Operations](docs/operations.md): install, update, backups, access modes, certificates, DNS, agents, software.
+- [Security](docs/security.md): operator checklist and review decisions.
+- [VPS for the public route](docs/frps-vps.md): `frps` for hybrid and online mode.
+- [Domain controller](docs/domain-controller.md), [directory sync](docs/directory.md), [domain join](docs/domainjoin.md): the Windows domain.
+- [Tunnel gateway](docs/tunnel-gateway.md): the WireGuard tunnel that brings PCs back to school.
+- [Agent](docs/agent.md) and [DNS sinkhole](docs/dns-sinkhole.md): the two programs outside the server.
+- [Architecture](docs/architecture.md) and [writing a module](docs/writing-a-module.md): for developers.
 
 ## 🛠️ Everyday commands
 
-Run these in the install folder (e.g. `/opt/smp`):
+Run these in the install folder (for example `/opt/smp`).
 
 | Task | Command |
 |---|---|
-| Upgrade to the newest version | `./upgrade.sh` |
-| Go back to the previous version | `./upgrade.sh --rollback` |
-| Rebuild what's installed, without downloading | `./install.sh --local` |
-| List the backups | `tools/backup.sh --list` |
+| Upgrade | `./upgrade.sh` |
+| Go back one version | `./upgrade.sh --rollback` |
+| Rebuild, no download | `./install.sh --local` |
+| List backups | `tools/backup.sh --list` |
 | Restore a backup | `tools/backup.sh --restore backups/scheduled/<date-time>` |
-| See why a container misbehaves | `docker compose logs <container>` (e.g. `server`) |
+| Read a container's log | `docker compose logs <container>` (for example `server`) |
 
 More in the [operations reference](docs/operations.md).
 
@@ -124,13 +117,13 @@ More in the [operations reference](docs/operations.md).
 
 | Folder | What's inside |
 |---|---|
-| [`server/`](server/README.md) | The control plane (Python, FastAPI): core and modules. |
-| [`WEBUI/`](WEBUI/readme.md) | The web interface (Vue 3, TypeScript). |
-| [`agent/`](agent/README.md) | The program on the school's Windows 10/11 PCs (Rust). |
-| `Site-blocker/` | The DNS sinkhole: SMP's plugin for CoreDNS (Go). |
-| `nginx/`, `frpc/`, `acme/`, `wg/`, `samba-dc/` | The other containers: web entry, public route, certificates, tunnel gateway, domain controller. |
-| `tools/` | Backups, monitoring, version handling. |
-| [`guides/`](guides/README.md) · [`docs/`](docs/operations.md) | Readable guides, and the reference docs. |
+| [`server/`](server/README.md) | Control plane (Python, FastAPI) |
+| [`WEBUI/`](WEBUI/readme.md) | Web interface (Vue 3, TypeScript) |
+| [`agent/`](agent/README.md) | Program on the Windows PCs (Rust) |
+| `Site-blocker/` | DNS sinkhole, a CoreDNS plugin (Go) |
+| `nginx/`, `frpc/`, `acme/`, `wg/`, `samba-dc/` | Web entry, public route, certificates, tunnel gateway, domain controller |
+| `tools/` | Backups, monitoring, versions |
+| [`guides/`](guides/README.md), [`docs/`](docs/operations.md) | Guides and reference docs |
 
 ## 📄 License
 

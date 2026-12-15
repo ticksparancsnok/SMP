@@ -1,6 +1,6 @@
 # The directory sync (`directory` module)
 
-Phases 7 and 9 of `docs/plans/domain-tunnel-roadmap.md` (9: computer accounts). Code: `server/smp/modules/directory/`. The domain controller itself (Samba AD, the `smp-sync` account, the files the server reads) is in `docs/domain-controller.md`.
+Code: `server/smp/modules/directory/`. The domain controller itself (Samba AD, the `smp-sync` account, the files the server reads) is in `docs/domain-controller.md`.
 
 ## What it does
 
@@ -8,7 +8,7 @@ SMP is the source of truth for who exists in the school's Windows domain. The `d
 
 The module does nothing unless `SMP_AD_DOMAIN` is set and the DC has published its files (see "How it connects"). Without a domain, SMP behaves exactly as before.
 
-### Layout (roadmap section 14.1)
+### Layout
 
 ```
 DC=ad,DC=iskola,DC=hu
@@ -36,14 +36,14 @@ Computer accounts are not made by this module: the domain join (module `domainjo
 - **OU by roles**, recomputed on every sync, so a role change moves the account: Staff when any of the user's roles holds the `directory.staff_session` permission (the role table decides, so a new role needs no change here), Students when the user has any other role, Disabled (and the account disabled) when the user has none. The same definition gives the `SMP-Staff` group.
 - **External DC** (`SMP_DC_MODE=external`): the sync is read-only and runs the other way, users and roles come from the domain's student and staff groups (directory settings; while a field is empty, `SMP_EXT_DC_STUDENT_GROUP` / `SMP_EXT_DC_STAFF_GROUP` from `.env`, asked by the installer, stand in) and SMP writes nothing there. A user in both groups keeps both roles (student and school-wide teacher): the domain's admins own the memberships, SMP doesn't pick one.
 - **Disabled in SMP** (`users.disabled`) disables the account (it stays in its OU).
-- A new account is created in one operation with a random password nobody knows and "must change at next logon". Real passwords are Phase 8's.
+- A new account is created in one operation with a random password nobody knows and "must change at next logon". Real passwords are set separately (`passwords.py`).
 - **Activation seen at the PC:** a user who replaces a one-time (or admin-set) password at a Windows logon screen is no longer "Awaiting activation" after the next full sync (at most `reconcile_interval_minutes` later): the sync reads `pwdLastSet` and, when the domain password was set after SMP's, clears the one-time password state as a portal login would (audit `directory.user.activated`). A new one-time password issued while the sync runs is never cleared (the row is re-checked under a lock; a row another request is changing at that moment is skipped and looked at by the next run, never waited for). A password changed at a PC **after** the one-time password had expired is not an activation (the portal login refuses it too, as "expired").
 - **An expired one-time password stops working in the domain too.** Domain passwords never expire on their own, so after the expiry the sync gives the account a random password nobody knows, still "must change at next logon": when the domain still has the one-time password (`pwdLastSet` 0), or when it was changed at a PC only after the expiry. The user's login slip is gone (`otp_secret` cleared, the expiry stays, so the user shows as expired) and the admin issues a new one-time password. Once per one-time password, audited as `directory.user.otp_expired` (with the reason). A password SMP wrote after the expiry (an admin's reset whose new one-time password is being saved) is never touched: the mapping row records when SMP last wrote the user's password (`pwd_set_at`).
 - Attributes kept in step: `sAMAccountName`, `userPrincipalName`, `displayName`, `mail`, `description` (the SMP username), the disabled flag and the CN (the display name; falls back to the username; duplicates in one OU get ` (<hex>)`, see "Names").
 
 ### Names
 
-- **Logon name (UPN)** is always `username@<SMP_AD_DOMAIN>`. Usernames have no `@` (the rule introduced with this phase). An older name with characters a UPN should not have gets `_`; the sync warns.
+- **Logon name (UPN)** is always `username@<SMP_AD_DOMAIN>`. Usernames have no `@` (the rule for a new username). An older name with characters a UPN should not have gets `_`; the sync warns.
 - The names `administrator`, `guest`, `krbtgt` and `defaultaccount` (any case) are the domain's built-in accounts: new users cannot get them, and an existing user with such a name is skipped by the sync with a warning (no domain account; the SMP login keeps working).
 - **`sAMAccountName`** (the pre-Windows-2000 name, 20 characters at most, none of `" / \ [ ] : ; | = , + * ? < > @`, no trailing dot) is the username when that is valid and free. Otherwise it is generated, `<username cleaned, up to 14 characters>_<5 hex>`, derived from the user's id, so it is the same on every run, and **kept once assigned** while it stays free. The user still logs on by UPN; the sync prints a warning saying so. Names are compared case-insensitively against **every** account of the domain, including the ones outside `OU=SMP`. The first user (by creation time) gets the plain name.
 - **A name or UPN already used by an account outside `OU=SMP`** is never taken: the sAM becomes generated; a clashing UPN means the user is **not synced** (warning in the status and CLI; the user's existing account, if any, is left as it is and the user is not treated as deleted).
@@ -53,7 +53,7 @@ Computer accounts are not made by this module: the domain join (module `domainjo
 
 ### Computer accounts
 
-Phase 9. A device that joined the domain has a computer account; this module keeps **where it is** and **whether it is enabled** in step with SMP. It never makes one (the domain join does, with `net offlinejoin provision`), and it never writes a password, an SPN, a name or anything else of the account: only the location, the disabled flag and (for a removed or retired device) the description. Its `adminDescription` (`smp-device:<device id>`) is the domain join's: the DC tags the accounts it makes with the device they are for, and resets one for no other device (`docs/domainjoin.md`, "One PC per account"). Deleting and re-creating an account would break the PC's trust with the domain, so a change is always a move of the same object.
+A device that joined the domain has a computer account; this module keeps **where it is** and **whether it is enabled** in step with SMP. It never makes one (the domain join does, with `net offlinejoin provision`), and it never writes a password, an SPN, a name or anything else of the account: only the location, the disabled flag and (for a removed or retired device) the description. Its `adminDescription` (`smp-device:<device id>`) is the domain join's: the DC tags the accounts it makes with the device they are for, and resets one for no other device (`docs/domainjoin.md`, "One PC per account"). Deleting and re-creating an account would break the PC's trust with the domain, so a change is always a move of the same object.
 
 - **Which devices.** A device has a managed account once its row in the domain join's table (`domain_joins`) has a `computer_dn`, or its `state` is `joined`, `joined_pending_reboot` or `ready`; or once the account is mapped here (it then stays managed whatever happens to the row: a policy switched off, a join reset, the module disabled removes nothing). Without the `domainjoin` module (not installed, or not in `ENABLED_MODULES`) there are no new computers, and device events are ignored.
 - **Finding the account.** By the mapping (kind `computer`, key = the device's id, `objectGUID`); when it is not mapped yet, by `sAMAccountName` `<NAME>$` (the join's `machine_name`, else the device's host name) **below `OU=SMP` only**. An account of that name elsewhere in the domain is never adopted or touched. An account whose `objectSid` is the one another device's join holds (the account was taken over by a replacement PC with Retry join) belongs to that device: it is not adopted by the old device's name, and a mapping the old device still has to it is dropped (warning in the log), so the account follows the device that uses it. A device whose account is not there yet is not an error (the join makes it); an account deleted by hand is forgotten (adopted again if it returns).
@@ -85,7 +85,7 @@ An SMP-managed group's members are exactly SMP's. A member added by hand, includ
 
 ### How objects are found again
 
-The mapping table `directory_objects` holds, for every SMP thing, the directory object's `objectGUID`, SID (users and groups), sAMAccountName, DN and state. Objects are found by GUID, so a renamed building or a moved room is a rename or a move, not a delete plus a create. The SID of a user is what Phase S matches (`lookup.user_by_sid`). If the table is lost, the next run adopts what is there.
+The mapping table `directory_objects` holds, for every SMP thing, the directory object's `objectGUID`, SID (users and groups), sAMAccountName, DN and state. Objects are found by GUID, so a renamed building or a moved room is a rename or a move, not a delete plus a create. The SID of a user is what staff detection matches (`lookup.user_by_sid`). If the table is lost, the next run adopts what is there.
 
 ## When it runs
 
@@ -98,7 +98,7 @@ The mapping table `directory_objects` holds, for every SMP thing, the directory 
 - After a run the event `directory.synced` is published (`ok`, `reason`, `writes`, `errors`). When the run changed a domain SID that the agents' config carries (the objectSid of `SMP-Staff` or `SMP-Guests`, or of a guest's account, e.g. a guest made while the DC was down), `agent.config.changed` is published too, so the agents fetch the new config at once; a run that changes none of them wakes nobody. The `SMP-Staff` / `SMP-Guests` SIDs are cached per unit and forgotten by every run.
 - Staff sessions (`staff.py`) keep, per unit, whether the staff flag is wanted at all (Monitoring's `staff_exemption`, or the DNS switch with the unfiltered server; kept up to 60 seconds, and forgotten at once when the unit's settings or modules change) and which domain user is logged in at which PC. The latter is kept only while the flag is wanted, and dropped when it no longer is.
 - Local administrators (`local_admins_are_staff`, off by default): the heartbeat's optional `user_local_admin` (sent by the Windows agent only for a local account, true when the logon token holds BUILTIN\Administrators, nested groups included; a UAC-filtered administrator counts, elevation does not matter) makes the PC staff when the setting is on, unless the SID belongs to an SMP user (a domain user is always decided by their role). `StaffTracker.local_admins` remembers those PCs (there is no SMP user behind them). The group is read once per logon: a membership changed meanwhile applies at the next logon.
-- For Phase 8, `ensure_user(session, user)` / `ensure_users(...)` in `smp.modules.directory.service` make one or a few accounts exist **now** (one directory read, only those users and the fixed OUs), seeing the caller's uncommitted changes, and return the DN.
+- For setting passwords, `ensure_user(session, user)` / `ensure_users(...)` in `smp.modules.directory.service` make one or a few accounts exist **now** (one directory read, only those users and the fixed OUs), seeing the caller's uncommitted changes, and return the DN.
 
 ## Settings
 
@@ -162,7 +162,7 @@ Audit actions written by the module (all actor "system", name "directory"): `dir
 ## Limits
 
 - One school and one DC per run; a user's OU is one of Staff/Students/Disabled; no per-user or per-group exceptions.
-- Passwords are not synced by this module (Phase 8); new accounts cannot be used until a password is set. It only reads `pwdLastSet`, to notice a one-time password changed at a PC.
+- Passwords are not synced by this module (`passwords.py` sets them); new accounts cannot be used until a password is set. It only reads `pwdLastSet`, to notice a one-time password changed at a PC.
 - Computer accounts are only kept in place (location, disabled flag, description of a removed or retired device), never made or changed otherwise; group policy and DNS of the domain are not touched here.
 - A computer account made by the join for a device that is deleted before the first sync adopted it is not known to the mapping: it stays where it is (and keeps its room OU alive, `kept_ous`) until someone removes it.
 - The status of the last run is not stored: it is empty after a server restart. The mapping and the audit entries are in the database.

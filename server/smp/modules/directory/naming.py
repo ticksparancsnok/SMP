@@ -4,7 +4,7 @@
 
 """Names in the directory. Pure functions, no database and no LDAP.
 
-Limits that shape everything here (roadmap section 6):
+Limits that shape everything here (Windows and LDAP naming rules):
   - a Windows logon name (sAMAccountName) has at most 20 characters and none of
     `" / \\ [ ] : ; | = , + * ? < > @`; it must not end with a dot or be only dots/spaces;
   - a relative DN (the CN or OU name) has at most 64 characters and special characters

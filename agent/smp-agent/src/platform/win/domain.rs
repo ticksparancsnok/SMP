@@ -14,7 +14,7 @@
 //!   restart        InitiateShutdownW, planned (OS / reconfiguration), with a short grace
 //!   trust          I_NetLogonControl2(NETLOGON_CONTROL_TC_VERIFY): verifies the secure channel against a DC
 //!
-//! Compile-checked only so far: this needs a test on a real PC (see agent/README.md,
+//! Compile-checked only so far: this needs a test on a real PC (see docs/agent.md,
 //! "Domain join").
 
 use std::ffi::c_void;
