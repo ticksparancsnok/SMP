@@ -7,7 +7,7 @@
    "name": "AGPL-3.0-or-later",
    "identifier": "AGPL-3.0-or-later"
   },
-  "version": "1.1.4 F"
+  "version": "1.1.5 A"
  },
  "paths": {
   "/api/v1/auth/login": {
@@ -6985,7 +6985,7 @@
     "properties": {
      "name": {
       "type": "string",
-      "maxLength": 200,
+      "maxLength": 50,
       "minLength": 1,
       "title": "Name"
      },
@@ -7037,7 +7037,7 @@
       "anyOf": [
        {
         "type": "string",
-        "maxLength": 200,
+        "maxLength": 50,
         "minLength": 1
        },
        {
@@ -7313,7 +7313,7 @@
      },
      "display_name": {
       "type": "string",
-      "maxLength": 255,
+      "maxLength": 50,
       "title": "Display Name",
       "default": ""
      },
@@ -7845,7 +7845,7 @@
       "anyOf": [
        {
         "type": "string",
-        "maxLength": 255
+        "maxLength": 50
        },
        {
         "type": "null"
@@ -8533,7 +8533,7 @@
     "properties": {
      "name": {
       "type": "string",
-      "maxLength": 200,
+      "maxLength": 50,
       "minLength": 1,
       "title": "Name"
      },
@@ -8664,7 +8664,7 @@
       "anyOf": [
        {
         "type": "string",
-        "maxLength": 200,
+        "maxLength": 50,
         "minLength": 1
        },
        {
@@ -10060,7 +10060,7 @@
      },
      "name": {
       "type": "string",
-      "maxLength": 200,
+      "maxLength": 50,
       "minLength": 1,
       "title": "Name"
      },
@@ -10156,7 +10156,7 @@
       "anyOf": [
        {
         "type": "string",
-        "maxLength": 200,
+        "maxLength": 50,
         "minLength": 1
        },
        {
@@ -10721,7 +10721,7 @@
     "properties": {
      "name": {
       "type": "string",
-      "maxLength": 200,
+      "maxLength": 50,
       "minLength": 1,
       "title": "Name"
      },
@@ -10854,7 +10854,7 @@
       "anyOf": [
        {
         "type": "string",
-        "maxLength": 200,
+        "maxLength": 50,
         "minLength": 1
        },
        {
@@ -11056,7 +11056,7 @@
     "properties": {
      "name": {
       "type": "string",
-      "maxLength": 200,
+      "maxLength": 50,
       "minLength": 1,
       "title": "Name"
      },
@@ -12386,7 +12386,7 @@
     "properties": {
      "name": {
       "type": "string",
-      "maxLength": 200,
+      "maxLength": 50,
       "minLength": 1,
       "title": "Name"
      },
@@ -12699,7 +12699,7 @@
      },
      "display_name": {
       "type": "string",
-      "maxLength": 200,
+      "maxLength": 50,
       "title": "Display Name",
       "default": ""
      },
@@ -13060,7 +13060,7 @@
       "anyOf": [
        {
         "type": "string",
-        "maxLength": 200
+        "maxLength": 50
        },
        {
         "type": "null"

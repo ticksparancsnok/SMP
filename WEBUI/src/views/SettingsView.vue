@@ -269,7 +269,7 @@ async function revoke(token: Token) {
       <div class="row">
         <div class="field">
           <label :for="`${uid}-name`">{{ t('common.name') }}</label>
-          <input :id="`${uid}-name`" v-model="tokenForm.name" required :placeholder="t('tokens.name_placeholder')" />
+          <input :id="`${uid}-name`" v-model="tokenForm.name" required maxlength="50" :placeholder="t('tokens.name_placeholder')" />
         </div>
         <div class="field">
           <label :for="`${uid}-expiry`">{{ t('tokens.expiry') }}</label>

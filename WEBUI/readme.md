@@ -41,6 +41,12 @@ src/
   components/        Modal, Pager, UserDialog, SchemaForm (settings forms from JSON schema)
 ```
 
+## Themes
+
+- Dark (default), light or high contrast, switched with the toggle next to HU | EN.
+- Saved in this browser only (`localStorage`, `src/theme.ts`).
+- The colours are CSS variables in `src/assets/main-style.css`, one block per theme. Use the variables, not fixed colours.
+
 ## Languages (HU / EN)
 
 - Hungarian (default) or English, switched with the HU | EN toggle (login page, password-change page, sidebar).

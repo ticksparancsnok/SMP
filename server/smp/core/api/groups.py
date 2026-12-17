@@ -187,10 +187,19 @@ def _building_ids(*sets: set[uuid.UUID]) -> list[uuid.UUID] | None:
 
 
 def _check_name(name: str, current: str | None = None) -> None:
-    """A comma would split the name in two in the user list's Class column (export, then import); a group that
-    already has one keeps it until it is renamed."""
-    if "," in name and name != current:
+    """A comma would split the name in two in the user list's Class column (export, then import); a long name doesn't
+    fit on a phone (group_names.NAME_MAX). A group that already breaks a rule keeps its name until it is renamed."""
+    if name == current:
+        return
+    if "," in name:
         raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "groups.name_comma", "a group name can't contain a comma")
+    if len(name) > group_names.NAME_MAX:
+        raise AppError(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "groups.name_too_long",
+            f"a group name can be at most {group_names.NAME_MAX} characters; put the rest in the description",
+            max=group_names.NAME_MAX,
+        )
 
 
 async def _check_name_free(ctx: Ctx, name: str, buildings: set[uuid.UUID], own_id: uuid.UUID | None = None) -> None:

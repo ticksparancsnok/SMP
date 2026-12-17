@@ -18,13 +18,14 @@ from openpyxl.worksheet.worksheet import Worksheet
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import DBAPIError
 
-from smp.core import db, housekeeping
+from smp.core import db, group_names, housekeeping
 from smp.core.api import users as users_api
 from smp.core.inputs import contains_pattern, name_key
 from smp.core.models import (
     AuditLog,
     AuthSession,
     Device,
+    Group,
     ModuleSetting,
     Organization,
     Policy,
@@ -79,9 +80,56 @@ async def test_nul_characters_are_refused_with_422(admin):
     assert r.json()["description"] == "C:\\u0000"
 
 
+async def test_group_names_are_short_but_old_long_names_stay(admin):
+    max_ = group_names.NAME_MAX
+    r = await admin.post(G, json={"name": "x" * (max_ + 1)})
+    assert r.status_code == 422 and code(r) == "groups.name_too_long" and r.json()["params"] == {"max": max_}, r.text
+    r = await admin.post(G, json={"name": "x" * max_})
+    assert r.status_code == 201, r.text
+    gid = r.json()["id"]
+    # a group named before the rule keeps its long name through other edits, and can't be renamed to another long one
+    long_name = "y" * (max_ + 10)
+    async with db.sessionmaker()() as s:
+        await s.execute(update(Group).where(Group.id == uuid.UUID(gid)).values(name=long_name))
+        await s.commit()
+    r = await admin.patch(f"{G}/{gid}", json={"name": long_name, "description": "d"})
+    assert r.status_code == 200 and r.json()["name"] == long_name, r.text
+    r = await admin.patch(f"{G}/{gid}", json={"name": long_name + "z"})
+    assert r.status_code == 422 and code(r) == "groups.name_too_long", r.text
+    # the user import: a new class with a long name is refused, an existing one is still found
+    def book(cls: str) -> bytes:
+        wb = Workbook()
+        ws = wb.active
+        assert isinstance(ws, Worksheet)
+        ws.append(HEADERS["en"])
+        ws.append(("A B", "a.b", cls))
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+
+    async def imp(cls: str):
+        return await admin.post(
+            f"{U}/import", params={"dry_run": "true"}, content=book(cls), headers={"content-type": XLSX_MIME}
+        )
+
+    r = await imp("z" * (max_ + 1))
+    assert r.status_code == 422, r.text
+    issue = r.json()["detail"]["errors"][0]
+    assert issue["code"] == "users.import_group_name_long" and issue["params"]["max"] == max_
+    r = await imp(long_name)
+    assert r.status_code == 200 and r.json()["groups_created"] == [], r.text
+
+
 async def test_names_are_bounded_normalised_and_not_null(admin):
     r = await admin.post(G, json={"name": "x" * 201})
     assert r.status_code == 422
+    # a typed name is at most 50 characters (inputs.NAME_MAX), a room's as much as a user's display name
+    r = await admin.post("/api/v1/rooms", json={"name": "r" * 51})
+    assert r.status_code == 422, r.text
+    r = await admin.post("/api/v1/rooms", json={"name": "r" * 50})
+    assert r.status_code == 201, r.text
+    r = await admin.post(U, json={"username": "long.dn", "display_name": "d" * 51, "roles": [{"role": "student"}]})
+    assert r.status_code == 422, r.text
     r = await admin.post(G, json={"name": "   "})
     assert r.status_code == 422
     r = await admin.post(G, json={"name": "tab\there"})

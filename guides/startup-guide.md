@@ -327,7 +327,8 @@ gets a **one-time password** and chooses their own at first sign-in.
 **Students, in bulk.** Prepare an `.xlsx` with the columns **Name | Username | Class**
 (samples: [docs/samples/](../docs/samples/)). Then **Users → Import**: preview first (one
 bad row rejects the file), then import. Each student gets a one-time password; missing
-classes become groups. Print login slips with **Users → Export → Login details**.
+classes become groups. A group name can be up to 32 characters; put longer details in its
+description. Print login slips with **Users → Export → Login details**.
 
 Under **Groups**, a class teacher can issue a new one-time password to a student.
 

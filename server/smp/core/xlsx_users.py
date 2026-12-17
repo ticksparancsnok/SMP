@@ -31,6 +31,7 @@ from openpyxl.worksheet._read_only import ReadOnlyWorksheet
 from openpyxl.worksheet.worksheet import Worksheet
 
 from smp.core.errors import Problem
+from smp.core.inputs import NAME_MAX
 from smp.core.usernames import check_username, username_key
 
 Lang = Literal["en", "hu"]
@@ -57,7 +58,7 @@ MAX_ROWS = 5000
 MAX_SCANNED_ROWS = 20 * MAX_ROWS  # blank lines included: a sheet of empty rows must not take minutes either
 MAX_UNPACKED = 64 * 1024 * 1024  # an .xlsx is a zip: what its members unpack to (a real list of 5000 is ~1 MB)
 MAX_MEMBERS = 1000
-MAX_TEXT = 200  # name and class name length
+MAX_TEXT = 200  # class name length (a new class is also held to group_names.NAME_MAX)
 
 SAMPLE_ROWS = [
     ("Kiss Péter", "kiss.peter", "9.A"),
@@ -202,9 +203,9 @@ def read_users(data: bytes) -> ParseResult:
                 )))
                 continue
             seen[key] = idx
-            if len(name) > MAX_TEXT:
+            if len(name) > NAME_MAX:
                 result.errors.append(
-                    (idx, Problem("import.name_too_long", f"the name can be at most {MAX_TEXT} characters", {"max": MAX_TEXT}))
+                    (idx, Problem("import.name_too_long", f"the name can be at most {NAME_MAX} characters", {"max": NAME_MAX}))
                 )
                 continue
             classes = list(dict.fromkeys(c.strip() for c in classes_raw.split(",") if c.strip()))

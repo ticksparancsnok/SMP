@@ -7,14 +7,20 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import LangSwitch from './components/LangSwitch.vue'
+import ThemeSwitch from './components/ThemeSwitch.vue'
 import LegalNotice from './components/LegalNotice.vue'
 import { roleLabel } from './format'
 import { t } from './i18n'
 import { canAnywhere, loadSession, logout, navSections, session } from './session'
+import { theme } from './theme'
+import logoDark from '../Assets/SMP-logo-dark.png'
+import logoLight from '../Assets/SMP-logo.png'
 
 const route = useRoute()
 const router = useRouter()
 const navOpen = ref(false)
+// the logo with dark lines on the light theme, light lines otherwise
+const logo = computed(() => (theme.value === 'light' ? logoLight : logoDark))
 
 const sections = computed(() => navSections())
 const roleText = computed(() =>
@@ -94,14 +100,14 @@ async function signOut() {
   <div v-else-if="session.me" class="shell" :class="{ 'nav-open': navOpen }">
     <header class="topbar">
       <button class="ghost" :aria-label="t('app.menu')" :aria-expanded="navOpen" @click="navOpen = !navOpen">☰</button>
-      <img class="topbar-logo" src="../Assets/SMP-logo-dark.png" alt="SMP" width="164" height="144" />
+      <img class="topbar-logo" :src="logo" alt="SMP" width="164" height="144" />
     </header>
     <div class="backdrop" @click="navOpen = false"></div>
     <aside class="sidebar">
       <div class="brand">
         <!-- width/height: the file's real size, so the browser reserves the space (no
              jump while loading); CSS sets the displayed size (app.css, "brand") -->
-        <img class="brand-logo" src="../Assets/SMP-logo-dark.png" alt="SMP" width="164" height="144" />
+        <img class="brand-logo" :src="logo" alt="SMP" width="164" height="144" />
       </div>
       <nav class="nav">
         <template v-for="s in sections" :key="s.title">
@@ -118,13 +124,16 @@ async function signOut() {
         </template>
       </nav>
       <div class="sidebar-foot">
-        <div class="who">
+        <div class="who" :title="`${session.me.display_name || session.me.username} · ${roleText} · ${session.me.org_name}`">
           <strong>{{ session.me.display_name || session.me.username }}</strong><br />
           {{ roleText }} · {{ session.me.org_name }}
         </div>
         <div class="row" style="align-items: center; justify-content: space-between">
           <button class="ghost small" @click="signOut">{{ t('common.sign_out') }}</button>
-          <LangSwitch />
+          <div class="row" style="gap: 8px">
+            <ThemeSwitch />
+            <LangSwitch />
+          </div>
         </div>
         <LegalNotice class="sidebar-legal" />
       </div>

@@ -650,7 +650,7 @@ async function saveAssign() {
         </div>
         <div class="field">
           <label for="pol-f2">{{ t('common.name') }}</label>
-          <input id="pol-f2" v-model="pForm.name" required />
+          <input id="pol-f2" v-model="pForm.name" required maxlength="50" />
         </div>
       </div>
       <div class="field">
@@ -697,7 +697,7 @@ async function saveAssign() {
       <div class="row">
         <div class="field">
           <label for="pol-f5">{{ t('common.name') }}</label>
-          <input id="pol-f5" v-model="sForm.name" required :placeholder="t('policies.schedule_name_placeholder')" />
+          <input id="pol-f5" v-model="sForm.name" required maxlength="50" :placeholder="t('policies.schedule_name_placeholder')" />
         </div>
         <div class="field">
           <label for="pol-f6">{{ t('policies.timezone') }}</label>

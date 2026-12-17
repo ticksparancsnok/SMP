@@ -747,7 +747,9 @@ async function setMode(mode: 'auto' | 'grid') {
   width: 100%;
 }
 .seat-select {
-  width: 70px;
+  width: 100%;
+  max-width: 70px;
+  min-width: 0;
 }
 .screen {
   margin: 0;
@@ -865,7 +867,7 @@ async function setMode(mode: 'auto' | 'grid') {
 }
 .alert.warn {
   border: 1px solid var(--warn);
-  background: #f0b42924;
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
 }
 figcaption {
   display: flex;

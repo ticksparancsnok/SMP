@@ -50,6 +50,10 @@ const hu: Dictionary = {
 
   // ------------------------------------------------------------ language switch
   'lang.label': 'Nyelv',
+  'theme.label': 'Téma',
+  'theme.dark': 'Sötét',
+  'theme.light': 'Világos',
+  'theme.contrast': 'Nagy kontraszt',
 
   // ------------------------------------------------------------ app shell & navigation
   'app.menu': 'Menü',
@@ -228,12 +232,14 @@ const hu: Dictionary = {
   'code.users.guest_role_fixed': 'Egy meglévő fiókból nem lehet vendég, a vendég pedig nem válhat másmilyen felhasználóvá. Hozz létre helyette új fiókot.',
   'code.users.guest_needs_smp_dc': 'A vendég fiókokhoz az SMP saját tartományvezérlője kell.',
   'code.users.import_group_out_of_scope': 'A(z) {group} osztály a saját épületeiden kívül létezik.',
+  'code.users.import_group_name_long': 'A(z) {group} osztálynév hosszabb {max} karakternél. Rövidítsd le a fájlban.',
   'code.users.import_group_ambiguous': 'Az importálás épületeiben több „{group}” nevű osztály is van. Egyszerre egy épületbe importálj.',
   'code.users.caller_changed': 'A saját fiókod közben megváltozott. Töltsd újra az oldalt, és próbáld újra.',
   'code.users.last_admin': 'Ő az iskola utolsó adminisztrátora.',
   'code.users.export_busy': 'Egy korábbi exportod még készül. Próbáld újra, ha elkészült.',
   'code.groups.out_of_scope': 'Ez a csoport vagy épület nem tartozik a kezelt épületeid közé.',
   'code.groups.name_comma': 'A csoport neve nem tartalmazhat vesszőt.',
+  'code.groups.name_too_long': 'A csoport neve legfeljebb {max} karakter lehet. A többit írd a leírásba.',
   'code.groups.name_taken':
     'Már van „{name}” nevű csoport ezen épületek valamelyikében vagy az egész iskolában. Két különböző épületben lehet azonos nevű osztály, egy épületen belül nem.',
   'code.tokens.exceeds_permissions': 'A token olyan jogosultságokat is tartalmaz, amelyekkel te magad nem rendelkezel.',
@@ -536,6 +542,8 @@ const hu: Dictionary = {
   'groups.edit_title': 'Csoport szerkesztése',
   'groups.new_title': 'Új csoport',
   'groups.name_placeholder': 'pl. 10.B',
+  'groups.name_hint': 'Legfeljebb {max} karakter. A részletek a leírásba kerülnek.',
+  'common.more': '+{count} további',
   'groups.buildings': 'Épületek',
   'groups.school_wide': 'Egész iskola',
   'groups.buildings_required': 'Válassz legalább egy épületet.',
@@ -547,6 +555,8 @@ const hu: Dictionary = {
     'A csoport tanárai (pl. osztályfőnök) a csoport diákjainak új egyszeri jelszót adhatnak, ha elfelejtették a jelszavukat. A tanárok nem lesznek a csoport tagjai.',
   'groups.no_teachers': 'Nincs ilyen szerepkörű felhasználó.',
   'groups.members_title': 'Tagok: {name}',
+  'groups.only_some': (p) => `${p.name} csoportjai (${n(p, 'count')})`,
+  'groups.show_all': 'Összes csoport',
   'groups.filter': 'Szűrés',
   'groups.filter_placeholder': 'név vagy felhasználónév',
   'groups.selected': '{count} tag kiválasztva',

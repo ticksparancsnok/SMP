@@ -5,6 +5,7 @@
 -->
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, shallowRef } from 'vue'
+import { RouterLink, useRoute } from 'vue-router'
 import { api, errorText } from '../api/client'
 import type { Building, Group, Member, Page, User } from '../api/types'
 import Modal from '../components/Modal.vue'
@@ -15,10 +16,16 @@ import { usePage, useServerPage } from '../paging'
 import { can, canAnywhere, canInBuilding } from '../session'
 
 const groups = shallowRef<Group[]>([])
-const groupPage = usePage(groups, { key: 'groups' })
+// ?ids=a,b&for=Name (the Users table's "+N more"): only those groups, until "Show all"
+const route = useRoute()
+const onlyIds = computed(() => (typeof route.query.ids === 'string' && route.query.ids ? new Set(route.query.ids.split(',')) : null))
+const shown = computed(() => (onlyIds.value ? groups.value.filter((g) => onlyIds.value?.has(g.id)) : groups.value))
+const groupPage = usePage(shown, { key: 'groups', resetOn: [onlyIds] })
 const error = ref('')
 // A manager writes the groups of their buildings (the permission exists per building).
 const canWrite = computed(() => canAnywhere('core.groups.write'))
+// longest new group name: the server's smp/core/group_names.py NAME_MAX (it fits a badge on a phone)
+const NAME_MAX = 32
 const orgWide = computed(() => can('core.groups.write'))
 const buildings = shallowRef<Building[]>([])
 const buildingName = (id: string) => buildings.value.find((b) => b.id === id)?.name
@@ -194,6 +201,10 @@ async function saveMembers() {
     <button v-if="canWrite" @click="openEdit(null)">{{ t('groups.new') }}</button>
   </div>
   <div v-if="error" class="alert err">{{ error }}</div>
+  <div v-if="onlyIds" class="alert row" style="align-items: center; justify-content: space-between">
+    <span>{{ t('groups.only_some', { count: shown.length, name: String(route.query.for ?? '') }) }}</span>
+    <RouterLink to="/groups">{{ t('groups.show_all') }}</RouterLink>
+  </div>
 
   <div class="card table-wrap">
     <table class="stack">
@@ -243,10 +254,11 @@ async function saveMembers() {
   <Modal v-if="editOpen" :title="edit ? t('groups.edit_title') : t('groups.new_title')" @close="editOpen = false">
     <form class="stack" @submit.prevent="saveGroup">
       <div v-if="formError" class="alert err">{{ formError }}</div>
-      <div class="row">
+      <div class="row" style="align-items: start">
         <div class="field">
           <label for="grp-f1">{{ t('common.name') }}</label>
-          <input id="grp-f1" v-model="form.name" required :placeholder="t('groups.name_placeholder')" />
+          <input id="grp-f1" v-model="form.name" required :maxlength="NAME_MAX" :placeholder="t('groups.name_placeholder')" />
+          <span class="muted small">{{ t('groups.name_hint', { max: NAME_MAX }) }}</span>
         </div>
         <div class="field">
           <label for="grp-f2">{{ t('common.type') }}</label>

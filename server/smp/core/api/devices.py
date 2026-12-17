@@ -23,7 +23,7 @@ from smp.core.context import Ctx, require
 from smp.core.dashboard import ONLINE_WINDOW
 from smp.core.db import utcnow
 from smp.core.errors import AppError
-from smp.core.inputs import LIKE_ESCAPE, MAX_OFFSET, FreeText, clean_name, contains_pattern, not_null
+from smp.core.inputs import LIKE_ESCAPE, MAX_OFFSET, NAME_MAX, FreeText, clean_name, contains_pattern, not_null
 from smp.core.models import Device, DeviceStatus, Room, TargetType
 from smp.core.orgs import module_on
 from smp.core.policy import effective_policies, emit_policy_changed, remove_assignments_for
@@ -42,7 +42,7 @@ def normalise_mac(v: str | None) -> str | None:
     return ":".join(raw[i : i + 2] for i in range(0, 12, 2))
 
 
-DeviceName = Annotated[str, BeforeValidator(clean_name), Field(max_length=255)]  # Device.display_name is a String(255)
+DeviceName = Annotated[str, BeforeValidator(clean_name), Field(max_length=NAME_MAX)]  # typed by an admin (the column holds 255)
 
 
 class DeviceCreate(BaseModel):

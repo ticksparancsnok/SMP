@@ -31,6 +31,13 @@ const buildings = ref<Building[]>([])
 const groups = ref<Group[]>([])
 // Two buildings may each have a class of the same name: such classes are told apart by their buildings.
 const groupLabel = computed(() => groupLabels(groups.value, buildings.value))
+// roles: the rest open the user's edit dialog, which lists them all
+const ROLES_SHOWN = 3
+const roleText = (r: User['roles'][number]) => {
+  const scope = roleScopeName(r, buildings.value, rooms.value)
+  return roleLabel(r.role) + (scope ? ` – ${scope}` : '')
+}
+const GROUPS_SHOWN = 3 // per user in the table; the rest as "+N more": a tooltip, and a link to all of them on the Groups page
 const error = ref('')
 const dialog = ref<{ user: User | null } | null>(null)
 // A manager writes users of their buildings only (permissions exist per building); the
@@ -220,17 +227,29 @@ function saved() {
       </thead>
       <tbody>
         <tr v-for="u in users" :key="u.id">
-          <td class="mono nowrap" :data-label="t('common.username')">{{ u.username }}</td>
+          <td class="mono nowrap" :title="u.username" :data-label="t('common.username')">{{ u.username }}</td>
           <td :data-label="t('common.name')">
             {{ u.display_name }}<br v-if="u.email" /><span class="muted small">{{ u.email }}</span>
           </td>
           <td :data-label="t('common.roles')"><div class="chips">
-            <span v-for="(r, i) in u.roles" :key="i" class="badge info">
-              {{ roleLabel(r.role) }}{{ roleScopeName(r, buildings, rooms) ? ` – ${roleScopeName(r, buildings, rooms)}` : '' }}
-            </span>
+            <span v-for="(r, i) in u.roles.slice(0, ROLES_SHOWN)" :key="i" class="badge info">{{ roleText(r) }}</span>
+            <button
+              v-if="u.roles.length > ROLES_SHOWN"
+              type="button"
+              class="badge info"
+              :disabled="!canWrite || !u.can_edit"
+              :title="u.roles.slice(ROLES_SHOWN).map(roleText).join(', ')"
+              @click="dialog = { user: u }"
+            >{{ t('common.more', { count: u.roles.length - ROLES_SHOWN }) }}</button>
           </div></td>
           <td :data-label="t('common.class_or_group')"><div class="chips">
-            <span v-for="g in u.groups" :key="g.id" class="badge">{{ groupLabel.get(g.id) ?? g.name }}</span>
+            <span v-for="g in u.groups.slice(0, GROUPS_SHOWN)" :key="g.id" class="badge">{{ groupLabel.get(g.id) ?? g.name }}</span>
+            <RouterLink
+              v-if="u.groups.length > GROUPS_SHOWN"
+              class="badge"
+              :to="{ path: '/groups', query: { ids: u.groups.map((g) => g.id).join(','), for: u.display_name || u.username } }"
+              :title="u.groups.slice(GROUPS_SHOWN).map((g) => groupLabel.get(g.id) ?? g.name).join(', ')"
+            >{{ t('common.more', { count: u.groups.length - GROUPS_SHOWN }) }}</RouterLink>
           </div></td>
           <td :data-label="t('common.status')">
             <div class="chips">
