@@ -10,6 +10,12 @@ Layout under SMP_FILES_DIR (a Docker volume in the stack), one folder named afte
                                            worksheet store it once; quotas still count it for each)
     <org_id>/incoming/<random>.part        uploads still arriving
     .keep-unused-until, .restore-id       after a database restore (HOLD_FILE, RESTORE_ID_FILE)
+    .smp-files-store                      on a file server only: the store's id (STORE_MARKER)
+
+On a file server (SMP_FILES_STORE_ID set, tools/files-storage.sh) the folder is a share another machine holds:
+it may be unmounted (an empty folder in its place), hung, or another install's. The module checks it every
+STORE_CHECK_EVERY_S (check_store: its marker, then a write, fsync, rename, read and delete); until a check passes,
+every use of the folder answers 503 files.storage_unavailable (require_store) and the clean-up waits.
 
 Names: the files end up in Documents\\SMP on the school's Windows PCs, so every path must be one Windows can
 create there (clean_path). Checked here, on the server, for every path from the browser and the PCs alike.
@@ -26,10 +32,12 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
 import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO, Protocol
@@ -78,11 +86,143 @@ RESTORE_ID_FILE = ".restore-id"
 _RESTORE_ID_RE = re.compile(r"^[0-9A-Za-z-]{1,64}$")
 
 
+# --------------------------------------------------------------------------- the store on a file server
+
+STORE_MARKER = ".smp-files-store"
+_STORE_ID_RE = re.compile(r"^[0-9A-Za-z-]{8,64}$")
+_PROBE = ".smp-files-check-"
+# How often the module checks a store on a file server, and how long one check may take (a `hard` NFS mount whose
+# server is gone hangs instead of failing). A store whose last good check is older than STORE_STALE_S counts as
+# unreachable too (the checks themselves stopped).
+STORE_CHECK_EVERY_S = 30
+STORE_CHECK_TIMEOUT_S = 30
+STORE_STALE_S = 4 * STORE_CHECK_EVERY_S + STORE_CHECK_TIMEOUT_S
+
+
+def valid_store_id(value: str) -> bool:
+    return bool(_STORE_ID_RE.match(value or ""))
+
+
+def store_id() -> str | None:
+    """SMP_FILES_STORE_ID: the files are on a file server (None: on this host, nothing to check)."""
+    return get_settings().files_store_id or None
+
+
+def check_store(base: Path, expected: str) -> str | None:
+    """Whether `base` is the store `expected` names and works: None, or what's wrong. Reads the marker, then
+    writes, fsyncs, renames, reads back and deletes a small test file (as the server writes every content). Blocking:
+    on a hung mount this never returns (run it with a timeout: StoreChecker, check_store_now)."""
+    try:
+        found = (base / STORE_MARKER).read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return f"no {STORE_MARKER} in the files folder: the file server is not mounted, or this is another folder"
+    except (OSError, UnicodeDecodeError) as e:
+        return f"can't read {STORE_MARKER}: {e}"
+    if found != expected:
+        return f"{STORE_MARKER} names another store ({found[:64]!r}, not SMP_FILES_STORE_ID): another install's files?"
+    data = os.urandom(32)
+    name = f"{_PROBE}{uuid.uuid4().hex}"
+    part, probe = base / f"{name}.part", base / name
+    try:
+        with open(part, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, probe)
+        if probe.read_bytes() != data:
+            return "a test file read back differently from what was written"
+        probe.unlink()
+    except OSError as e:
+        return f"can't write to the file server: {e.strerror or e}"
+    finally:
+        for p in (part, probe):
+            with contextlib.suppress(OSError):
+                p.unlink(missing_ok=True)
+    return None
+
+
+def _run_with_timeout(fn, timeout: float) -> tuple[bool, object]:
+    """(finished, result) of fn() in a daemon thread, abandoned after `timeout` seconds (a hung mount)."""
+    out: list[object] = []
+    t = threading.Thread(target=lambda: out.append(fn()), name="files-store-check", daemon=True)
+    t.start()
+    t.join(timeout)
+    return (not t.is_alive() and bool(out)), (out[0] if out else None)
+
+
+def timed_out() -> str:
+    return f"the file server didn't answer within {STORE_CHECK_TIMEOUT_S} s (a hung mount?)"
+
+
+def check_store_now(base: Path | None = None) -> str | None:
+    """For the command line (`smp files-backup`, `smp files-store check`): the files folder checked once, now, with
+    the timeout. None also when the files are on this host (no store id)."""
+    expected = store_id()
+    if not expected:
+        return None
+    folder = base if base is not None else Path(get_settings().files_dir or "")
+    if not str(folder):
+        return "no folder for users' files (SMP_FILES_DIR)"
+    finished, problem = _run_with_timeout(lambda: check_store(folder, expected), STORE_CHECK_TIMEOUT_S)
+    return timed_out() if not finished else problem  # type: ignore[return-value]
+
+
+@dataclass
+class StoreState:
+    """The last check's outcome (StoreChecker writes it, require_store and the Settings panel read it)."""
+
+    ok: bool = False
+    problem: str = "not checked yet"
+    checked_at: float | None = None  # time.time() of the last finished check, or of a time-out
+    ok_at: float | None = None  # of the last good one
+    free_bytes: int | None = None
+    total_bytes: int | None = None
+
+
+STATE = StoreState()
+
+
+def note_check(problem: str | None, usage: tuple[int, int] | None = None) -> None:
+    """Records a check (logs only the changes, not every 30 s)."""
+    now = time.time()
+    if problem is None:
+        if not STATE.ok:
+            log.warning("files: the file server works%s", "" if STATE.checked_at is None else " again")
+        STATE.ok, STATE.problem, STATE.ok_at = True, "", now
+        if usage is not None:
+            STATE.total_bytes, STATE.free_bytes = usage
+    else:
+        if STATE.ok or STATE.problem != problem:
+            log.error("files: the users' files are unavailable: %s", problem)
+        STATE.ok, STATE.problem = False, problem
+    STATE.checked_at = now
+
+
+def store_reachable() -> bool:
+    """True on this host's own folder (no store id), else whether the last check passed and is recent."""
+    if not store_id():
+        return True
+    return STATE.ok and STATE.ok_at is not None and time.time() - STATE.ok_at < STORE_STALE_S
+
+
+def storage_unavailable() -> AppError:
+    return AppError(status.HTTP_503_SERVICE_UNAVAILABLE, "files.storage_unavailable",
+                    "the file server that holds the users' files is not reachable")
+
+
+def require_store() -> None:
+    """503 files.storage_unavailable while a store on a file server isn't known to work."""
+    if not store_reachable():
+        raise storage_unavailable()
+
+
 def restore_id() -> str:
-    """The id of the last database restore ("" when there was none, or the server has no files folder)."""
+    """The id of the last database restore ("" when there was none, or the server has no files folder). 503 while
+    the store on a file server is unreachable: "" would look like a restore to every space (api.agent_changes)."""
     folder = get_settings().files_dir
     if not folder:
         return ""
+    require_store()
     try:
         value = (Path(folder) / RESTORE_ID_FILE).read_text(encoding="ascii").strip()
     except FileNotFoundError:
@@ -120,6 +260,7 @@ def root() -> Path:
     if not folder:
         raise AppError(status.HTTP_503_SERVICE_UNAVAILABLE, "files.no_storage",
                        "this SMP server has no folder for users' files (SMP_FILES_DIR)")
+    require_store()
     return Path(folder)
 
 
@@ -320,6 +461,9 @@ async def collect_garbage(db: AsyncSession) -> int:
     await db.commit()
     folder = get_settings().files_dir
     if not folder:
+        return 0
+    if not store_reachable():  # an unmounted share looks empty: nothing is removed until it works again
+        log.info("files: the file server is unavailable: the clean-up of contents waits")
         return 0
     keep: dict[str, set[str]] = {}
     for org_id, sha256 in (await db.execute(

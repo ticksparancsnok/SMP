@@ -96,6 +96,13 @@ class Settings(BaseSettings):
     # Cloud folders (files module): where users' files are kept (a volume in the Docker stack). Unset =
     # uploads are refused (503). The size limits are the module's settings. See smp/modules/files/storage.py.
     files_dir: str | None = None
+    # The users' files on another machine (tools/files-storage.sh: an NFS export, an SMB share or a folder the host
+    # mounts). The store's id, as its marker file (.smp-files-store) holds it: until the server finds it there the
+    # files answer 503 (an unmounted share, another install's store). Unset = the files are on this host (no marker,
+    # no check). Kind (nfs, smb, path) and address are only shown in Settings; never a password.
+    files_store_id: str | None = None
+    files_store_kind: str | None = None
+    files_store_addr: str | None = None
 
     # Reverse proxies whose X-Forwarded-For is trusted (comma separated IPs/CIDRs, "*" = any).
     # Must include the proxy, or every client looks like the proxy's IP to the throttle.

@@ -6123,6 +6123,27 @@
     }
    }
   },
+  "/api/v1/files/storage": {
+   "get": {
+    "tags": [
+     "files"
+    ],
+    "summary": "Storage Status",
+    "operationId": "storage_status_api_v1_files_storage_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/StorageOut"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/tunnel/status": {
    "get": {
     "tags": [
@@ -12128,6 +12149,76 @@
      "not_managed_users"
     ],
     "title": "StatusOut"
+   },
+   "StorageOut": {
+    "properties": {
+     "kind": {
+      "type": "string",
+      "enum": [
+       "local",
+       "nfs",
+       "smb",
+       "path",
+       "none"
+      ],
+      "title": "Kind"
+     },
+     "address": {
+      "type": "string",
+      "title": "Address",
+      "default": ""
+     },
+     "reachable": {
+      "type": "boolean",
+      "title": "Reachable"
+     },
+     "problem": {
+      "type": "string",
+      "title": "Problem",
+      "default": ""
+     },
+     "checked_at": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "date-time"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Checked At"
+     },
+     "free_bytes": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Free Bytes"
+     },
+     "total_bytes": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Total Bytes"
+     }
+    },
+    "type": "object",
+    "required": [
+     "kind",
+     "reachable"
+    ],
+    "title": "StorageOut",
+    "description": "Where the users' files are (Settings -> My files, read-only: tools/files-storage.sh changes it)."
    },
    "SyncStatusOut": {
     "properties": {

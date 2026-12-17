@@ -16,6 +16,8 @@ The portal (session, files.own; users only, not API tokens):
     DELETE /folder?path=                  a folder and everything in it
     POST   /move                          {"from_path", "to_path"}: rename or move a file or a folder
 
+Settings (core.settings.read): GET /storage, where the files are kept and whether that store works.
+
 The PCs (signed agent requests, include_in_schema=False). `sid` is the Windows user the PC syncs for: refused
 unless it is still the user logged on at that PC (Device.logged_in_sid, from its heartbeats), so a PC can only
 ever reach the folder of whoever sits at it right now:
@@ -36,6 +38,7 @@ the PCs where the user is logged on wake and sync at once.
 from __future__ import annotations
 
 import logging
+import shutil
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -51,6 +54,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from smp.core import db
+from smp.core.config import get_settings
 from smp.core.context import Ctx, principal_for_user, require
 from smp.core.errors import AppError
 from smp.core.events import Event
@@ -95,6 +99,18 @@ class FolderIn(BaseModel):
 class MoveIn(BaseModel):
     from_path: str = Field(min_length=1, max_length=storage.MAX_PATH)
     to_path: str = Field(min_length=1, max_length=storage.MAX_PATH)
+
+
+class StorageOut(BaseModel):
+    """Where the users' files are (Settings -> My files, read-only: tools/files-storage.sh changes it)."""
+
+    kind: Literal["local", "nfs", "smb", "path", "none"]
+    address: str = ""  # nfs: host:/export, smb: //host/share, path: the host's folder; never a password
+    reachable: bool
+    problem: str = ""
+    checked_at: datetime | None = None  # the last check (a file server only)
+    free_bytes: int | None = None
+    total_bytes: int | None = None
 
 
 class AgentEntry(FileEntryOut):
@@ -561,6 +577,34 @@ async def move_entry(body: MoveIn, ctx: Ctx = Depends(require(OWN))):
         ctx.audit("files.move", target_type="file", details={"from": src, "to": dst, "entries": n})
         await _wake(ctx)
     await ctx.commit()
+
+
+# --------------------------------------------------------------------------- the storage (Settings)
+
+
+def _local_usage(folder: str) -> tuple[int, int] | None:
+    try:
+        u = shutil.disk_usage(folder)
+    except OSError:
+        return None
+    return u.total, u.free
+
+
+@router.get("/storage", response_model=StorageOut)
+async def storage_status(ctx: Ctx = Depends(require("core.settings.read"))):
+    settings = get_settings()
+    if not settings.files_dir:
+        return StorageOut(kind="none", reachable=False, problem="no folder for users' files (SMP_FILES_DIR)")
+    if not storage.store_id():
+        usage = await run_in_threadpool(_local_usage, settings.files_dir)
+        return StorageOut(kind="local", reachable=usage is not None, problem="" if usage else "can't read the files folder",
+                          total_bytes=usage[0] if usage else None, free_bytes=usage[1] if usage else None)
+    st = storage.STATE
+    kind = settings.files_store_kind if settings.files_store_kind in ("nfs", "smb", "path") else "path"
+    return StorageOut(kind=kind, address=settings.files_store_addr or "", reachable=storage.store_reachable(),
+                      problem=st.problem if not storage.store_reachable() else "",
+                      checked_at=datetime.fromtimestamp(st.checked_at, UTC) if st.checked_at else None,
+                      free_bytes=st.free_bytes, total_bytes=st.total_bytes)
 
 
 # --------------------------------------------------------------------------- the PCs

@@ -9,6 +9,7 @@ import { api, errorText } from '../api/client'
 import type { components } from '../api/schema'
 import type { DirectoryStatus as DirectoryStatusData, JsonSchema, Token, TokenCreated, TunnelGateway } from '../api/types'
 import DirectoryStatus from '../components/DirectoryStatus.vue'
+import FilesStorage from '../components/FilesStorage.vue'
 import LangSwitch from '../components/LangSwitch.vue'
 import LockLogoSettings from '../components/LockLogoSettings.vue'
 import Pager from '../components/Pager.vue'
@@ -195,6 +196,7 @@ async function revoke(token: Token) {
       <!-- not a setting field: its own upload, saved at once (the buttons don't submit this form) -->
       <LockLogoSettings v-if="m.name === 'classroom'" :disabled="!canWrite(m)" />
       <DirectoryStatus v-if="m.name === 'directory' && can('directory.manage')" :reload="directoryReload" />
+      <FilesStorage v-if="m.name === 'files' && can('core.settings.read')" />
       <div v-if="m.name === 'tunnel' && gateway && gateway.problem !== 'no_gateway'" class="stack">
         <h3>{{ t('settings.tunnel.gateway') }}</h3>
         <div class="small">

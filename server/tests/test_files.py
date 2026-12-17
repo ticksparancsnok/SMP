@@ -493,3 +493,147 @@ def test_the_dashboard_widget_and_settings_are_json_safe():
     s = FilesSettings()
     assert json.loads(s.model_dump_json()) == {"max_file_mb": 25, "user_quota_mb": 500, "school_quota_gb": 0}
     assert s.max_file_bytes == storage.MAX_FILE_BYTES_CAP
+
+
+# --------------------------------------------------------------------------- the files on a file server
+
+STORE = "store-0001-test"
+
+
+@pytest.fixture
+def store(files_dir, monkeypatch):
+    """The files folder as a store on a file server (SMP_FILES_STORE_ID set, its marker written), not checked yet."""
+    from smp.modules.files.storage import STORE_MARKER, StoreState
+
+    monkeypatch.setattr(get_settings(), "files_store_id", STORE)
+    monkeypatch.setattr(storage, "STATE", StoreState())
+    (files_dir / STORE_MARKER).write_text(STORE + "\n")
+    return files_dir
+
+
+async def check(folder) -> None:
+    from smp.modules.files import StoreChecker
+
+    checker = StoreChecker(folder, STORE)
+    try:
+        await checker.check()
+    finally:
+        checker.close()
+
+
+def unavailable(r: httpx.Response) -> bool:
+    return r.status_code == 503 and r.json()["code"] == "files.storage_unavailable"
+
+
+async def test_a_file_server_is_used_only_once_a_check_passed(app, admin, store):
+    async with login_as(app, admin, "f.store", [{"role": "student"}]) as st:
+        assert unavailable(await put(st, "a.txt", b"before the check"))  # not checked yet
+        assert not list(store.rglob(sha(b"before the check")))
+        await check(store)
+        assert storage.STATE.ok and storage.STATE.free_bytes
+        assert (await put(st, "a.txt", b"stored")).status_code == 200
+        assert [p.name for p in store.iterdir() if p.name.startswith(".smp-files-check")] == []  # the probe is gone
+
+        # the share goes away: the marker is no longer there (an empty folder in its place)
+        (store / storage.STORE_MARKER).unlink()
+        await check(store)
+        assert "not mounted" in storage.STATE.problem
+        assert unavailable(await st.get(f"{F}/content", params={"path": "a.txt"}))
+        assert unavailable(await put(st, "b.txt", b"while away"))
+        assert (await st.get(f"{F}/tree")).status_code == 200  # the list is in the database
+
+        # back by itself once a check passes
+        (store / storage.STORE_MARKER).write_text(STORE)
+        await check(store)
+        r = await st.get(f"{F}/content", params={"path": "a.txt"})
+        assert r.status_code == 200 and r.content == b"stored"
+
+
+async def test_another_installs_store_is_refused(app, admin, store):
+    (store / storage.STORE_MARKER).write_text("store-9999-other\n")
+    await check(store)
+    assert not storage.STATE.ok and "another store" in storage.STATE.problem
+    async with login_as(app, admin, "f.other", [{"role": "student"}]) as st:
+        assert unavailable(await put(st, "a.txt", b"x"))
+    assert not list(store.rglob(sha(b"x")))
+
+
+async def test_a_check_that_hangs_counts_as_unavailable_and_never_piles_up(store, monkeypatch):
+    import threading
+
+    from smp.modules.files import StoreChecker
+
+    monkeypatch.setattr(storage, "STORE_CHECK_TIMEOUT_S", 0.2)
+    release, calls = threading.Event(), []
+
+    def hung(base, expected):
+        calls.append(1)
+        release.wait(10)  # a hard NFS mount whose server is gone
+        return None
+
+    monkeypatch.setattr(storage, "check_store", hung)
+    checker = StoreChecker(store, STORE)
+    try:
+        await checker.check()
+        assert not storage.STATE.ok and "didn't answer" in storage.STATE.problem
+        await checker.check()  # the first one still hangs: no second thread
+        assert calls == [1] and not storage.STATE.ok
+        release.set()
+        assert checker._running is not None
+        checker._running.result(5)
+        await checker.check()  # it ended: the next check runs (and passes)
+        assert calls == [1, 1] and storage.STATE.ok
+    finally:
+        release.set()
+        checker.close()
+
+
+async def test_a_store_whose_checks_stopped_counts_as_unavailable(store):
+    await check(store)
+    assert storage.store_reachable()
+    storage.STATE.ok_at = time.time() - storage.STORE_STALE_S - 1
+    assert not storage.store_reachable()
+
+
+async def test_while_the_file_server_is_away_nothing_is_removed_nor_taken_as_a_restore(app, admin, store):
+    await check(store)
+    async with login_as(app, admin, "f.gc", [{"role": "student"}]) as st:
+        assert (await put(st, "a.txt", b"old")).status_code == 200
+        assert (await put(st, "a.txt", b"new", sha(b"old"))).status_code == 200
+    age_files(store)
+    (store / storage.STORE_MARKER).unlink()
+    await check(store)
+    with pytest.raises(storage.AppError) as e:
+        storage.restore_id()  # never "": that would look like a restore to every folder
+    assert e.value.code == "files.storage_unavailable"
+    async with db.sessionmaker()() as s:
+        assert await storage.collect_garbage(s) == 0
+    assert list(store.rglob(sha(b"old")))  # unused, but the store wasn't known to be the real one
+    (store / storage.STORE_MARKER).write_text(STORE)
+    await check(store)
+    async with db.sessionmaker()() as s:
+        assert await storage.collect_garbage(s) == 1
+    assert not list(store.rglob(sha(b"old")))
+
+
+async def test_settings_show_where_the_files_are(app, admin, files_dir, monkeypatch):
+    r = await admin.get(f"{F}/storage")
+    assert r.status_code == 200, r.text
+    assert r.json()["kind"] == "local" and r.json()["reachable"] and r.json()["free_bytes"] > 0
+    async with login_as(app, admin, "f.notadmin", [{"role": "student"}]) as st:
+        assert (await st.get(f"{F}/storage")).status_code == 403
+
+    from smp.modules.files.storage import STORE_MARKER, StoreState
+
+    monkeypatch.setattr(get_settings(), "files_store_id", STORE)
+    monkeypatch.setattr(get_settings(), "files_store_kind", "smb")
+    monkeypatch.setattr(get_settings(), "files_store_addr", "//nas/smp")
+    monkeypatch.setattr(storage, "STATE", StoreState())
+    await check(files_dir)  # no marker
+    out = (await admin.get(f"{F}/storage")).json()
+    assert (out["kind"], out["address"], out["reachable"]) == ("smb", "//nas/smp", False)
+    assert STORE_MARKER in out["problem"] and out["checked_at"]
+    (files_dir / STORE_MARKER).write_text(STORE)
+    await check(files_dir)
+    out = (await admin.get(f"{F}/storage")).json()
+    assert out["reachable"] and out["problem"] == "" and out["free_bytes"] > 0

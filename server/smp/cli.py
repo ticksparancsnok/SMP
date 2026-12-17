@@ -692,6 +692,13 @@ def cmd_files_backup(args) -> None:
     base = Path(settings.files_dir) if settings.files_dir else None
     if args.action == "export" and sys.stdout.isatty():
         sys.exit("smp files-backup: the output is binary; redirect it to a file or a pipe")
+    if args.action in ("export", "missing", "import") and base is not None:
+        from smp.modules.files.storage import check_store_now  # ruff: ignore[import-outside-top-level]
+
+        # An unmounted share is an empty folder: a backup of it would list no files (and pruning would then drop
+        # the older backups' contents), and a restore would write beside the real store.
+        if problem := check_store_now(base):
+            sys.exit(f"smp files-backup: the users' files are unavailable: {problem}")
     out = sys.stdout
     try:
         if args.action == "export":
@@ -719,6 +726,42 @@ def cmd_files_backup(args) -> None:
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         sys.exit(1)
+
+
+def cmd_files_store(args) -> None:
+    """Moving the users' files to or from a file server (smp/modules/files/move.py, tools/files-storage.sh)."""
+    from pathlib import Path  # ruff: ignore[import-outside-top-level]
+
+    from smp.core.config import get_settings  # ruff: ignore[import-outside-top-level]
+    from smp.modules.files import move  # ruff: ignore[import-outside-top-level]
+    from smp.modules.files.storage import check_store_now  # ruff: ignore[import-outside-top-level]
+
+    settings = get_settings()
+    try:
+        if args.action == "check":
+            base = Path(args.dir or settings.files_dir or "")
+            if args.store_id:
+                settings.files_store_id = args.store_id
+            if problem := check_store_now(base):
+                sys.exit(f"smp files-store: {problem}")
+            print("files store ok" if settings.files_store_id else "files on this host: nothing to check")  # ruff: ignore[print]
+        elif args.action == "prepare":
+            if not (args.dir and args.store_id):
+                sys.exit("smp files-store prepare: --dir and --store-id are required")
+            move.prepare(Path(args.dir), args.store_id)
+            print(f"files store ok: {args.dir} is store {args.store_id}")  # ruff: ignore[print]
+        else:
+            if not (args.source and args.target):
+                sys.exit("smp files-store copy: --from and --to are required")
+            r = move.copy(Path(args.source), Path(args.target))
+            for p in r.problems:
+                print(f"smp files-store: {p}", file=sys.stderr)  # ruff: ignore[print]
+            print(f"files: {r.copied} content(s) copied ({r.copied_bytes} bytes), "  # ruff: ignore[print]
+                  f"{r.already} were there already")
+            if r.problems:
+                sys.exit(f"smp files-store: {len(r.problems)} content(s) could not be copied (see above)")
+    except move.MoveError as e:
+        sys.exit(f"smp files-store: {e}")
 
 
 def _timezone(name: str) -> str:
@@ -800,6 +843,14 @@ def main(argv: list[str] | None = None) -> None:  # ruff: ignore[undocumented-pu
     fb = sub.add_parser("files-backup", help="the users' files in the scheduled backups (stdin -> stdout; tools/db-backup.sh)")  # ruff: ignore[line-too-long]
     fb.add_argument("action", choices=["export", "list", "keep", "missing", "import"])
     fb.set_defaults(func=cmd_files_backup)
+
+    fs = sub.add_parser("files-store", help="the users' files on a file server: check a store, prepare one, copy into one (tools/files-storage.sh)")  # ruff: ignore[line-too-long]
+    fs.add_argument("action", choices=["check", "prepare", "copy"])
+    fs.add_argument("--dir", help="check/prepare: the folder (check: default SMP_FILES_DIR)")
+    fs.add_argument("--store-id", help="check/prepare: the store's id (check: default SMP_FILES_STORE_ID)")
+    fs.add_argument("--from", dest="source", help="copy: the store to copy from")
+    fs.add_argument("--to", dest="target", help="copy: the store to copy into")
+    fs.set_defaults(func=cmd_files_store)
 
     o = sub.add_parser("openapi", help="dump the OpenAPI schema as JSON")
     o.add_argument("-o", "--output", default="-")
