@@ -58,6 +58,8 @@
 #   smp_files_restored [DAYS]    the same for the users' files (the files volume), and a new random restore id there:
 #                                a PC that synced after the backup's time then gives back what it has instead of
 #                                deleting what the restored database lost (server/smp/modules/files/storage.py)
+#   smp_files_store_check        with the users' files on a file server (SMP_FILES_STORE_ID): can the server use them
+#                                now? (`smp files-store check` in a one-off server container; tools/files-storage.sh)
 #
 #   The users' files (My files), in scheduled backups only. Their contents go to a STORE beside the dated backups
 #   (backups/scheduled/files/: each content once, encrypted, under a name that says nothing without the key), each
@@ -228,10 +230,24 @@ smp_files_restored() {
     # shellcheck disable=SC2016  # (expanded by the container's sh)
     docker compose run --rm --no-deps -T --entrypoint sh server -c \
         'd=${SMP_FILES_DIR:-}; [ -n "$d" ] && [ -d "$d" ] || exit 0
+         if [ -n "${SMP_FILES_STORE_ID:-}" ] && [ "$(cat "$d/.smp-files-store" 2>/dev/null)" != "$SMP_FILES_STORE_ID" ]; then
+             echo "the users files are on a file server that is not mounted (or another store): the restore can not note itself there" >&2; exit 1
+         fi
          echo $(( $(date +%s) + $0 * 86400 )) > "$d/.keep-unused-until.part" && mv -f "$d/.keep-unused-until.part" "$d/.keep-unused-until" &&
          id=$(od -An -N16 -tx1 /dev/urandom | tr -d " \n") && [ ${#id} = 32 ] &&
          echo "$id" > "$d/.restore-id.part" && mv -f "$d/.restore-id.part" "$d/.restore-id"' \
         "$days" </dev/null 2>"$err" || status=$?
+    [ $status = 0 ] || grep -v -E '^ *Container .* (Creating|Created)' "$err" >&2
+    rm -f "$err"
+    return $status
+}
+
+# Can the server use the users' files now? Only asked when they are on a file server (SMP_FILES_STORE_ID): the
+# server's own check (`smp files-store check`: the store's marker, then a write, rename, read and delete).
+smp_files_store_check() {
+    local err status=0
+    err=$(mktemp)
+    docker compose run --rm --no-deps -T server smp files-store check </dev/null >/dev/null 2>"$err" || status=$?
     [ $status = 0 ] || grep -v -E '^ *Container .* (Creating|Created)' "$err" >&2
     rm -f "$err"
     return $status

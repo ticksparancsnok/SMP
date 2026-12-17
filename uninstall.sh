@@ -68,3 +68,7 @@ ids=$(docker network ls -q --filter "$f");      [ -z "$ids" ] || docker network 
 ids=$(docker images -q --filter "$f" | sort -u); [ -z "$ids" ] || docker rmi -f $ids >/dev/null
 
 echo "SMP removed. To start over: ./install.sh"
+files_vol=$(sed -n 's/^SMP_FILES_VOLUME=//p' .env 2>/dev/null | tail -n 1 || true)
+if [ -n "$files_vol" ]; then
+    echo "Left as they are: the users' files on the file server, and the Docker volume $files_vol that mounts it (docker volume rm $files_vol; the files on the share stay)."
+fi

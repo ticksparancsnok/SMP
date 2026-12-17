@@ -156,6 +156,11 @@ services:
       # My files (cloud folders): the users' own files, also on their own volume. Their limits
       # (per file, per user, per school) are in Settings -> My files.
       SMP_FILES_DIR: /app/data/files
+      # ... or on a file server (tools/files-storage.sh, docker-compose.files-ext.yml): the id its marker must
+      # hold (until the server finds it there, the files answer 503), and its kind and address for Settings.
+      SMP_FILES_STORE_ID: ${SMP_FILES_STORE_ID:-}
+      SMP_FILES_STORE_KIND: ${SMP_FILES_STORE_KIND:-}
+      SMP_FILES_STORE_ADDR: ${SMP_FILES_STORE_ADDR:-}
       # Device tunnel (compose profile "tunnel"): the server hands the `wg` gateway its peer
       # list through this shared volume (peers.json) and reads its status (status.json).
       SMP_WG_SHARED_DIR: /wg-shared

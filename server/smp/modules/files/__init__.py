@@ -13,8 +13,10 @@
     files/
       __init__.py  manifest (this file): permission, settings, the PCs' config section, clean-up
       models.py    files_spaces (one per user) and files_entries (its files, with tombstones)
-      storage.py   contents on disk (SMP_FILES_DIR), the path rules, clean-up
+      storage.py   contents on disk (SMP_FILES_DIR), the path rules, clean-up, the check of a file server
       api.py       the portal's endpoints and the PCs' signed ones
+      backup.py    the files in the scheduled backups (smp files-backup)
+      move.py      moving the files to or from a file server (smp files-store, tools/files-storage.sh)
 
 Sending files to a class and collecting their work (the rest of #58) will be built on these folders.
 """
@@ -22,8 +24,11 @@ Sending files to a class and collecting their work (the rest of #58) will be bui
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import logging
+import shutil
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter
@@ -67,6 +72,52 @@ async def settings_for(db: AsyncSession, org_id) -> FilesSettings:
     return FilesSettings.model_validate(row.data if row else {})
 
 
+class StoreChecker:
+    """Checks the store on a file server every STORE_CHECK_EVERY_S (storage.check_store), in a thread of its own:
+    a hung mount blocks that thread, never the server. A check that takes longer than STORE_CHECK_TIMEOUT_S counts
+    as failed, and no new one starts until it has ended (hung threads never pile up)."""
+
+    def __init__(self, base: Path, expected: str) -> None:
+        self.base, self.expected = base, expected
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="files-store")
+        self._running: concurrent.futures.Future | None = None
+
+    def _probe(self) -> tuple[str | None, tuple[int, int] | None]:
+        from smp.modules.files.storage import check_store
+
+        problem = check_store(self.base, self.expected)
+        if problem is not None:
+            return problem, None
+        usage = shutil.disk_usage(self.base)
+        return None, (usage.total, usage.free)
+
+    async def check(self) -> None:
+        from smp.modules.files.storage import STORE_CHECK_TIMEOUT_S, note_check, timed_out
+
+        if self._running is not None and not self._running.done():
+            note_check(timed_out())  # the last one still hangs
+            return
+        self._running = self._pool.submit(self._probe)
+        try:
+            problem, usage = await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(self._running)),
+                                                    STORE_CHECK_TIMEOUT_S)
+        except TimeoutError:
+            problem, usage = timed_out(), None
+        except Exception as e:  # noqa: BLE001 - whatever it was, the store doesn't work
+            problem, usage = f"the check failed: {e}", None
+        note_check(problem, usage)
+
+    async def run(self) -> None:
+        from smp.modules.files.storage import STORE_CHECK_EVERY_S
+
+        while True:
+            await self.check()
+            await asyncio.sleep(STORE_CHECK_EVERY_S)
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+
 class FilesModule(Module):
     name = "files"
     feature = "files"
@@ -82,6 +133,8 @@ class FilesModule(Module):
 
     def __init__(self) -> None:
         self._gc: asyncio.Task[None] | None = None
+        self._store: asyncio.Task[None] | None = None
+        self._checker: StoreChecker | None = None
 
     def router(self) -> APIRouter:
         from smp.modules.files.api import router
@@ -108,7 +161,16 @@ class FilesModule(Module):
 
     async def startup(self) -> None:
         from smp.core import db
+        from smp.core.config import get_settings
         from smp.modules.files.api import note_restore
+        from smp.modules.files.storage import store_id
+
+        # A store on a file server: checked at once, then every 30 s; until a check passes the files answer 503
+        # (not awaited here: a hung mount must not hold up the server's start).
+        settings = get_settings()
+        if (expected := store_id()) and settings.files_dir:
+            self._checker = StoreChecker(Path(settings.files_dir), expected)
+            self._store = asyncio.create_task(self._checker.run(), name="files-store")
 
         # Before any change: after a database restore, every space notes the revision it went back to.
         try:
@@ -127,10 +189,13 @@ class FilesModule(Module):
         self._gc = asyncio.create_task(loop(), name="files-gc")
 
     async def shutdown(self) -> None:
-        if self._gc is not None:
-            self._gc.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._gc
+        for task in (self._gc, self._store):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        if self._checker is not None:
+            self._checker.close()
 
     async def agent_config(self, db: AsyncSession, device) -> dict[str, Any] | None:
         """The "files" section while a user with a folder is logged on at this PC: whose folder (their SID, which

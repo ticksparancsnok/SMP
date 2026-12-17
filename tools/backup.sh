@@ -727,6 +727,11 @@ restore_backup() {  # restore_backup DIR ASSUME_YES START_DIR
     fi
 
     step "Checking the backup"
+    # On a file server, the share must be there: the restore notes itself in it (smp_files_restored), and the files go
+    # back into it. Checked before the database changes.
+    if [ -n "$(env_get SMP_FILES_STORE_ID)" ]; then
+        smp_files_store_check || die "the users' files are on a file server SMP can't use right now (see above; tools/files-storage.sh status): nothing was changed. Run this again once it is back"
+    fi
     smp_db_verify "$dir/database.smpbackup" || die "nothing was changed"
     if [ $have_dc = yes ]; then smp_dc_verify "$dir/domain.smpbackup" || die "nothing was changed"; fi
     if [ $have_certs = yes ]; then smp_certs_verify "$dir/certificate.smpbackup" || die "nothing was changed"; fi

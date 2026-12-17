@@ -53,6 +53,7 @@ case "$*" in
     *"smp files-backup keep") tar -x -O -f - | grep -v '^none$' | sort -u ;;
     *"smp files-backup missing") grep -v '^none$' || true ;;
     *"smp files-backup import") tar -t -f - >"$FAKE/imported" ;;
+    *"smp files-store check") if [ -e "$FAKE/store-away" ]; then echo "smp files-store: the marker can't be read" >&2; exit 1; fi ;;
     *"rclone/rclone"*" lsf b2:bucket/smp/files --max-depth 1") [ -d "$FAKE/remote-files" ] ;;
     *"rclone/rclone"*" lsf -R --files-only b2:bucket/smp/files "*) cd "$FAKE/remote-files" && find . -type f | sed 's|^\./||' ;;
     *"rclone/rclone"*" copy b2:bucket/smp /data/.remote-index.part "*)
@@ -898,6 +899,37 @@ def test_restore_tells_smp_and_puts_the_files_back(tmp_path):
     got = (tmp_path / "fake" / "imported").read_text().split()
     assert got[0] == "files-index.smpbackup" and got[1:] == [f"aa/{H1}.smpbackup"]
     assert "1 of the users' file contents this backup lists are not in" in r.stdout + r.stderr
+
+
+def test_restore_with_the_files_on_a_file_server_that_is_away_stops_before_anything(tmp_path):
+    smp, env = folder(tmp_path)
+    with (smp / ".env").open("a") as f:
+        f.write("SMP_FILES_STORE_ID=smp-0123456789abcdef01234567\n")
+    (tmp_path / "fake" / "store-away").write_text("")
+    r = restore(smp, env, scheduled_backup(smp), "yes")
+    assert r.returncode == 1
+    assert "the marker can't be read" in r.stderr and "nothing was changed" in r.stderr
+    log = calls(tmp_path)
+    assert not [c for c in log if c.startswith("compose stop")]
+    assert not [c for c in log if "pg_restore" in c]
+
+
+def test_restore_with_the_files_on_a_file_server_checks_it_first(tmp_path):
+    smp, env = folder(tmp_path)
+    with (smp / ".env").open("a") as f:
+        f.write("SMP_FILES_STORE_ID=smp-0123456789abcdef01234567\n")
+    r = restore(smp, env, scheduled_backup(smp), "yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    log = calls(tmp_path)
+    checked = [i for i, c in enumerate(log) if c.endswith("smp files-store check")]
+    assert checked and checked[0] < [i for i, c in enumerate(log) if "pg_restore" in c][0]
+
+
+def test_restore_with_the_files_on_this_server_does_not_check_a_file_server(tmp_path):
+    smp, env = folder(tmp_path)
+    r = restore(smp, env, scheduled_backup(smp), "yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not [c for c in calls(tmp_path) if "files-store" in c]
 
 
 def test_restoring_a_backup_without_files_leaves_them(tmp_path):

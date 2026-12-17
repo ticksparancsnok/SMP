@@ -71,10 +71,12 @@ declare -A ANS_KEYS=(
     [EXT_STUDENTS]=SMP_EXT_DC_STUDENT_GROUP [EXT_STAFF]=SMP_EXT_DC_STAFF_GROUP [EXT_JOIN_OU]=SMP_EXT_DC_COMPUTERS_OU
     [BK_INTERVAL]=SMP_BACKUP_INTERVAL [BK_KEEP]=SMP_BACKUP_KEEP_DAYS
     [extra]=SMP_EXTRA_SERVER_NAMES [sinkhole]=SMP_SINKHOLE_IP [school]=SMP_SCHOOL_NAME [admin]=SMP_ADMIN_USERNAME
+    [FILES_KIND]=SMP_FILES_STORE_KIND [FILES_ADDR]=SMP_FILES_STORE_ADDR [FILES_USER]=SMP_FILES_SMB_USER
+    [FILES_PASS]=SMP_FILES_SMB_PASSWORD [FILES_OPTS]=SMP_FILES_MOUNT_OPTIONS
     [RD_NAME]=SMP_DC_NAME [RD_PRIMARY]=SMP_DC_PRIMARY_IP [RD_PRIMARY_HOST]=SMP_DC_PRIMARY_HOST [RD_HOST]=SMP_DC_HOST_ADDR
     [RD_PASS]=SMP_AD_ADMIN_PASSWORD
 )
-ANS_OPTIONAL=" ca_path ACC_FRP_TLS_NAME EXT_CA EXT_STUDENTS EXT_STAFF "  # questions an empty answer is fine for: no key = empty
+ANS_OPTIONAL=" ca_path ACC_FRP_TLS_NAME EXT_CA EXT_STUDENTS EXT_STAFF FILES_OPTS "  # questions an empty answer is fine for: no key = empty
 # Not questions: settings of the stack that are written into .env as they are (checked when loaded)
 ANS_SETTINGS=(SMP_DOCKER_SUBNET SMP_HTTP_PORT SMP_HTTPS_PORT SMP_DNS_PORT SMP_WG_PORT SMP_WG_SUBNET SMP_WG_PUBLIC_UDP_PORT SMP_PUBLIC_PORT SMP_DB_PORT SMP_BIND_ADDR SMP_ACME_STAGING)
 ANS_YESNO=(SMP_FRP_TLS_VERIFY SMP_DOMAIN_JOIN SMP_EXT_DC_JOIN)  # the yes/no questions that have a key (the domain controller's is SMP_DC_MODE / SMP_AD_DOMAIN)
@@ -881,6 +883,75 @@ backup_save() {
     env_set SMP_BACKUP_KEEP_DAYS "$BK_KEEP"
 }
 
+# ------------------------------------------------------------------ the users' files (My files)
+# Asked once, on a FRESH .env only: on this server (the filesdata volume) or on a file server. The file server is
+# set up by tools/files-storage.sh's files_store_setup after the build (files_setup: the volume, the store's marker
+# and the server's own check, then .env); later moves, both ways, are that tool's (docs/operations.md).
+is_files_kind() { case $1 in local | nfs | smb | path) return 0 ;; *) return 1 ;; esac; }
+
+# files_ask: the questions, answers in FILES_KIND / FILES_ADDR / FILES_USER / FILES_PASS / FILES_OPTS (nothing written)
+files_ask() {
+    FILES_KIND=local FILES_ADDR="" FILES_USER="" FILES_PASS="" FILES_OPTS=""
+    say ""
+    say "Every user gets a folder of their own (My files). Its files are kept on this server, or on a file server:"
+    say "  local: on this server (a Docker volume)"
+    say "  nfs:   an NFS export, e.g. nas.school.lan:/export/smp (writable by uid 10001)"
+    say "  smb:   an SMB share, e.g. //nas.school.lan/smp (SMB 3, encrypted)"
+    say "  path:  a folder this server mounts itself, e.g. /mnt/smp-files (writable by uid 10001)"
+    say "It can be moved later with tools/files-storage.sh."
+    while :; do
+        ask FILES_KIND "Users' files (local, nfs, smb or path)" local
+        FILES_KIND=${FILES_KIND,,}
+        is_files_kind "$FILES_KIND" && break
+        warn "type local, nfs, smb or path"
+    done
+    case $FILES_KIND in
+        local) return 0 ;;
+        nfs) ask FILES_ADDR "The NFS export (HOST:/EXPORT)" ;;
+        smb)
+            ask FILES_ADDR "The SMB share (//HOST/SHARE)"
+            ask FILES_USER "The account on the file server"
+            ask_secret FILES_PASS "Its password (not shown; kept only in the Docker volume's options, not in .env)"
+            ;;
+        path) ask FILES_ADDR "The folder on this server (where the share is mounted)" ;;
+    esac
+    [ "$FILES_KIND" = path ] || ask FILES_OPTS "Extra mount options (comma separated, Enter for none)" "-"
+    [ "$FILES_OPTS" != - ] || FILES_OPTS=""
+    # checked now, before anything is written (the same checks as the tool's)
+    (source tools/files-storage.sh && fs_check_args "$FILES_KIND" "$FILES_ADDR" "$FILES_USER" "$FILES_PASS" "$FILES_OPTS") \
+        || die "the file server's answers were refused (see above): run ./install.sh again"
+}
+
+# files_save: the answers into .env (not the password): files_setup reads them, also when a run stopped before it
+files_save() {
+    [ "$FILES_KIND" != local ] || return 0
+    env_nl
+    env_set SMP_FILES_STORE_KIND "$FILES_KIND"
+    env_set SMP_FILES_STORE_ADDR "$FILES_ADDR"
+    [ -z "$FILES_USER" ] || env_set SMP_FILES_SMB_USER "$FILES_USER"
+    [ -z "$FILES_OPTS" ] || env_set SMP_FILES_MOUNT_OPTIONS "$FILES_OPTS"
+}
+
+# files_setup: after the build, before the containers start (the store must exist when the server mounts it). Only
+# while .env names a file server that isn't set up yet (SMP_FILES_STORE_KIND without SMP_FILES_VOLUME).
+files_setup() {
+    local kind addr
+    kind=$(env_get SMP_FILES_STORE_KIND)
+    addr=$(env_get SMP_FILES_STORE_ADDR)
+    case $kind in nfs | smb | path) ;; *) return 0 ;; esac
+    [ -z "$(env_get SMP_FILES_VOLUME)" ] || return 0
+    step "Setting up the file server for the users' files ($addr)"
+    if [ "$kind" = smb ] && [ -z "${FILES_PASS:-}" ]; then  # a run after one that stopped: asked again, never stored
+        ask_secret FILES_PASS "Password of $(env_get SMP_FILES_SMB_USER) on $addr (not shown; kept only in the Docker volume's options)"
+    fi
+    # (in a subshell: its errors end it, not the installer, which says what to do next)
+    # shellcheck source=tools/files-storage.sh
+    if ! (source tools/files-storage.sh && files_store_setup "$kind" "$addr" "$(env_get SMP_FILES_SMB_USER)" "${FILES_PASS:-}" "$(env_get SMP_FILES_MOUNT_OPTIONS)"); then
+        die "the file server can't hold the users' files (see above). Fix it and run ./install.sh again; or keep the files on this server: delete the SMP_FILES_STORE_KIND line in .env and run ./install.sh again"
+    fi
+    FILES_PASS=""
+}
+
 # ------------------------------------------------------------------ --answers: the file and the plain settings
 # answers_load FILE: reads the KEY=VALUE lines into ANS (never sourced). Dies on anything it doesn't
 # understand: a mistyped key would otherwise silently fall back to a default.
@@ -1367,6 +1438,7 @@ if [ ! -f .env ]; then
     access_ask
     dc_ask
     backup_ask
+    files_ask
     cp .env.example .env
     chmod 600 .env  # holds the secrets (and the frp / Cloudflare tokens): readable by its owner only
     env_set SMP_DB_PASSWORD "$(secret)"
@@ -1377,6 +1449,7 @@ if [ ! -f .env ]; then
     access_save
     dc_save
     backup_save
+    files_save
     answers_save
     say "created .env with new random secrets (keep a copy away from this server: without it the database and its backups can't be opened)"
     [ "${DC_ON:-no}" != yes ] || say "the domain's Administrator password is in secrets/ad_admin_password (keep a copy away from this server too)"
@@ -1537,6 +1610,7 @@ step "Building the containers (the first build compiles the Windows agent too: a
 if ! { dc build server && dc build; }; then
     die "building failed (see above). Most often a download during the build (\"Could not find a version\", \"timed out\", \"Temporary failure in name resolution\"): this server can't reach the package registries (PyPI, npm, Rust crates, Go modules); check its DNS, firewall or proxy, then run ./install.sh again. SMP as it was keeps running."
 fi
+files_setup
 step "Starting the containers"
 nonlocal_bind
 running_before=$(dc ps -q --status running 2>/dev/null || true)  # container ids: which ones `up -d` leaves as they are

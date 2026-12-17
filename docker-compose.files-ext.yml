@@ -1,0 +1,20 @@
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+
+# Override for the users' files (My files) on a FILE SERVER: an NFS export, an SMB share or a folder the host
+# mounts. tools/files-storage.sh (or install.sh, for a new install) turns it on by adding this file to COMPOSE_FILE
+# in .env and setting SMP_FILES_VOLUME there: the Docker volume that mounts the share, made by that tool (the SMB
+# password is in its options, never in .env). External: `docker compose down -v` never removes it, and Docker
+# can't change a volume's options, so another server or password gets a new volume. The server mounts it where
+# the filesdata volume would be (compose replaces a service's volume by its path in the container); the store's
+# marker and SMP_FILES_STORE_ID make sure it is the right share and it is mounted (docs/operations.md).
+services:
+  server:
+    volumes:
+      - filesext:/app/data/files
+
+volumes:
+  filesext:
+    external: true
+    name: ${SMP_FILES_VOLUME:?SMP_FILES_VOLUME in .env names the users' files' volume (tools/files-storage.sh)}

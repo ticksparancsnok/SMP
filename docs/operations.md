@@ -284,6 +284,67 @@ route, on the VPS `service frps` and `tcp` of its control port, and from outside
 an independent watcher for that (any external uptime service that hits `https://<host>/readyz`). The `udp` check
 only notices an ICMP "port unreachable"; it is a hint, not proof that WireGuard works.
 
+## Users' files on a file server
+
+The contents of the users' files (My files) are kept in the `filesdata` Docker volume on this server by
+default. They can live on another machine instead: an NFS export, an SMB share, or a folder this host
+mounts itself (`path`: Kerberos, a credentials file, iSCSI, a NAS mounted by `/etc/fstab`, ...). The PCs and
+the portal still talk only to the SMP server; only where the server keeps the contents changes. The
+database stays on this server.
+
+- **A new install** asks `Users' files (local, nfs, smb or path)` after the backup questions (with
+  `--answers`: `FILES_KIND`, `FILES_ADDR`, `FILES_USER`, `FILES_PASS`, `FILES_OPTS`). The SMB password is
+  never written to `.env` or the answers file. If the share can't be used, the install stops before the
+  containers start; fix the share, or delete the `SMP_FILES_STORE_KIND` line in `.env` to keep the files on
+  this server, and run `./install.sh` again.
+- **A running install** moves with `tools/files-storage.sh` (`--help` for everything):
+
+  ```
+  tools/files-storage.sh status
+  tools/files-storage.sh nfs  nas.school.lan:/export/smp
+  tools/files-storage.sh smb  //nas.school.lan/smp --user smp
+  tools/files-storage.sh path /mnt/smp-files
+  tools/files-storage.sh local
+  ```
+
+  It takes the backup lock, makes a Docker volume that mounts the share, writes the store's marker and
+  runs the server's own check on it. Then it copies the files while SMP keeps running, stops the server,
+  copies what came in meanwhile (seconds, not the whole copy again), writes `SMP_FILES_VOLUME`,
+  `SMP_FILES_STORE_ID`, `SMP_FILES_STORE_KIND` and `SMP_FILES_STORE_ADDR` into `.env`, adds
+  `docker-compose.files-ext.yml` to `COMPOSE_FILE` and starts the server again. If anything before the
+  stop fails, nothing changed. Every copied content is read back and its SHA-256 checked. The previous
+  place is never changed or removed: `local` goes back (it copies in the other direction), and the
+  same command with a share used before and its `--store-id` copies only what that share lacks. Not on a
+  replica DC host (it has no users' files).
+
+**What the share needs.**
+- Writable by the server's user, **uid 10001** (gid 10001). For SMB the mount itself maps every file to that
+  user (`uid=10001,gid=10001`); for NFS and `path`, give the folder to that uid on the file server (or squash
+  to it). The folder must be empty when SMP first uses it (snapshot folders such as `.snapshot` and
+  `lost+found` are fine).
+- An atomic rename and a working `fsync`: SMP writes each content to a temporary file, syncs it and renames it.
+- NFS: version 4.2 by default (`--options nfsvers=4.1` for an older server), always `hard`: a file server that
+  goes away makes the server wait, never write half a file. SMB: version 3.1.1 with encryption (`seal`); the
+  password can't contain a comma (Docker passes mount options as one comma separated list). `--options`
+  adds mount options (e.g. `domain=SCHOOL`).
+- Its own place: one SMP install per share (or folder of a share). The marker `.smp-files-store` holds the
+  store's id; a server whose `.env` names another id refuses the folder.
+
+**While the file server is away.** The server checks the share every 30 seconds (read the marker, then
+write, sync, rename, read and delete a small file; at most 30 seconds). Until a check passes, My files
+answers "the file server ... is not reachable" (503 `files.storage_unavailable`) in the portal and to the
+PCs, which keep their files and try again; nothing is deleted meanwhile (the clean-up leaves the
+contents alone). `smp files-backup` refuses too, so a scheduled backup that saves the files fails and keeps
+nothing until the share is back (the home page's Backups card says so), and `tools/backup.sh --restore`
+stops before it changes anything.
+Settings → My files shows where the files are, the free space, whether the share is reachable and the last
+problem. Everything works again within 30 seconds of the share coming back.
+
+**Backups.** The scheduled backups keep saving the users' files from the share (`SMP_BACKUP_FILES`, on by
+default). A file server with its own snapshots and backups can set `SMP_BACKUP_FILES=no` in `.env`; then the
+backups have no files, and after a database restore the PCs still give back what the share lacks.
+`./uninstall.sh` leaves the share and its Docker volume as they are.
+
 ## When the server doesn't start
 
 If the server doesn't come up, `docker compose logs server` starts with a plain
