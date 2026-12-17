@@ -26,6 +26,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from smp.core.inputs import name_key
 from smp.core.models import Group, GroupBuilding
 
+# Longest name a new or renamed group may have: it must fit a badge on a phone. Longer details go in the description.
+# Not a column limit (String(200)): groups named before this rule keep their names until renamed.
+NAME_MAX = 32
+
 _TAG = 0x47524E4D  # "GRNM": which advisory lock of the school this is
 
 

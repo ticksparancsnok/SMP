@@ -31,22 +31,18 @@ def test_version_toml_is_valid_and_complete():
         assert version.VERSION_RE.match(value), (section, value)
 
 
-# Built with the release, so they carry its number (Version.toml explains the letters).
+# Built with the release: never behind it (Version.toml explains the numbers and letters).
 FOLLOW_THE_RELEASE = ("server", "WEBUI", "agent")
 
 
-def test_components_carry_the_release_number():
+def test_components_are_not_behind_the_release():
+    """[release] is the latest stable (GitHub) release; a component in development may already carry the next number
+    ("1.1.5 A" while [release] is "1.1.4"), but never an older one than the release."""
     versions = version.load(VERSION_TOML)
-    release_match = version.VERSION_RE.match(versions["release"])
-    assert release_match is not None
-    release = release_match.groups()[:3]
+    release = version.sort_key(versions["release"])
     for section in FOLLOW_THE_RELEASE:
-        section_match = version.VERSION_RE.match(versions[section])
-        assert section_match is not None
-        number = section_match.groups()[:3]
-        assert number == release, (
-            f'[{section}] is {versions[section]!r} but [release] is {versions["release"]!r}: '
-            "components built with the release carry its number (only the letter counts development)"
+        assert version.sort_key(versions[section]) >= release, (
+            f'[{section}] is {versions[section]!r}, behind [release] {versions["release"]!r}'
         )
 
 

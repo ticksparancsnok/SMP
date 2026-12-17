@@ -39,34 +39,3 @@ function choose(code: Locale) {
   </div>
 </template>
 
-<style scoped>
-.lang-switch {
-  display: inline-flex;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  overflow: hidden;
-  flex: none;
-}
-.lang-switch button {
-  background: transparent;
-  color: var(--muted);
-  border-radius: 0;
-  padding: 4px 9px;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-}
-.lang-switch button + button {
-  border-left: 1px solid var(--border);
-}
-.lang-switch button.active {
-  background: var(--accent-soft);
-  color: var(--text);
-}
-@media (width<=860px) {
-  .lang-switch button {
-    min-width: 44px;
-    min-height: 44px;
-  }
-}
-</style>

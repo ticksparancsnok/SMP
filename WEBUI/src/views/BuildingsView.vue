@@ -109,7 +109,7 @@ async function remove(b: Building) {
       <div v-if="formError" class="alert err">{{ formError }}</div>
       <div class="field">
         <label for="bld-f1">{{ t('common.name') }}</label>
-        <input id="bld-f1" v-model="form.name" required maxlength="200" :placeholder="t('buildings.name_placeholder')" />
+        <input id="bld-f1" v-model="form.name" required maxlength="50" :placeholder="t('buildings.name_placeholder')" />
       </div>
       <div class="field">
         <label for="bld-f2">{{ t('common.description') }}</label>

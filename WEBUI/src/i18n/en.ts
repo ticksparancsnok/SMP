@@ -51,6 +51,10 @@ const en = {
 
   // ------------------------------------------------------------ language switch
   'lang.label': 'Language',
+  'theme.label': 'Theme',
+  'theme.dark': 'Dark',
+  'theme.light': 'Light',
+  'theme.contrast': 'High contrast',
 
   // ------------------------------------------------------------ app shell & navigation
   'app.menu': 'Menu',
@@ -233,6 +237,7 @@ const en = {
   'code.users.guest_role_fixed': 'An existing account cannot become a guest or stop being one. Create a new account instead.',
   'code.users.guest_needs_smp_dc': "Guest accounts need SMP's own domain controller.",
   'code.users.import_group_out_of_scope': 'The class {group} exists outside your buildings.',
+  'code.users.import_group_name_long': 'The class name {group} is longer than {max} characters. Shorten it in the file.',
   'code.users.import_group_ambiguous':
     'There is more than one class {group} in the buildings of the import. Import into one building at a time.',
   'code.users.caller_changed': 'Your own account was changed meanwhile. Reload the page and try again.',
@@ -240,6 +245,7 @@ const en = {
   'code.users.export_busy': 'An export of yours is still being made. Try again when it is done.',
   'code.groups.out_of_scope': 'That group or building is outside the buildings you manage.',
   'code.groups.name_comma': "A group name can't contain a comma.",
+  'code.groups.name_too_long': 'A group name can be at most {max} characters. Put the rest in the description.',
   'code.groups.name_taken':
     'A group named {name} already exists in one of these buildings or for the whole school. Two buildings may each have a class of the same name, one building may not.',
   'code.tokens.exceeds_permissions': 'The token has permissions you do not have yourself.',
@@ -543,6 +549,8 @@ const en = {
   'groups.edit_title': 'Edit group',
   'groups.new_title': 'New group',
   'groups.name_placeholder': 'e.g. 10.B',
+  'groups.name_hint': 'At most {max} characters. Longer details go in the description.',
+  'common.more': '+{count} more',
   'groups.buildings': 'Buildings',
   'groups.school_wide': 'Whole school',
   'groups.buildings_required': 'Choose at least one building.',
@@ -554,6 +562,8 @@ const en = {
     "The group's teachers (e.g. the class teacher) can give its students a new one-time password if they forgot theirs. Teachers do not become members of the group.",
   'groups.no_teachers': 'There are no users with this role.',
   'groups.members_title': 'Members: {name}',
+  'groups.only_some': (p) => `${plural(n(p, 'count'), 'group', 'groups')} of ${p.name}`,
+  'groups.show_all': 'Show all groups',
   'groups.filter': 'Filter',
   'groups.filter_placeholder': 'name or username',
   'groups.selected': (p) => `${plural(n(p, 'count'), 'member', 'members')} selected`,

@@ -141,7 +141,7 @@ async function remove(r: Room) {
       <div class="row">
         <div class="field">
           <label for="room-f1">{{ t('common.name') }}</label>
-          <input id="room-f1" v-model="form.name" required :placeholder="t('rooms.name_placeholder')" />
+          <input id="room-f1" v-model="form.name" required maxlength="50" :placeholder="t('rooms.name_placeholder')" />
         </div>
         <div class="field">
           <label for="room-f2">{{ t('rooms.building') }}</label>

@@ -31,7 +31,9 @@ from starlette.requests import HTTPConnection, Request
 
 from smp.core.errors import AppError
 
-NAME_MAX = 200  # the String(200) name columns
+# Longest name a person types (rooms, buildings, policies, schedules, tokens, display names): it must fit the
+# tables and badges. The columns hold 200: older longer names stay until the record is saved again.
+NAME_MAX = 50
 TEXT_MAX = 10_000  # free text in a Text column: descriptions, notes
 MAX_OFFSET = 1_000_000_000  # paging: far beyond any list, and inside the database's 64-bit range
 

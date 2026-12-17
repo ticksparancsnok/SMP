@@ -809,7 +809,7 @@ async function showPolicies(d: Device) {
       <tbody>
         <tr v-for="d in devices" :key="d.id">
           <td :data-label="t('devices.device')">
-            <strong class="mono nowrap">{{ d.hostname }}</strong>
+            <strong class="mono nowrap" :title="d.hostname">{{ d.hostname }}</strong>
             <br v-if="d.display_name" /><span class="muted small">{{ d.display_name }}</span>
             <template v-if="d.logged_in_user && isOnline(d.last_seen_at)">
               <br /><span class="muted small">👤 {{ d.logged_in_user }}</span>
@@ -903,7 +903,7 @@ async function showPolicies(d: Device) {
         </div>
         <div class="field">
           <label for="dev-display-name">{{ t('common.display_name') }}</label>
-          <input id="dev-display-name" v-model="form.display_name" :placeholder="t('devices.display_name_placeholder')" />
+          <input id="dev-display-name" v-model="form.display_name" maxlength="50" :placeholder="t('devices.display_name_placeholder')" />
         </div>
       </div>
       <div class="row">
@@ -1159,7 +1159,7 @@ a.button {
   /* a link that looks like the primary button (main-style.css, button) */
   display: inline-block;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   border-radius: 8px;
   padding: 9px 14px;
   text-decoration: none;

@@ -231,7 +231,7 @@ async function resetPassword(generate: boolean) {
         </div>
         <div class="field">
           <label for="ud-f2">{{ t('common.display_name') }}</label>
-          <input id="ud-f2" v-model="form.display_name" />
+          <input id="ud-f2" v-model="form.display_name" maxlength="50" />
         </div>
       </div>
       <div class="field">

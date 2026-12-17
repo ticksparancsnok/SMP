@@ -129,8 +129,17 @@ a.card-link:hover {
 .modal-head {
   margin-bottom: 12px;
 }
+.modal-head {
+  flex-wrap: nowrap;
+}
 .modal-head h2 {
   margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere; /* "Edit: <a 200-character name>" wraps; ✕ stays top right */
+}
+.modal-head > button {
+  flex: none;
+  align-self: flex-start;
 }
 .modal-head {
   flex: none;
@@ -183,6 +192,8 @@ a.card-link:hover {
   gap: 8px;
   font-size: 14px;
   cursor: pointer;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .check input {
   width: auto;
@@ -201,6 +212,42 @@ a.card-link:hover {
 .auth-lang {
   display: flex;
   justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Segmented switch: LangSwitch.vue, ThemeSwitch.vue */
+.lang-switch {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  flex: none;
+}
+.lang-switch button {
+  background: transparent;
+  color: var(--muted);
+  border-radius: 0;
+  padding: 4px 9px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+.lang-switch button + button {
+  border-left: 1px solid var(--border);
+}
+.lang-switch svg {
+  display: block;
+  margin: 2px 0; /* same height as the HU | EN text (18px line) */
+}
+.lang-switch button.active {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+@media (width<=860px) {
+  .lang-switch button {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 
 .pager {
@@ -243,7 +290,7 @@ details summary {
 /* Keep the menu entry highlighted on /policies?tab=… etc. (exact-active also compares the query). */
 .nav a.router-link-active:not([href='/']) {
   background: var(--accent-soft);
-  color: #fff;
+  color: var(--text);
 }
 
 .item-list .item-label {
@@ -329,7 +376,7 @@ details summary {
 .import-progress {
   width: 100%;
   height: 10px;
-  accent-color: var(--accent, #2b6cb0);
+  accent-color: var(--accent);
 }
 
 @media (width<=860px) {
@@ -347,6 +394,26 @@ details summary {
 table.stack {
   display: table;
   gap: 0;
+}
+/* Long text in tables: a cell wraps at ~40 characters instead of widening the table (and squeezing the
+   other columns); a chip is cut with "…" (the full text stays in the edit dialog or the chip's title). */
+td:not(.actions) {
+  max-width: 40ch;
+  overflow-wrap: anywhere;
+}
+.badge,
+td.nowrap,
+td .nowrap {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+td.nowrap {
+  max-width: 40ch; /* a one-line cell (username, MAC) stays one line, an extreme value ends in "…" */
+}
+td .nowrap {
+  display: inline-block;
 }
 /* td.actions is still a table cell on desktop (.actions alone is the flex row utility) */
 td.actions {
@@ -427,6 +494,7 @@ td.actions > button + button {
     white-space: normal;
     max-width: 100%;
     text-align: left;
+    border-radius: 12px; /* a wrapped pill would turn into an oval */
   }
   /* no permission → no buttons: no empty strip at the bottom of the card */
   table.stack td.actions:empty,

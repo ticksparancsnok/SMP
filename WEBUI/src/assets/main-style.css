@@ -15,11 +15,55 @@
     --ok: #3ecf8e;
     --warn: #f0b429;
     --danger: #ef5b5b;
-    --radius: 10px
+    --row-hover: #20242d;
+    --on-accent: #fff;
+    --field: var(--bg); /* inputs and code blocks */
+    --radius: 10px;
+    color-scheme: dark
+}
+
+/* Themes (theme.ts sets data-theme on <html>; dark is the default above) */
+:root[data-theme=light] {
+    --bg: #b8bfcf; /* the line colour of Assets/SMP-logo-dark.png */
+    --bg-soft: #e2e5ea;
+    --bg-card: #f6f7f9;
+    --border: #9ea6b6;
+    --text: #1b2130;
+    --muted: #434b5a;
+    --accent: #1a46a0;
+    --accent-soft: #d6e2f8;
+    --ok: #157a4d;
+    --warn: #8f6200;
+    --danger: #c42f2f;
+    --row-hover: #e4e8ee;
+    --field: #f6f7f9;
+    color-scheme: light
+}
+
+:root[data-theme=contrast] {
+    --bg: #000;
+    --bg-soft: #000;
+    --bg-card: #000;
+    --border: #a6a6a6;
+    --text: #fff;
+    --muted: #e0e0e0;
+    --accent: #ffd60a;
+    --accent-soft: #3d3300;
+    --ok: #5cffa8;
+    --warn: #ffa23a;
+    --danger: #ff7373;
+    --row-hover: #262626;
+    --on-accent: #000
 }
 
 * {
-    box-sizing: border-box
+    box-sizing: border-box;
+    scrollbar-width: thin
+}
+
+/* thin scrollbars in the theme's colours; the transparent track keeps rounded corners clean */
+:root {
+    scrollbar-color: var(--border) transparent
 }
 
 #app,body,html {
@@ -29,6 +73,7 @@
 body {
     background: var(--bg);
     color: var(--text);
+    overflow-wrap: break-word; /* a long name without spaces wraps instead of running out of its box */
     margin: 0;
     font: 15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif
 }
@@ -92,9 +137,7 @@ h3 {
     gap: 2px;
     min-height: 0;
     display: flex;
-    overflow-y: auto;
-    scrollbar-width: thin;
-    scrollbar-color: var(--border) transparent
+    overflow-y: auto
 }
 
 .nav-group {
@@ -122,7 +165,7 @@ h3 {
 
 .nav a.router-link-exact-active {
     background: var(--accent-soft);
-    color: #fff
+    color: var(--text)
 }
 
 .nav a.off {
@@ -137,8 +180,25 @@ h3 {
 .main {
     flex: 1;
     min-width: 0;
-    max-width: 1200px;
     padding: 24px 28px 60px
+}
+
+/* wide screens: more room around the content, wider card columns */
+@media (width>=1600px) {
+    .sidebar {
+        flex-basis: 280px;
+        width: 280px;
+        padding: 22px 16px
+    }
+
+    .main {
+        padding: 32px 48px 60px
+    }
+
+    .grid {
+        grid-template-columns: repeat(auto-fill,minmax(340px,1fr));
+        gap: 20px
+    }
 }
 
 .page-head {
@@ -162,7 +222,13 @@ h3 {
 .sidebar-foot .who {
     color: var(--muted);
     word-break: break-all;
-    padding: 0 8px 8px
+    padding: 0 8px 8px;
+    /* a long name or school name: 3 lines at most (the whole text is its title) */
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
+    overflow: hidden
 }
 
 .card {
@@ -208,7 +274,7 @@ button,input,select,textarea {
 }
 
 input,select,textarea {
-    background: var(--bg);
+    background: var(--field);
     border: 1px solid var(--border);
     color: var(--text);
     border-radius: 8px;
@@ -233,7 +299,7 @@ input[type=file] {
 
 button {
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent);
     cursor: pointer;
     white-space: nowrap;
     border: 0;
@@ -287,7 +353,7 @@ th {
 }
 
 tbody tr:hover {
-    background: #20242d
+    background: var(--row-hover)
 }
 
 .table-wrap {
@@ -307,29 +373,29 @@ tbody tr:hover {
 .badge.info,.badge.normal,.badge.open {
     color: var(--accent);
     border-color: var(--accent);
-    background: #4f8cff24
+    background: color-mix(in srgb, var(--accent) 14%, transparent)
 }
 
 .badge.ok,.badge.solved {
     color: var(--ok);
     border-color: var(--ok);
-    background: #3ecf8e24
+    background: color-mix(in srgb, var(--ok) 14%, transparent)
 }
 
 .badge.waitingOnCustomer,.badge.warning {
     color: var(--warn);
     border-color: var(--warn);
-    background: #f0b42924
+    background: color-mix(in srgb, var(--warn) 14%, transparent)
 }
 
 .badge.danger,.badge.high {
     color: var(--danger);
     border-color: var(--danger);
-    background: #ef5b5b29
+    background: color-mix(in srgb, var(--danger) 16%, transparent)
 }
 
 .badge.urgent {
-    color: #fff;
+    color: var(--on-accent);
     border-color: var(--danger);
     background: var(--danger);
     font-weight: 600
@@ -338,7 +404,7 @@ tbody tr:hover {
 .badge.closed,.badge.low {
     color: var(--muted);
     border-color: var(--border);
-    background: #8b93a31f
+    background: color-mix(in srgb, var(--muted) 12%, transparent)
 }
 
 .alert {
@@ -350,17 +416,17 @@ tbody tr:hover {
 
 .alert.err {
     border: 1px solid var(--danger);
-    background: #3a1d1f
+    background: color-mix(in srgb, var(--danger) 16%, var(--bg-card))
 }
 
 .alert.ok {
     border: 1px solid var(--ok);
-    background: #16332a
+    background: color-mix(in srgb, var(--ok) 14%, var(--bg-card))
 }
 
 .alert.warn {
     border: 1px solid var(--warn);
-    background: #3a2f12
+    background: color-mix(in srgb, var(--warn) 14%, var(--bg-card))
 }
 
 .html-content>:first-child {
@@ -391,7 +457,7 @@ tbody tr:hover {
 }
 
 .html-content pre {
-    background: var(--bg);
+    background: var(--field);
     border: 1px solid var(--border);
     border-radius: 8px;
     padding: 10px;
@@ -432,7 +498,7 @@ tbody tr:hover {
 .steps li.active .num {
     background: var(--accent);
     border-color: var(--accent);
-    color: #fff
+    color: var(--on-accent)
 }
 
 .steps li.done .num {
@@ -476,7 +542,7 @@ tbody tr:hover {
 }
 
 pre.json {
-    background: var(--bg);
+    background: var(--field);
     border: 1px solid var(--border);
     border-radius: 8px;
     margin: 0;

@@ -11,6 +11,7 @@ import { reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, errorText } from '../api/client'
 import LangSwitch from '../components/LangSwitch.vue'
+import ThemeSwitch from '../components/ThemeSwitch.vue'
 import { passwordRules } from '../format'
 import { t } from '../i18n'
 import { loadSession, logout, session } from '../session'
@@ -54,7 +55,7 @@ async function signOut() {
   <div class="auth">
     <form class="card stack" @submit.prevent="submit">
       <!-- own row: the title's length differs per language and would move it -->
-      <div class="auth-lang"><LangSwitch /></div>
+      <div class="auth-lang"><ThemeSwitch /><LangSwitch /></div>
       <h1>{{ t('pwchange.title') }}</h1>
       <p class="muted" style="margin: 0">
         {{ t('pwchange.intro', { name: session.me?.display_name || session.me?.username || '' }) }}

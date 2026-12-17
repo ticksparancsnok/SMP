@@ -383,7 +383,7 @@ async function deletePackage(p: SoftwarePackage) {
   <template v-if="selected">
     <div v-if="detailError" class="alert err">{{ detailError }}</div>
 
-    <div class="card stack">
+    <div class="card stack table-wrap">
       <h2>{{ t('software.where', { name: selected.name }) }}</h2>
       <p class="muted">{{ t('software.where_hint') }}</p>
       <table class="stack">
@@ -619,7 +619,7 @@ tr.clickable {
   cursor: pointer;
 }
 tr.selected td {
-  background: var(--accent-soft, rgba(80, 120, 255, 0.08));
+  background: var(--accent-soft);
 }
 .size {
   margin-left: 6px;

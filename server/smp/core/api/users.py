@@ -1060,6 +1060,22 @@ async def import_users(
             )
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, result.model_dump())
 
+    too_long = [n for n in missing_groups if len(n) > group_names.NAME_MAX]  # existing long classes still match
+    if too_long:
+        result = ImportResult(
+            dry_run=dry_run,
+            errors=[
+                ImportIssue(
+                    row=0,
+                    error=f"class name {n!r} is longer than {group_names.NAME_MAX} characters",
+                    code="users.import_group_name_long",
+                    params={"group": n, "max": group_names.NAME_MAX},
+                )
+                for n in too_long
+            ],
+        )
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, result.model_dump())
+
     result = ImportResult(
         dry_run=dry_run,
         created=[r.username for r in new_rows],

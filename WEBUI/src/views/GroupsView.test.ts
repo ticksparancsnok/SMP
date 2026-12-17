@@ -11,6 +11,7 @@ import { t } from '../i18n'
 import GroupsView from './GroupsView.vue'
 
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() }))
+vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }), RouterLink: { template: '<a><slot /></a>' } }))
 vi.mock('../api/client', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api/client')>()), api }))
 vi.mock('../session', () => ({
   session: { me: null, modules: [] },
