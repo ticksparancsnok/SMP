@@ -27,8 +27,8 @@ updates:
       major: {update-types: [major]}
       updates: {patterns: ["*"]}
     ignore:
-      # A new PostgreSQL major can't open the old one's files: install.sh db_move copies the database
-      # over. Moving to the next major is done by hand, with such a copy (see 1.1.3 D, PostgreSQL 19).
+      # A new PostgreSQL major can't open the old one's files: the image tag alone would start an empty
+      # database. Only PostgreSQL 19 is supported; a next major is a change of its own, by hand.
       - dependency-name: postgres
         update-types: [version-update:semver-major]
   - package-ecosystem: docker

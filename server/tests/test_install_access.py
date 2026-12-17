@@ -868,3 +868,21 @@ def test_the_agent_command_never_names_a_one_word_host(tmp_path: Path, names: st
     r = run(tmp_path, f'names="{names}"\nfirst_lan_name', [])
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == expected
+
+
+# ---- PostgreSQL 19 only: an install still on the PostgreSQL 17 volume is refused, never started empty
+
+@pytest.mark.parametrize(("volumes", "refused"), [
+    ("smp_pgdata", True),  # only the old database: the new one would start empty
+    ("smp_pgdata smp_dbdata", False),  # (an old volume left over beside the database in use)
+    ("smp_dbdata", False),
+    ("", False),  # a new install
+])
+def test_an_install_on_postgresql_17_is_refused(tmp_path: Path, volumes: str, refused: bool) -> None:
+    docker = f'docker() {{ [ "$1 $2" = "volume inspect" ] && [[ " {volumes} " == *" $3 "* ]]; }}'
+    r = run(tmp_path, f"{docker}\nproject=smp\npg_old_refuse && echo went-on", None)
+    assert (r.returncode != 0) is refused, r.stderr
+    if refused:
+        assert "PostgreSQL 17" in r.stderr and "docker volume rm smp_pgdata" in r.stderr and "--restore" in r.stderr
+    else:
+        assert r.stdout.strip() == "went-on"

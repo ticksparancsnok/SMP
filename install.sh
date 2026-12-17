@@ -1056,86 +1056,16 @@ route_check() {
     return $rc
 }
 
-# ------------------------------------------------------------------ PostgreSQL: a new major version
-# PostgreSQL can't open an older major's files, so a new major gets a new volume (docker-compose.yml, db: dbdata) and
-# db_move copies the database over once, before `up -d`: from the old volume (pgdata, PostgreSQL 17, up to 1.1.3 C),
-# run in a container of its own image with no network, into the new one, then compares every table's rows. The old
-# volume is left as it was: a rollback (./upgrade.sh --rollback) runs the old version on it again. The new volume
-# remembers which state of the old one it was copied from (its identifier and last checkpoint, smp-moved-from): when
-# the old one has run since (a rollback, then another upgrade), the copy is out of date and is made again.
-PG_OLD_IMAGE=postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
-PG_OLD_VOLUME=pgdata
+# ------------------------------------------------------------------ PostgreSQL
+# PostgreSQL 19, in the volume dbdata (docker-compose.yml, db). Builds up to 1.1.3 C ran PostgreSQL 17 in the volume
+# pgdata; this version doesn't read that one (pg_old_refuse): such an install is set up fresh and a backup restored.
 PG_VOLUME=dbdata
-PG_MOVED_FILE=/var/lib/postgresql/smp-moved-from  # in the new volume, beside <major>/docker
-# every table of the database with its rows, one per line: the same on both sides once the copy is complete
-PG_ROWS_SQL="SELECT table_name || ' ' || (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I', table_schema, table_name), false, true, '')))[1]::text FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY 1"
+PG_OLD_VOLUME=pgdata
 
-pg_old_state() {  # pg_old_state VOLUME: the old database's identifier, state and last checkpoint (each run changes them)
-    # (running, or stopped without a clean shutdown: not "shut down", and its checkpoint can lag behind what it holds)
-    if [ -n "$(docker ps -q --filter "volume=$1" </dev/null)" ]; then echo running; return 0; fi
-    docker run --rm --network none --user postgres -v "$1:/var/lib/postgresql/data:ro" --entrypoint pg_controldata \
-        "$PG_OLD_IMAGE" /var/lib/postgresql/data </dev/null \
-        | sed -n 's/^Database system identifier: *//p; s/^Database cluster state: *//p; s/^Latest checkpoint location: *//p' \
-        | paste -sd ' ' -
-}
-
-db_move() {
-    local old="${project}_$PG_OLD_VOLUME" new="${project}_$PG_VOLUME" tmp="${project}-db-move" now was="" rows_old rows_new old_id
-    docker volume inspect "$old" >/dev/null 2>&1 </dev/null || return 0  # a new install (or the old volume removed)
-    now=$(pg_old_state "$old")
-    [ -n "$now" ] || die "can't read the old database in the volume $old (see above); nothing was changed"
-    # (the state taken once it is stopped, below: never "running")
-    if docker volume inspect "$new" >/dev/null 2>&1 </dev/null; then
-        was=$(docker run --rm --network none -v "$new:/v:ro" --entrypoint cat "$PG_OLD_IMAGE" "/v/${PG_MOVED_FILE##*/}" 2>/dev/null </dev/null || true)
-        [ "$was" != "$now" ] || return 0  # copied, and the old one hasn't run since
-    fi
-    step "Moving the database to PostgreSQL 19 (once; the old one stays as it is in the volume $old)"
-    if [ -n "$was" ]; then
-        # copied before, then the old version ran on the old one again (a rollback): what the copy held since is kept
-        # in a backup before it is replaced
-        local keep
-        keep="backups/database-postgres19-before-copy-$(date +%Y%m%d-%H%M%S).smpbackup"
-        warn "The old database was used again after it was copied (a rollback?): copying it again."
-        mkdir -p -m 700 backups
-        # shellcheck source=tools/db-backup.sh
-        source tools/db-backup.sh
-        smp_db_backup "$keep" || die "can't back up the earlier copy in $new (see above); nothing was changed"
-        say "the earlier copy is kept in $keep"
-    elif docker volume inspect "$new" >/dev/null 2>&1 </dev/null; then
-        say "an earlier copy didn't finish: starting again"
-    fi
-    # From here nothing writes to the old database: `up -d` starts the server again.
-    dc stop server db >/dev/null 2>&1 || true
-    dc rm -f db >/dev/null 2>&1 || true
-    docker rm -f "$tmp" >/dev/null 2>&1 </dev/null || true
-    [ ! "$(docker volume ls -q --filter "name=^${new}\$" </dev/null)" ] || docker volume rm "$new" >/dev/null </dev/null \
-        || die "can't remove the incomplete $new (see above; docker ps -a --filter volume=$new)"
-    docker run -d --name "$tmp" --network none -v "$old:/var/lib/postgresql/data" "$PG_OLD_IMAGE" >/dev/null </dev/null \
-        || die "can't start the old database (see above); nothing was changed, the old version still runs on it"
-    db_move_fail() { docker rm -f "$tmp" >/dev/null 2>&1 </dev/null || true; die "$1; the old database in $old is unchanged, and the next ./install.sh starts the copy again"; }
-    local i
-    for i in $(seq 1 60); do
-        docker exec "$tmp" pg_isready -U smp -d smp -q </dev/null 2>/dev/null && break
-        [ "$i" != 60 ] || db_move_fail "the old database didn't start (docker logs $tmp)"
-        sleep 1
-    done
-    old_id=$(docker exec "$tmp" psql -U smp -d smp -tAq -c "SELECT system_identifier FROM pg_control_system()" </dev/null) \
-        || db_move_fail "can't read the old database"
-    dc up -d --wait db || db_move_fail "PostgreSQL 19 didn't start (see above; docker compose logs db)"
-    say "copying..."
-    ( set -o pipefail; docker exec "$tmp" pg_dump -U smp -d smp -Fc | docker compose exec -T db pg_restore -U smp -d smp --exit-on-error ) \
-        || db_move_fail "copying the database failed (see above)"
-    rows_old=$(docker exec "$tmp" psql -U smp -d smp -tAq -c "$PG_ROWS_SQL" </dev/null) || db_move_fail "can't count the old database's rows"
-    rows_new=$(dc exec -T db psql -U smp -d smp -tAq -c "$PG_ROWS_SQL") || db_move_fail "can't count the new database's rows"
-    if [ -z "$rows_old" ] || [ "$rows_old" != "$rows_new" ]; then db_move_fail "the copy doesn't hold the same rows as the old database"; fi
-    if ! { docker stop -t 60 "$tmp" >/dev/null </dev/null && docker rm "$tmp" >/dev/null </dev/null; }; then db_move_fail "can't stop the old database"; fi
-    now=$(pg_old_state "$old")
-    printf '%s\n' "$now" | docker compose exec -T db sh -c "cat >$PG_MOVED_FILE" || die "can't note the copy in $new (see above)"
-    # Backups made before keep counting as this server's (tools/backup.sh: db-cluster, when it prunes)
-    mkdir -p -m 700 backups
-    grep -qxF -- "$old_id" backups/db-cluster-earlier 2>/dev/null || printf '%s\n' "$old_id" >>backups/db-cluster-earlier
-    say "copied: $(grep -c . <<<"$rows_new") tables, the same rows as before"
-    say "The old database stays in the volume $old for a rollback; once you're sure: docker volume rm $old"
+pg_old_refuse() {  # stops when the only database here is the old PostgreSQL 17 one (an empty one would start instead)
+    docker volume inspect "${project}_$PG_OLD_VOLUME" >/dev/null 2>&1 </dev/null || return 0
+    docker volume inspect "${project}_$PG_VOLUME" >/dev/null 2>&1 </dev/null && return 0
+    die "this install's database is PostgreSQL 17 (the volume ${project}_$PG_OLD_VOLUME), which this version doesn't read. With the version that runs it, make a backup (tools/backup.sh) and keep it and .env; then remove the volume (docker volume rm ${project}_$PG_OLD_VOLUME), run this version's ./install.sh and restore the backup (tools/backup.sh --restore)"
 }
 
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
@@ -1403,7 +1333,7 @@ project=${project:-smp}
 volume="${project}_$PG_VOLUME"
 db_exists=no
 docker volume inspect "$volume" >/dev/null 2>&1 && db_exists=yes
-docker volume inspect "${project}_$PG_OLD_VOLUME" >/dev/null 2>&1 && db_exists=yes volume="${project}_$PG_OLD_VOLUME"
+pg_old_refuse
 lan=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
 [ -n "$lan" ] || lan=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' || true)
 # Windows (install.cmd, Git's bash): no ip / hostname -I there; the address of the adapter with the default gateway
@@ -1426,13 +1356,10 @@ if [ ! -f .env ]; then
         [ -z "$ANSWERS" ] || die "stopped: --answers never deletes an existing database; restore the .env, or remove the database yourself (docker volume rm $volume)"
         ask answer "Type DELETE to start over, or press Enter to stop"
         [ "$answer" = DELETE ] || die "stopped; restore your .env and run ./install.sh again"
-        for volume in "${project}_$PG_OLD_VOLUME" "${project}_$PG_VOLUME"; do
-            docker volume inspect "$volume" >/dev/null 2>&1 </dev/null || continue
-            ids=$(docker ps -aq --filter "volume=$volume" </dev/null)
-            # shellcheck disable=SC2086  # split on purpose: one argument per container id
-            [ -n "$ids" ] && docker rm -f $ids >/dev/null
-            docker volume rm "$volume" >/dev/null
-        done
+        ids=$(docker ps -aq --filter "volume=$volume" </dev/null)
+        # shellcheck disable=SC2086  # split on purpose: one argument per container id
+        [ -n "$ids" ] && docker rm -f $ids >/dev/null
+        docker volume rm "$volume" >/dev/null
         db_exists=no
         say "old database removed"
     fi
@@ -1610,7 +1537,6 @@ step "Building the containers (the first build compiles the Windows agent too: a
 if ! { dc build server && dc build; }; then
     die "building failed (see above). Most often a download during the build (\"Could not find a version\", \"timed out\", \"Temporary failure in name resolution\"): this server can't reach the package registries (PyPI, npm, Rust crates, Go modules); check its DNS, firewall or proxy, then run ./install.sh again. SMP as it was keeps running."
 fi
-db_move
 step "Starting the containers"
 nonlocal_bind
 running_before=$(dc ps -q --status running 2>/dev/null || true)  # container ids: which ones `up -d` leaves as they are

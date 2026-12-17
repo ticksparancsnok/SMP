@@ -55,18 +55,12 @@ from (PyPI, npm, Rust crates, Go modules); without internet access it stops ther
 
 It only shows the status: update with `./upgrade.sh`. The server asks GitHub when an admin opens the page and keeps the answer for 6 hours (15 minutes after a failed check). With no internet the page says so and the rest works.
 
-**PostgreSQL 19 (from 1.1.3 D).** Up to 1.1.3 C the database was PostgreSQL 17, in the volume
-`<project>_pgdata`. PostgreSQL can't open an older major version's files, so 1.1.3 D keeps the
-database in a new volume, `<project>_dbdata`, and the first `./upgrade.sh` (or `./install.sh`) to it
-copies the database over once, just before the containers start: the old database runs on its own,
-without a network, is dumped into PostgreSQL 19, and every table's rows are compared. SMP is offline
-during the copy (seconds for a school's database). The old volume is left as it was, so
-`./upgrade.sh --rollback` and an upgrade that goes back by itself run the old version on it again;
-delete it once you're sure (`docker volume rm <project>_pgdata`). If the old database is used again
-after the copy (a rollback), the next upgrade copies it again, and first keeps the earlier copy in
-`backups/database-postgres19-before-copy-<time>.smpbackup`. The new database has a new identifier
-(`db-cluster`); `backups/db-cluster-earlier` lists the old one, so the scheduled backups made before
-are still this server's and are pruned as usual, here and on the remote.
+**PostgreSQL 19 only (from 1.1.3 D).** The database is PostgreSQL 19, in the volume
+`<project>_dbdata`. Builds up to 1.1.3 C ran PostgreSQL 17 in `<project>_pgdata`, which this
+version doesn't read, and there is no move in place: `./install.sh` (and so `./upgrade.sh`) stops on
+such an install. With the version that runs it, make a backup (`tools/backup.sh`) and keep it with
+`.env`; remove the old volume (`docker volume rm <project>_pgdata`), run `./install.sh`, then restore
+the backup (`tools/backup.sh --restore`).
 `./install.sh` again first asks GitHub whether a newer version exists. If one does, it
 **stops without rebuilding** (exit status 3) and points to `./upgrade.sh`, so upgrading
 stays a deliberate step; otherwise it checks the configuration and rebuilds what's
