@@ -85,6 +85,7 @@ jobs:
           SMP_DC_PRIMARY_IP=192.0.2.12
           SMP_AD_DOMAIN=school.example
           SMP_AD_NETBIOS=SCHOOL
+          SMP_FILES_VOLUME=smp_files_ci
           EOF
           fail=0
           check() {
@@ -93,11 +94,14 @@ jobs:
               || { echo "::error title=docker compose::$* does not validate"; fail=1; }
           }
           # The overlays are only ever used on top of docker-compose.yml (install.sh: dc_save, dc_save_external);
-          # the replica's file stands alone (install.sh --replica-dc).
+          # the replica's file stands alone (install.sh --replica-dc); docker-compose.files-ext.yml goes on top of any of the
+          # docker-compose.yml sets (tools/files-storage.sh).
           check -f docker-compose.yml                                # no DC, or the DC behind the tunnel only
           check -f docker-compose.yml -f docker-compose.dc-lan.yml   # the DC on the school's LAN
           check -f docker-compose.yml -f docker-compose.ext-dc.yml   # the school's own, external DC
           check -f docker-compose.yml -f docker-compose.ext-dc.yml -f docker-compose.ext-join.yml   # ... and SMP joins PCs to it
           check -f docker-compose.dc-replica.yml                     # a second DC on another host
           check -f docker-compose.yml -f docker-compose.dev-db.yml   # development: the database on 127.0.0.1
+          check -f docker-compose.yml -f docker-compose.files-ext.yml  # users' files on a file server (tools/files-storage.sh)
+          check -f docker-compose.yml -f docker-compose.dc-lan.yml -f docker-compose.files-ext.yml
           exit "$fail"

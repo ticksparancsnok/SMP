@@ -343,28 +343,18 @@ remote_ready() {  # remote_ready -> sets $remote; dies unless a remote, its conf
     mkdir -p "$SCHEDULED"
 }
 
-# EARLIER_CLUSTERS: this server's databases before the current one, one identifier per line (./install.sh writes it
-# when it copies the database to a new PostgreSQL major): their backups are this server's, not another's.
-EARLIER_CLUSTERS=backups/db-cluster-earlier
-# own_cluster CLUSTER_OF_NEWEST CLUSTER: CLUSTER is this server's database (the newest backup's, or an earlier one)
-own_cluster() { [ "$2" = "$1" ] || grep -qxF -- "$2" "$EARLIER_CLUSTERS" 2>/dev/null; }
-
 # remote_kept REMOTE CLUSTER_FILE: sets REMOTE_KEPT to the backups on the remote that are never deleted there, one name
 # per line: the newest REMOTE_KEEP_NEWEST, and those of another database server than CLUSTER_FILE names (db-cluster: a
 # rebuilt server's first runs would otherwise delete the old server's backups, the ones a restore needs), and
 # REMOTE_OTHER to how many of those are another server's, and REMOTE_STAMPS to all backup folders there. Returns 1 when
 # the remote can't be read.
 remote_kept() {
-    local own names hashes other newest_n id
+    local own names hashes other newest_n
     own=$(md5sum <"$2" | cut -d' ' -f1)
-    if [ -s "$EARLIER_CLUSTERS" ]; then
-        while IFS= read -r id; do [ -z "$id" ] || own="$own,$(printf '%s\n' "$id" | md5sum | cut -d' ' -f1)"; done <"$EARLIER_CLUSTERS"
-    fi
     names=$(rclone_run lsf --dirs-only "$1" </dev/null) || return 1
     # (the md5 of each db-cluster file, computed from what it holds: every remote type can do that)
     hashes=$(rclone_run md5sum --download "$1" --include '/*/db-cluster' </dev/null) || return 1
-    other=$(awk -v own="$own" 'BEGIN { n = split(own, o, ","); for (i = 1; i <= n; i++) mine[o[i]] = 1 }
-        !($1 in mine) { sub("/db-cluster$", "", $2); print $2 }' <<<"$hashes" | grep -E '^[0-9]{8}-[0-9]{6}$' || true)
+    other=$(awk -v own="$own" '$1 != own { sub("/db-cluster$", "", $2); print $2 }' <<<"$hashes" | grep -E '^[0-9]{8}-[0-9]{6}$' || true)
     REMOTE_OTHER=$(grep -c . <<<"$other" || true)
     REMOTE_STAMPS=$(sed -n 's|/$||p' <<<"$names" | grep -E '^[0-9]{8}-[0-9]{6}$' || true)
     newest_n=$(keep_count "$(backup_remote_keep_days)")
@@ -557,7 +547,7 @@ prune() {
         [ -n "$d" ] && [ "$d" != "$newest" ] || continue
         ! grep -qxF -- "$d" <<<"$kept" || continue
         c=$(cat "$d/db-cluster" 2>/dev/null || true)
-        if [ -n "$c" ] && ! own_cluster "$cluster" "$c"; then
+        if [ -n "$c" ] && [ "$c" != "$cluster" ]; then
             other=$((other + 1))
             continue
         fi
@@ -737,6 +727,11 @@ restore_backup() {  # restore_backup DIR ASSUME_YES START_DIR
     fi
 
     step "Checking the backup"
+    # On a file server, the share must be there: the restore notes itself in it (smp_files_restored), and the files go
+    # back into it. Checked before the database changes.
+    if [ -n "$(env_get SMP_FILES_STORE_ID)" ]; then
+        smp_files_store_check || die "the users' files are on a file server SMP can't use right now (see above; tools/files-storage.sh status): nothing was changed. Run this again once it is back"
+    fi
     smp_db_verify "$dir/database.smpbackup" || die "nothing was changed"
     if [ $have_dc = yes ]; then smp_dc_verify "$dir/domain.smpbackup" || die "nothing was changed"; fi
     if [ $have_certs = yes ]; then smp_certs_verify "$dir/certificate.smpbackup" || die "nothing was changed"; fi

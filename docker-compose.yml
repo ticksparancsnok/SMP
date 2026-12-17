@@ -83,9 +83,8 @@ services:
     secrets:
       - smp_db_password
     volumes:
-      # PostgreSQL 18 and later keep their files in <major>/docker under this folder. Up to 1.1.3 C it was PostgreSQL
-      # 17 in the volume pgdata: ./install.sh copies that database over once (db_move) and leaves pgdata as it was,
-      # for a rollback; remove it by hand once you're sure (docker volume rm <project>_pgdata).
+      # PostgreSQL 18 and later keep their files in <major>/docker under this folder. (Builds up to 1.1.3 C ran
+      # PostgreSQL 17 in the volume pgdata, which this one doesn't read: install.sh stops on such an install.)
       - dbdata:/var/lib/postgresql
     # Not published on the host: only the server (and the backup tools, through compose)
     # reach it. For development, docker-compose.dev-db.yml publishes it on 127.0.0.1.
@@ -157,6 +156,11 @@ services:
       # My files (cloud folders): the users' own files, also on their own volume. Their limits
       # (per file, per user, per school) are in Settings -> My files.
       SMP_FILES_DIR: /app/data/files
+      # ... or on a file server (tools/files-storage.sh, docker-compose.files-ext.yml): the id its marker must
+      # hold (until the server finds it there, the files answer 503), and its kind and address for Settings.
+      SMP_FILES_STORE_ID: ${SMP_FILES_STORE_ID:-}
+      SMP_FILES_STORE_KIND: ${SMP_FILES_STORE_KIND:-}
+      SMP_FILES_STORE_ADDR: ${SMP_FILES_STORE_ADDR:-}
       # Device tunnel (compose profile "tunnel"): the server hands the `wg` gateway its peer
       # list through this shared volume (peers.json) and reads its status (status.json).
       SMP_WG_SHARED_DIR: /wg-shared

@@ -53,6 +53,7 @@ case "$*" in
     *"smp files-backup keep") tar -x -O -f - | grep -v '^none$' | sort -u ;;
     *"smp files-backup missing") grep -v '^none$' || true ;;
     *"smp files-backup import") tar -t -f - >"$FAKE/imported" ;;
+    *"smp files-store check") if [ -e "$FAKE/store-away" ]; then echo "smp files-store: the marker can't be read" >&2; exit 1; fi ;;
     *"rclone/rclone"*" lsf b2:bucket/smp/files --max-depth 1") [ -d "$FAKE/remote-files" ] ;;
     *"rclone/rclone"*" lsf -R --files-only b2:bucket/smp/files "*) cd "$FAKE/remote-files" && find . -type f | sed 's|^\./||' ;;
     *"rclone/rclone"*" copy b2:bucket/smp /data/.remote-index.part "*)
@@ -337,21 +338,6 @@ def test_old_backups_of_the_same_server_are_pruned(tmp_path):
     assert "of another database server" not in r.stdout
 
 
-def test_backups_of_this_servers_earlier_database_are_pruned(tmp_path):
-    smp, env = folder(tmp_path)
-    # moved to a new PostgreSQL major: install.sh noted the old database's identifier
-    (smp / "backups").mkdir()
-    (smp / "backups" / "db-cluster-earlier").write_text("7300000000000000001\n")
-    before = made(smp, "20260101-030000", "7300000000000000001", 30)
-    other = made(smp, "20260102-030000", "7200000000000000009", 29)  # another server's: still kept
-    for i in range(1, 15):
-        made(smp, f"202612{i:02d}-030000", "7400000000000000002", 14 - i)
-    r = prune(smp, env)
-    assert r.returncode == 0, r.stderr
-    assert not before.exists() and other.exists()
-    assert "1 scheduled backup(s) of another database server" in r.stdout
-
-
 # ---- upgrade.sh: an upgrade that was cut off
 
 MARKER = "backups/.upgrade-in-progress"
@@ -571,28 +557,6 @@ def test_the_remote_keeps_another_servers_backups_and_the_newest_ones(tmp_path):
     # only the folder it emptied is removed, never a kept one nor anything else in the remote folder
     assert [c.rsplit(" ", 1)[1] for c in calls(tmp_path) if " rmdir " in c] == ["b2:bucket/smp/20261101-030000"]
     assert "4 backup(s) of another database server" in r.stdout
-
-
-def test_the_remote_counts_backups_of_this_servers_earlier_database_as_its_own(tmp_path):
-    smp, env = remote_folder(tmp_path)
-    (smp / "backups").mkdir()
-    (smp / "backups" / "db-cluster-earlier").write_text("7300000000000000001\n")
-    newest = made(smp, "20261213-030000", "7400000000000000002", 0)
-    fake = tmp_path / "fake"
-    before = [f"2026110{i}-030000" for i in range(1, 4)]  # this server, before the move: deleted by age
-    other = ["20261001-030000"]  # another server's: kept
-    mine = [f"202612{i:02d}-030000" for i in range(1, 15)]
-    (fake / "remote-dirs").write_text("".join(f"{n}/\n" for n in before + other + mine))
-    md5 = {c: hashlib.md5(f"{c}\n".encode()).hexdigest() for c in ("7300000000000000001", "7400000000000000002", "7200000000000000009")}
-    (fake / "remote-md5").write_text("".join(f"{md5['7300000000000000001']}  {n}/db-cluster\n" for n in before)
-                                     + "".join(f"{md5['7200000000000000009']}  {n}/db-cluster\n" for n in other)
-                                     + "".join(f"{md5['7400000000000000002']}  {n}/db-cluster\n" for n in mine))
-    r = remote_push(smp, env, newest, "no")
-    assert r.returncode == 0, r.stdout + r.stderr
-    [delete] = [c for c in calls(tmp_path) if "rclone/rclone" in c and " delete b2:bucket/smp " in c]
-    assert all(f"/{n}/**" not in delete for n in before)  # not protected: they go by their age
-    assert "--filter - /20261001-030000/**" in delete
-    assert "1 backup(s) of another database server" in r.stdout
 
 
 def test_the_first_backup_of_an_install_deletes_nothing_on_the_remote(tmp_path):
@@ -935,6 +899,37 @@ def test_restore_tells_smp_and_puts_the_files_back(tmp_path):
     got = (tmp_path / "fake" / "imported").read_text().split()
     assert got[0] == "files-index.smpbackup" and got[1:] == [f"aa/{H1}.smpbackup"]
     assert "1 of the users' file contents this backup lists are not in" in r.stdout + r.stderr
+
+
+def test_restore_with_the_files_on_a_file_server_that_is_away_stops_before_anything(tmp_path):
+    smp, env = folder(tmp_path)
+    with (smp / ".env").open("a") as f:
+        f.write("SMP_FILES_STORE_ID=smp-0123456789abcdef01234567\n")
+    (tmp_path / "fake" / "store-away").write_text("")
+    r = restore(smp, env, scheduled_backup(smp), "yes")
+    assert r.returncode == 1
+    assert "the marker can't be read" in r.stderr and "nothing was changed" in r.stderr
+    log = calls(tmp_path)
+    assert not [c for c in log if c.startswith("compose stop")]
+    assert not [c for c in log if "pg_restore" in c]
+
+
+def test_restore_with_the_files_on_a_file_server_checks_it_first(tmp_path):
+    smp, env = folder(tmp_path)
+    with (smp / ".env").open("a") as f:
+        f.write("SMP_FILES_STORE_ID=smp-0123456789abcdef01234567\n")
+    r = restore(smp, env, scheduled_backup(smp), "yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    log = calls(tmp_path)
+    checked = [i for i, c in enumerate(log) if c.endswith("smp files-store check")]
+    assert checked and checked[0] < [i for i, c in enumerate(log) if "pg_restore" in c][0]
+
+
+def test_restore_with_the_files_on_this_server_does_not_check_a_file_server(tmp_path):
+    smp, env = folder(tmp_path)
+    r = restore(smp, env, scheduled_backup(smp), "yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not [c for c in calls(tmp_path) if "files-store" in c]
 
 
 def test_restoring_a_backup_without_files_leaves_them(tmp_path):

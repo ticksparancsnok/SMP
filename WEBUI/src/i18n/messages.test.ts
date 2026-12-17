@@ -23,6 +23,7 @@ const SERVER_KEYS = [
   'code.rooms.name_taken',
   'code.groups.name_taken',
   'code.users.import_group_ambiguous',
+  'code.files.storage_unavailable',
 ]
 
 describe('translations of server keys', () => {
