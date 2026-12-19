@@ -8,7 +8,8 @@ Rules (documented in docs/architecture.md):
   1. Candidate assignments are those targeting the org, the building of the device's
      room, the device's room, the device itself, the user, or any of the user's groups.
   2. An assignment counts only if enabled, inside [starts_at, ends_at) and, when it
-     has a schedule, inside one of the schedule's windows.
+     has a schedule, inside one of the schedule's windows. One "during lessons" counts
+     only while the timetable has a lesson on for it (lesson_matches).
   3. Per kind, the winner is the highest `priority`; ties go to the more specific
      target (device/user > room/group > building > org); remaining ties to the newest.
 
@@ -19,6 +20,7 @@ priority 100 and an ends_at.
 
 import ipaddress
 import uuid
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import datetime, time
 from typing import Any
@@ -30,6 +32,7 @@ from sqlalchemy.orm import contains_eager
 
 from smp.core.context import Ctx, Principal
 from smp.core.db import utcnow
+from smp.core.lessons import LessonOn, lessons_on
 from smp.core.models import (
     Building,
     Device,
@@ -101,6 +104,24 @@ def schedule_active(schedule: Schedule, at: datetime) -> bool:
             if (wd in w["days"] and t >= start) or ((wd - 1) % 7 in w["days"] and t < end):
                 return True
     return False
+
+
+def lesson_matches(
+    a: PolicyAssignment,
+    lessons: Iterable[LessonOn],
+    *,
+    rooms: Collection[uuid.UUID] = (),
+    user_id: uuid.UUID | None = None,
+    user_groups: Collection[uuid.UUID] = (),
+) -> bool:
+    """Is a lesson on that a "during lessons" assignment waits for? A group target: the group has one. A user target:
+    the user teaches one, or a group of theirs has one. Any other target is about computers: one is on in `rooms`
+    (of the class lesson_group_id, when it names one)."""
+    if a.target_type == TargetType.GROUP:
+        return any(x.group_id == a.target_id for x in lessons)
+    if a.target_type == TargetType.USER:
+        return any(x.group_id in user_groups or (user_id is not None and x.teacher_id == user_id) for x in lessons)
+    return any(x.room_id in rooms and a.lesson_group_id in (None, x.group_id) for x in lessons if x.room_id is not None)
 
 
 @dataclass(frozen=True)
@@ -188,12 +209,21 @@ async def effective_policies(
         rows = await db.execute(select(Schedule).where(Schedule.id.in_(schedule_ids)))
         schedules = {s.id: s for s in rows.scalars()}
 
+    lessons = await lessons_on(db, org_id, at) if any(a.during_lessons for a in assignments) else ()
+    user_groups: set[uuid.UUID] = set()
+    if lessons and user_id and any(a.during_lessons and a.target_type == TargetType.USER for a in assignments):
+        user_groups = set(await db.scalars(select(GroupMember.group_id).where(GroupMember.user_id == user_id)))
+
     best: dict[str, EffectivePolicy] = {}
     for a in assignments:
         if a.schedule_id:
             sched = schedules.get(a.schedule_id)
             if sched is None or not schedule_active(sched, at):
                 continue
+        if a.during_lessons and not lesson_matches(
+            a, lessons, rooms=(room_id,) if room_id else (), user_id=user_id, user_groups=user_groups
+        ):
+            continue
         kind = a.policy.kind
         cur = best.get(kind)
         if cur is None or _rank(a) > _rank(cur.assignment):
@@ -297,14 +327,12 @@ def emit_policy_changed(ctx: Ctx, **payload: Any) -> None:
 
 async def remove_assignments_for(ctx: Ctx, target_type: TargetType, target_id: uuid.UUID) -> int:
     """Delete assignments that target an entity being deleted. target_id has no FK
-    (it points at different tables), so the database can't cascade this for us."""
-    result = await ctx.db.execute(
-        delete(PolicyAssignment).where(
-            PolicyAssignment.org_id == ctx.org_id,
-            PolicyAssignment.target_type == target_type,
-            PolicyAssignment.target_id == target_id,
-        )
-    )
+    (it points at different tables), so the database can't cascade this for us. For a
+    group also those that apply only during its lessons, so they are counted too."""
+    about = and_(PolicyAssignment.target_type == target_type, PolicyAssignment.target_id == target_id)
+    if target_type == TargetType.GROUP:
+        about = or_(about, PolicyAssignment.lesson_group_id == target_id)
+    result = await ctx.db.execute(delete(PolicyAssignment).where(PolicyAssignment.org_id == ctx.org_id, about))
     assert isinstance(result, CursorResult)  # what a DELETE statement returns
     return result.rowcount or 0
 

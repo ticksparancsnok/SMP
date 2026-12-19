@@ -159,9 +159,11 @@ class Module:
         its stored value). Raise AppError(422, ...) to refuse. Default: nothing to check."""
 
     async def check_assignment(  # noqa: B027 - optional hook
-        self, db: AsyncSession, org_id: uuid.UUID, kind: str, *, schedule_id: uuid.UUID | None, ends_at: datetime | None
+        self, db: AsyncSession, org_id: uuid.UUID, kind: str, *, schedule_id: uuid.UUID | None, ends_at: datetime | None,
+        during_lessons: bool = False,
     ) -> None:
-        """Called on every module before a policy of `kind` is assigned (with this schedule / end), so a module can
+        """Called on every module before a policy of `kind` is assigned (with this schedule / end, or only
+        during lessons), so a module can
         refuse an assignment that would break another feature: raise AppError(422, ...). Default: nothing."""
 
     async def agent_config(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:

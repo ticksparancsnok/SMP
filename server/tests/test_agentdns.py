@@ -743,7 +743,7 @@ async def test_no_timed_agent_dns_while_computers_join_the_domain(app, admin):
     assert (await admin.delete(f"/api/v1/policy-assignments/{timed.json()['id']}")).status_code == 204
     assert (await assign(agentdns)).status_code == 201  # always on
     assert (await assign(join)).status_code == 201
-    for more in ({"schedule_id": schedule.json()["id"]}, {"ends_at": soon}):
+    for more in ({"schedule_id": schedule.json()["id"]}, {"ends_at": soon}, {"during_lessons": True}):
         r = await assign(agentdns, **more)
         assert r.status_code == 422 and r.json()["code"] == "agentdns.timed_with_domain_join", more
 

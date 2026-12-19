@@ -30,7 +30,7 @@ import { usePage } from '../paging'
 import { dataFitsSchema, extraKeys, isSimpleSchema, schemaDefaults } from '../policySchema'
 import { scheduleActive } from '../schedule'
 import { serverNow } from '../serverClock'
-import { can, canAnywhere, canInBuilding, session } from '../session'
+import { can, canAnywhere, canInBuilding, hasModule, session } from '../session'
 
 const route = useRoute()
 const tab = computed(() => (route.query.tab as string) || 'assignments')
@@ -114,6 +114,7 @@ const schedulePage = usePage(filteredSchedules, { key: 'policies.schedules', res
 // ---------------------------------------------------------------- end pagination
 
 let assignmentsLoaded = false
+let loadedAt = 0 // when the assignments were last asked for
 
 async function load() {
   try {
@@ -130,6 +131,7 @@ async function load() {
 }
 
 async function loadAssignments() {
+  loadedAt = serverNow()
   try {
     assignments.value = await api.get<Assignment[]>('/policy-assignments')
     assignmentsLoaded = true
@@ -148,7 +150,11 @@ onMounted(() => {
   load()
   // Names of the owner buildings (small list, scoped by the server).
   api.get<Building[]>('/buildings').then((b) => (buildings.value = b)).catch(() => {})
-  clock = window.setInterval(() => (now.value = serverNow()), 15_000)
+  clock = window.setInterval(() => {
+    now.value = serverNow()
+    // Only the server knows the timetable: ask again whether the lessons that assignments wait for are on.
+    if (tab.value === 'assignments' && now.value - loadedAt > 60_000 && assignments.value.some((a) => a.during_lessons)) void loadAssignments()
+  }, 15_000)
 })
 onBeforeUnmount(() => window.clearInterval(clock))
 
@@ -163,11 +169,22 @@ const policyById = computed(() => new Map(policies.value.map((p) => [p.id, p])))
 const scheduleById = computed(() => new Map(schedules.value.map((s) => [s.id, s])))
 const policyOf = (id: string) => policyById.value.get(id)
 const scheduleName = (id: string | null | undefined) => (id ? scheduleById.value.get(id)?.name : undefined)
+/** When an assignment applies: its schedule, "during lessons", both, or '–' for always. */
+const whenText = (a: Assignment) =>
+  [
+    scheduleName(a.schedule_id),
+    a.during_lessons &&
+      (a.lesson_group_id ? t('policies.during_lessons_of', { group: a.lesson_group_name ?? '?' }) : t('policies.during_lessons')),
+  ]
+    .filter(Boolean)
+    .join(' + ') || '–'
 
-/** The same rule as the server (smp/core/policy.py): enabled, within its period, and inside a window of its schedule. */
+/** The same rule as the server (smp/core/policy.py): enabled, within its period, inside a window of its schedule, and
+ *  a lesson on when it applies only during lessons (the server says so: lesson_on). */
 function isActiveNow(a: Assignment): boolean {
   const at = now.value
   if (!a.enabled || (a.starts_at && Date.parse(a.starts_at) > at) || (a.ends_at && Date.parse(a.ends_at) <= at)) return false
+  if (a.during_lessons && !a.lesson_on) return false
   if (!a.schedule_id) return true
   const s = scheduleById.value.get(a.schedule_id)
   return !!s && scheduleActive(s, at)
@@ -362,11 +379,15 @@ const aForm = reactive({
   target_type: 'room' as TargetType,
   target_id: '',
   schedule_id: '',
+  during_lessons: false,
+  lesson_group_id: '',
   priority: 0,
   starts_at: '',
   ends_at: '',
   label: '',
 })
+/** One class's lessons can be picked for computers; a group or a user target is about their own lessons anyway. */
+const lessonGroupApplies = computed(() => aForm.during_lessons && aForm.target_type !== 'group' && aForm.target_type !== 'user')
 const aError = ref('')
 /** Per-kind note by the priority field (policies.assign_help.<kind>): priority beats specificity. */
 const assignHelp = computed(() => tOr(`policies.assign_help.${policyOf(aForm.policy_id)?.kind ?? ''}`, ''))
@@ -431,6 +452,8 @@ async function openAssign() {
     target_type: can('core.policies.assign') ? 'org' : 'room',
     target_id: '',
     schedule_id: '',
+    during_lessons: false,
+    lesson_group_id: '',
     priority: 0,
     starts_at: '',
     ends_at: '',
@@ -462,6 +485,8 @@ async function saveAssign() {
       target_type: aForm.target_type,
       target_id: aForm.target_type === 'org' ? null : aForm.target_id || null,
       schedule_id: aForm.schedule_id || null,
+      during_lessons: aForm.during_lessons,
+      lesson_group_id: (lessonGroupApplies.value && aForm.lesson_group_id) || null,
       priority: aForm.priority,
       starts_at: fromLocalInput(aForm.starts_at),
       ends_at: fromLocalInput(aForm.ends_at),
@@ -531,7 +556,7 @@ async function saveAssign() {
                 :title="t('policies.target_not_applied_hint')"
               >{{ t('policies.target_not_applied') }}</span>
             </td>
-            <td :data-label="t('policies.schedule')">{{ scheduleName(a.schedule_id) ?? '–' }}</td>
+            <td :data-label="t('policies.schedule')">{{ whenText(a) }}</td>
             <td :data-label="t('policies.priority')">{{ a.priority }}</td>
             <td class="small nowrap" :data-label="t('policies.period')">{{ fmtDate(a.starts_at) }} → {{ fmtDate(a.ends_at) }}</td>
             <td :data-label="t('common.status')">
@@ -799,6 +824,14 @@ async function saveAssign() {
           <input id="pol-f11" v-model.number="aForm.priority" type="number" min="-1000" max="1000" />
           <span v-if="assignHelp" class="muted small">{{ assignHelp }}</span>
         </div>
+      </div>
+      <div v-if="hasModule('timetable')" class="field">
+        <label class="check"><input id="pol-f15" v-model="aForm.during_lessons" type="checkbox" /> {{ t('policies.only_during_lessons') }}</label>
+        <span class="muted small">{{ t('policies.only_during_lessons.help') }}</span>
+        <select v-if="lessonGroupApplies" id="pol-f16" v-model="aForm.lesson_group_id" :aria-label="t('policies.lessons_of')">
+          <option value="">{{ t('policies.any_class') }}</option>
+          <option v-for="g in groups" :key="g.id" :value="g.id">{{ groupLabel.get(g.id) ?? g.name }}</option>
+        </select>
       </div>
       <div class="row">
         <div class="field">
