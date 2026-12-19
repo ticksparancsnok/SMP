@@ -16,7 +16,8 @@ speak about the same Device / Room / User / Group / Policy / Schedule.
      ├── Policy (kind = module name, data validated by that module's schema;
      │           optional owner building, NULL = school-wide)
      │    └──< PolicyAssignment ──> target (org | building | room | group | device | user)
-     │                          └──> Schedule (optional time windows)
+     │                          ├──> Schedule (optional time windows)
+     │                          └──> Group (optional: only during this class's lessons)
      ├── ModuleSetting (per-org settings for each module)
      ├── ApiToken / AuthSession                (machine + browser credentials)
      └── AuditLog                              (append-only; building_ids = who may see it)
@@ -384,8 +385,8 @@ class TargetType(enum.StrEnum):
 
 
 class PolicyAssignment(UUIDPk, Timestamps, OrgScoped, Base):
-    """Applies a policy to a target, optionally only during a schedule and/or a fixed
-    time range. "Exam mode" for a room = dns assignments with the same label, a high
+    """Applies a policy to a target, optionally only during a schedule, during lessons
+    (the timetable module) and/or in a fixed time range. "Exam mode" for a room = dns assignments with the same label, a high
     priority and an ends_at; they are deleted one day after the ends_at."""
 
     __tablename__ = "policy_assignments"
@@ -395,6 +396,10 @@ class PolicyAssignment(UUIDPk, Timestamps, OrgScoped, Base):
     target_type: Mapped[str] = mapped_column(String(16))
     target_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)  # NULL when target_type == org
     schedule_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("schedules.id", ondelete="SET NULL"))
+    # Only while a lesson is on in the computer's room, per the timetable (for a group or user target: while they have
+    # one); lesson_group_id: only a lesson of this class. Never SET NULL, that would widen it to every class.
+    during_lessons: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    lesson_group_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("groups.id", ondelete="CASCADE"))
     priority: Mapped[int] = mapped_column(Integer, default=0)
     starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

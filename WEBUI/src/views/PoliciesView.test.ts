@@ -15,6 +15,7 @@ vi.mock('../session', () => ({
   can: () => true,
   canAnywhere: () => true,
   canInBuilding: () => true,
+  hasModule: () => true,
 }))
 vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }), RouterLink: { template: '<a><slot /></a>' } }))
 
@@ -61,6 +62,28 @@ describe('PoliciesView "In effect"', () => {
     vi.setSystemTime(Date.parse('2026-12-14T21:00:00Z')) // 22:00 at night: no lesson
     await vi.advanceTimersByTimeAsync(15_000)
     expect(badges(wrapper)).toEqual([t('policies.inactive'), t('policies.inactive')])
+    wrapper.unmount()
+  })
+
+  it('asks the server about lessons, for what applies only during them', async () => {
+    let lesson_on = true
+    api.get.mockImplementation((path: string) =>
+      Promise.resolve(
+        path === '/policies'
+          ? [policy]
+          : path === '/policy-assignments'
+            ? [{ ...base, id: 'a1', schedule_id: null, during_lessons: true, lesson_group_id: 'g1', lesson_group_name: '9.A', lesson_on }]
+            : [],
+      ),
+    )
+    const wrapper = mount(PoliciesView, { global: { stubs: { Modal: true, Pager: true, RemotePicker: true, SchemaForm: true } } })
+    await flushPromises()
+    expect(badges(wrapper)).toEqual([t('policies.in_effect')])
+    expect(wrapper.text()).toContain(t('policies.during_lessons_of', { group: '9.A' }))
+
+    lesson_on = false // the lesson ended
+    await vi.advanceTimersByTimeAsync(90_000)
+    expect(badges(wrapper)).toEqual([t('policies.inactive')])
     wrapper.unmount()
   })
 })

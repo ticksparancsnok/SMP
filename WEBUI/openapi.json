@@ -7,7 +7,7 @@
    "name": "AGPL-3.0-or-later",
    "identifier": "AGPL-3.0-or-later"
   },
-  "version": "1.1.5"
+  "version": "1.1.6 A"
  },
  "paths": {
   "/api/v1/auth/login": {
@@ -5344,6 +5344,504 @@
     }
    }
   },
+  "/api/v1/timetable/week": {
+   "get": {
+    "tags": [
+     "timetable"
+    ],
+    "summary": "Week",
+    "description": "The week `day` is in, as its lessons are held: A/B weeks, days without school and the changes of single dates\napplied. With a room or a teacher: also the lessons that only a change brings there, or takes away.",
+    "operationId": "week_api_v1_timetable_week_get",
+    "parameters": [
+     {
+      "name": "day",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "date",
+       "title": "Day"
+      }
+     },
+     {
+      "name": "group_id",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string",
+         "format": "uuid"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Group Id"
+      }
+     },
+     {
+      "name": "room_id",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string",
+         "format": "uuid"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Room Id"
+      }
+     },
+     {
+      "name": "teacher_id",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string",
+         "format": "uuid"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Teacher Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TimetableWeekOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/timetable/lessons": {
+   "post": {
+    "tags": [
+     "timetable"
+    ],
+    "summary": "Create Lesson",
+    "operationId": "create_lesson_api_v1_timetable_lessons_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LessonIn"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LessonSavedOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/timetable/lessons/{lesson_id}": {
+   "put": {
+    "tags": [
+     "timetable"
+    ],
+    "summary": "Replace Lesson",
+    "operationId": "replace_lesson_api_v1_timetable_lessons__lesson_id__put",
+    "parameters": [
+     {
+      "name": "lesson_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Lesson Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LessonIn"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LessonSavedOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   },
+   "delete": {
+    "tags": [
+     "timetable"
+    ],
+    "summary": "Delete Lesson",
+    "operationId": "delete_lesson_api_v1_timetable_lessons__lesson_id__delete",
+    "parameters": [
+     {
+      "name": "lesson_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Lesson Id"
+      }
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "Successful Response"
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/timetable/lessons/{lesson_id}/changes/{day}": {
+   "put": {
+    "tags": [
+     "timetable"
+    ],
+    "summary": "Set Change",
+    "description": "Cancel the lesson on this date, or hold it in another room or with a substitute teacher.",
+    "operationId": "set_change_api_v1_timetable_lessons__lesson_id__changes__day__put",
+    "parameters": [
+     {
+      "name": "lesson_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Lesson Id"
+      }
+     },
+     {
+      "name": "day",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "date",
+       "title": "Day"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LessonChangeIn"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HeldLessonOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   },
+   "delete": {
+    "tags": [
+     "timetable"
+    ],
+    "summary": "Delete Change",
+    "description": "Back to the weekly timetable on this date.",
+    "operationId": "delete_change_api_v1_timetable_lessons__lesson_id__changes__day__delete",
+    "parameters": [
+     {
+      "name": "lesson_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Lesson Id"
+      }
+     },
+     {
+      "name": "day",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "date",
+       "title": "Day"
+      }
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "Successful Response"
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/timetable/bells": {
+   "get": {
+    "tags": [
+     "timetable"
+    ],
+    "summary": "Get Bells",
+    "description": "The periods of the bell plan, in order; none: the school has no plan, lessons have any times.",
+    "operationId": "get_bells_api_v1_timetable_bells_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "$ref": "#/components/schemas/BellPeriod"
+         },
+         "type": "array",
+         "title": "Response Get Bells Api V1 Timetable Bells Get"
+        }
+       }
+      }
+     }
+    }
+   },
+   "put": {
+    "tags": [
+     "timetable"
+    ],
+    "summary": "Replace Bells",
+    "description": "Replace the bell plan and move every lesson to it: a lesson keeps its periods when their times change. Refused\nwhile a lesson is outside every period.",
+    "operationId": "replace_bells_api_v1_timetable_bells_put",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/BellsIn"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/BellsSavedOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/timetable/days-off": {
+   "get": {
+    "tags": [
+     "timetable"
+    ],
+    "summary": "List Days Off",
+    "operationId": "list_days_off_api_v1_timetable_days_off_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "$ref": "#/components/schemas/DayOffOut"
+         },
+         "type": "array",
+         "title": "Response List Days Off Api V1 Timetable Days Off Get"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "tags": [
+     "timetable"
+    ],
+    "summary": "Create Day Off",
+    "operationId": "create_day_off_api_v1_timetable_days_off_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/DayOffIn"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "201": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DayOffOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/timetable/days-off/{day_off_id}": {
+   "delete": {
+    "tags": [
+     "timetable"
+    ],
+    "summary": "Delete Day Off",
+    "operationId": "delete_day_off_api_v1_timetable_days_off__day_off_id__delete",
+    "parameters": [
+     {
+      "name": "day_off_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Day Off Id"
+      }
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "Successful Response"
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/v1/software/uploads": {
    "post": {
     "tags": [
@@ -6675,6 +7173,23 @@
       ],
       "title": "Schedule Id"
      },
+     "during_lessons": {
+      "type": "boolean",
+      "title": "During Lessons",
+      "default": false
+     },
+     "lesson_group_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Lesson Group Id"
+     },
      "priority": {
       "type": "integer",
       "maximum": 1000.0,
@@ -6765,6 +7280,22 @@
       ],
       "title": "Schedule Id"
      },
+     "during_lessons": {
+      "type": "boolean",
+      "title": "During Lessons"
+     },
+     "lesson_group_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Lesson Group Id"
+     },
      "priority": {
       "type": "integer",
       "title": "Priority"
@@ -6823,6 +7354,28 @@
        }
       ],
       "title": "Target Name"
+     },
+     "lesson_group_name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Lesson Group Name"
+     },
+     "lesson_on": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Lesson On"
      }
     },
     "type": "object",
@@ -6832,6 +7385,8 @@
      "target_type",
      "target_id",
      "schedule_id",
+     "during_lessons",
+     "lesson_group_id",
      "priority",
      "starts_at",
      "ends_at",
@@ -6981,6 +7536,89 @@
     "title": "AutoValueOut",
     "description": "What a tunnel setting is while it is empty, and where that comes from."
    },
+   "BellPeriod": {
+    "properties": {
+     "number": {
+      "type": "integer",
+      "maximum": 20.0,
+      "minimum": 0.0,
+      "title": "Number"
+     },
+     "start_time": {
+      "type": "string",
+      "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+      "title": "Start Time"
+     },
+     "end_time": {
+      "type": "string",
+      "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+      "title": "End Time"
+     }
+    },
+    "type": "object",
+    "required": [
+     "number",
+     "start_time",
+     "end_time"
+    ],
+    "title": "BellPeriod",
+    "description": "One period of the bell plan."
+   },
+   "BellsIn": {
+    "properties": {
+     "bells": {
+      "items": {
+       "$ref": "#/components/schemas/BellPeriod"
+      },
+      "type": "array",
+      "maxItems": 21,
+      "title": "Bells"
+     },
+     "dry_run": {
+      "type": "boolean",
+      "title": "Dry Run",
+      "default": false
+     }
+    },
+    "type": "object",
+    "required": [
+     "bells"
+    ],
+    "title": "BellsIn",
+    "description": "The whole bell plan; an empty one removes it. dry_run: only say what would happen to the lessons."
+   },
+   "BellsSavedOut": {
+    "properties": {
+     "bells": {
+      "items": {
+       "$ref": "#/components/schemas/BellPeriod"
+      },
+      "type": "array",
+      "title": "Bells"
+     },
+     "moved": {
+      "items": {
+       "$ref": "#/components/schemas/LessonMovedOut"
+      },
+      "type": "array",
+      "title": "Moved"
+     },
+     "unplaced": {
+      "items": {
+       "$ref": "#/components/schemas/LessonOut"
+      },
+      "type": "array",
+      "title": "Unplaced"
+     }
+    },
+    "type": "object",
+    "required": [
+     "bells",
+     "moved",
+     "unplaced"
+    ],
+    "title": "BellsSavedOut"
+   },
    "BuildingIn": {
     "properties": {
      "name": {
@@ -7062,6 +7700,64 @@
     "type": "object",
     "title": "BuildingUpdate",
     "description": "Only what is sent changes."
+   },
+   "DayOffIn": {
+    "properties": {
+     "name": {
+      "type": "string",
+      "maxLength": 50,
+      "minLength": 1,
+      "title": "Name"
+     },
+     "first_day": {
+      "type": "string",
+      "format": "date",
+      "title": "First Day"
+     },
+     "last_day": {
+      "type": "string",
+      "format": "date",
+      "title": "Last Day"
+     }
+    },
+    "type": "object",
+    "required": [
+     "name",
+     "first_day",
+     "last_day"
+    ],
+    "title": "DayOffIn"
+   },
+   "DayOffOut": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "name": {
+      "type": "string",
+      "title": "Name"
+     },
+     "first_day": {
+      "type": "string",
+      "format": "date",
+      "title": "First Day"
+     },
+     "last_day": {
+      "type": "string",
+      "format": "date",
+      "title": "Last Day"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "name",
+     "first_day",
+     "last_day"
+    ],
+    "title": "DayOffOut"
    },
    "DcOut": {
     "properties": {
@@ -8759,6 +9455,90 @@
     ],
     "title": "HeartbeatOut"
    },
+   "HeldLessonOut": {
+    "properties": {
+     "day": {
+      "type": "string",
+      "format": "date",
+      "title": "Day"
+     },
+     "cancelled": {
+      "type": "boolean",
+      "title": "Cancelled"
+     },
+     "changed": {
+      "type": "boolean",
+      "title": "Changed"
+     },
+     "note": {
+      "type": "string",
+      "title": "Note"
+     },
+     "room_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Room Id"
+     },
+     "room_name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Room Name"
+     },
+     "teacher_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Teacher Id"
+     },
+     "teacher_name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Teacher Name"
+     },
+     "lesson": {
+      "$ref": "#/components/schemas/LessonOut"
+     }
+    },
+    "type": "object",
+    "required": [
+     "day",
+     "cancelled",
+     "changed",
+     "note",
+     "room_id",
+     "room_name",
+     "teacher_id",
+     "teacher_name",
+     "lesson"
+    ],
+    "title": "HeldLessonOut",
+    "description": "A lesson on one date, as it is held: with the change of that date, if any, applied to the room and teacher."
+   },
    "ImportBatchOut": {
     "properties": {
      "addedBy": {
@@ -9294,6 +10074,301 @@
     },
     "type": "object",
     "title": "LayoutModel"
+   },
+   "LessonChangeIn": {
+    "properties": {
+     "cancelled": {
+      "type": "boolean",
+      "title": "Cancelled",
+      "default": false
+     },
+     "room_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Room Id"
+     },
+     "teacher_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Teacher Id"
+     },
+     "note": {
+      "type": "string",
+      "maxLength": 200,
+      "title": "Note",
+      "default": ""
+     }
+    },
+    "type": "object",
+    "title": "LessonChangeIn",
+    "description": "What is different on this date; a room or teacher left out (or null) is the usual one."
+   },
+   "LessonIn": {
+    "properties": {
+     "group_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Group Id"
+     },
+     "subject": {
+      "type": "string",
+      "maxLength": 50,
+      "minLength": 1,
+      "title": "Subject"
+     },
+     "teacher_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Teacher Id"
+     },
+     "room_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Room Id"
+     },
+     "weekday": {
+      "type": "integer",
+      "maximum": 6.0,
+      "minimum": 0.0,
+      "title": "Weekday"
+     },
+     "week": {
+      "type": "string",
+      "enum": [
+       "every",
+       "A",
+       "B"
+      ],
+      "title": "Week",
+      "default": "every"
+     },
+     "start_time": {
+      "type": "string",
+      "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+      "title": "Start Time"
+     },
+     "end_time": {
+      "type": "string",
+      "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+      "title": "End Time"
+     }
+    },
+    "type": "object",
+    "required": [
+     "group_id",
+     "subject",
+     "weekday",
+     "start_time",
+     "end_time"
+    ],
+    "title": "LessonIn"
+   },
+   "LessonMovedOut": {
+    "properties": {
+     "lesson": {
+      "$ref": "#/components/schemas/LessonOut"
+     },
+     "start_time": {
+      "type": "string",
+      "title": "Start Time"
+     },
+     "end_time": {
+      "type": "string",
+      "title": "End Time"
+     }
+    },
+    "type": "object",
+    "required": [
+     "lesson",
+     "start_time",
+     "end_time"
+    ],
+    "title": "LessonMovedOut",
+    "description": "A lesson (with its old times) that gets new times from the bell plan."
+   },
+   "LessonOut": {
+    "properties": {
+     "id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Id"
+     },
+     "group_id": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Group Id"
+     },
+     "group_name": {
+      "type": "string",
+      "title": "Group Name"
+     },
+     "subject": {
+      "type": "string",
+      "title": "Subject"
+     },
+     "teacher_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Teacher Id"
+     },
+     "teacher_name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Teacher Name"
+     },
+     "room_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "format": "uuid"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Room Id"
+     },
+     "room_name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Room Name"
+     },
+     "weekday": {
+      "type": "integer",
+      "title": "Weekday"
+     },
+     "week": {
+      "type": "string",
+      "enum": [
+       "every",
+       "A",
+       "B"
+      ],
+      "title": "Week"
+     },
+     "start_time": {
+      "type": "string",
+      "title": "Start Time"
+     },
+     "end_time": {
+      "type": "string",
+      "title": "End Time"
+     },
+     "can_write": {
+      "type": "boolean",
+      "title": "Can Write"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "group_id",
+     "group_name",
+     "subject",
+     "teacher_id",
+     "teacher_name",
+     "room_id",
+     "room_name",
+     "weekday",
+     "week",
+     "start_time",
+     "end_time",
+     "can_write"
+    ],
+    "title": "LessonOut"
+   },
+   "LessonOverlapOut": {
+    "properties": {
+     "same": {
+      "items": {
+       "type": "string",
+       "enum": [
+        "room",
+        "teacher",
+        "group"
+       ]
+      },
+      "type": "array",
+      "title": "Same"
+     },
+     "lesson": {
+      "$ref": "#/components/schemas/LessonOut"
+     }
+    },
+    "type": "object",
+    "required": [
+     "same",
+     "lesson"
+    ],
+    "title": "LessonOverlapOut",
+    "description": "Another lesson at the same time with the same room, teacher or class (allowed: classes split and join)."
+   },
+   "LessonSavedOut": {
+    "properties": {
+     "lesson": {
+      "$ref": "#/components/schemas/LessonOut"
+     },
+     "overlaps": {
+      "items": {
+       "$ref": "#/components/schemas/LessonOverlapOut"
+      },
+      "type": "array",
+      "title": "Overlaps"
+     }
+    },
+    "type": "object",
+    "required": [
+     "lesson",
+     "overlaps"
+    ],
+    "title": "LessonSavedOut"
    },
    "LinkIn": {
     "properties": {
@@ -12286,6 +13361,65 @@
      "user"
     ],
     "title": "TargetType"
+   },
+   "TimetableDay": {
+    "properties": {
+     "day": {
+      "type": "string",
+      "format": "date",
+      "title": "Day"
+     },
+     "off": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Off"
+     }
+    },
+    "type": "object",
+    "required": [
+     "day",
+     "off"
+    ],
+    "title": "TimetableDay"
+   },
+   "TimetableWeekOut": {
+    "properties": {
+     "letter": {
+      "type": "string",
+      "enum": [
+       "A",
+       "B"
+      ],
+      "title": "Letter"
+     },
+     "days": {
+      "items": {
+       "$ref": "#/components/schemas/TimetableDay"
+      },
+      "type": "array",
+      "title": "Days"
+     },
+     "entries": {
+      "items": {
+       "$ref": "#/components/schemas/HeldLessonOut"
+      },
+      "type": "array",
+      "title": "Entries"
+     }
+    },
+    "type": "object",
+    "required": [
+     "letter",
+     "days",
+     "entries"
+    ],
+    "title": "TimetableWeekOut"
    },
    "TokenCreated": {
     "properties": {

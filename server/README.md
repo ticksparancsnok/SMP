@@ -54,6 +54,7 @@ smp/
     dns/            DNS blocklist/allowlist, synced to the Go sinkhole
     agent/          PC agents: join requests, approval, signed heartbeats (long poll)
     classroom/      monitoring: who watches which room, screen frames (memory only), seating plans
+    timetable/      lessons of the classes; policies can apply only during them
     software/       software deployment: installer uploads, packages, assignments, PCs' install states
     tunnel/         device tunnel: the WireGuard gateway's peers, endpoints and allow list
     agentdns/       Agent DNS: the PC's own resolver sends lookups to the sinkhole (LAN, tunnel or DoH)

@@ -83,6 +83,9 @@ async def real_objects(app, admin) -> dict[str, str]:
     (request,) = [r for r in (await admin.get("/api/v1/agent/join-requests")).json() if r["hostname"] == "SWEEP-PC2"]
     entry = await made("/api/v1/dns/blocklist", {"domain": "sweep-blocked.example", "reason": "x"})
     link = await made("/api/v1/shortlinks/links", {"target_url": "https://example.org", "code": "sweep1"})
+    lesson = (await made("/api/v1/timetable/lessons", {"group_id": group["id"], "subject": "Sweep", "weekday": 0,
+                                                       "start_time": "08:00", "end_time": "08:45"}))["lesson"]
+    day_off = await made("/api/v1/timetable/days-off", {"name": "Sweep", "first_day": "2026-09-01", "last_day": "2026-09-01"})
     token = await made("/api/v1/tokens", {"name": "sweep", "permissions": ["core.devices.read"]})
     ids = {
         "building_id": building["id"], "room_id": room["id"], "group_id": group["id"], "user_id": user["id"], "policy_id": policy["id"],
@@ -90,6 +93,7 @@ async def real_objects(app, admin) -> dict[str, str]:
         "request_id": request["id"], "entry_id": _id(entry), "link_id": _id(link), "token_id": _id(token),
         "code": link.get("code", "sweep1"), "job_id": "0" * 32, "name": "core",
         "file_name": "smp-agent.exe", "domain": "sweep-blocked.example",
+        "lesson_id": lesson["id"], "day_off_id": day_off["id"], "day": "2026-08-31",
     }
     assert all(ids.values()), ids
     return ids

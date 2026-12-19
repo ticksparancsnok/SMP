@@ -11,13 +11,18 @@ from pydantic import BaseModel, Field, IPvAnyAddress, ValidationError, field_val
 from sqlalchemy import ColumnElement, case, func, or_, select
 
 from smp.core.api import ORMModel
+from smp.core.api.users import group_visible
 from smp.core.context import Ctx, get_ctx, require
+from smp.core.db import utcnow
 from smp.core.errors import AppError
 from smp.core.inputs import FreeText, Name, UtcDatetime, check_timezone, not_null, zone_name
+from smp.core.lessons import MODULE as TIMETABLE
+from smp.core.lessons import lessons_on
 from smp.core.models import (
     Building,
     Device,
     Group,
+    GroupMember,
     Policy,
     PolicyAssignment,
     Room,
@@ -32,6 +37,7 @@ from smp.core.policy import (
     effective_policies,
     emit_policy_changed,
     group_within,
+    lesson_matches,
     resolve_ip,
     user_within,
     validate_windows,
@@ -105,6 +111,10 @@ class AssignmentIn(BaseModel):
     target_type: TargetType
     target_id: uuid.UUID | None = None
     schedule_id: uuid.UUID | None = None
+    # Only while the timetable has a lesson on in the computer's room (a group or user target: while they have one),
+    # and with lesson_group_id only a lesson of that class: such a policy follows the class from room to room.
+    during_lessons: bool = False
+    lesson_group_id: uuid.UUID | None = None
     priority: int = Field(0, ge=-1000, le=1000)
     starts_at: UtcDatetime | None = None
     ends_at: UtcDatetime | None = None
@@ -117,6 +127,10 @@ class AssignmentIn(BaseModel):
             raise ValueError("target_id is required unless target_type is 'org' (and must be empty then)")
         if self.starts_at and self.ends_at and self.ends_at <= self.starts_at:
             raise ValueError("ends_at must be after starts_at")
+        if self.lesson_group_id and not self.during_lessons:
+            raise ValueError("lesson_group_id needs during_lessons")
+        if self.lesson_group_id and self.target_type in (TargetType.GROUP, TargetType.USER):
+            raise ValueError("lesson_group_id is for targets with computers, not for a group or a user")
         return self
 
 
@@ -126,6 +140,8 @@ class AssignmentOut(ORMModel):
     target_type: str
     target_id: uuid.UUID | None
     schedule_id: uuid.UUID | None
+    during_lessons: bool
+    lesson_group_id: uuid.UUID | None
     priority: int
     starts_at: datetime | None
     ends_at: datetime | None
@@ -135,6 +151,9 @@ class AssignmentOut(ORMModel):
     # Display name of the target (room/group name, hostname, "Name (username)"); None
     # for the whole school or when the target no longer exists. Filled by the list.
     target_name: str | None = None
+    lesson_group_name: str | None = None  # likewise
+    # during_lessons: is such a lesson on right now (for a building or the school: in any of its rooms)? Else None.
+    lesson_on: bool | None = None
 
 
 # --------------------------------------------------------------------------- policies
@@ -464,10 +483,46 @@ async def list_assignments(
         stmt = stmt.where(PolicyAssignment.target_id == target_id)
     rows = list((await ctx.db.execute(stmt)).scalars())
     names = await _target_names(ctx, rows)
+    on = await _lesson_on(ctx, [a for a in rows if a.during_lessons])
     return [
-        AssignmentOut.model_validate(a).model_copy(update={"target_name": names.get((a.target_type, a.target_id))})
+        AssignmentOut.model_validate(a).model_copy(update={
+            "target_name": names.get((a.target_type, a.target_id)),
+            "lesson_group_name": names.get((TargetType.GROUP.value, a.lesson_group_id)),
+            "lesson_on": on.get(a.id),
+        })
         for a in rows
     ]
+
+
+async def _lesson_on(ctx: Ctx, rows: list[PolicyAssignment]) -> dict[uuid.UUID, bool]:
+    """For each "during lessons" assignment: is a lesson it waits for on right now, somewhere in its target?"""
+    if not rows:
+        return {}
+    lessons = await lessons_on(ctx.db, ctx.org_id, utcnow())
+    if not lessons:
+        return dict.fromkeys((a.id for a in rows), False)
+    targets = {tt: {a.target_id for a in rows if a.target_type == tt} for tt in TargetType}
+    in_use = {x.room_id for x in lessons if x.room_id is not None}
+    building_of = {r: b for r, b in await ctx.db.execute(select(Room.id, Room.building_id).where(Room.id.in_(in_use)))}
+    devices = await ctx.db.execute(select(Device.id, Device.room_id).where(Device.id.in_(targets[TargetType.DEVICE])))
+    room_of: dict[uuid.UUID | None, uuid.UUID | None] = {d: r for d, r in devices}
+    groups_of: dict[uuid.UUID | None, set[uuid.UUID]] = {}
+    for u, g in await ctx.db.execute(
+        select(GroupMember.user_id, GroupMember.group_id).where(GroupMember.user_id.in_(targets[TargetType.USER]))
+    ):
+        groups_of.setdefault(u, set()).add(g)
+
+    def rooms(a: PolicyAssignment) -> set[uuid.UUID]:
+        if a.target_type == TargetType.ORG:
+            return in_use
+        if a.target_type == TargetType.BUILDING:
+            return {r for r in in_use if building_of.get(r) == a.target_id}
+        room = a.target_id if a.target_type == TargetType.ROOM else room_of.get(a.target_id)
+        return {room} if room else set()
+
+    return {
+        a.id: lesson_matches(a, lessons, rooms=rooms(a), user_id=a.target_id, user_groups=groups_of.get(a.target_id, ())) for a in rows
+    }
 
 
 async def _target_names(ctx: Ctx, rows: list[PolicyAssignment]) -> dict[tuple[str, uuid.UUID | None], str]:
@@ -478,6 +533,8 @@ async def _target_names(ctx: Ctx, rows: list[PolicyAssignment]) -> dict[tuple[st
     for a in rows:
         if a.target_id is not None and a.target_type != TargetType.ORG:
             wanted.setdefault(TargetType(a.target_type), set()).add(a.target_id)
+        if a.lesson_group_id is not None:
+            wanted.setdefault(TargetType.GROUP, set()).add(a.lesson_group_id)
     p = ctx.principal
     assert p is not None
     names: dict[tuple[str, uuid.UUID | None], str] = {}
@@ -543,8 +600,13 @@ async def create_assignment(body: AssignmentIn, ctx: Ctx = Depends(_assigner)):
             f"{policy.kind} policies apply to computers: assign them to the school, a building, a room or a computer, "
             f"not to a {body.target_type.value}", kind=policy.kind, target_type=body.target_type.value,
         )
+    if body.during_lessons:
+        await _require_kind_on(ctx, TIMETABLE)
+    if body.lesson_group_id and not group_visible(ctx.principal, await ctx.get(Group, body.lesson_group_id)):
+        raise AppError(status.HTTP_404_NOT_FOUND, "not_found", "Group not found", entity="Group")
     for module in ctx.registry:  # e.g. agentdns refuses a schedule while computers join the domain
-        await module.check_assignment(ctx.db, ctx.org_id, policy.kind, schedule_id=body.schedule_id, ends_at=body.ends_at)
+        await module.check_assignment(ctx.db, ctx.org_id, policy.kind, schedule_id=body.schedule_id, ends_at=body.ends_at,
+                                      during_lessons=body.during_lessons)
     assert ctx.principal is not None
     a = PolicyAssignment(org_id=ctx.org_id, created_by=ctx.principal.id, **body.model_dump())
     ctx.db.add(a)
