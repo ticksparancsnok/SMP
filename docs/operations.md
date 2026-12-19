@@ -104,6 +104,16 @@ so must `postgres` in `docker-compose.yml` and `.github/workflows/server.yml`, a
 `git ls-remote --tags https://github.com/<owner>/<action>` gives the commit of the new tag; keep the tag
 as a comment after the SHA. An install picks the new images up at its next upgrade.
 
+**The exception: `frpc` updates itself.** It must fit the `frps` on the VPS, which isn't part of SMP, so with the frp
+route both follow frp's releases every night ([frps-vps.md](frps-vps.md), "Automatic updates"). `tools/frpc-update.sh`
+(a timer like the backups' one; `./install.sh` installs it, `./uninstall.sh` removes it) takes a release once it is
+`SMP_FRPC_UPDATE_MIN_AGE_DAYS` days old (default 3), writes the image with its digest into `.env` as `SMP_FRPC_IMAGE`,
+and restarts only `frpc`. If the route isn't back in 2 minutes, it restores the version before. It does nothing while a
+backup or an upgrade runs. An upgrade of SMP that brings the same or a newer `frpc` removes `SMP_FRPC_IMAGE` again.
+To switch it off, set `SMP_FRPC_UPDATE=off` in `.env` (it works at once; `./install.sh --local` also removes the
+timer). To go back to the `frpc` that came with SMP, switch it off, delete the `SMP_FRPC_IMAGE` line, and run
+`docker compose up -d frpc`. A `SMP_FRPC_IMAGE` that isn't one of frp's own images is left alone.
+
 **Upgrading to 1.1.2: sign-ins and usernames.** Nobody is signed out by the upgrade: the session cookie got a new
 name (`__Host-smp_session`), and the sessions open at the upgrade keep working with the old one until they end (at
 most `SMP_SESSION_TTL_HOURS`, 12 hours). Usernames no longer differ by case (as in the domain); if a school already

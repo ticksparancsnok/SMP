@@ -1601,6 +1601,10 @@ if [ -f tools/preflight.sh ]; then
         warn "since the last build can't be built without them (check this server's DNS, firewall or proxy)."
     fi
 fi
+# frpc: the newer of the version in docker-compose.yml and the one tools/frpc-update.sh put into .env.
+if [ -f tools/frpc-update.sh ]; then
+    bash tools/frpc-update.sh --reconcile || warn "couldn't compare SMP_FRPC_IMAGE in .env with docker-compose.yml's frpc (see above): frpc stays on the one in .env"
+fi
 # The address PCs use for the server, compiled into the Windows agent (a build argument of the server image: `install` without
 # --server uses it, the install window shows it). Written on every run, so a change of access mode changes the next build.
 env_set SMP_AGENT_SERVER "$(pc_server "$(first_lan_name)")"
@@ -1755,6 +1759,14 @@ if [ -f tools/backup.sh ]; then
     bash tools/backup.sh --install-timer || { backups_ok=no; warn "The scheduled backups are NOT set up (see above). SMP works; fix it, then run ./install.sh again or: tools/backup.sh --install-timer (as root)."; }
 else
     backups_ok=no
+fi
+
+# ------------------------------------------------------------------ frpc updates
+# With the frp route: frpc follows frp's releases, as the VPS's frps does (docs/frps-vps.md, "Automatic updates").
+# Without it (nothing is said then), or with SMP_FRPC_UPDATE=off, this removes the timer. Not a reason to stop either.
+if [ -f tools/frpc-update.sh ]; then
+    [[ ,$(env_get COMPOSE_PROFILES), != *,frp,* ]] || step "Automatic frpc updates"
+    bash tools/frpc-update.sh --install-timer || warn "The automatic frpc updates are NOT set up (see above). SMP works; fix it, then run: tools/frpc-update.sh --install-timer (as root)."
 fi
 
 # ------------------------------------------------------------------ summary

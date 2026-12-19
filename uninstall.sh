@@ -7,7 +7,7 @@
 # SMP uninstaller: stops and removes every SMP container (all profiles: frp, acme, tunnel,
 # domain), the images built for them, the network, and every data volume (database, DNS,
 # software uploads, tunnel keys, domain controller). This DELETES ALL SMP DATA.
-# It also removes this install's scheduled-backup timer (needs root where it was installed).
+# It also removes this install's timers: scheduled backups and frpc updates (needs root where they were installed).
 # Unrelated Docker containers are not touched. The files in this folder (.env, secrets/, backups/,
 # nginx/certs, ...) are left alone.
 #
@@ -60,6 +60,9 @@ read -r -p "Type DELETE to continue: " answer || true
 # The backup timer first: it must not start a backup of data that is being deleted. Works without .env.
 if [ -f tools/backup.sh ]; then
     bash tools/backup.sh --remove-timer || echo "warning: couldn't remove the scheduled backup timer (run ./uninstall.sh as root, or tools/backup.sh --remove-timer)" >&2
+fi
+if [ -f tools/frpc-update.sh ]; then
+    bash tools/frpc-update.sh --remove-timer || echo "warning: couldn't remove the frpc update timer (run ./uninstall.sh as root, or tools/frpc-update.sh --remove-timer)" >&2
 fi
 
 ids=$(docker ps -aq --filter "$f");             [ -z "$ids" ] || docker rm -f $ids >/dev/null

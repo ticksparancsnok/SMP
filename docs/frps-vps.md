@@ -20,25 +20,25 @@ Everything on this page was written against **frp v0.72.0** (released 2026-11-04
 - A DNS name for the school's SMP (e.g. `smp.iskola.hu`) in a zone you control, which SMP's Let's Encrypt option (see the [operations reference](operations.md#access-modes)) can edit through the Cloudflare API. The record points at the VPS IP, **DNS only**.
 - SSH access to the VPS for you, ideally from a fixed address.
 
-## 1. Install `frps` (pinned version)
+## 1. Install `frps`
 
-Download only from the official release page. Pin the version in your notes and update it on purpose, after reading the release notes.
+SMP's `tools/frps-update.sh` installs `frps` and later keeps it up to date (see "Automatic updates" below). It is one file and needs nothing else of SMP. Copy it from the school's server, from the SMP folder there:
 
 ```sh
-# on the VPS, as root
-VER=0.72.0
-cd "$(mktemp -d)"
-curl -fsSLO "https://github.com/fatedier/frp/releases/download/v${VER}/frp_${VER}_linux_amd64.tar.gz"   # arm64: ..._linux_arm64.tar.gz
-sha256sum "frp_${VER}_linux_amd64.tar.gz"      # compare with the checksum on the release page (its file name: unverified)
-tar xzf "frp_${VER}_linux_amd64.tar.gz"
-install -m 0755 "frp_${VER}_linux_amd64/frps" /usr/local/bin/frps
-/usr/local/bin/frps --version                  # must print 0.72.0
+scp tools/frps-update.sh root@<VPS address>:/root/
+```
+
+Then, on the VPS as root:
+
+```sh
+bash /root/frps-update.sh             # downloads the newest frp release that is at least 3 days old, checks it, installs frps
+/usr/local/bin/frps --version
 
 useradd --system --no-create-home --shell /usr/sbin/nologin frps
 install -d -m 0750 -o root -g frps /etc/frp
 ```
 
-Delete the unpacked folder afterwards; `frpc` and the example files are not needed on the VPS.
+The script takes the archive for the VPS's processor (amd64 or arm64) from frp's release page on GitHub and compares it with the SHA-256 list published there (`frp_sha256_checksums.txt`). For a certain version, add `--version X.Y.Z`.
 
 ## 2. The token and the configuration
 
@@ -189,7 +189,38 @@ systemd-analyze security frps  # optional: shows what is still open
 
 Run `frps` with the `-c` flag as shown (documented in the frp README). If the service doesn't start after you add or remove a hardening line, `journalctl -u frps` says why; the systemd lines are generic hardening, not tested against every frp version.
 
-**Docker instead of systemd** also works, but only with a minimal image: build one `FROM scratch` that holds just the checked `frps` binary, run it as a numeric non-root user, read-only, with `--cap-drop ALL --security-opt no-new-privileges`, and mount `/etc/frp` read-only. Whether the release's `frps` is a fully static binary (needed for `scratch`) is **unverified**; check with `file frps`. A published Docker port bypasses `ufw` and similar host firewalls (Docker writes its own rules), so with Docker the allow-list below must be enforced in the provider's firewall (security list / NSG) or in Docker's `DOCKER-USER` chain. Because of that, systemd is the recommended way.
+**Docker instead of systemd** also works, but only with a minimal image: build one `FROM scratch` that holds just the checked `frps` binary, run it as a numeric non-root user, read-only, with `--cap-drop ALL --security-opt no-new-privileges`, and mount `/etc/frp` read-only. (The release's `frps` is a static binary, checked with v0.72.0 for amd64, so it runs in `scratch`.) The automatic updates below are only for the systemd service; with Docker, rebuild the image yourself. A published Docker port bypasses `ufw` and similar host firewalls (Docker writes its own rules), so with Docker the allow-list below must be enforced in the provider's firewall (security list / NSG) or in Docker's `DOCKER-USER` chain. Because of that, systemd is the recommended way.
+
+### Automatic updates
+
+`frps` on the VPS and `frpc` at the school should run the same frp version. Each side can follow frp's releases by itself, every night: the VPS at about 3:00, the school at about 4:20 (each in its own local time).
+
+**On the VPS**, when `frps` runs as the service above, switch it on once:
+
+```sh
+bash /root/frps-update.sh --install-timer
+smp-frps-update --check               # what a run would do now; changes nothing
+```
+
+This copies the script to `/usr/local/sbin/smp-frps-update` and starts the systemd timer `smp-frps-update.timer`. **At the school** it is on by default with the frp route: `./install.sh` and `./upgrade.sh` set up the timer for `tools/frpc-update.sh`.
+
+What a run does:
+
+- It takes the newest release that is at least **3 days** old, so a release that is withdrawn or fixed right away is skipped. It never takes a pre-release and never goes back to an older version. A new **major** version (0.x to 1.x) is only reported in the log; install it on both sides with `--version X.Y.Z` after reading its release notes.
+- On the VPS, the new `frps` first checks `/etc/frp/frps.toml` itself. If it refuses the file, nothing is changed.
+- The route is down for a few seconds. The new version must then work within 2 minutes: `frps` must run, listen, and have its `frpc` back; `frpc` must log in and get the route. Otherwise the old version comes back, the run fails, and that version is not tried again by itself.
+
+| | VPS (`frps`) | School (`frpc`) |
+|---|---|---|
+| The wait in days (default 3, `0`: none) | `SMP_FRPS_UPDATE_MIN_AGE_DAYS` in `/etc/frp/update.env` | `SMP_FRPC_UPDATE_MIN_AGE_DAYS` in `.env` |
+| What a run would do | `smp-frps-update --check` | `tools/frpc-update.sh --check` |
+| Update now, without the wait | `smp-frps-update --now` | `tools/frpc-update.sh --now` |
+| Switch it off | `smp-frps-update --remove-timer` | `SMP_FRPC_UPDATE=off` in `.env` |
+| The log | `journalctl -u smp-frps-update` | `journalctl -u 'smp-frpc-update-*'` |
+
+A changed wait counts from the next run on. **Change it on both sides together:** they don't know each other's setting, and different waits leave the two on different versions for that time. Run the commands as root.
+
+The timer runs the copy of the script that is on the VPS; SMP's upgrades don't reach it. When a release of SMP changes `tools/frps-update.sh`, copy it over and run `--install-timer` again (`/etc/frp/update.env` is kept).
 
 ## 5. Firewall: three ports and nothing else
 
@@ -288,7 +319,7 @@ Only after these pass, point the public hostname's DNS record (DNS only) at the 
 ## Operating it
 
 - **Rotating the token:** write a new value into `/etc/frp/token`, `systemctl restart frps`, then update `SMP_FRP_TOKEN` in the school's `.env` and run `./install.sh --local` there (it writes the token's file, `secrets/frp_token`, again and restarts `frpc`; a plain `docker compose up -d frpc` would keep the old token). The route is down between the two steps; do it outside lessons.
-- **Updating `frps`:** read the release notes, repeat section 1 with the new version, `systemctl restart frps`. A restart drops the tunnels for a few seconds; `frpc` reconnects by itself (`loginFailExit` concerns only the first login).
+- **Updating `frps`:** by itself every night, or by hand with `smp-frps-update --now` (see "Automatic updates"). The version before is kept as `/usr/local/bin/frps.previous`; to go back to it, remove the timer first (`smp-frps-update --remove-timer`), then `cp -p /usr/local/bin/frps.previous /usr/local/bin/frps.old && mv /usr/local/bin/frps.old /usr/local/bin/frps && systemctl restart frps`. A restart drops the tunnels for a few seconds; `frpc` reconnects by itself (`loginFailExit` concerns only the first login).
 - **Logs:** `journalctl -u frps`. They contain client addresses; keep them as long as you need for incidents and no longer.
 - **Backups:** `/etc/frp` (token, certificates) is all the state there is. If the VPS is lost, rebuild it from this page, point DNS at the new address and restore the token.
 
@@ -304,7 +335,6 @@ Only after these pass, point the public hostname's DNS record (DNS only) at the 
 - Whether `allowPorts` restricts `https` (vhost) proxies, and whether an empty `allowPorts` list means "no ports". The configuration avoids depending on either.
 - The behavior of frp's UDP forwarding in practice (that `allowPorts` is enforced for `udp` proxies was tested with v0.72.0, see "Later phases").
 - `transport.tls.useSystemCa` against a real, publicly trusted certificate on `frps` (it was tested only with a lab CA added to the image's CA bundle).
-- The name of the checksum file on the release page; that `frps` is a static binary.
 - Behavior with an unregistered name; per-client tokens through `httpPlugins`. (A name two clients claim: tested, the second is refused while the first is connected, and succeeds once the first is gone.)
 - The exact wording of `frpc`'s success lines in its log.
 - Oracle: instance-level firewall defaults, reserved IP in Always Free, the effect of a paid account on idle reclaim, A1 internet bandwidth.
