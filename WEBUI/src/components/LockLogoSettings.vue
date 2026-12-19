@@ -134,6 +134,10 @@ async function remove() {
   align-items: center;
   flex-wrap: wrap;
 }
+.logo-row .actions {
+  justify-content: flex-start; /* under the text, like the Save buttons of the cards (.actions alone is right-aligned) */
+  flex-wrap: wrap;
+}
 .preview {
   /* the lock screen's background (agent: capabilities/lock/picture.rs, BACKGROUND) */
   background: #f1f5f9;

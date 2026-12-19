@@ -106,7 +106,7 @@ async function syncNow() {
         <span class="badge" :class="STATE_CLASS[status.state]">{{ tOr(`directory.state.${status.state}`, status.state) }}</span>
         <span v-if="external()" class="badge info">{{ t('directory.external.badge') }}</span>
         <span v-if="status.running" class="badge info">{{ t('directory.running') }}</span>
-        <span v-if="status.domain" class="small">
+        <span v-if="status.domain" class="small" style="min-width: 0; overflow-wrap: anywhere">
           {{ t('directory.domain') }}: <span class="mono">{{ status.domain }}</span>
         </span>
       </div>

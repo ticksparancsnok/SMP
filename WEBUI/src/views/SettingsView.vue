@@ -170,7 +170,8 @@ async function revoke(token: Token) {
 
   <p v-if="!withSettings.length && !can('core.tokens.manage')" class="muted">{{ t('settings.nothing') }}</p>
 
-  <div class="grid">
+  <!-- each card as tall as its own fields (a mosaic), not stretched to the tallest card in its row -->
+  <div class="grid" style="align-items: start">
     <form v-for="m in withSettings" :key="m.name" class="card stack" @submit.prevent="saveSettings(m.name)">
       <h2>{{ moduleTitle(m) }} <span class="badge mono">{{ m.name }}</span></h2>
       <div v-if="status[m.name]" class="alert" :class="status[m.name]!.ok ? 'ok' : 'err'">{{ status[m.name]!.text }}</div>
@@ -281,7 +282,7 @@ async function revoke(token: Token) {
           <div v-if="m.permissions.length" class="nav-group" style="padding-left: 0">{{ moduleTitle(m) }}</div>
           <label v-for="p in m.permissions" :key="p.code" class="check" style="padding: 2px 0">
             <input v-model="tokenForm.permissions" type="checkbox" :value="p.code" />
-            <span class="mono small">{{ p.code }}</span> <span class="muted small">– {{ tOr(`perm.${p.code}`, p.description) }}</span>
+            <span><span class="mono small">{{ p.code }}</span> <span class="muted small">– {{ tOr(`perm.${p.code}`, p.description) }}</span></span>
           </label>
         </template>
       </div>

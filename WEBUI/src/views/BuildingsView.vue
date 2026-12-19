@@ -87,7 +87,7 @@ async function remove(b: Building) {
       <tbody>
         <tr v-for="b in buildingPage.rows" :key="b.id">
           <td :data-label="t('common.name')"><strong>{{ b.name }}</strong></td>
-          <td class="muted" :data-label="t('common.description')">{{ b.description }}</td>
+          <td class="muted" :data-label="t('common.description')"><div class="clamp" :title="b.description">{{ b.description }}</div></td>
           <td :data-label="t('buildings.rooms')">{{ t('buildings.room_count', { count: b.room_count }) }}</td>
           <td class="actions">
             <div v-if="canWrite" class="actions">
@@ -109,11 +109,11 @@ async function remove(b: Building) {
       <div v-if="formError" class="alert err">{{ formError }}</div>
       <div class="field">
         <label for="bld-f1">{{ t('common.name') }}</label>
-        <input id="bld-f1" v-model="form.name" required maxlength="50" :placeholder="t('buildings.name_placeholder')" />
+        <input id="bld-f1" v-model="form.name" autocomplete="off" required maxlength="50" :placeholder="t('buildings.name_placeholder')" />
       </div>
       <div class="field">
         <label for="bld-f2">{{ t('common.description') }}</label>
-        <input id="bld-f2" v-model="form.description" />
+        <input id="bld-f2" v-model="form.description" autocomplete="off" />
       </div>
       <div class="modal-foot">
         <button type="button" class="ghost" @click="open = false">{{ t('common.cancel') }}</button>

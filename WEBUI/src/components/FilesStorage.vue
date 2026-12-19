@@ -52,8 +52,8 @@ const external = () => !!storage.value && ['nfs', 'smb', 'path'].includes(storag
         <span v-if="external()" class="badge" :class="storage.reachable ? 'ok' : 'danger'">
           {{ storage.reachable ? t('files.storage.reachable') : t('files.storage.unreachable') }}
         </span>
-        <span v-if="storage.address" class="small">
-          {{ t('files.storage.address') }}: <span class="mono">{{ storage.address }}</span>
+        <span v-if="storage.address" class="small" style="min-width: 0">
+          {{ t('files.storage.address') }}: <span class="mono" style="overflow-wrap: anywhere">{{ storage.address }}</span>
         </span>
       </div>
       <p class="muted small" style="margin: 0">{{ tOr(`files.storage.help.${storage.kind}`, '') }}</p>

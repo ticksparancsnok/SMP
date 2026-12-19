@@ -197,3 +197,10 @@ const counts = (n: number | undefined) => (n === undefined ? t('modules.domain.u
     </div>
   </Modal>
 </template>
+
+<style scoped>
+/* the card's gap spaces the paragraphs; their own margins would add to it (a gap under the title) */
+.card > p {
+  margin: 0;
+}
+</style>

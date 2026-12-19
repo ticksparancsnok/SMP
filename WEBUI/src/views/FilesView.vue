@@ -615,6 +615,14 @@ a.button {
 a.button:hover {
   filter: brightness(1.1);
 }
+/* a finger: the 44 px minimum (app.css) needs the label centred, as in the buttons beside it */
+@media (pointer: coarse) {
+  a.button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+}
 @media (width<=600px) {
   .head-actions {
     width: 100%;

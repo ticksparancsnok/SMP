@@ -169,7 +169,7 @@ function saved() {
   <div class="toolbar">
     <div class="field">
       <label for="usr-f1">{{ t('common.search') }}</label>
-      <input id="usr-f1" v-model="q" :placeholder="t('users.search_placeholder')" />
+      <input id="usr-f1" v-model="q" autocomplete="off" autocapitalize="none" :placeholder="t('users.search_placeholder')" />
     </div>
     <div class="field">
       <label for="usr-f2">{{ t('users.role') }}</label>
@@ -243,6 +243,7 @@ function saved() {
             >{{ t('common.more', { count: u.roles.length - ROLES_SHOWN }) }}</button>
           </div></td>
           <td :data-label="t('common.class_or_group')"><div class="chips">
+            <span v-if="!u.groups.length" class="muted">–</span>
             <span v-for="g in u.groups.slice(0, GROUPS_SHOWN)" :key="g.id" class="badge">{{ groupLabel.get(g.id) ?? g.name }}</span>
             <RouterLink
               v-if="u.groups.length > GROUPS_SHOWN"
@@ -329,3 +330,13 @@ function saved() {
     @changed="load"
     @close="dialog = null" @saved="saved" />
 </template>
+
+<style scoped>
+/* Phones: the three buttons share the row. */
+@media (width<=600px) {
+  .toolbar > .menu,
+  .toolbar > button {
+    flex: 1 1 auto;
+  }
+}
+</style>

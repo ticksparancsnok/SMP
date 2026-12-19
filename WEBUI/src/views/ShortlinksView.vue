@@ -89,11 +89,11 @@ async function copy(code: string) {
     <div v-if="formError" class="alert err" style="flex-basis: 100%">{{ formError }}</div>
     <div class="field" style="flex: 3 1 280px">
       <label for="sl-f1">{{ t('shortlinks.target_url') }}</label>
-      <input id="sl-f1" v-model="form.target_url" type="url" required placeholder="https://…" />
+      <input id="sl-f1" v-model="form.target_url" type="url" required autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="https://…" />
     </div>
     <div class="field">
       <label for="sl-f2">{{ t('shortlinks.code') }}</label>
-      <input id="sl-f2" v-model="form.code" class="mono" pattern="[A-Za-z0-9_\-]{3,64}" :placeholder="t('shortlinks.code_placeholder')" />
+      <input id="sl-f2" v-model="form.code" class="mono" autocapitalize="off" autocorrect="off" spellcheck="false" pattern="[A-Za-z0-9_\-]{3,64}" :placeholder="t('shortlinks.code_placeholder')" />
     </div>
     <div class="field">
       <label for="sl-f3">{{ t('shortlinks.title_field') }}</label>

@@ -710,7 +710,7 @@ async function showPolicies(d: Device) {
     </div>
     <div class="field">
       <label for="dev-filter-q">{{ t('common.search') }}</label>
-      <input id="dev-filter-q" v-model="q" :placeholder="t('devices.search_placeholder')" />
+      <input id="dev-filter-q" v-model="q" autocomplete="off" autocapitalize="none" :placeholder="t('devices.search_placeholder')" />
     </div>
     <ColumnPicker v-model="cols" :columns="columnChoices" />
   </div>
@@ -722,7 +722,7 @@ async function showPolicies(d: Device) {
     <h2>{{ t('devices.join_title', { count: joinRequests.length }) }}</h2>
     <p class="muted small">{{ t('devices.join_intro') }}</p>
     <div class="table-wrap">
-      <table>
+      <table class="stack">
         <thead>
           <tr>
             <th>{{ t('devices.device') }}</th>
@@ -737,26 +737,24 @@ async function showPolicies(d: Device) {
         <tbody>
           <tr v-for="r in joinPage.rows" :key="r.id">
             <td><strong class="mono">{{ r.hostname }}</strong></td>
-            <td>
+            <td :data-label="t('rooms.building')">
               <template v-if="r.building_name">{{ r.building_name }}</template>
               <!-- the installer named a building SMP doesn't know: show what it typed -->
               <span v-else-if="r.building_hint" class="muted" :title="t('devices.building_unmatched')">{{ r.building_hint }}</span>
               <template v-else>–</template>
             </td>
-            <td class="mono">
+            <td class="mono nowrap" data-label="MAC / IP">
               {{ r.mac ?? '–' }}<br /><span class="muted">{{ r.ip ?? '' }}</span>
               <template v-if="r.observed_ip && r.observed_ip !== r.ip">
                 <br /><span class="muted small" :title="t('devices.via_title')">{{ t('devices.via', { ip: r.observed_ip }) }}</span>
               </template>
             </td>
-            <td class="muted small">{{ [r.os_name, r.os_version].filter(Boolean).join(' ') || '–' }}</td>
-            <td class="mono">{{ r.fingerprint_display }}</td>
-            <td class="small">{{ fmtRelative(r.created_at) }}</td>
-            <td>
-              <div class="actions">
-                <button class="small" @click="openApprove(r)">{{ t('devices.approve') }}</button>
-                <button class="danger small" @click="reject(r)">{{ t('devices.reject') }}</button>
-              </div>
+            <td class="muted small" data-label="OS">{{ [r.os_name, r.os_version].filter(Boolean).join(' ') || '–' }}</td>
+            <td class="mono nowrap" :data-label="t('devices.fingerprint')">{{ r.fingerprint_display }}</td>
+            <td class="small" :data-label="t('devices.requested')">{{ fmtRelative(r.created_at) }}</td>
+            <td class="actions">
+              <button class="small" @click="openApprove(r)">{{ t('devices.approve') }}</button>
+              <button class="danger small" @click="reject(r)">{{ t('devices.reject') }}</button>
             </td>
           </tr>
         </tbody>
@@ -772,17 +770,15 @@ async function showPolicies(d: Device) {
       <span class="muted small"> · {{ t('devices.rejected_intro') }}</span>
     </summary>
     <div class="table-wrap">
-      <table>
+      <table class="stack">
         <tbody>
           <tr v-for="r in rejected" :key="r.id">
             <td><strong class="mono">{{ r.hostname }}</strong></td>
-            <td class="mono">{{ r.mac ?? '–' }}<br /><span class="muted">{{ r.ip ?? '' }}</span></td>
-            <td class="mono">{{ r.fingerprint_display }}</td>
+            <td class="mono nowrap" data-label="MAC / IP">{{ r.mac ?? '–' }}<br /><span class="muted">{{ r.ip ?? '' }}</span></td>
+            <td class="mono nowrap" :data-label="t('devices.fingerprint')">{{ r.fingerprint_display }}</td>
             <td class="small">{{ t('devices.rejected_when', { when: fmtRelative(r.rejected_at) }) }}</td>
-            <td>
-              <div class="actions">
-                <button class="ghost small" @click="allowAgain(r)">{{ t('devices.allow_again') }}</button>
-              </div>
+            <td class="actions">
+              <button class="ghost small" @click="allowAgain(r)">{{ t('devices.allow_again') }}</button>
             </td>
           </tr>
         </tbody>
@@ -899,17 +895,17 @@ async function showPolicies(d: Device) {
       <div class="row">
         <div class="field">
           <label for="dev-hostname">{{ t('devices.hostname') }}</label>
-          <input id="dev-hostname" v-model="form.hostname" :disabled="!!edit" required class="mono" placeholder="LAB1-PC01" />
+          <input id="dev-hostname" v-model="form.hostname" :disabled="!!edit" required class="mono" placeholder="LAB1-PC01" autocomplete="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
           <label for="dev-display-name">{{ t('common.display_name') }}</label>
-          <input id="dev-display-name" v-model="form.display_name" maxlength="50" :placeholder="t('devices.display_name_placeholder')" />
+          <input id="dev-display-name" v-model="form.display_name" maxlength="50" autocomplete="off" :placeholder="t('devices.display_name_placeholder')" />
         </div>
       </div>
       <div class="row">
         <div class="field">
           <label for="dev-mac">{{ t('devices.mac') }}</label>
-          <input id="dev-mac" v-model="form.mac" class="mono" placeholder="aa:bb:cc:dd:ee:ff" />
+          <input id="dev-mac" v-model="form.mac" class="mono" placeholder="aa:bb:cc:dd:ee:ff" autocomplete="off" autocapitalize="none" spellcheck="false" />
         </div>
         <div class="field">
           <label for="dev-room">{{ t('common.room') }}</label>
