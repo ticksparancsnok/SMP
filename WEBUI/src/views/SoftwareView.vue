@@ -354,7 +354,7 @@ async function deletePackage(p: SoftwarePackage) {
           <td :data-label="t('software.file')">
             <span class="badge normal mono">.{{ p.kind }}</span>
             <span class="muted size">{{ fmtSize(p.size) }}</span>
-            <div class="muted small-text mono" :title="p.sha256">{{ p.file_name }}</div>
+            <div class="muted small-text mono clamp" :title="`${p.file_name}\nSHA-256: ${p.sha256}`">{{ p.file_name }}</div>
             <span v-if="fileMissing(p)" class="badge danger" :title="t('software.file_missing_hint')">{{ t('software.file_missing') }}</span>
           </td>
           <td :data-label="t('software.restart')">{{ tOr(`software.reboot.${p.reboot}`, p.reboot) }}</td>
@@ -383,32 +383,34 @@ async function deletePackage(p: SoftwarePackage) {
   <template v-if="selected">
     <div v-if="detailError" class="alert err">{{ detailError }}</div>
 
-    <div class="card stack table-wrap">
+    <div class="card stack table-wrap where">
       <h2>{{ t('software.where', { name: selected.name }) }}</h2>
       <p class="muted">{{ t('software.where_hint') }}</p>
-      <table class="stack">
-        <tbody>
-          <tr v-for="a in assignments" :key="a.id">
-            <td :data-label="t('software.target_label')">{{ tOr(`software.target.${a.target_type}`, a.target_type) }}</td>
-            <td :data-label="t('common.name')"><strong>{{ targetLabel(a) }}</strong></td>
-            <td :data-label="t('software.action_label')"><span class="badge" :class="a.action === 'install' ? 'ok' : 'danger'">{{ tOr(`software.action.${a.action}`, a.action) }}</span></td>
-            <td class="actions">
-              <template v-if="canAssign">
-                <button v-if="a.action === 'install' && selected.removable" class="ghost small" @click="setAction(a, 'remove')">
-                  {{ t('software.switch_remove') }}
-                </button>
-                <button v-if="a.action === 'remove'" class="ghost small" @click="setAction(a, 'install')">
-                  {{ t('software.switch_install') }}
-                </button>
-                <button class="danger small" @click="deleteAssignment(a)">{{ t('software.unassign') }}</button>
-              </template>
-            </td>
-          </tr>
-          <tr v-if="!assignments.length">
-            <td colspan="4" class="empty">{{ t('software.no_assignments') }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="table-wrap">
+        <table class="stack">
+          <tbody>
+            <tr v-for="a in assignments" :key="a.id">
+              <td :data-label="t('software.target_label')">{{ tOr(`software.target.${a.target_type}`, a.target_type) }}</td>
+              <td :data-label="t('common.name')"><strong>{{ targetLabel(a) }}</strong></td>
+              <td :data-label="t('software.action_label')"><span class="badge" :class="a.action === 'install' ? 'ok' : 'danger'">{{ tOr(`software.action.${a.action}`, a.action) }}</span></td>
+              <td class="actions">
+                <template v-if="canAssign">
+                  <button v-if="a.action === 'install' && selected.removable" class="ghost small" @click="setAction(a, 'remove')">
+                    {{ t('software.switch_remove') }}
+                  </button>
+                  <button v-if="a.action === 'remove'" class="ghost small" @click="setAction(a, 'install')">
+                    {{ t('software.switch_install') }}
+                  </button>
+                  <button class="danger small" @click="deleteAssignment(a)">{{ t('software.unassign') }}</button>
+                </template>
+              </td>
+            </tr>
+            <tr v-if="!assignments.length">
+              <td colspan="4" class="empty">{{ t('software.no_assignments') }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
 
       <form v-if="canAssign" class="row" @submit.prevent="addAssignment">
         <div class="field">
@@ -489,8 +491,8 @@ async function deletePackage(p: SoftwarePackage) {
         <label>{{ editing ? t('software.new_version') : t('software.file_label') }}</label>
         <input type="file" accept=".msi,.exe" :disabled="uploading !== null" @change="chooseFile" />
         <progress v-if="uploading !== null" :value="uploading" max="1" style="width: 100%"></progress>
-        <span v-if="upload" class="muted">✓ {{ upload.file_name }} · .{{ upload.kind }} · {{ fmtSize(upload.size) }}</span>
-        <span v-else-if="editing" class="muted">{{ editing.file_name }} · {{ fmtSize(editing.size) }} · {{ t('software.new_version_hint') }}</span>
+        <span v-if="upload" class="muted small-text">✓ {{ upload.file_name }} · .{{ upload.kind }} · {{ fmtSize(upload.size) }}</span>
+        <span v-else-if="editing" class="muted small-text">{{ editing.file_name }} · {{ fmtSize(editing.size) }} · {{ t('software.new_version_hint') }}</span>
       </div>
 
       <div class="row">
@@ -510,7 +512,7 @@ async function deletePackage(p: SoftwarePackage) {
 
       <div class="field">
         <label>{{ t('software.install_args') }}</label>
-        <input v-model="form.install_args" class="mono" maxlength="2000"
+        <input v-model="form.install_args" class="mono" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="2000"
                :placeholder="kind === 'exe' ? '/S' : 'ALLUSERS=1'" />
         <span class="muted small-text">{{ kind === 'exe' ? t('software.install_args_exe') : t('software.install_args_msi') }}</span>
       </div>
@@ -525,19 +527,19 @@ async function deletePackage(p: SoftwarePackage) {
       </div>
       <div v-if="form.detType === 'msi'" class="field">
         <label>{{ t('software.product_code') }}</label>
-        <input v-model="form.productCode" class="mono" placeholder="{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" />
+        <input v-model="form.productCode" class="mono" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" />
         <span class="muted small-text">{{ t('software.product_code_hint') }}</span>
       </div>
       <template v-if="form.detType === 'registry'">
         <div class="field">
           <label>{{ t('software.reg_key') }}</label>
-          <input v-model="form.regKey" class="mono" required
+          <input v-model="form.regKey" class="mono" autocapitalize="off" autocorrect="off" spellcheck="false" required
                  placeholder="HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\7-Zip" />
         </div>
         <div class="row">
           <div class="field">
             <label>{{ t('software.reg_value') }}</label>
-            <input v-model="form.regValue" class="mono" :placeholder="DEFAULT_REG_VALUE" />
+            <input v-model="form.regValue" class="mono" autocapitalize="off" autocorrect="off" spellcheck="false" :placeholder="DEFAULT_REG_VALUE" />
           </div>
           <div class="field">
             <label>{{ t('software.reg_compare') }}</label>
@@ -548,7 +550,7 @@ async function deletePackage(p: SoftwarePackage) {
           </div>
           <div class="field">
             <label>{{ t('software.reg_data') }}</label>
-            <input v-model="form.regData" class="mono" placeholder="24.08" />
+            <input v-model="form.regData" class="mono" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="24.08" />
           </div>
         </div>
         <span class="muted small-text">{{ t('software.reg_hint') }}</span>
@@ -557,11 +559,11 @@ async function deletePackage(p: SoftwarePackage) {
         <div class="row">
           <div class="field">
             <label>{{ t('software.file_path') }}</label>
-            <input v-model="form.filePath" class="mono" required placeholder="%ProgramFiles%\VideoLAN\VLC\vlc.exe" />
+            <input v-model="form.filePath" class="mono" autocapitalize="off" autocorrect="off" spellcheck="false" required placeholder="%ProgramFiles%\VideoLAN\VLC\vlc.exe" />
           </div>
           <div class="field">
             <label>{{ t('software.file_min_version') }}</label>
-            <input v-model="form.fileMinVersion" class="mono" maxlength="255" placeholder="3.0.21" />
+            <input v-model="form.fileMinVersion" class="mono" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="255" placeholder="3.0.21" />
           </div>
         </div>
         <span class="muted small-text">{{ t('software.file_hint') }}</span>
@@ -570,7 +572,7 @@ async function deletePackage(p: SoftwarePackage) {
 
       <div v-if="kind === 'exe'" class="field">
         <label>{{ t('software.uninstall_command') }}</label>
-        <input v-model="form.uninstall_command" class="mono" maxlength="2000"
+        <input v-model="form.uninstall_command" class="mono" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="2000"
                placeholder='"%ProgramFiles%\VideoLAN\VLC\uninstall.exe" /S' />
         <span class="muted small-text">{{ t('software.uninstall_hint') }}</span>
       </div>
@@ -595,7 +597,7 @@ async function deletePackage(p: SoftwarePackage) {
             </div>
             <div class="field">
               <label>{{ t('software.success_codes') }}</label>
-              <input v-model="form.successCodes" class="mono" placeholder="1, 3011" />
+              <input v-model="form.successCodes" class="mono" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="1, 3011" />
             </div>
           </div>
           <div class="field">
@@ -631,6 +633,15 @@ tr.selected td {
   display: block;
   border-left: 3px solid var(--warn);
   padding-left: 8px;
+}
+/* the title row: the text takes the free width, the button stays at the right (not under a one-line subtitle) */
+.page-head > div {
+  flex: 1 1 320px;
+}
+/* the card's own gap spaces the title, hint and table; no extra margins on top of it */
+.where > h2,
+.where > p {
+  margin: 0;
 }
 .card + .card,
 .alert + .card {

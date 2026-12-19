@@ -257,7 +257,7 @@ async function saveMembers() {
       <div class="row" style="align-items: start">
         <div class="field">
           <label for="grp-f1">{{ t('common.name') }}</label>
-          <input id="grp-f1" v-model="form.name" required :maxlength="NAME_MAX" :placeholder="t('groups.name_placeholder')" />
+          <input id="grp-f1" v-model="form.name" autocomplete="off" required :maxlength="NAME_MAX" :placeholder="t('groups.name_placeholder')" />
           <span class="muted small">{{ t('groups.name_hint', { max: NAME_MAX }) }}</span>
         </div>
         <div class="field">
@@ -269,7 +269,7 @@ async function saveMembers() {
       </div>
       <div class="field">
         <label for="grp-f3">{{ t('common.description') }}</label>
-        <input id="grp-f3" v-model="form.description" />
+        <input id="grp-f3" v-model="form.description" autocomplete="off" />
       </div>
       <div v-if="buildings.length" class="field">
         <label>{{ t('groups.buildings') }}</label>
@@ -306,7 +306,7 @@ async function saveMembers() {
       <div class="check-list">
         <label v-for="t in teacherPage.rows" :key="t.id" class="check" style="padding: 3px 0">
           <input type="checkbox" :checked="selectedTeachers.has(t.id)" @change="toggleTeacher(t.id)" />
-          {{ t.display_name || t.username }} <span class="muted small mono">{{ t.username }}</span>
+          {{ t.display_name || t.username }} <span class="muted small mono" style="white-space: nowrap">{{ t.username }}</span>
         </label>
         <p v-if="!teacherPage.rows.length && !teacherPage.loading" class="empty">
           {{ teacherFilter ? t('common.no_matches') : t('groups.no_teachers') }}
@@ -330,7 +330,7 @@ async function saveMembers() {
       <div class="check-list">
         <label v-for="u in memberPage.rows" :key="u.id" class="check" style="padding: 3px 0">
           <input type="checkbox" :checked="selected.has(u.id)" :disabled="!canWrite || !membersLoaded" @change="toggle(u.id)" />
-          {{ u.display_name || u.username }} <span class="muted small mono">{{ u.username }}</span>
+          {{ u.display_name || u.username }} <span class="muted small mono" style="white-space: nowrap">{{ u.username }}</span>
         </label>
         <p v-if="!memberPage.rows.length && !memberPage.loading" class="empty">{{ t('common.no_matches') }}</p>
       </div>

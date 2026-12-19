@@ -92,11 +92,11 @@ onMounted(async () => {
   <form class="toolbar" @submit.prevent="firstPage">
     <div class="field">
       <label :for="`${uid}-action`">{{ t('audit.action_filter') }}</label>
-      <input :id="`${uid}-action`" v-model="filters.action" class="mono" placeholder="core.user." />
+      <input :id="`${uid}-action`" v-model="filters.action" class="mono" placeholder="core.user." autocomplete="off" autocapitalize="none" spellcheck="false" />
     </div>
     <div class="field">
       <label :for="`${uid}-target`">{{ t('audit.target_type') }}</label>
-      <input :id="`${uid}-target`" v-model="filters.target_type" class="mono" placeholder="device" />
+      <input :id="`${uid}-target`" v-model="filters.target_type" class="mono" placeholder="device" autocomplete="off" autocapitalize="none" spellcheck="false" />
     </div>
     <div v-if="buildings.length > 1" class="field">
       <label :for="`${uid}-building`">{{ t('audit.building') }}</label>
@@ -139,16 +139,18 @@ onMounted(async () => {
             <a href="#" class="mono" @click.prevent="(filters.action = e.action), firstPage()">{{ e.action }}</a>
           </td>
           <td class="mono small" :data-label="t('audit.target')" :title="e.target_id ?? undefined">
-            {{ e.target_type }}<br />{{ targetName(e) || e.target_id }}
+            <template v-if="e.target_type || e.target_id">{{ e.target_type }}<br />{{ targetName(e) || e.target_id }}</template>
+            <template v-else>–</template>
           </td>
-          <td class="small" :data-label="t('audit.building')">{{ (e.building_ids ?? []).map((id) => buildingName.get(id) ?? id).join(', ') }}</td>
+          <td class="small" :data-label="t('audit.building')">{{ (e.building_ids ?? []).map((id) => buildingName.get(id) ?? id).join(', ') || '–' }}</td>
           <td :data-label="t('audit.details')" style="max-width: 360px">
             <details v-if="Object.keys(e.details).length">
               <summary style="white-space: nowrap">{{ t('audit.open') }}</summary>
               <pre class="json">{{ JSON.stringify(e.details, null, 2) }}</pre>
             </details>
+            <template v-else>–</template>
           </td>
-          <td class="mono small nowrap" data-label="IP">{{ e.ip }}</td>
+          <td class="mono small nowrap" data-label="IP">{{ e.ip || '–' }}</td>
         </tr>
         <tr v-if="!entries.length">
           <td colspan="7" class="empty">{{ t('audit.empty') }}</td>
@@ -170,6 +172,10 @@ onMounted(async () => {
 @media (width<=600px) {
   td.nowrap {
     white-space: normal;
+  }
+  /* the card's values are right-aligned: the JSON block is not */
+  pre.json {
+    text-align: left;
   }
 }
 </style>

@@ -225,18 +225,21 @@ async function resetPassword(generate: boolean) {
             :disabled="!isNew"
             required
             maxlength="64"
+            autocomplete="off"
+            autocapitalize="none"
+            spellcheck="false"
             pattern="(?!\.)(?!.*\.\.)[A-Za-z0-9._\-]+(?<!\.)"
             :title="t('userdlg.username_hint')"
           />
         </div>
         <div class="field">
           <label for="ud-f2">{{ t('common.display_name') }}</label>
-          <input id="ud-f2" v-model="form.display_name" maxlength="50" />
+          <input id="ud-f2" v-model="form.display_name" maxlength="50" autocomplete="off" />
         </div>
       </div>
       <div class="field">
         <label for="ud-f3">{{ t('common.email') }}</label>
-        <input id="ud-f3" v-model="form.email" type="email" />
+        <input id="ud-f3" v-model="form.email" type="email" autocomplete="off" autocapitalize="none" />
       </div>
       <div v-if="isNew" class="field">
         <label>{{ isGuest ? t('userdlg.guest_password_label') : t('userdlg.password_label') }}</label>
@@ -265,10 +268,10 @@ async function resetPassword(generate: boolean) {
         <label>{{ t('userdlg.roles_label') }}</label>
         <div class="stack" style="gap: 6px">
           <div v-for="(r, i) in roles" :key="i" class="row" style="align-items: center">
-            <select :value="r.role" :disabled="wasGuest" style="flex: 1" @change="setRole(r, ($event.target as HTMLSelectElement).value as Role)">
+            <select :value="r.role" :disabled="wasGuest" style="flex: 1 1 130px; min-width: 0" @change="setRole(r, ($event.target as HTMLSelectElement).value as Role)">
               <option v-for="role in roleChoices(r.role)" :key="role" :value="role">{{ roleLabel(role) }}</option>
             </select>
-            <select v-model="r.scope" :disabled="scopeLocked(r.role)" style="flex: 1">
+            <select v-model="r.scope" :disabled="scopeLocked(r.role)" style="flex: 1 1 130px; min-width: 0">
               <option v-if="orgAllowed(r.role)" value="">{{ t('userdlg.scope_org') }}</option>
               <option v-if="!scopeKnown(r)" :value="r.scope" disabled>{{ t('userdlg.scope_other') }}</option>
               <optgroup v-if="buildingsFor(r.role).length" :label="t('userdlg.scope_buildings')">
@@ -278,7 +281,7 @@ async function resetPassword(generate: boolean) {
                 <option v-for="room in roomsFor(r.role)" :key="room.id" :value="`r:${room.id}`">{{ roomLabel.get(room.id) ?? room.name }}</option>
               </optgroup>
             </select>
-            <button v-if="!wasGuest" type="button" class="ghost small" @click="roles.splice(i, 1)">✕</button>
+            <button v-if="!wasGuest" type="button" class="ghost small" style="width: auto; flex: none" :aria-label="t('common.delete')" @click="roles.splice(i, 1)">✕</button>
           </div>
           <div v-if="!isGuest">
             <button type="button" class="ghost small" @click="addRole">

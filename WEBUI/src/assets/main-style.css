@@ -303,6 +303,18 @@ input[type=file] {
     padding: 6px
 }
 
+/* the native "Choose file" button, styled like a ghost button */
+input[type=file]::file-selector-button {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: 0 0;
+    color: var(--text);
+    font: inherit;
+    padding: 6px 12px;
+    margin-right: 10px;
+    cursor: pointer
+}
+
 /* the native date picker is 3px taller than a text box: trim it so a row of mixed fields shares one height */
 input[type=datetime-local],input[type=date],input[type=time] {
     padding-block: 7px
@@ -608,8 +620,8 @@ pre.json {
         z-index: 3;
         align-items: center;
         gap: 12px;
-        height: 52px;
-        padding: 0 12px;
+        height: calc(52px + env(safe-area-inset-top));
+        padding: env(safe-area-inset-top) max(12px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left));
         display: flex;
         position: fixed;
         inset: 0 0 auto
@@ -631,6 +643,9 @@ pre.json {
         z-index: 5;
         flex: none;
         width: 270px;
+        padding-top: calc(18px + env(safe-area-inset-top));
+        padding-bottom: calc(18px + env(safe-area-inset-bottom));
+        padding-left: max(12px, env(safe-area-inset-left));
         transition: left .2s;
         position: fixed;
         top: 0;
@@ -652,7 +667,8 @@ pre.json {
     }
 
     .main {
-        padding: 70px 14px 40px
+        padding: calc(70px + env(safe-area-inset-top)) max(14px, env(safe-area-inset-right))
+            calc(40px + env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left))
     }
 
     h1 {
@@ -668,8 +684,20 @@ pre.json {
     }
 }
 
+/* a landscape phone: too short for a menu with its own scrollbar next to the footer, so the whole drawer scrolls */
+@media (width<=860px) and (height<=520px) {
+    .nav {
+        flex: none;
+        overflow-y: visible
+    }
+}
+
 @media (width<=480px) {
     .row>button,.row>form>button {
         width: 100%
+    }
+
+    .toolbar>button {
+        flex: 1 1 100%
     }
 }

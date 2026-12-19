@@ -109,6 +109,9 @@ function setText(f: Field, raw: string) {
           v-else-if="f.type.startsWith('array')"
           class="mono"
           style="min-height: 70px"
+          autocapitalize="off"
+          autocorrect="off"
+          spellcheck="false"
           :value="listText(f)"
           :disabled="props.disabled"
           @input="setList(f, ($event.target as HTMLTextAreaElement).value)"
@@ -130,6 +133,9 @@ function setText(f: Field, raw: string) {
           :value="model[f.key] ?? ''"
           :disabled="props.disabled"
           :required="props.required?.includes(f.key)"
+          autocapitalize="off"
+          autocorrect="off"
+          spellcheck="false"
           @input="setText(f, ($event.target as HTMLInputElement).value)"
         />
       </template>

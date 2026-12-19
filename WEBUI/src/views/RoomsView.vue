@@ -141,7 +141,7 @@ async function remove(r: Room) {
       <div class="row">
         <div class="field">
           <label for="room-f1">{{ t('common.name') }}</label>
-          <input id="room-f1" v-model="form.name" required maxlength="50" :placeholder="t('rooms.name_placeholder')" />
+          <input id="room-f1" v-model="form.name" autocomplete="off" required maxlength="50" :placeholder="t('rooms.name_placeholder')" />
         </div>
         <div class="field">
           <label for="room-f2">{{ t('rooms.building') }}</label>
@@ -157,6 +157,8 @@ async function remove(r: Room) {
         <textarea id="room-f3"
           v-model="form.subnets"
           class="mono"
+          spellcheck="false"
+          autocapitalize="none"
           placeholder="10.0.12.0/24"
           style="min-height: 70px"
           :disabled="!orgWide"
@@ -165,7 +167,7 @@ async function remove(r: Room) {
       </div>
       <div class="field">
         <label for="room-f4">{{ t('common.description') }}</label>
-        <input id="room-f4" v-model="form.description" />
+        <input id="room-f4" v-model="form.description" autocomplete="off" />
       </div>
       <div class="modal-foot">
         <button type="button" class="ghost" @click="open = false">{{ t('common.cancel') }}</button>

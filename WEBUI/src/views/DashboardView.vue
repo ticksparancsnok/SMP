@@ -88,7 +88,7 @@ onBeforeUnmount(() => {
       <h1>{{ routeTitle({ path: '/', title: 'Home' }) }}</h1>
       <p>{{ t('dashboard.greeting', { name: session.me?.display_name || session.me?.username || '', org: session.me?.org_name ?? '' }) }}</p>
     </div>
-    <div class="row" style="align-items: center">
+    <div class="row refresh" style="align-items: center">
       <span v-if="updatedAt" class="muted small" :title="t('dashboard.auto_refresh')">
         {{ t('dashboard.updated', { time: fmtTime(updatedAt) }) }}
       </span>
@@ -139,3 +139,10 @@ onBeforeUnmount(() => {
     </RouterLink>
   </div>
 </template>
+
+<style scoped>
+/* the "full-width buttons on phones" rule is for forms, not for this small refresh button */
+.refresh > button {
+  width: auto;
+}
+</style>

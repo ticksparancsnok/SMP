@@ -37,6 +37,7 @@ import { createFrameLoader } from '../frameLoader'
 import { t } from '../i18n'
 import { can, hasModule } from '../session'
 import { serverNow } from '../serverClock'
+import { TILE_MAX, TILE_MIN, fitTileWidth } from '../tileFit'
 
 const rooms = ref<ClassroomRoom[]>([])
 // A teacher may have rooms of the same name in two buildings: such rooms are told apart by their building.
@@ -212,8 +213,8 @@ function cellDevice(r: number, c: number): ScreenDevice | undefined {
 }
 const unplaced = computed(() => devices.value.filter((d) => !(d.id in (layout.value?.positions ?? {}))))
 
-// "Online only" (#35): hides offline PCs from the tile list, remembered per browser. The seating plan keeps every
-// seat (it is the room's real layout; an offline seat is greyed), and editing always shows everything.
+// "Online only" (#35): by name, hides offline PCs from the tile list, remembered per browser. The seating plan keeps
+// every seat (it is the room's real layout; an offline seat is greyed), and editing always shows everything.
 const onlineOnly = ref(localStorageGet('smp.classroom.online_only') === '1')
 watch(onlineOnly, (on) => {
   try {
@@ -222,7 +223,75 @@ watch(onlineOnly, (on) => {
     /* private mode: just not remembered */
   }
 })
-const visible = (list: ScreenDevice[]) => (onlineOnly.value && !editing.value ? list.filter(isOnline) : list)
+const visible = (list: ScreenDevice[]) =>
+  onlineOnly.value && !editing.value && layout.value?.mode === 'auto' ? list.filter(isOnline) : list
+
+// Tile size: "fit" (the default) sizes the tiles so the shown PCs fill the free screen area; a number is the
+// tile width in px (the slider). Remembered per browser.
+function storedZoom(): 'fit' | number {
+  const n = Number(localStorageGet('smp.classroom.zoom'))
+  return n >= TILE_MIN && n <= TILE_MAX ? n : 'fit'
+}
+const zoom = ref<'fit' | number>(storedZoom())
+watch(zoom, (z) => {
+  try {
+    localStorage.setItem('smp.classroom.zoom', String(z))
+  } catch {
+    /* private mode: just not remembered */
+  }
+})
+const fitWidth = ref(280)
+const tileWidth = computed(() => (zoom.value === 'fit' ? fitWidth.value : zoom.value))
+const seatGrid = ref<HTMLElement | null>(null)
+const screenGrid = ref<HTMLElement | null>(null)
+const seatColumns = computed(() => `repeat(${layout.value?.cols ?? 1}, ${tileWidth.value}px)`)
+// min(.., 100%): a tile wider than a phone screen shrinks to it. Fit uses exact widths: a stretched tile would be
+// taller than the fit counted.
+const tileColumns = computed(() => {
+  const w = `min(${tileWidth.value}px, 100%)`
+  return `repeat(auto-fill, ${zoom.value === 'fit' ? w : `minmax(${w}, 1fr)`})`
+})
+
+const shown = computed(() => (layout.value?.mode === 'grid' ? devices.value : visible(devices.value)))
+// the tallest screen decides the tile height, so every tile fits
+const fitRatio = computed(() => Math.min(16 / 9, ...shown.value.map((d) => aspectNumber(live.value[d.id]?.thumb))))
+const fitKey = computed(() => {
+  const l = layout.value
+  return [l?.mode, l?.rows, l?.cols, shown.value.length, fitRatio.value, editing.value, !!unplaced.value.length].join()
+})
+function aspectNumber(f: FrameInfo | null | undefined): number {
+  return f && f.screen_width && f.screen_height ? f.screen_width / f.screen_height : 16 / 9
+}
+
+function refit() {
+  const el = seatGrid.value ?? screenGrid.value
+  const l = layout.value
+  if (zoom.value !== 'fit' || !el || !l) return
+  const top = el.getBoundingClientRect().top + window.scrollY
+  // what the page keeps free under the grid: the grid's own margin and the page's bottom padding
+  const free = parseFloat(getComputedStyle(el).marginBottom) + parseFloat(getComputedStyle(el.closest('main') ?? document.body).paddingBottom)
+  // the name/user/button strip under each screen, as drawn (the buttons are taller on a touch screen)
+  const strip = Math.max(0, ...[...el.querySelectorAll('figcaption')].map((c) => c.offsetHeight)) || 80
+  const seats = l.mode === 'grid'
+  fitWidth.value = fitTileWidth(
+    seats ? l.rows * l.cols : shown.value.length, el.clientWidth, window.innerHeight - top - free - 1,
+    fitRatio.value, strip + 2, seats ? 10 : 12, seats ? l.cols : undefined,
+  )
+}
+const resizeWatcher = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(refit)
+watch([seatGrid, screenGrid], ([a, b], _old, onCleanup) => {
+  const el = a ?? b
+  if (!el || !resizeWatcher) return
+  // the page around it too: the grid moves down when the toolbar above wraps or an alert appears
+  const around = [el, el.parentElement ?? el]
+  around.forEach((e) => resizeWatcher.observe(e))
+  onCleanup(() => around.forEach((e) => resizeWatcher.unobserve(e)))
+})
+onMounted(() => window.addEventListener('resize', refit))
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', refit)
+  resizeWatcher?.disconnect()
+})
 
 function frameUrl(id: string, kind: 'thumb' | 'detail', f: FrameInfo): string {
   // the timestamp changes the URL only when a new frame arrived: no needless downloads
@@ -410,6 +479,8 @@ const editing = ref(false)
 const draft = reactive<ClassroomLayout>({ mode: 'auto', rows: 4, cols: 6, positions: {} })
 const editError = ref('')
 const dragging = ref<string | null>(null)
+// after `editing`: the key reads it at once
+watch([fitKey, zoom], refit, { flush: 'post' })
 
 function startEditing() {
   const l = view.value!.layout
@@ -512,8 +583,14 @@ async function setMode(mode: 'auto' | 'grid') {
         <button class="ghost small" @click="openLock(null)">{{ t('classroom.lock_all') }}</button>
         <button v-if="anyLocked" class="ghost small" @click="unlock(null)">{{ t('classroom.unlock_all') }}</button>
       </template>
+      <div class="zoom">
+        <input type="range" :min="TILE_MIN" :max="TILE_MAX" step="10" :value="tileWidth" :aria-label="t('classroom.zoom')"
+               @input="zoom = Number(($event.target as HTMLInputElement).value)" />
+        <button class="ghost small" :class="{ active: zoom === 'fit' }" :aria-pressed="zoom === 'fit'"
+                @click="zoom = zoom === 'fit' ? tileWidth : 'fit'">{{ t('classroom.zoom_fit') }}</button>
+      </div>
       <template v-if="!editing">
-        <div class="segmented">
+        <div v-if="view.layout.mode === 'auto'" class="segmented">
           <button class="ghost small" :class="{ active: onlineOnly }" :aria-pressed="onlineOnly" @click="onlineOnly = !onlineOnly">
             {{ t('classroom.online_only') }}
           </button>
@@ -556,8 +633,8 @@ async function setMode(mode: 'auto' | 'grid') {
     <p v-if="!devices.length" class="empty">{{ t('classroom.no_devices') }}</p>
 
     <!-- seating plan: rows x cols as the PCs stand in the room -->
-    <div v-if="layout && layout.mode === 'grid' && devices.length" class="seat-grid"
-         :style="{ gridTemplateColumns: `repeat(${layout.cols}, minmax(0, 280px))` }">
+    <div v-if="layout && layout.mode === 'grid' && devices.length" ref="seatGrid" class="seat-grid"
+         :style="{ gridTemplateColumns: seatColumns }">
       <template v-for="r in layout.rows" :key="r">
         <div v-for="c in layout.cols" :key="`${r}-${c}`" class="seat"
              :class="{ droppable: editing }"
@@ -615,7 +692,7 @@ async function setMode(mode: 'auto' | 'grid') {
     </p>
     <template v-if="layout && devices.length && (layout.mode === 'auto' || unplaced.length)">
       <h3 v-if="layout.mode === 'grid'" class="muted small">{{ t('classroom.unplaced') }}</h3>
-      <div class="screen-grid" @dragover.prevent @drop="onDrop(null, null)">
+      <div ref="screenGrid" class="screen-grid" :style="{ gridTemplateColumns: tileColumns }" @dragover.prevent @drop="onDrop(null, null)">
         <figure v-for="d in visible(layout.mode === 'auto' ? devices : unplaced)" :key="d.id" class="screen"
                 :class="{ offline: !isOnline(d) }" :draggable="editing" @dragstart="dragging = d.id"
                 :tabindex="editing ? undefined : 0" :role="editing ? undefined : 'button'" @click="enlarge(d)"
@@ -717,16 +794,35 @@ async function setMode(mode: 'auto' | 'grid') {
 <style scoped>
 .screen-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  justify-content: start;
   align-items: start; /* each card as tall as its own screen */
   gap: 12px;
   margin-bottom: 16px;
 }
 .seat-grid {
   display: grid;
+  justify-content: start;
   align-items: start;
   gap: 10px;
   margin-bottom: 16px;
+  padding-top: 1px; /* room for the hover lift */
+  overflow-x: auto; /* a plan wider than the screen scrolls instead of squeezing the seats */
+  overflow-y: hidden;
+}
+.seat-grid .screen:focus-visible {
+  outline-offset: -2px; /* the scroll box would cut an outline outside the tile */
+}
+.zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.zoom input {
+  width: 130px;
+  padding: 0;
+  border: 0;
+  background: none;
+  accent-color: var(--accent);
 }
 .toolbar > .field.compact {
   flex: 0 0 auto;
@@ -898,12 +994,24 @@ figcaption .muted {
     min-width: 44px;
     min-height: 44px;
   }
+  .zoom input {
+    height: 44px;
+  }
+}
+@media (max-width: 600px) {
+  .zoom {
+    flex: 1 1 100%;
+  }
+  .zoom input {
+    flex: 1;
+  }
 }
 .segmented {
   display: inline-flex;
   gap: 0;
 }
-.segmented button.active {
+.segmented button.active,
+.zoom button.active {
   background: var(--accent-soft);
 }
 @media (prefers-reduced-motion: reduce) {

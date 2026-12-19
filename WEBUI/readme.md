@@ -47,6 +47,17 @@ src/
 - Saved in this browser only (`localStorage`, `src/theme.ts`).
 - The colours are CSS variables in `src/assets/main-style.css`, one block per theme. Use the variables, not fixed colours.
 
+## Phones
+
+- Below 860 px the sidebar is a drawer under a top bar.
+- Below 600 px a `<table class="stack">` shows each row as its own card:
+  - the first cell is the card's title;
+  - every other cell needs a `data-label` (the column name);
+  - `<td class="actions">` is the card's button row.
+- Below 600 px dialogs fill the screen; the buttons in `.modal-foot` stay visible.
+- On touch screens (`pointer: coarse`) buttons, fields and links are at least 44 px.
+- Rules: `src/assets/app.css` ("phones" section and `table.stack`). New pages need no CSS of their own for this.
+
 ## Languages (HU / EN)
 
 - Hungarian (default) or English, switched with the HU | EN toggle (login page, password-change page, sidebar).

@@ -492,7 +492,7 @@ async function saveAssign() {
   <!-- ------------------------------------------------------------ assignments -->
   <template v-if="tab === 'assignments'">
     <div class="toolbar" style="flex-wrap: wrap; gap: 8px">
-      <input v-model="searchQuery" type="search" :aria-label="t('policies.filter_placeholder')" :placeholder="t('policies.filter_placeholder')" style="max-width: 260px" />
+      <div class="field"><input v-model="searchQuery" type="search" :aria-label="t('policies.filter_placeholder')" :placeholder="t('policies.filter_placeholder')" /></div>
       <span class="grow"></span>
       <span v-if="canAssign && !policies.length" class="muted small">{{ t('policies.assign_needs_policy') }}</span>
       <button
@@ -533,7 +533,7 @@ async function saveAssign() {
             </td>
             <td :data-label="t('policies.schedule')">{{ scheduleName(a.schedule_id) ?? '–' }}</td>
             <td :data-label="t('policies.priority')">{{ a.priority }}</td>
-            <td class="small nowrap" :data-label="t('policies.period')">{{ fmtDate(a.starts_at) }} → {{ fmtDate(a.ends_at) }}</td>
+            <td class="small" :data-label="t('policies.period')"><span class="nowrap">{{ fmtDate(a.starts_at) }}</span> → <span class="nowrap">{{ fmtDate(a.ends_at) }}</span></td>
             <td :data-label="t('common.status')">
               <span v-if="isActiveNow(a)" class="badge ok">{{ t('policies.in_effect') }}</span>
               <span v-else class="badge closed">{{ t('policies.inactive') }}</span>
@@ -557,7 +557,7 @@ async function saveAssign() {
   <template v-if="tab === 'policies'">
     <div v-if="!kinds.length" class="alert ok">{{ t('policies.no_kinds') }}</div>
     <div class="toolbar" style="flex-wrap: wrap; gap: 8px">
-      <input v-model="searchQuery" type="search" :aria-label="t('policies.filter_placeholder')" :placeholder="t('policies.filter_placeholder')" style="max-width: 260px" />
+      <div class="field"><input v-model="searchQuery" type="search" :aria-label="t('policies.filter_placeholder')" :placeholder="t('policies.filter_placeholder')" /></div>
       <span class="grow"></span>
       <button v-if="canWrite" :disabled="!kinds.length" @click="openPolicy(null)">{{ t('policies.new_policy') }}</button>
     </div>
@@ -599,7 +599,7 @@ async function saveAssign() {
   <!-- ------------------------------------------------------------ schedules -->
   <template v-if="tab === 'schedules'">
     <div class="toolbar" style="flex-wrap: wrap; gap: 8px">
-      <input v-model="searchQuery" type="search" :aria-label="t('policies.filter_placeholder')" :placeholder="t('policies.filter_placeholder')" style="max-width: 260px" />
+      <div class="field"><input v-model="searchQuery" type="search" :aria-label="t('policies.filter_placeholder')" :placeholder="t('policies.filter_placeholder')" /></div>
       <span class="grow"></span>
       <button v-if="canWrite" @click="openSchedule(null)">{{ t('policies.new_schedule') }}</button>
     </div>
@@ -617,7 +617,7 @@ async function saveAssign() {
         <tbody>
           <tr v-for="s in schedulePage.rows" :key="s.id">
             <td :data-label="t('common.name')"><strong>{{ s.name }}</strong></td>
-            <td class="small" :data-label="t('policies.windows')">{{ describeWindows(s.windows) }}</td>
+            <td class="small" :data-label="t('policies.windows')"><div v-for="(w, i) in describeWindows(s.windows).split(' · ')" :key="i">{{ w }}</div></td>
             <td class="muted" :data-label="t('policies.timezone')">{{ s.timezone }}</td>
             <td class="small" :data-label="t('policies.owner')">{{ buildingName(s.building_id) }}</td>
             <td class="actions">
@@ -716,15 +716,15 @@ async function saveAssign() {
       <div class="field">
         <label>{{ t('policies.windows_label') }}</label>
         <div class="stack" style="gap: 8px">
-          <div v-for="(w, i) in sForm.windows" :key="i" class="row" style="align-items: center">
+          <div v-for="(w, i) in sForm.windows" :key="i" class="row window">
             <div class="chips">
               <label v-for="di in DAY_INDEXES" :key="di" class="check badge" :class="{ info: w.days.includes(di) }">
                 <input type="checkbox" :checked="w.days.includes(di)" style="display: none" @change="toggleDay(w, di)" />{{ dayLabel(di) }}
               </label>
             </div>
-            <input v-model="w.start" type="time" required style="width: 135px" />
+            <input v-model="w.start" type="time" required />
             <span>–</span>
-            <input v-model="w.end" type="time" required style="width: 135px" />
+            <input v-model="w.end" type="time" required />
             <button type="button" class="ghost small" @click="sForm.windows.splice(i, 1)">✕</button>
           </div>
           <div>
@@ -821,3 +821,28 @@ async function saveAssign() {
     </form>
   </Modal>
 </template>
+
+<style scoped>
+.window {
+  align-items: center;
+}
+.window input[type='time'] {
+  width: 135px;
+}
+.window > button {
+  width: auto; /* not the full-width phone button of .row > button */
+}
+/* a phone: each time window is its own box, the times share the row with the remove button */
+@media (width <= 600px) {
+  .window {
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .window input[type='time'] {
+    flex: 1 1 100px;
+    width: auto;
+    min-width: 0;
+  }
+}
+</style>

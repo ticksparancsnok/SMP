@@ -461,16 +461,30 @@ td.actions > button + button {
     overflow: hidden;
     clip-path: inset(50%);
   }
+  /* every row is a card of its own on the page: the wrapping card around the table gives way to it */
+  .card.table-wrap:has(> table.stack) {
+    background: none;
+    border: 0;
+    padding: 0;
+    overflow: visible;
+  }
+  table.stack tr,
+  table.stack tbody tr:hover {
+    background: var(--bg-card);
+  }
   table.stack tr {
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    margin-bottom: 10px;
+    margin-bottom: 12px;
     overflow: hidden;
+  }
+  table.stack tr:last-child {
+    margin-bottom: 0;
   }
   table.stack td {
     position: relative;
     min-height: 34px;
-    padding: 8px 10px 8px 42%;
+    padding: 10px 14px 10px 42%;
     border-bottom: 1px solid var(--border);
     text-align: right;
     overflow-wrap: anywhere;
@@ -482,31 +496,63 @@ td.actions > button + button {
   table.stack td::before {
     content: attr(data-label);
     position: absolute;
-    left: 10px;
-    width: calc(42% - 20px);
+    left: 14px;
+    width: calc(42% - 28px);
     color: var(--muted);
-    font-size: 12px;
+    font: 12px system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; /* not the mono of a .mono cell */
     text-align: left;
     overflow-wrap: anywhere;
   }
+  /* the first cell (the name) is the card's title: full width, no label */
+  table.stack td:first-child:not([colspan]) {
+    padding: 12px 14px;
+    font-size: 16px;
+    font-weight: 600;
+    text-align: left;
+  }
+  table.stack td:first-child:not([colspan])::before {
+    content: none;
+  }
+  table.stack td:first-child .muted {
+    font-weight: 400; /* a second line under the name (display name, e-mail) is not a title */
+  }
+  table.stack td:first-child .mono {
+    font-size: 15px;
+  }
   table.stack td:not([data-label]),
   table.stack td[data-label=''] {
-    padding-left: 10px;
+    padding-left: 14px;
   }
   table.stack td:not([data-label])::before,
   table.stack td[data-label='']::before {
     content: none;
   }
+  /* the buttons are the card's footer row */
   table.stack td.actions {
     display: flex;
     flex-wrap: wrap;
-    justify-content: flex-start;
-    padding-left: 10px;
+    gap: 8px;
+    padding: 10px 14px;
+    background: var(--bg-soft);
     text-align: left;
     white-space: normal;
   }
+  /* (a td.actions often wraps its buttons in a div.actions: that one wraps and fills the row too) */
+  table.stack td.actions > .actions {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  table.stack td.actions button,
+  table.stack td.actions .button {
+    flex: 1 1 auto;
+    margin-left: 0;
+  }
   table.stack td.actions::before {
     content: none;
+  }
+  table.stack td .chips {
+    justify-content: flex-end;
   }
   /* the value column is narrow here: a long pill wraps rather than being cut off */
   table.stack .badge {
@@ -519,6 +565,180 @@ td.actions > button + button {
   table.stack td.actions:empty,
   table.stack td.actions:has(> .actions:empty) {
     display: none;
+  }
+}
+
+/* ---------------------------------------------------------------- phones */
+
+/* A dialog fills the screen (a phone, or a landscape phone, too short for a floating box): the title and ✕ on
+   top, the body scrolls, .modal-foot stays at the bottom */
+@media (width<=600px), ((height<=500px) and (pointer: coarse)) {
+  .modal-backdrop {
+    padding: 0;
+    place-items: stretch;
+    overflow: hidden;
+  }
+  .modal,
+  .modal.wide {
+    max-width: none;
+    height: 100dvh;
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    padding: 0 0 env(safe-area-inset-bottom);
+  }
+  .modal-head {
+    margin: 0;
+    align-items: center;
+    border-bottom: 1px solid var(--border);
+    padding: max(10px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) 10px
+      max(14px, env(safe-area-inset-left));
+  }
+  .modal-body {
+    margin: 0;
+    padding: 14px max(14px, env(safe-area-inset-right)) 0 max(14px, env(safe-area-inset-left));
+  }
+  /* no bottom padding: a sticky foot stops at the padding edge, so the foot carries its own */
+  .modal-body::after {
+    content: '';
+    display: block;
+    height: 14px;
+  }
+  .modal-foot {
+    flex-wrap: wrap;
+    margin-bottom: -14px; /* it replaces the spacer above */
+    padding-bottom: 14px;
+    border-top: 1px solid var(--border);
+  }
+  .modal-foot > button {
+    flex: 1 1 auto;
+  }
+}
+
+@media (width<=600px) {
+  /* a menu (column picker, export) opens across the screen, never off its edge */
+  .menu {
+    position: static;
+  }
+  .menu-items {
+    left: 14px;
+    right: 14px;
+    top: auto;
+  }
+  .pager {
+    gap: 6px;
+  }
+  .pager > .grow {
+    display: none;
+  }
+  .pager > span.muted,
+  .pager > label {
+    flex: 1 1 30%;
+  }
+  .pager > label {
+    flex-basis: 60%;
+    text-align: right;
+  }
+  .pager > span:not(.muted) {
+    padding: 0 4px;
+  }
+  .pager button {
+    flex: 1 1 auto;
+    padding-inline: 6px;
+  }
+  /* one column; icon on the left so a card is two or three lines, not five */
+  .stat-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  .stat-card {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    column-gap: 14px;
+    align-items: center;
+  }
+  .stat-card > * {
+    grid-column: 2;
+  }
+  .stat-card .stat-icon {
+    grid-column: 1;
+    grid-row: 1 / span 3;
+    font-size: 26px;
+  }
+  /* the spacer would push wrapped buttons off the left edge */
+  .toolbar > .grow {
+    display: none;
+  }
+  /* the tab strip wraps: a tab cut off at the edge gave no cue that more follow */
+  .tabs {
+    flex-wrap: wrap;
+  }
+  table.stack td.empty {
+    text-align: left;
+  }
+  .toolbar > .field {
+    flex-basis: 100%;
+    max-width: none;
+  }
+}
+
+/* A finger, not a pointer: every control is at least 44x44 px (desktop keeps the compact sizes) */
+@media (pointer: coarse) {
+  button,
+  a.button,
+  .menu > summary {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .menu > summary {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  a.button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  input:not([type='checkbox'], [type='radio']),
+  select {
+    min-height: 44px;
+  }
+  input[type='checkbox'],
+  input[type='radio'] {
+    width: 22px;
+    height: 22px;
+    flex: none;
+  }
+  /* the whole label is the hit area */
+  .check {
+    min-height: 44px;
+  }
+  .nav a,
+  .tabs a,
+  .spread > a,
+  .item-list li {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+  }
+  /* a link inside a text line: a taller hit area, the line itself keeps its height */
+  td a:not(.button),
+  .item-list a,
+  .sidebar-legal a {
+    display: inline-block;
+    padding: 14px 4px;
+    margin: -14px -4px;
+  }
+  details > summary {
+    padding-block: 12px;
+  }
+  input[type='file']::file-selector-button {
+    min-height: 44px;
+  }
+  .pager {
+    gap: 8px;
   }
 }
 

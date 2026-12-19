@@ -7,6 +7,7 @@
 import { flushPromises, mount, shallowMount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ClassroomRoom, ClassroomRoomView } from '../api/types'
+import { t } from '../i18n'
 import ClassroomView from './ClassroomView.vue'
 
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() }))
@@ -174,6 +175,78 @@ describe('ClassroomView screen state', () => {
     expect(b!.find('.lock-badge').text()).toBe('🔒')
     expect(b!.find('.desktop-badge').exists()).toBe(false)
     expect(wrapper.find('.toolbar .badge.danger').exists()).toBe(true) // "1 not locked"
+    wrapper.unmount()
+  })
+})
+
+describe('ClassroomView online only and tile size', () => {
+  const pc = (id: string, online: boolean) => ({
+    id,
+    hostname: id,
+    display_name: '',
+    user: null,
+    online,
+    locked: false,
+    can_remote: false,
+    controlled_by: null,
+    staff_session: false,
+    thumb: null,
+    detail: null,
+  })
+  const pcs = [pc('PC-A', true), pc('PC-B', false)]
+  const mountWith = (layout: object) => {
+    api.get.mockImplementation((path: string) => {
+      if (path === '/classroom/rooms') return Promise.resolve(rooms)
+      if (path === '/classroom/rooms/r1') return Promise.resolve({ ...roomView, devices: pcs, layout, can_lock: false })
+      return Promise.reject(new Error(`unexpected GET ${path}`))
+    })
+    api.post.mockResolvedValue({ devices: pcs, enabled: true, interval_s: 5, detail_interval_s: 2 })
+    return mount(ClassroomView, { global: { stubs: { RemoteControl: true, Modal: true } } })
+  }
+  const onlineOnlyButton = (w: ReturnType<typeof mountWith>) => w.findAll('.toolbar button').find((b) => b.text() === t('classroom.online_only'))
+
+  it('filters by name only', async () => {
+    localStorage.setItem('smp.classroom.online_only', '1')
+    const wrapper = mountWith({ mode: 'auto', rows: 2, cols: 2, positions: {} })
+    await vi.waitFor(() => expect(wrapper.findAll('figure.screen')).toHaveLength(1))
+    expect(onlineOnlyButton(wrapper)).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('is hidden in the seating plan, which shows every seat and every unplaced PC', async () => {
+    localStorage.setItem('smp.classroom.online_only', '1')
+    const wrapper = mountWith({ mode: 'grid', rows: 1, cols: 2, positions: { 'PC-A': [0, 0] } })
+    await vi.waitFor(() => expect(wrapper.findAll('figure.screen')).toHaveLength(2)) // PC-A seated, PC-B (offline) unplaced
+    expect(onlineOnlyButton(wrapper)).toBeUndefined()
+    expect(localStorage.getItem('smp.classroom.online_only')).toBe('1') // still remembered
+    wrapper.unmount()
+  })
+
+  it('remembers the tile size: Fit by default, the slider switches it off, Fit switches it back on', async () => {
+    const wrapper = mountWith({ mode: 'auto', rows: 2, cols: 2, positions: {} })
+    await vi.waitFor(() => expect(wrapper.findAll('figure.screen')).toHaveLength(2))
+    const fit = wrapper.findAll('.zoom button')[0]!
+    expect(fit.attributes('aria-pressed')).toBe('true')
+    const slider = wrapper.find('.zoom input')
+    expect(slider.attributes('aria-label')).toBe(t('classroom.zoom'))
+
+    await slider.setValue('300')
+    expect(fit.attributes('aria-pressed')).toBe('false')
+    expect(localStorage.getItem('smp.classroom.zoom')).toBe('300')
+    expect(wrapper.find('.screen-grid').attributes('style')).toContain('300px')
+
+    await fit.trigger('click')
+    expect(fit.attributes('aria-pressed')).toBe('true')
+    expect(localStorage.getItem('smp.classroom.zoom')).toBe('fit')
+    wrapper.unmount()
+  })
+
+  it('starts from the stored tile size', async () => {
+    localStorage.setItem('smp.classroom.zoom', '200')
+    const wrapper = mountWith({ mode: 'auto', rows: 2, cols: 2, positions: {} })
+    await vi.waitFor(() => expect(wrapper.findAll('figure.screen')).toHaveLength(2))
+    expect(wrapper.findAll('.zoom button')[0]!.attributes('aria-pressed')).toBe('false')
+    expect((wrapper.find('.zoom input').element as HTMLInputElement).value).toBe('200')
     wrapper.unmount()
   })
 })
