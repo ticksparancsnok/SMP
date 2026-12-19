@@ -156,7 +156,7 @@ async def test_requires_dry_run_unknown_and_listing(app, org, admin):
     r = await admin.get(FEATURES)
     assert r.status_code == 200
     by = {f["feature"]: f for f in r.json()}
-    assert set(by) == {"dns", "monitoring", "domain", "software", "shortlinks", "files"}
+    assert set(by) == {"dns", "monitoring", "domain", "software", "shortlinks", "files", "timetable"}
     assert all(f["enabled"] and f["available"] and f["reason"] is None for f in by.values())
     assert {f: v["required_by"] for f, v in by.items() if v["required_by"]} == {"dns": ["domain"]}
     assert all(v["requires_missing"] == [] for v in by.values())

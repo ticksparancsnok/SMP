@@ -51,6 +51,11 @@ const router = createRouter({
       meta: { perm: 'dns.blocklist.read' },
     },
     {
+      path: '/timetable',
+      component: () => import('./views/TimetableView.vue'),
+      meta: { perm: 'timetable.lessons.read' },
+    },
+    {
       path: '/files',
       component: () => import('./views/FilesView.vue'),
       meta: { perm: 'files.own' },

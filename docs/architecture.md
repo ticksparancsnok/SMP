@@ -39,7 +39,8 @@ Organization (the school: one row per install; every table has its `org_id`)
  ├── Policy (kind = module name, data validated by that module's schema;
  │           optional owner building, NULL = school-wide)
  │    └──< PolicyAssignment ──> target (org | building | room | group | device | user)
- │                          └──> Schedule (optional time windows)
+ │                          ├──> Schedule (optional time windows)
+ │                          └──> Group (optional: only during this class's lessons)
  ├── ModuleSetting (per-org settings for each module)
  ├── ApiToken / AuthSession                (machine + browser credentials)
  └── AuditLog                              (append-only; building_ids = who may see it)
@@ -54,7 +55,7 @@ Organization (the school: one row per install; every table has its `org_id`)
 - **Room**: physical location in a building, with `subnets` (CIDRs), so DNS can map an IP to a room even without an agent. Its name is unique within its building (unique `(org_id, building_id, name)`, NULLs not distinct, so the rooms in no building are unique among themselves): two buildings may each have a "Lab 1". The room API answers 409 `rooms.name_taken` on create, rename and a move to another building. Since names repeat, the web UI's lists and pickers add the building to a room's or class's name where the name is not unique in the list ("Lab 1 (Main)"; `roomLabels` / `groupLabels` in `WEBUI/src/format.ts`).
 - **Device**: hostname, MAC, IP (`last_ip`: its own, as its agent reports it; `observed_ip`: where SMP sees its connection come from, different behind a NAT), room, agent key + fingerprint, `room_mode` (`fixed`, or `network`: the room follows the IP), logged-in user, OS info. Its building is its room's.
 - **Policy**: `(kind, name, data)` with an optional owner building (NULL = school-wide, edited by school-level roles only). `kind` is a module name (`dns`, `classroom`, ...), and `data` is validated by that module's `policy_model`.
-- **PolicyAssignment**: policy → target (`org` / `building` / `room` / `group` / `device` / `user`), with optional `schedule`, `starts_at`/`ends_at`, `priority`, `label`.
+- **PolicyAssignment**: policy → target (`org` / `building` / `room` / `group` / `device` / `user`), with optional `schedule`, `during_lessons` (and `lesson_group_id`), `starts_at`/`ends_at`, `priority`, `label`.
 - **Schedule**: weekly time windows in a timezone (lesson times); like policies, optionally owned by a building.
 
 ### Policy resolution (`server/smp/core/policy.py`)
@@ -62,7 +63,7 @@ Organization (the school: one row per install; every table has its `org_id`)
 For a device (and/or user) at time *t*, per policy kind:
 
 1. Candidates: assignments for the org, the building of the device's room, the device's room, the device, the user, and the user's groups.
-2. Keep those that are enabled, inside `[starts_at, ends_at)`, and inside a schedule window if they have one.
+2. Keep those that are enabled, inside `[starts_at, ends_at)`, and inside a schedule window if they have one. One with `during_lessons` also needs a lesson on right now in the timetable (see "Timetable").
 3. Winner: highest `priority`, then the most specific target (device/user > room/group > building > org), then the newest.
 
 The computer kinds (`dns`, `agentdns`, `classroom`, `tunnel`, `domainjoin`) are worked out for a PC without its user, so an
@@ -71,7 +72,7 @@ assignment of one of them to a user or a group would reach nobody: the API refus
 
 This gives you:
 - **Default policy**: org assignment, priority 0.
-- **Lesson-time policy**: room assignment + schedule.
+- **Lesson-time policy**: room assignment + schedule, or + `during_lessons` to follow the real timetable.
 - **Exam mode**: room assignments for `dns` policies with `priority: 100`, `ends_at`, and the same `label`. Room-scoped teachers are allowed to create these for their own rooms. Housekeeping deletes an assignment one day after its `ends_at` (audited as `core.policy.unassign`).
 - **Building policy**: a building assignment covers every room of that building; a building's manager can set one without touching the rest of the school.
 
@@ -280,6 +281,7 @@ The school chooses which features it uses on the **Modules** page (menu entry ab
   | `domain` | `domainjoin` | SMP joins no PC to a domain, and PCs it joined leave ([domainjoin.md](domainjoin.md), "Leaving the domain"). The directory sync stays on |
   | `software` | `software` | No install rounds or downloads; installed software stays |
   | `shortlinks` | `shortlinks` | `/s/{code}` and the pages are gone; the data stays |
+  | `timetable` | `timetable` | The page is gone (404) and no lesson is ever on, so `during_lessons` assignments don't apply; the data stays |
   | `files` | `files` | My files is gone from the portal and the PCs stop syncing (`Documents\SMP` stays as it is); the files stay |
 
   `core`, `agent`, `directory` and `tunnel` are always on (no `feature`). Containers are not stopped: the sinkhole and the DC are core services.
@@ -352,6 +354,15 @@ Issue #58, first step: every user except guests has a folder of their own on the
 - **After a database restore** the revisions start again from the backup's, and the PCs know files the database lost. `tools/backup.sh --restore` and `./upgrade.sh --rollback` write two files into the volume (`smp_files_restored`): `.keep-unused-until` (the clean-up removes no content for 30 days) and `.restore-id` (random, new for each restore). At start, and at a PC's next `changes`, every space whose `restore_id` differs takes the new one and remembers its revision then as `restored_revision` (migration 0050). A PC sends the restore id it last saw (`&epoch=`); one that hasn't seen this one and whose `since` is at the restored revision or past it (or past the space's revision at all: a database put back by hand) gets `reset: true`, the whole list, and `fresh` on entries written after the restore. The agent then plans that pass with no folders and a base made only of the server's non-fresh files that it has: nothing is deleted, its newer copies are uploaded under their names, and a file both sides changed is kept twice. A PC that last synced before the backup gets the plain changes.
 - **Backups** (`backup.py`, `smp files-backup`, used by `tools/backup.sh`): each content once, encrypted, in `backups/scheduled/files/` under an HMAC name, and an encrypted index per backup; see [operations.md](operations.md), "Backups".
 - **On a file server** (1.1.3 E; `storage.py`, `move.py`, `tools/files-storage.sh`, `docker-compose.files-ext.yml`): `SMP_FILES_DIR` is then a Docker volume that mounts an NFS export, an SMB share or a host folder (`SMP_FILES_VOLUME`, `external`), and `SMP_FILES_STORE_ID` names the store: the folder holds a marker `.smp-files-store` with that id. A loop in the files module (`StoreChecker`, its own thread so a hung `hard` NFS mount blocks nothing else) checks it every 30 s within 30 s: read the marker, then write, fsync, rename, read and delete a probe file. Until a check passes, and when the last good one is older than 150 s, `storage.root()` and `restore_id()` raise 503 `files.storage_unavailable`, the clean-up skips the contents, and `smp files-backup` refuses; a check that hangs is left running and no other starts until it ends. Without a store id (the files on this server) none of this runs. `smp files-store prepare` writes the marker into an empty folder, `copy` copies the contents a store lacks (verified, read back), and `check` runs the server's check; `GET /files/storage` (`core.settings.read`) feeds the panel in Settings → My files. How to set it up: [operations.md](operations.md), "Users' files on a file server".
+
+### Timetable (`server/smp/modules/timetable/`)
+- **A class is a group.** Members, class teachers and buildings stay on `groups`; the module only adds what they do when. `timetable_lessons`: the weekly lessons (group, subject, teacher, room, weekday, start and end as "HH:MM" in the school's time zone, held every week or in A or B weeks). `timetable_changes`: one row per lesson and date (cancelled, another room, a substitute, a note). `timetable_days_off`: ranges without school, for the whole school. The setting `a_week` is any day of an A week; the weeks alternate from there, through holidays too.
+- **The bell plan** (`timetable_bells`, optional, one for the whole school): numbered periods with a start and an end. No rows: lessons have any times. With a plan every lesson starts with a period and ends with the same or a later one (`timetable.not_in_bells` otherwise). Lessons still store their times, so everything that reads them needs to know nothing about periods; `PUT /timetable/bells` moves them instead (`service.place`): by period number, or, for lessons that had no period, to the periods they mostly cover. `dry_run` only lists the moves. A lesson outside every period keeps the plan from being saved. Saving a lesson holds an advisory lock shared, changing the plan holds it alone, so no lesson is saved with the times of the old plan.
+- **Which lessons are held** is worked out in one place (`service.occurrences`): weekday and A/B week, no lesson on a day without school (also when that date has a change), then the date's change. The page (`GET /timetable/week`) and the policies both use it.
+- **Policies follow it live.** Nothing is copied into schedules: an assignment with `during_lessons` counts only while a lesson is on (`lesson_matches` in `core/policy.py`). For a computer (target school, building, room or device) that means in the computer's room, with `lesson_group_id` only a lesson of that class, so the policy goes from room to room with it. For a group target the group has one; for a user target the user teaches one or a group of theirs has one. A schedule on the same assignment must be on too. Core imports no module, so the timetable hands in its lookup at startup (`core/lessons.py`). Deleting the class deletes the assignments that name it (they would otherwise apply to every class). Every edit emits `core.policy.changed`; the start and end of a lesson reach the PCs like those of a schedule window.
+- **It gives nobody access.** Who may watch a room stays with the roles; the timetable only switches policies.
+- **Who.** Seeing (`timetable.lessons.read`, teachers): lessons of the classes and rooms of one's buildings, and the lessons one teaches anywhere. Editing (`timetable.lessons.write`, managers): only when all of the class's buildings *and* the room's are one's own, also for the room of a one-day change; school-wide classes need the school level. The bell plan, days without school and A/B weeks (`timetable.calendar.manage`): school managers.
+- **Overlaps are told, not refused** (same room, teacher or class at the same time): classes split into groups and are taught together.
 
 ### Domain join (`server/smp/modules/domainjoin/`, `agent/smp-agent/src/capabilities/domain/`)
 Approved PCs join the school's Windows domain by themselves: the policy kind `domainjoin` switches it on, the domain controller makes the computer account in the room's OU and an offline-join file (through a file queue), the PC fetches that file over its signed channel and joins in memory, and reports how it went. The Devices page shows the state. Switching the Domain feature off, or retiring a PC, makes it leave the domain again (local unjoin, account kept). Details, states and troubleshooting: `docs/domainjoin.md`; the computer accounts afterwards belong to the directory module (`docs/directory.md`).

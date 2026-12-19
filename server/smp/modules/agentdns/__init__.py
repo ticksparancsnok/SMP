@@ -616,12 +616,13 @@ class AgentDnsModule(Module):
         return False
 
     async def check_assignment(self, db: AsyncSession, org_id: uuid.UUID, kind: str, *,
-                               schedule_id: uuid.UUID | None, ends_at: datetime | None) -> None:
-        """No Agent DNS assignment with a schedule or an end date while computers join the domain (either way round).
+                               schedule_id: uuid.UUID | None, ends_at: datetime | None,
+                               during_lessons: bool = False) -> None:
+        """No Agent DNS assignment with a schedule, an end date or "during lessons" while computers join the domain (either way round).
         A joined PC needs the agent's resolver for the AD zone (ad_rule): whenever such an assignment stops applying,
         the agent hands Windows back to the network's DNS server, which has no AD zone, so domain users can't log on
         and group policies fail until it applies again."""
-        timed = schedule_id is not None or (ends_at is not None and ends_at > datetime.now(UTC))
+        timed = schedule_id is not None or during_lessons or (ends_at is not None and ends_at > datetime.now(UTC))
         if not ((kind == KIND and timed) or kind == "domainjoin"):
             return
         org = await db.get(Organization, org_id)
@@ -634,14 +635,14 @@ class AgentDnsModule(Module):
         else:  # Domain join: refused while an Agent DNS assignment is timed
             conflict = await db.scalar(assigned.where(
                 Policy.kind == KIND,
-                or_(PolicyAssignment.schedule_id.is_not(None), PolicyAssignment.ends_at > func.now()),
+                or_(PolicyAssignment.schedule_id.is_not(None), PolicyAssignment.during_lessons, PolicyAssignment.ends_at > func.now()),
             )) is not None
         if conflict:
             raise AppError(
                 422, "agentdns.timed_with_domain_join",
-                "Agent DNS assignments can't have a schedule or an end date while computers join the domain: whenever "
-                "such an assignment stops applying, the computers lose the domain's names and domain users can't log on. "
-                "Assign Agent DNS without a schedule and an end date.",
+                "Agent DNS assignments can't have a schedule or an end date, or follow the timetable, while computers join "
+                "the domain: whenever such an assignment stops applying, the computers lose the domain's names and domain users can't log on. "
+                "Assign Agent DNS so that it always applies.",
             )
 
     async def agent_config(self, db: AsyncSession, device: Device) -> dict[str, Any] | None:

@@ -79,6 +79,7 @@ one login. The web UI builds its menu from them.
 | directory | (settings) | Copies users, classes and rooms into the Windows domain. |
 | domainjoin | (policy, Devices page) | Joins PCs to the Windows domain by themselves. |
 | shortlinks | Short links | A link shortener for teachers. |
+| timetable | Timetable | Which class is where, when and with whom. Policies can follow it. |
 
 ## Words used on the mode pages
 
