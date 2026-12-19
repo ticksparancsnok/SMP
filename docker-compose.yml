@@ -273,7 +273,8 @@ services:
   # nginx takes a PROXY-protocol header from.
   frpc:
     profiles: ["frp"]
-    image: fatedier/frpc:v0.72.0@sha256:c447f0c3572a02bd3da5677f249db3b62cb02d7367d1d5bb420678ce092d65c8
+    # SMP_FRPC_IMAGE: a newer release, written into .env by tools/frpc-update.sh (every night, unless SMP_FRPC_UPDATE=off)
+    image: ${SMP_FRPC_IMAGE:-fatedier/frpc:v0.72.1@sha256:3029c5c8e8bed962eecedcda1d31b42b2be09c056ca33178c2b0c91155d2b3b6}
     entrypoint: ["/bin/sh", "/smp/entrypoint.sh"]
     environment:
       SMP_FRP_SERVER_ADDR: ${SMP_FRP_SERVER_ADDR:-}

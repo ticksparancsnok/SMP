@@ -235,8 +235,11 @@ main() {
             case $holder in
                 upgrade*) die "another ./upgrade.sh is running in $here ($holder): wait for it to finish, then run this again if it is still needed" ;;
             esac
-            say "a scheduled backup is running; waiting for it to finish (up to 30 minutes)"
-            flock -w 1800 9 || die "a backup is still running (backups/.lock): try again when it has finished"
+            case $holder in
+                frpc*) say "an frpc update is running; waiting for it to finish (a few minutes)" ;;
+                *) say "a scheduled backup is running; waiting for it to finish (up to 30 minutes)" ;;
+            esac
+            flock -w 1800 9 || die "it is still running (backups/.lock: ${holder:-a backup}): try again when it has finished"
         fi
         printf 'upgrade, pid %s, since %s\n' "$$" "$(date '+%Y-%m-%d %H:%M:%S')" >backups/.lock
     else
