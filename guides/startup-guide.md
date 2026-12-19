@@ -93,7 +93,8 @@ You need a VPS with a fixed public IPv4 address, a domain whose DNS is at
 **Cloudflare** (for automatic certificates), and **frps** on the VPS. frps is the
 server half of [frp](https://github.com/fatedier/frp). SMP runs the client half.
 
-1. Install frps 0.72.0 on the VPS as a non-root system user.
+1. Install frps on the VPS with SMP's `tools/frps-update.sh`, and make a non-root
+   system user for it ([how](../docs/frps-vps.md#1-install-frps)).
 2. Make the token, the shared secret you paste into the installer:
    ```sh
    openssl rand -hex 32 > /etc/frp/token
