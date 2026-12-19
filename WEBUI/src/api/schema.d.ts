@@ -1702,6 +1702,146 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/timetable/week": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Week
+         * @description The week `day` is in, as its lessons are held: A/B weeks, days without school and the changes of single dates
+         *     applied. With a room or a teacher: also the lessons that only a change brings there, or takes away.
+         */
+        get: operations["week_api_v1_timetable_week_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/timetable/lessons": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create Lesson */
+        post: operations["create_lesson_api_v1_timetable_lessons_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/timetable/lessons/{lesson_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Replace Lesson */
+        put: operations["replace_lesson_api_v1_timetable_lessons__lesson_id__put"];
+        post?: never;
+        /** Delete Lesson */
+        delete: operations["delete_lesson_api_v1_timetable_lessons__lesson_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/timetable/lessons/{lesson_id}/changes/{day}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Change
+         * @description Cancel the lesson on this date, or hold it in another room or with a substitute teacher.
+         */
+        put: operations["set_change_api_v1_timetable_lessons__lesson_id__changes__day__put"];
+        post?: never;
+        /**
+         * Delete Change
+         * @description Back to the weekly timetable on this date.
+         */
+        delete: operations["delete_change_api_v1_timetable_lessons__lesson_id__changes__day__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/timetable/bells": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Bells
+         * @description The periods of the bell plan, in order; none: the school has no plan, lessons have any times.
+         */
+        get: operations["get_bells_api_v1_timetable_bells_get"];
+        /**
+         * Replace Bells
+         * @description Replace the bell plan and move every lesson to it: a lesson keeps its periods when their times change. Refused
+         *     while a lesson is outside every period.
+         */
+        put: operations["replace_bells_api_v1_timetable_bells_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/timetable/days-off": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Days Off */
+        get: operations["list_days_off_api_v1_timetable_days_off_get"];
+        put?: never;
+        /** Create Day Off */
+        post: operations["create_day_off_api_v1_timetable_days_off_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/timetable/days-off/{day_off_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete Day Off */
+        delete: operations["delete_day_off_api_v1_timetable_days_off__day_off_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/software/uploads": {
         parameters: {
             query?: never;
@@ -2200,6 +2340,13 @@ export interface components {
             /** Schedule Id */
             schedule_id?: string | null;
             /**
+             * During Lessons
+             * @default false
+             */
+            during_lessons: boolean;
+            /** Lesson Group Id */
+            lesson_group_id?: string | null;
+            /**
              * Priority
              * @default 0
              */
@@ -2237,6 +2384,10 @@ export interface components {
             target_id: string | null;
             /** Schedule Id */
             schedule_id: string | null;
+            /** During Lessons */
+            during_lessons: boolean;
+            /** Lesson Group Id */
+            lesson_group_id: string | null;
             /** Priority */
             priority: number;
             /** Starts At */
@@ -2251,6 +2402,10 @@ export interface components {
             created_by: string | null;
             /** Target Name */
             target_name?: string | null;
+            /** Lesson Group Name */
+            lesson_group_name?: string | null;
+            /** Lesson On */
+            lesson_on?: boolean | null;
         };
         /** AuditOut */
         AuditOut: {
@@ -2292,6 +2447,40 @@ export interface components {
             /** Source */
             source: string | null;
         };
+        /**
+         * BellPeriod
+         * @description One period of the bell plan.
+         */
+        BellPeriod: {
+            /** Number */
+            number: number;
+            /** Start Time */
+            start_time: string;
+            /** End Time */
+            end_time: string;
+        };
+        /**
+         * BellsIn
+         * @description The whole bell plan; an empty one removes it. dry_run: only say what would happen to the lessons.
+         */
+        BellsIn: {
+            /** Bells */
+            bells: components["schemas"]["BellPeriod"][];
+            /**
+             * Dry Run
+             * @default false
+             */
+            dry_run: boolean;
+        };
+        /** BellsSavedOut */
+        BellsSavedOut: {
+            /** Bells */
+            bells: components["schemas"]["BellPeriod"][];
+            /** Moved */
+            moved: components["schemas"]["LessonMovedOut"][];
+            /** Unplaced */
+            unplaced: components["schemas"]["LessonOut"][];
+        };
         /** BuildingIn */
         BuildingIn: {
             /** Name */
@@ -2328,6 +2517,41 @@ export interface components {
             name?: string | null;
             /** Description */
             description?: string | null;
+        };
+        /** DayOffIn */
+        DayOffIn: {
+            /** Name */
+            name: string;
+            /**
+             * First Day
+             * Format: date
+             */
+            first_day: string;
+            /**
+             * Last Day
+             * Format: date
+             */
+            last_day: string;
+        };
+        /** DayOffOut */
+        DayOffOut: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+            /**
+             * First Day
+             * Format: date
+             */
+            first_day: string;
+            /**
+             * Last Day
+             * Format: date
+             */
+            last_day: string;
         };
         /** DcOut */
         DcOut: {
@@ -2943,6 +3167,32 @@ export interface components {
             server_time: string;
         };
         /**
+         * HeldLessonOut
+         * @description A lesson on one date, as it is held: with the change of that date, if any, applied to the room and teacher.
+         */
+        HeldLessonOut: {
+            /**
+             * Day
+             * Format: date
+             */
+            day: string;
+            /** Cancelled */
+            cancelled: boolean;
+            /** Changed */
+            changed: boolean;
+            /** Note */
+            note: string;
+            /** Room Id */
+            room_id: string | null;
+            /** Room Name */
+            room_name: string | null;
+            /** Teacher Id */
+            teacher_id: string | null;
+            /** Teacher Name */
+            teacher_name: string | null;
+            lesson: components["schemas"]["LessonOut"];
+        };
+        /**
          * ImportBatchOut
          * @description One import on the blocklist: its entries share addedBy and addedAt.
          */
@@ -3150,6 +3400,116 @@ export interface components {
                     number
                 ];
             };
+        };
+        /**
+         * LessonChangeIn
+         * @description What is different on this date; a room or teacher left out (or null) is the usual one.
+         */
+        LessonChangeIn: {
+            /**
+             * Cancelled
+             * @default false
+             */
+            cancelled: boolean;
+            /** Room Id */
+            room_id?: string | null;
+            /** Teacher Id */
+            teacher_id?: string | null;
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+        };
+        /** LessonIn */
+        LessonIn: {
+            /**
+             * Group Id
+             * Format: uuid
+             */
+            group_id: string;
+            /** Subject */
+            subject: string;
+            /** Teacher Id */
+            teacher_id?: string | null;
+            /** Room Id */
+            room_id?: string | null;
+            /** Weekday */
+            weekday: number;
+            /**
+             * Week
+             * @default every
+             * @enum {string}
+             */
+            week: "every" | "A" | "B";
+            /** Start Time */
+            start_time: string;
+            /** End Time */
+            end_time: string;
+        };
+        /**
+         * LessonMovedOut
+         * @description A lesson (with its old times) that gets new times from the bell plan.
+         */
+        LessonMovedOut: {
+            lesson: components["schemas"]["LessonOut"];
+            /** Start Time */
+            start_time: string;
+            /** End Time */
+            end_time: string;
+        };
+        /** LessonOut */
+        LessonOut: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Group Id
+             * Format: uuid
+             */
+            group_id: string;
+            /** Group Name */
+            group_name: string;
+            /** Subject */
+            subject: string;
+            /** Teacher Id */
+            teacher_id: string | null;
+            /** Teacher Name */
+            teacher_name: string | null;
+            /** Room Id */
+            room_id: string | null;
+            /** Room Name */
+            room_name: string | null;
+            /** Weekday */
+            weekday: number;
+            /**
+             * Week
+             * @enum {string}
+             */
+            week: "every" | "A" | "B";
+            /** Start Time */
+            start_time: string;
+            /** End Time */
+            end_time: string;
+            /** Can Write */
+            can_write: boolean;
+        };
+        /**
+         * LessonOverlapOut
+         * @description Another lesson at the same time with the same room, teacher or class (allowed: classes split and join).
+         */
+        LessonOverlapOut: {
+            /** Same */
+            same: ("room" | "teacher" | "group")[];
+            lesson: components["schemas"]["LessonOut"];
+        };
+        /** LessonSavedOut */
+        LessonSavedOut: {
+            lesson: components["schemas"]["LessonOut"];
+            /** Overlaps */
+            overlaps: components["schemas"]["LessonOverlapOut"][];
         };
         /** LinkIn */
         LinkIn: {
@@ -4324,6 +4684,28 @@ export interface components {
          * @enum {string}
          */
         TargetType: "org" | "building" | "room" | "group" | "device" | "user";
+        /** TimetableDay */
+        TimetableDay: {
+            /**
+             * Day
+             * Format: date
+             */
+            day: string;
+            /** Off */
+            off: string | null;
+        };
+        /** TimetableWeekOut */
+        TimetableWeekOut: {
+            /**
+             * Letter
+             * @enum {string}
+             */
+            letter: "A" | "B";
+            /** Days */
+            days: components["schemas"]["TimetableDay"][];
+            /** Entries */
+            entries: components["schemas"]["HeldLessonOut"][];
+        };
         /** TokenCreated */
         TokenCreated: {
             /**
@@ -8325,6 +8707,338 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    week_api_v1_timetable_week_get: {
+        parameters: {
+            query: {
+                day: string;
+                group_id?: string | null;
+                room_id?: string | null;
+                teacher_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TimetableWeekOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_lesson_api_v1_timetable_lessons_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LessonIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LessonSavedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    replace_lesson_api_v1_timetable_lessons__lesson_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lesson_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LessonIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LessonSavedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_lesson_api_v1_timetable_lessons__lesson_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lesson_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_change_api_v1_timetable_lessons__lesson_id__changes__day__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lesson_id: string;
+                day: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LessonChangeIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HeldLessonOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_change_api_v1_timetable_lessons__lesson_id__changes__day__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lesson_id: string;
+                day: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_bells_api_v1_timetable_bells_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BellPeriod"][];
+                };
+            };
+        };
+    };
+    replace_bells_api_v1_timetable_bells_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BellsIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BellsSavedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_days_off_api_v1_timetable_days_off_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DayOffOut"][];
+                };
+            };
+        };
+    };
+    create_day_off_api_v1_timetable_days_off_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DayOffIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DayOffOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_day_off_api_v1_timetable_days_off__day_off_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                day_off_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
             };
         };
     };

@@ -16,6 +16,7 @@ from smp.modules.domainjoin import DomainJoinModule
 from smp.modules.files import FilesModule
 from smp.modules.shortlinks import ShortlinksModule
 from smp.modules.software import SoftwareModule
+from smp.modules.timetable import TimetableModule
 from smp.modules.tunnel import TunnelModule
 
 
@@ -26,6 +27,7 @@ def all_modules() -> list[Module]:
         DnsModule(),
         AgentModule(),
         ClassroomModule(),
+        TimetableModule(),
         SoftwareModule(),
         FilesModule(),
         TunnelModule(),

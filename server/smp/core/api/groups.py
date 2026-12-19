@@ -340,8 +340,7 @@ async def delete_group(group_id: uuid.UUID, ctx: Ctx = Depends(require(GROUPS_WR
         building_ids=_building_ids(_buildings(g)),
     )
     ctx.emit("core.group.deleted", {"id": str(g.id), "name": g.name})
-    if removed:
-        emit_policy_changed(ctx, group_id=g.id)
+    emit_policy_changed(ctx, group_id=g.id)  # also its lessons go, which policies may follow
     await ctx.db.delete(g)
     await ctx.commit()
 
