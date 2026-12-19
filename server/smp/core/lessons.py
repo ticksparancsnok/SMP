@@ -31,10 +31,10 @@ class LessonOn:
 
 
 LessonSource = Callable[[AsyncSession, Organization, datetime], Awaitable[Sequence[LessonOn]]]
-_source: LessonSource | None = None
+_source: LessonSource | None = None  # one for the process
 
 
-def set_source(source: LessonSource | None) -> None:
+def set_source(source: LessonSource) -> None:
     global _source
     _source = source
 

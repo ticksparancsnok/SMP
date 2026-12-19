@@ -56,10 +56,8 @@ class TimetableModule(Module):
     async def startup(self) -> None:
         from smp.modules.timetable.service import lessons_on
 
+        # Never taken back: it keeps no state, and another app in this process (the tests start some) still needs it.
         lessons.set_source(lessons_on)
-
-    async def shutdown(self) -> None:
-        lessons.set_source(None)
 
 
 # Import models at package import time so Alembic sees the tables.

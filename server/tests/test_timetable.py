@@ -259,9 +259,9 @@ async def test_lessons_obey_the_bell_plan(app, admin):
     assert await times(free["id"]) == ("08:15", "09:00") and await times(double["id"]) == ("08:15", "09:55")
 
     twice = {"bells": [vars(P(1, "08:00", "08:45")), vars(P(1, "09:00", "09:45"))]}
-    for bad, code in ((plan("08:45-08:00"), "timetable.period_ends_early"), (plan("08:00-08:45", "08:40-09:25"), "timetable.periods_overlap"),
-                      (twice, "timetable.period_twice"), (plan("8:00-08:45"), None)):  # not a time: refused before the code looks
-        r = await admin.put(f"{T}/bells", json=bad)
+    for bad_plan, code in ((plan("08:45-08:00"), "timetable.period_ends_early"), (plan("08:00-08:45", "08:40-09:25"), "timetable.periods_overlap"),
+                           (twice, "timetable.period_twice"), (plan("8:00-08:45"), None)):  # not a time: refused before the code looks
+        r = await admin.put(f"{T}/bells", json=bad_plan)
         assert r.status_code == 422 and r.json().get("code") == code, r.text
     backwards = {"bells": list(reversed(plan("08:15-09:00", "09:10-09:55")["bells"]))}  # in any order: the numbers decide
     assert [b["number"] for b in (await ok(admin.put(f"{T}/bells", json=backwards)))["bells"]] == [1, 2]
@@ -330,8 +330,8 @@ async def test_policies_follow_the_timetable(admin):
     schedule = (await ok(admin.post("/api/v1/schedules", json={
         "name": "s", "timezone": "Europe/Budapest", "windows": [{"days": [0], "start": "08:30", "end": "12:00"}]}), 201))["id"]
     await assigned("room", r1, schedule_id=schedule)
-    on = [await in_effect(admin, f"{MON_A2}T{at}:00", device_id=pc) for at in ("08:20", "08:35", "09:00")]
-    assert on == [False, True, False]
+    both = [await in_effect(admin, f"{MON_A2}T{at}:00", device_id=pc) for at in ("08:20", "08:35", "09:00")]
+    assert both == [False, True, False]
 
 
 async def test_assignments_during_lessons_in_the_list_and_when_switched_off(admin):
