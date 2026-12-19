@@ -249,7 +249,13 @@ h3 {
 .grid {
     grid-template-columns: repeat(auto-fit,minmax(280px,1fr));
     gap: 16px;
+    margin-bottom: 16px;
     display: grid
+}
+
+/* the grid gap spaces the cards; a card's own bottom margin would double it */
+.grid>.card {
+    margin-bottom: 0
 }
 
 .field {
@@ -297,6 +303,11 @@ input[type=file] {
     padding: 6px
 }
 
+/* the native date picker is 3px taller than a text box: trim it so a row of mixed fields shares one height */
+input[type=datetime-local],input[type=date],input[type=time] {
+    padding-block: 7px
+}
+
 button {
     background: var(--accent);
     color: var(--on-accent);
@@ -340,7 +351,7 @@ table {
 td,th {
     text-align: left;
     border-bottom: 1px solid var(--border);
-    vertical-align: top;
+    vertical-align: baseline; /* first lines share a baseline when cells mix 12px, 13px and 14px text */
     padding: 8px 10px
 }
 
@@ -408,6 +419,8 @@ tbody tr:hover {
 }
 
 .alert {
+    border: 1px solid var(--border); /* a plain info box: without a box its text would sit 12px right of the title */
+    background: var(--bg-card);
     border-radius: 8px;
     margin: 0 0 12px;
     padding: 10px 12px;
@@ -524,6 +537,15 @@ tbody tr:hover {
     display: flex
 }
 
+/* a title in a header row: its bottom margin would push it above the centre line of the badge/button beside it */
+.spread:has(>h2) {
+    margin-bottom: 12px
+}
+
+.spread>h2 {
+    margin: 0
+}
+
 .stack {
     flex-direction: column;
     gap: 12px;
@@ -539,6 +561,11 @@ tbody tr:hover {
 .empty {
     color: var(--muted);
     padding: 10px 0
+}
+
+/* inside a table the text starts under the first column's header */
+td.empty {
+    padding: 10px
 }
 
 pre.json {

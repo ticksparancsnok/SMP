@@ -126,6 +126,11 @@ a.card-link:hover {
 .modal:focus {
   outline: none; /* focused only to keep Tab inside the dialog */
 }
+/* A dialog row of fields: a hint under one field must not push its neighbour down. (A row with a button keeps
+   the bottom alignment, so the button sits on the fields' bottom edge.) */
+.modal .row:not(:has(> button)) {
+  align-items: start;
+}
 .modal-head {
   margin-bottom: 12px;
 }
@@ -399,7 +404,7 @@ table.stack {
    other columns); a chip is cut with "…" (the full text stays in the edit dialog or the chip's title). */
 td:not(.actions) {
   max-width: 40ch;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word; /* not `anywhere`: that shrinks a column below its longest word ("Számítógépter/em") */
 }
 .badge,
 td.nowrap,
@@ -409,8 +414,22 @@ td .nowrap {
   text-overflow: ellipsis;
   vertical-align: bottom;
 }
+/* clip, not hidden: a hidden inline-block sits on its bottom edge, a clipped one on the text baseline */
+.badge {
+  overflow: clip;
+  vertical-align: baseline;
+}
+/* A long description in a table: 3 lines, the whole text is the title (one long text otherwise makes its row screens tall) */
+.clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+}
 td.nowrap {
   max-width: 40ch; /* a one-line cell (username, MAC) stays one line, an extreme value ends in "…" */
+  vertical-align: baseline; /* the cell itself lines up with its row; bottom is for the inline chips above */
 }
 td .nowrap {
   display: inline-block;

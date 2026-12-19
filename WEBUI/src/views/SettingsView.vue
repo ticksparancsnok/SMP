@@ -170,7 +170,8 @@ async function revoke(token: Token) {
 
   <p v-if="!withSettings.length && !can('core.tokens.manage')" class="muted">{{ t('settings.nothing') }}</p>
 
-  <div class="grid">
+  <!-- each card as tall as its own fields (a mosaic), not stretched to the tallest card in its row -->
+  <div class="grid" style="align-items: start">
     <form v-for="m in withSettings" :key="m.name" class="card stack" @submit.prevent="saveSettings(m.name)">
       <h2>{{ moduleTitle(m) }} <span class="badge mono">{{ m.name }}</span></h2>
       <div v-if="status[m.name]" class="alert" :class="status[m.name]!.ok ? 'ok' : 'err'">{{ status[m.name]!.text }}</div>

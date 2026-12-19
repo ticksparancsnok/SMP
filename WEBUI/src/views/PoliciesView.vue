@@ -577,7 +577,7 @@ async function saveAssign() {
           <tr v-for="p in policyPage.rows" :key="p.id">
             <td :data-label="t('common.name')"><strong>{{ p.name }}</strong></td>
             <td :data-label="t('common.type')"><span class="badge">{{ p.kind }}</span></td>
-            <td class="muted" :data-label="t('common.description')">{{ p.description }}</td>
+            <td class="muted" :data-label="t('common.description')"><div class="clamp" :title="p.description">{{ p.description }}</div></td>
             <td class="small" :data-label="t('policies.owner')">{{ buildingName(p.building_id) }}</td>
             <td class="muted nowrap" :data-label="t('policies.modified')">{{ fmtDate(p.updated_at) }}</td>
             <td class="actions">
@@ -722,9 +722,9 @@ async function saveAssign() {
                 <input type="checkbox" :checked="w.days.includes(di)" style="display: none" @change="toggleDay(w, di)" />{{ dayLabel(di) }}
               </label>
             </div>
-            <input v-model="w.start" type="time" required style="width: 110px" />
+            <input v-model="w.start" type="time" required style="width: 135px" />
             <span>–</span>
-            <input v-model="w.end" type="time" required style="width: 110px" />
+            <input v-model="w.end" type="time" required style="width: 135px" />
             <button type="button" class="ghost small" @click="sForm.windows.splice(i, 1)">✕</button>
           </div>
           <div>

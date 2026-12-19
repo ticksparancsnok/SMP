@@ -87,7 +87,7 @@ async function remove(b: Building) {
       <tbody>
         <tr v-for="b in buildingPage.rows" :key="b.id">
           <td :data-label="t('common.name')"><strong>{{ b.name }}</strong></td>
-          <td class="muted" :data-label="t('common.description')">{{ b.description }}</td>
+          <td class="muted" :data-label="t('common.description')"><div class="clamp" :title="b.description">{{ b.description }}</div></td>
           <td :data-label="t('buildings.rooms')">{{ t('buildings.room_count', { count: b.room_count }) }}</td>
           <td class="actions">
             <div v-if="canWrite" class="actions">

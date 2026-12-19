@@ -134,7 +134,7 @@ onMounted(async () => {
       <tbody>
         <tr v-for="e in entries" :key="e.id">
           <td class="small nowrap" :data-label="t('audit.time')">{{ fmtStamp(e.at) }}</td>
-          <td :data-label="t('audit.who')">{{ e.actor_name || e.actor_type }}</td>
+          <td class="nowrap" :data-label="t('audit.who')">{{ e.actor_name || e.actor_type }}</td>
           <td class="nowrap" :data-label="t('audit.action')">
             <a href="#" class="mono" @click.prevent="(filters.action = e.action), firstPage()">{{ e.action }}</a>
           </td>
@@ -144,7 +144,7 @@ onMounted(async () => {
           <td class="small" :data-label="t('audit.building')">{{ (e.building_ids ?? []).map((id) => buildingName.get(id) ?? id).join(', ') }}</td>
           <td :data-label="t('audit.details')" style="max-width: 360px">
             <details v-if="Object.keys(e.details).length">
-              <summary>{{ t('audit.open') }}</summary>
+              <summary style="white-space: nowrap">{{ t('audit.open') }}</summary>
               <pre class="json">{{ JSON.stringify(e.details, null, 2) }}</pre>
             </details>
           </td>

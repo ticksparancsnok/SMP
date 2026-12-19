@@ -223,7 +223,7 @@ async function saveMembers() {
         <tr v-for="g in groupPage.rows" :key="g.id">
           <td :data-label="t('common.name')"><strong>{{ g.name }}</strong></td>
           <td :data-label="t('common.type')"><span class="badge">{{ groupKindLabel(g.kind) }}</span></td>
-          <td class="muted" :data-label="t('common.description')">{{ g.description }}</td>
+          <td class="muted" :data-label="t('common.description')"><div class="clamp" :title="g.description">{{ g.description }}</div></td>
           <td :data-label="t('groups.buildings')">
             <span v-if="!g.building_ids.length" class="muted">{{ t('groups.school_wide') }}</span>
             <div v-else class="chips">

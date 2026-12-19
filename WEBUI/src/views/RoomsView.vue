@@ -119,7 +119,7 @@ async function remove(r: Room) {
           <td :data-label="t('rooms.devices')">
             <RouterLink :to="{ path: '/devices', query: { room_id: r.id } }">{{ t('rooms.device_count', { count: r.device_count }) }}</RouterLink>
           </td>
-          <td class="muted" :data-label="t('common.description')">{{ r.description }}</td>
+          <td class="muted" :data-label="t('common.description')"><div class="clamp" :title="r.description">{{ r.description }}</div></td>
           <td class="actions">
             <div v-if="canWriteRoom(r)" class="actions">
               <button class="ghost small" @click="openEdit(r)">{{ t('common.edit') }}</button>
