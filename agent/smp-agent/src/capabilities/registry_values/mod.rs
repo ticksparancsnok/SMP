@@ -308,7 +308,10 @@ impl Capability for RegistryValues {
             None => self.make(vec![]),
             Some(s) => match parse(s) {
                 Some(items) => self.make(items),
-                None => log::warn!("registry: the section has no list of items; ignoring it"),
+                None => {
+                    log::warn!("registry: the section has no list of items; ignoring it");
+                    self.retry = None; // the policy changed: the old one is not written any more
+                }
             },
         }
     }
