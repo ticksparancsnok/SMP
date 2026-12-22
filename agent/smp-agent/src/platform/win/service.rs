@@ -317,10 +317,24 @@ const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 /// service, tells the server, deletes the state folder and, after it ended itself, the
 /// program folder (the copy with it). The session helpers end with the service (their pipe
 /// closes).
+///
+/// Its output goes to C:\Program Files\SMP\uninstall.log (only administrators write there): it has
+/// no console, and handing it ours fails with "not supported" (os error 50) when the window freed
+/// its console. The log stays when the uninstall fails and goes with the folder when it succeeds.
 pub fn start_remote_uninstall() -> Result<()> {
     use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
     let copy = copy_for_uninstall()?;
-    let spawn = |flags: u32| std::process::Command::new(&copy).arg("uninstall").creation_flags(flags).spawn();
+    let spawn = |flags: u32| -> std::io::Result<std::process::Child> {
+        let log = std::fs::File::create(program_dir().join("uninstall.log"))?;
+        std::process::Command::new(&copy)
+            .arg("uninstall")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .creation_flags(flags)
+            .spawn()
+    };
     spawn(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
         .or_else(|_| spawn(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP))
         .context("starting the uninstall")?;
