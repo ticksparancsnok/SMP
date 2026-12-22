@@ -60,8 +60,7 @@
 //! worker thread, which downloads the logo and talks to the platform; the reports go out
 //! from a thread of their own, so a slow server never delays a lock or an unlock.
 
-#[cfg(any(windows, test))]
-#[cfg_attr(not(windows), allow(dead_code))] // only Windows uses it outside the tests
+#[cfg_attr(not(windows), allow(dead_code))] // only Windows uses most of it outside the tests
 pub mod ctrl_alt_del;
 pub mod picture;
 

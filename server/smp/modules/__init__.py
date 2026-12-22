@@ -14,6 +14,7 @@ from smp.modules.directory import DirectoryModule
 from smp.modules.dns import DnsModule
 from smp.modules.domainjoin import DomainJoinModule
 from smp.modules.files import FilesModule
+from smp.modules.registry import RegistryModule
 from smp.modules.shortlinks import ShortlinksModule
 from smp.modules.software import SoftwareModule
 from smp.modules.timetable import TimetableModule
@@ -31,6 +32,7 @@ def all_modules() -> list[Module]:
         SoftwareModule(),
         FilesModule(),
         TunnelModule(),
+        RegistryModule(),
         AgentDnsModule(),
         DirectoryModule(),
         DomainJoinModule(),

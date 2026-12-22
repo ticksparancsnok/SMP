@@ -181,6 +181,12 @@ def _deny(perm: str) -> AppError:
     return AppError(status.HTTP_403_FORBIDDEN, "permission.missing", f"missing permission {perm}", permission=perm)
 
 
+def _check_kind_perm(ctx: Ctx, kind: str) -> None:
+    """Some kinds (registry: SYSTEM-level writes) need an extra school-wide permission for every write and (un)assign."""
+    if (module := ctx.registry.get(kind)) is not None and module.policy_permission:
+        ctx.check(module.policy_permission)
+
+
 async def _check_owner(ctx: Ctx, building_id: uuid.UUID | None) -> None:
     """May the caller write policies/schedules owned by this building (None = school-wide,
     which needs the org-wide grant)? A building that doesn't exist is a 404."""
@@ -228,6 +234,7 @@ async def list_policies(kind: str | None = None, ctx: Ctx = Depends(require("cor
 @router.post("/policies", response_model=PolicyOut, status_code=201)
 async def create_policy(body: PolicyIn, ctx: Ctx = Depends(require("core.policies.write", any_room=True))):
     await _check_owner(ctx, body.building_id)
+    _check_kind_perm(ctx, body.kind)
     data = _validate_policy_data(ctx, body.kind, body.data)
     await _require_kind_on(ctx, body.kind)
     p = Policy(
@@ -263,6 +270,7 @@ async def update_policy(
     policy_id: uuid.UUID, body: PolicyUpdate, ctx: Ctx = Depends(require("core.policies.write", any_room=True))
 ):
     p = await ctx.get(Policy, policy_id)
+    _check_kind_perm(ctx, p.kind)
     await _require_kind_on(ctx, p.kind)
     changes = body.model_dump(exclude_unset=True)
     old_owner = p.building_id
@@ -291,6 +299,7 @@ async def update_policy(
 async def delete_policy(policy_id: uuid.UUID, ctx: Ctx = Depends(require("core.policies.write", any_room=True))):
     p = await ctx.get(Policy, policy_id)
     await _check_owner(ctx, p.building_id)
+    _check_kind_perm(ctx, p.kind)
     # Its assignments go with it. Each is removed and audited here (not left to the database's cascade),
     # with the buildings of its target, so the managers of the rooms it applied to see that it is gone.
     assignments = (
@@ -584,7 +593,7 @@ async def _target_names(ctx: Ctx, rows: list[PolicyAssignment]) -> dict[tuple[st
 # assignment of these kinds to a group or a user would be shown, and win in /policies-resolve for that user, without
 # ever reaching a computer, so it is refused. Assignments saved before stay (listed, and removable) but do nothing.
 # A new module whose policy is read per computer belongs here too.
-COMPUTER_KINDS = frozenset({"dns", "agentdns", "classroom", "tunnel", "domainjoin"})
+COMPUTER_KINDS = frozenset({"dns", "agentdns", "classroom", "tunnel", "domainjoin", "registry"})
 _NOT_APPLIED_TARGETS = (TargetType.GROUP, TargetType.USER)
 
 
@@ -594,6 +603,7 @@ async def create_assignment(body: AssignmentIn, ctx: Ctx = Depends(_assigner)):
     policy = await ctx.get(Policy, body.policy_id)
     schedule = await ctx.get(Schedule, body.schedule_id) if body.schedule_id else None
     _check_usable(ctx, policy, schedule)
+    _check_kind_perm(ctx, policy.kind)
     if body.target_type in _NOT_APPLIED_TARGETS and policy.kind in COMPUTER_KINDS:
         raise AppError(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "core.policy.target_not_applied",
@@ -628,6 +638,7 @@ async def delete_assignment(assignment_id: uuid.UUID, ctx: Ctx = Depends(_assign
     target = await _check_assign(ctx, TargetType(a.target_type), a.target_id, allow_missing=True)
     schedule = await ctx.db.get(Schedule, a.schedule_id) if a.schedule_id else None
     _check_usable(ctx, a.policy, schedule)
+    _check_kind_perm(ctx, a.policy.kind)
     ctx.audit(
         "core.policy.unassign",
         a,

@@ -10,6 +10,7 @@ import { api, errorText } from '../api/client'
 import type { Assignment, Building, Device, Group, Page, Policy, Room, Schedule, TargetType, User } from '../api/types'
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
+import RegistryItems from '../components/RegistryItems.vue'
 import RemotePicker from '../components/RemotePicker.vue'
 import SchemaForm from '../components/SchemaForm.vue'
 import {
@@ -65,6 +66,14 @@ const ownerBuildings = computed(() =>
 const canAssign = computed(() => canAnywhere('core.policies.assign'))
 // Policy kinds = modules that declare a policy schema (dns, software, classroom, ...).
 const kinds = computed(() => session.modules.filter((m) => m.policy_schema))
+// A kind with its own permission (registry) is for those who hold it: others don't create or assign it.
+const kindAllowed = (kind: string) => {
+  const perm = session.modules.find((m) => m.name === kind)?.policy_permission
+  return !perm || can(perm)
+}
+const ownPermission = (kind: string) => !!session.modules.find((m) => m.name === kind)?.policy_permission
+const newKinds = computed(() => kinds.value.filter((k) => kindAllowed(k.name)))
+const assignable = computed(() => policies.value.filter((p) => kindAllowed(p.kind)))
 
 // ---------------------------------------------------------------- filtering & paging
 const searchQuery = ref('')
@@ -223,7 +232,11 @@ let pInitial = ''
 const kindHelp = computed(() => tOr(`policies.kind_help.${pForm.kind}`, ''))
 /** The selected kind's policy schema; a form is offered only when SchemaForm can render all of it. */
 const kindSchema = computed(() => kinds.value.find((k) => k.name === pForm.kind)?.policy_schema ?? null)
-const formPossible = computed(() => isSimpleSchema(kindSchema.value))
+const isRegistry = computed(() => pForm.kind === 'registry')
+const formPossible = computed(() => isRegistry.value || isSimpleSchema(kindSchema.value))
+/** Does `data` fit the kind's form? The registry form takes {items: [...]}. */
+const fitsForm = (data: unknown) =>
+  isRegistry.value ? typeof data === 'object' && data !== null && Array.isArray((data as PolicyData).items ?? []) : dataFitsSchema(kindSchema.value, data)
 const formExtras = computed(() => (pForm.mode === 'form' ? extraKeys(kindSchema.value, pForm.fields) : []))
 
 /** A new policy or schedule: school-wide for school-wide writers, else the manager's only building. */
@@ -235,8 +248,8 @@ const defaultOwner = () => (!orgWide.value && ownerBuildings.value.length === 1 
 function loadData(stored: PolicyData) {
   pOriginal = stored
   pForm.data = JSON.stringify(stored, null, 2)
-  if (formPossible.value && dataFitsSchema(kindSchema.value, stored)) {
-    pForm.fields = { ...schemaDefaults(kindSchema.value), ...clone(stored) }
+  if (formPossible.value && fitsForm(stored)) {
+    pForm.fields = isRegistry.value ? { items: clone(stored.items ?? []) } : { ...schemaDefaults(kindSchema.value), ...clone(stored) }
     pInitial = JSON.stringify(pForm.fields)
     pForm.mode = 'form'
   } else {
@@ -267,7 +280,7 @@ function setMode(to: 'form' | 'json') {
     pError.value = t('policies.invalid_json')
     return
   }
-  if (!dataFitsSchema(kindSchema.value, parsed)) {
+  if (!fitsForm(parsed)) {
     pError.value = t('policies.json_not_form')
     return
   }
@@ -283,7 +296,7 @@ function onKindChange(kind: string) {
 
 function openPolicy(p: Policy | null) {
   Object.assign(pForm, {
-    kind: p?.kind ?? kinds.value[0]?.name ?? '',
+    kind: p?.kind ?? newKinds.value[0]?.name ?? '',
     name: p?.name ?? '',
     description: p?.description ?? '',
     building_id: p ? (p.building_id ?? '') : defaultOwner(),
@@ -448,7 +461,7 @@ watch(() => aForm.target_type, resetTarget)
 async function openAssign() {
   await loadTargets()
   Object.assign(aForm, {
-    policy_id: policies.value[0]?.id ?? '',
+    policy_id: assignable.value[0]?.id ?? '',
     target_type: can('core.policies.assign') ? 'org' : 'room',
     target_id: '',
     schedule_id: '',
@@ -519,11 +532,11 @@ async function saveAssign() {
     <div class="toolbar" style="flex-wrap: wrap; gap: 8px">
       <div class="field"><input v-model="searchQuery" type="search" :aria-label="t('policies.filter_placeholder')" :placeholder="t('policies.filter_placeholder')" /></div>
       <span class="grow"></span>
-      <span v-if="canAssign && !policies.length" class="muted small">{{ t('policies.assign_needs_policy') }}</span>
+      <span v-if="canAssign && !assignable.length" class="muted small">{{ t('policies.assign_needs_policy') }}</span>
       <button
         v-if="canAssign"
-        :disabled="!policies.length"
-        :title="policies.length ? '' : t('policies.assign_needs_policy')"
+        :disabled="!assignable.length"
+        :title="assignable.length ? '' : t('policies.assign_needs_policy')"
         @click="openAssign"
       >{{ t('policies.new_assignment') }}</button>
     </div>
@@ -564,7 +577,7 @@ async function saveAssign() {
               <span v-else class="badge closed">{{ t('policies.inactive') }}</span>
             </td>
             <td class="actions">
-              <div v-if="canAssign" class="actions">
+              <div v-if="canAssign && kindAllowed(policyOf(a.policy_id)?.kind ?? '')" class="actions">
                 <button class="danger small" @click="del(`/policy-assignments/${a.id}`, t('policies.the_assignment'))">{{ t('common.delete') }}</button>
               </div>
             </td>
@@ -584,7 +597,7 @@ async function saveAssign() {
     <div class="toolbar" style="flex-wrap: wrap; gap: 8px">
       <div class="field"><input v-model="searchQuery" type="search" :aria-label="t('policies.filter_placeholder')" :placeholder="t('policies.filter_placeholder')" /></div>
       <span class="grow"></span>
-      <button v-if="canWrite" :disabled="!kinds.length" @click="openPolicy(null)">{{ t('policies.new_policy') }}</button>
+      <button v-if="canWrite" :disabled="!newKinds.length" @click="openPolicy(null)">{{ t('policies.new_policy') }}</button>
     </div>
     <div class="card table-wrap">
       <table class="stack">
@@ -669,7 +682,7 @@ async function saveAssign() {
         <div class="field">
           <label for="pol-f1">{{ t('policies.kind') }}</label>
           <select id="pol-f1" v-model="pForm.kind" :disabled="!!policyDlg.policy" @change="onKindChange(($event.target as HTMLSelectElement).value)">
-            <option v-for="k in kinds" :key="k.name" :value="k.name">{{ moduleTitle(k) }} ({{ k.name }})</option>
+            <option v-for="k in policyDlg.policy ? kinds : newKinds" :key="k.name" :value="k.name">{{ moduleTitle(k) }} ({{ k.name }})</option>
           </select>
           <span v-if="kindHelp" class="muted small">{{ kindHelp }}</span>
         </div>
@@ -689,7 +702,7 @@ async function saveAssign() {
           <option v-else value="" disabled>{{ t('policies.choose') }}</option>
           <option v-for="b in ownerBuildings" :key="b.id" :value="b.id">{{ b.name }}</option>
         </select>
-        <span class="muted small">{{ orgWide ? t('policies.owner_hint_org') : t('policies.owner_hint_manager') }}</span>
+        <span class="muted small">{{ !orgWide ? t('policies.owner_hint_manager') : ownPermission(pForm.kind) ? t('policies.owner_hint_org_own') : t('policies.owner_hint_org') }}</span>
       </div>
       <div class="stack" style="gap: 8px">
         <div class="row" style="justify-content: space-between; align-items: center">
@@ -703,7 +716,8 @@ async function saveAssign() {
             {{ pForm.mode === 'form' ? t('policies.edit_json') : t('policies.edit_form') }}
           </button>
         </div>
-        <template v-if="pForm.mode === 'form' && kindSchema">
+        <RegistryItems v-if="pForm.mode === 'form' && isRegistry" v-model="pForm.fields" />
+        <template v-else-if="pForm.mode === 'form' && kindSchema">
           <SchemaForm v-model="pForm.fields" :schema="kindSchema" :i18n-prefix="`policies.field.${pForm.kind}`" />
           <span v-if="formExtras.length" class="muted small">{{ t('policies.extra_keys', { keys: formExtras.join(', ') }) }}</span>
         </template>
@@ -777,7 +791,7 @@ async function saveAssign() {
       <div class="field">
         <label for="pol-f8">{{ t('policies.policy') }}</label>
         <select id="pol-f8" v-model="aForm.policy_id" required>
-          <option v-for="p in examMode ? dnsPolicies : policies" :key="p.id" :value="p.id">{{ p.name }} ({{ p.kind }})</option>
+          <option v-for="p in examMode ? dnsPolicies : assignable" :key="p.id" :value="p.id">{{ p.name }} ({{ p.kind }})</option>
         </select>
       </div>
       <div class="row">
