@@ -42,9 +42,9 @@
 //! a hung program still handles sent messages, but no posted ones.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use windows::core::{w, BOOL, PWSTR};
@@ -77,6 +77,8 @@ use crate::capabilities::lock::picture::{self, Image, BACKGROUND, TEXT};
 const WM_UPDATE: u32 = WM_APP + 1; // the message or logo changed
 const WM_UNLOCK: u32 = WM_APP + 2; // close for good
 const KEEP_ON_TOP_TIMER: usize = 1;
+/// A focus attempt that takes longer hangs with a program: try again, on another thread.
+const FOCUS_GIVE_UP: Duration = Duration::from_secs(30);
 /// Longest wait for the lock's thread to end after an unlock.
 const UNLOCK_WAIT: Duration = Duration::from_secs(2);
 const KEEP_ON_TOP_MS: u32 = 500;
@@ -145,8 +147,8 @@ impl Drop for LockWindow {
         // SAFETY: sent to our own window; its thread destroys it and ends.
         let _ = unsafe { SendNotifyMessageW(self.hwnd(), WM_UNLOCK, WPARAM(0), LPARAM(0)) };
         if self.ended.recv_timeout(UNLOCK_WAIT) == Err(mpsc::RecvTimeoutError::Timeout) {
-            // the window is gone; the thread ends when the program it waits for does
-            log::warn!("the lock's thread still waits for a program that doesn't respond");
+            // it handled the unlock while waiting for a hung program, and ends when that call returns
+            log::warn!("the lock screen's thread is still busy; going on without it");
         }
         log::info!("lock screen closed");
     }
@@ -164,6 +166,8 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    /// The last attempt to take the focus (see `take_focus`); each lock starts without one.
+    static FOCUSING: RefCell<Option<(JoinHandle<()>, Instant)>> = const { RefCell::new(None) };
 }
 
 /// The whole virtual screen (all monitors): x, y, width, height.
@@ -234,10 +238,10 @@ fn keep_on_top(window: HWND) {
 }
 
 /// Take the focus, never on the lock's own thread: with a program that hangs just then, the
-/// calls may not return. One at a time, so at most one thread is stuck.
+/// calls may not return. One at a time; a stuck one is given up after `FOCUS_GIVE_UP`.
 fn take_focus(window: HWND) {
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    if BUSY.swap(true, Ordering::AcqRel) {
+    let busy = |(thread, since): &(JoinHandle<()>, Instant)| !thread.is_finished() && since.elapsed() < FOCUS_GIVE_UP;
+    if FOCUSING.with(|f| f.borrow().as_ref().is_some_and(busy)) {
         return;
     }
     let window = window.0 as isize; // HWND itself may not cross threads
@@ -259,11 +263,8 @@ fn take_focus(window: HWND) {
                 }
             }
         }
-        BUSY.store(false, Ordering::Release);
     });
-    if spawned.is_err() {
-        BUSY.store(false, Ordering::Release);
-    }
+    FOCUSING.with(|f| *f.borrow_mut() = spawned.ok().map(|thread| (thread, Instant::now())));
 }
 
 /// Does this window (another program's) cover its whole monitor, like a fullscreen game?
