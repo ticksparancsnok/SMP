@@ -455,6 +455,43 @@ describe('ClassroomView several rooms', () => {
     wrapper.unmount()
   })
 
+  it('a ticked PC that goes off never turns the lock or unlock into one for every PC', async () => {
+    localStorage.setItem('smp.classroom.online_only', '1')
+    const wrapper = mountBoth()
+    await vi.waitFor(() => expect(tiles(wrapper)).toHaveLength(3))
+    const button = (text: string) => wrapper.findAll('.toolbar button').find((b) => b.text() === text)
+    await tiles(wrapper)[2]!.find('.pick input').setValue(true) // B-1
+    await button(t('classroom.lock_selected', { count: 1 }))!.trigger('click')
+
+    // the next keep-alive says B-1 is off: "online only" hides its tile while the dialog is open
+    pcsOf.r2 = [pc('B-1', { online: false, locked: true })]
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.waitFor(() => expect(tiles(wrapper)).toHaveLength(2))
+    document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+    await flushPromises()
+    expect(postsTo('/lock').map(([p, b]) => [p, b.device_ids])).toEqual([['/classroom/rooms/r2/lock', ['B-1']]])
+
+    expect(button(t('classroom.unlock_all'))).toBeUndefined()
+    await button(t('classroom.unlock_selected', { count: 1 }))!.trigger('click')
+    await flushPromises()
+    expect(postsTo('/unlock').map(([p, b]) => [p, b.device_ids])).toEqual([['/classroom/rooms/r2/unlock', ['B-1']]])
+    wrapper.unmount()
+  })
+
+  it('a PC that leaves the room while the lock dialog is open does not widen it to the room', async () => {
+    const wrapper = mountBoth()
+    await vi.waitFor(() => expect(tiles(wrapper)).toHaveLength(3))
+    await tiles(wrapper)[1]!.find('.pick input').setValue(true) // A-2
+    await wrapper.findAll('.toolbar button').find((b) => b.text() === t('classroom.lock_selected', { count: 1 }))!.trigger('click')
+    pcsOf.r1 = [pc('A-1', { locked: true })]
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.waitFor(() => expect(tiles(wrapper)).toHaveLength(2))
+    document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+    await flushPromises()
+    expect(postsTo('/lock').map(([p, b]) => [p, b.device_ids])).toEqual([['/classroom/rooms/r1/lock', ['A-2']]])
+    wrapper.unmount()
+  })
+
   it('locks the ticked PCs of both rooms with one message', async () => {
     const wrapper = mountBoth()
     await vi.waitFor(() => expect(tiles(wrapper)).toHaveLength(3))

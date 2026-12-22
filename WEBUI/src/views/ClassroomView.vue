@@ -534,7 +534,9 @@ function actionable(d: ScreenDevice): boolean {
   const v = viewOf(d)
   return !!v && (v.can_lock || v.can_power || v.can_open_url)
 }
-const chosen = computed(() => shown.value.filter((d) => picked.has(d.id)))
+// Not only the shown ones: a ticked PC that "online only" hides stays ticked. Were it dropped, no tick would be left,
+// and the action would go to every PC.
+const chosen = computed(() => devices.value.filter((d) => picked.has(d.id)))
 const actionableShown = computed(() => (editing.value ? [] : shown.value.filter(actionable)))
 const allPicked = computed(() => actionableShown.value.length > 0 && actionableShown.value.every((d) => picked.has(d.id)))
 function toggleAll() {
@@ -545,13 +547,16 @@ function togglePick(id: string) {
   if (!picked.delete(id)) picked.add(id)
 }
 watch(devices, (list) => {
-  // PCs that left the shown rooms or went out of sight (online only) are no longer ticked
+  // PCs that left the shown rooms are no longer ticked
   const here = new Set(list.map((d) => d.id))
   for (const id of picked) if (!here.has(id)) picked.delete(id)
 })
 
 // ---------------------------------------------------------------- screen lock
-const lockTarget = ref<{ device: ScreenDevice | null } | null>(null) // device null: the ticked PCs, else every shown room
+type LockGroup = { room: string; ids: string[] | null } // ids null: the whole room
+// Who the open dialog locks, settled when it opens: PCs that go off or leave meanwhile must not widen it to the whole
+// room. `count`: the ticked PCs, 0 for whole rooms.
+const lockTarget = ref<{ device: ScreenDevice | null; count: number; groups: LockGroup[] } | null>(null)
 const lockMessage = ref('')
 const lockError = ref('')
 const lockBusy = ref(false)
@@ -580,12 +585,12 @@ function openLock(device: ScreenDevice | null) {
   skipped.value = unsupported.value = 0
   lockMessage.value = lockView.value?.lock_message ?? '' // the school's suggestion (settings)
   lockError.value = ''
-  lockTarget.value = { device }
+  lockTarget.value = { device, count: device ? 1 : chosen.value.length, groups: lockGroups(device) }
 }
 
 /** Who a lock goes to, per room (only rooms where the teacher may lock): one PC; the ticked PCs; else the whole
  *  room (ids null). */
-function lockGroups(device: ScreenDevice | null): { room: string; ids: string[] | null }[] {
+function lockGroups(device: ScreenDevice | null): LockGroup[] {
   if (device || chosen.value.length) {
     const byRoom = new Map<string, string[]>()
     for (const d of device ? [device] : chosen.value) {
@@ -604,8 +609,7 @@ function showLocked(room: string, out: LockOut) {
 }
 
 /** One request per room; the answers are added up. Returns the first failure, if any. */
-async function runLock(kind: 'lock' | 'unlock', device: ScreenDevice | null): Promise<unknown> {
-  const groups = lockGroups(device)
+async function runLock(kind: 'lock' | 'unlock', groups: LockGroup[]): Promise<unknown> {
   const answers = await Promise.allSettled(
     groups.map((g) =>
       api.post<LockOut>(`/classroom/rooms/${g.room}/${kind}`, {
@@ -630,14 +634,14 @@ async function runLock(kind: 'lock' | 'unlock', device: ScreenDevice | null): Pr
 async function lock() {
   if (!lockTarget.value) return
   lockBusy.value = true
-  const failure = await runLock('lock', lockTarget.value.device)
+  const failure = await runLock('lock', lockTarget.value.groups)
   lockBusy.value = false
   if (failure) lockError.value = errorText(failure)
   else lockTarget.value = null
 }
 
 async function unlock(device: ScreenDevice | null) {
-  const failure = await runLock('unlock', device)
+  const failure = await runLock('unlock', lockGroups(device))
   if (failure) error.value = errorText(failure)
 }
 
@@ -649,7 +653,7 @@ function toggleLock(d: ScreenDevice) {
 const lockTitle = computed(() => {
   const d = lockTarget.value?.device
   if (d) return t('classroom.lock_title_one', { hostname: d.hostname })
-  if (chosen.value.length) return t('classroom.lock_title_selected', { count: chosen.value.length })
+  if (lockTarget.value?.count) return t('classroom.lock_title_selected', { count: lockTarget.value.count })
   return many.value ? t('classroom.lock_title_rooms', { count: roomRows.value.length }) : t('classroom.lock_title_room', { room: single.value?.view.name ?? '' })
 })
 
