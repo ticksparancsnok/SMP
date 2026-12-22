@@ -107,23 +107,48 @@ ans_yesno() {  # ans_yesno KEY DEFAULT(y|n) -> exit status 0 for yes
     esac
 }
 
+# Going back (setup_ask sets BACK_OK): a typed "<" makes ask / ask_secret / yesno return 2. PREV holds the earlier answers
+# of the sections: they come back pre-filled and editable (secrets never). SECTION_ASKED counts the answers of a section.
+BACK_OK="" SECTION_ASKED=0 KEYS_BOUND=""
+declare -A PREV=()
+line_keys() {  # at a terminal: word keys for `read -e` (bound once; all quiet, the shell isn't interactive)
+    [ -z "$KEYS_BOUND" ] || return 0
+    KEYS_BOUND=1
+    bind '"\e[1;5D": backward-word' 2>/dev/null || true
+    bind '"\e[1;5C": forward-word' 2>/dev/null || true
+    bind '"\e[3;5~": kill-word' 2>/dev/null || true
+    # Ctrl+Backspace sends ^H: only where a plain Backspace sends ^? (PuTTY in ^H mode would delete whole words)
+    [[ $(stty -a 2>/dev/null) != *"erase = ^?"* ]] || bind '"\C-h": backward-kill-word' 2>/dev/null || true
+}
 ask() {  # ask VAR "question" [default]; dies if input ends with no default (no endless loops)
     [ -z "$ANSWERS" ] || { ans_ask "$@"; return; }
-    local reply=""
-    if ! read -r -p "$2${3:+ [$3]}: " reply && [ -z "$reply" ] && [ -z "${3:-}" ]; then
+    local reply="" ed=()
+    [ ! -t 0 ] || { line_keys; ed=(-e); }
+    [ -z "$BACK_OK" ] || [ -z "${PREV[$1]+x}" ] || ed+=(-i "${PREV[$1]}")
+    if ! read -r ${ed[@]+"${ed[@]}"} -p "$2${3:+ [$3]}: " reply && [ -z "$reply" ] && [ -z "${3:-}" ]; then
         printf '\n' >&2
         die "no answer to \"$2\" (input ended)"
     fi
+    # shortcut: a pre-filled answer plus "<" also goes back (no answer here ends in "<"); an exact "<" is the contract
+    [ -z "$BACK_OK" ] || [[ $reply != *'<' ]] || return 2
+    SECTION_ASKED=$((SECTION_ASKED + 1))
     printf -v "$1" '%s' "${reply:-${3:-}}"
+    [ -z "$BACK_OK" ] || PREV[$1]=${!1}
 }
 dc() { docker compose "$@" </dev/null; }  # docker must never eat the answers on stdin
 yesno() {  # yesno "question" y|n [ANSWERS_KEY]  -> exit status 0 for yes (with --answers: from the file, else the default)
     [ -z "$ANSWERS" ] || { ans_yesno "${3:-NONE}" "$2"; return; }
-    local reply="" hint="y/N"
+    local reply="" hint="y/N" ed=() k="yn:${3:-$1}"
     [ "$2" = y ] && hint="Y/n"
-    read -r -p "$1 [$hint]: " reply || true
+    [ ! -t 0 ] || { line_keys; ed=(-e); }
+    [ -z "$BACK_OK" ] || [ -z "${PREV[$k]+x}" ] || ed+=(-i "${PREV[$k]}")
+    read -r ${ed[@]+"${ed[@]}"} -p "$1 [$hint]: " reply || true
+    [ -z "$BACK_OK" ] || [[ $reply != *'<' ]] || return 2
+    SECTION_ASKED=$((SECTION_ASKED + 1))
     reply=${reply:-$2}
-    [[ $reply =~ ^[Yy] ]]
+    if [[ $reply =~ ^[Yy] ]]; then [ -z "$BACK_OK" ] || PREV[$k]=y; return 0; fi
+    [ -z "$BACK_OK" ] || PREV[$k]=n
+    return 1
 }
 secret() { head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n'; }  # 43 url-safe chars
 env_get() { sed -n "s/^$1=//p" .env | tail -n 1; }                            # never `source` .env
@@ -161,6 +186,8 @@ ask_secret() {  # ask_secret VAR "question": like ask, without echo; dies if inp
         die "no answer to \"$2\" (input ended)"
     fi
     [ ! -t 0 ] || printf '\n' >&2  # the typed answer wasn't echoed, so end the line here
+    [ -z "$BACK_OK" ] || [ "$reply" != "<" ] || return 2
+    SECTION_ASKED=$((SECTION_ASKED + 1))
     printf -v "$1" '%s' "$reply"
 }
 is_public_name() { is_name "$1" && ! is_ipv4 "$1" && [[ $1 == *.* ]]; }
@@ -195,7 +222,7 @@ is_email() { [[ $1 =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; }
 access_ask() {
     ACC_MODE=local ACC_HOST="" ACC_ROUTE=frp ACC_FRP_ADDR="" ACC_FRP_PORT=7000 ACC_FRP_TOKEN=""
     ACC_FRP_VERIFY=false ACC_FRP_CA_B64="" ACC_FRP_TLS_NAME=""
-    local ca_path=""
+    local ca_path="" yn
     ACC_CERT_MODE=manual ACC_EMAIL="" ACC_CF_TOKEN=""
     say ""
     say "How will people reach SMP?"
@@ -204,7 +231,7 @@ access_ask() {
     say "  online  the public route over the internet"
     say "hybrid and online need a VPS running frps (frp's server; see the docs), or a public address of this server's own."
     while :; do
-        ask ACC_MODE "Access mode (local, hybrid or online)" local
+        ask ACC_MODE "Access mode (local, hybrid or online)" local || return 2
         ACC_MODE=${ACC_MODE,,}
         case $ACC_MODE in local | hybrid | online) break ;; esac
         warn "type local, hybrid or online"
@@ -212,7 +239,7 @@ access_ask() {
     [ "$ACC_MODE" != local ] || return 0
 
     while :; do
-        ask ACC_HOST "Public hostname people use from outside, e.g. smp.iskola.hu"
+        ask ACC_HOST "Public hostname people use from outside, e.g. smp.iskola.hu" || return 2
         ACC_HOST=${ACC_HOST,,}
         is_public_name "$ACC_HOST" && break
         warn "not a valid public hostname: $ACC_HOST (a DNS name like smp.iskola.hu: no address, no https://)"
@@ -223,7 +250,7 @@ access_ask() {
     say "  direct  this server is reachable itself: a public address of its own, or the router forwards"
     say "          TCP 443 (or another port: SMP_PUBLIC_PORT in .env) and the WireGuard UDP port for the device tunnel to it"
     while :; do
-        ask ACC_ROUTE "Public route (frp or direct)" frp
+        ask ACC_ROUTE "Public route (frp or direct)" frp || return 2
         ACC_ROUTE=${ACC_ROUTE,,}
         case $ACC_ROUTE in frp | direct) break ;; esac
         warn "type frp or direct"
@@ -234,17 +261,17 @@ access_ask() {
         say "If the router forwards another public port instead of 443, set SMP_PUBLIC_PORT=<that port> in .env: PCs then use $ACC_HOST:<port>."
     else
         while :; do
-            ask ACC_FRP_ADDR "frp server address (the VPS: its hostname or IP address)"
+            ask ACC_FRP_ADDR "frp server address (the VPS: its hostname or IP address)" || return 2
             is_name "$ACC_FRP_ADDR" && break
             warn "not a valid hostname or IP address: $ACC_FRP_ADDR"
         done
         while :; do
-            ask ACC_FRP_PORT "frp server port" 7000
+            ask ACC_FRP_PORT "frp server port" 7000 || return 2
             is_port "$ACC_FRP_PORT" && break
             warn "not a port number (1-65535): $ACC_FRP_PORT"
         done
         while :; do
-            ask_secret ACC_FRP_TOKEN "Paste the frps token (auth.token in frps.toml on the VPS; ask its administrator if someone else runs it) (not shown, kept in .env)"
+            ask_secret ACC_FRP_TOKEN "Paste the frps token (auth.token in frps.toml on the VPS; ask its administrator if someone else runs it) (not shown, kept in .env)" || return 2
             ACC_FRP_TOKEN=$(trim "$ACC_FRP_TOKEN")
             is_secret "$ACC_FRP_TOKEN" && break
             warn "use letters, digits and . _ ~ : @ / + = - only (e.g. one made with: openssl rand -hex 32)"
@@ -253,10 +280,12 @@ access_ask() {
         say ""
         say "frpc encrypts the link to frps either way; checking frps's certificate also proves it is YOUR frps"
         say "(see docs/frps-vps.md, section 3, to give frps a certificate). It can be switched on later in .env."
-        if yesno "Verify the frps certificate? (recommended once frps has a certificate you can name; default n)" n SMP_FRP_TLS_VERIFY; then
+        yn=0; yesno "Verify the frps certificate? (recommended once frps has a certificate you can name; default n)" n SMP_FRP_TLS_VERIFY || yn=$?
+        [ $yn -ne 2 ] || return 2
+        if [ $yn -eq 0 ]; then
             ACC_FRP_VERIFY=true
             while :; do
-                ask ca_path "CA certificate file (PEM) that signed frps's certificate, e.g. ca.crt; empty = the system's trusted CAs (a public certificate)"
+                ask ca_path "CA certificate file (PEM) that signed frps's certificate, e.g. ca.crt; empty = the system's trusted CAs (a public certificate)" || return 2
                 ca_path=$(trim "$ca_path")
                 ca_path=${ca_path/#\~\//$HOME/}
                 [ -n "$ca_path" ] || break
@@ -264,7 +293,7 @@ access_ask() {
             done
             # Asked for a host name too: frps's certificate may be for another name (frpc checks this one).
             while :; do
-                ask ACC_FRP_TLS_NAME "Name in frps's certificate (empty = the address $ACC_FRP_ADDR itself, which must then be in the certificate)"
+                ask ACC_FRP_TLS_NAME "Name in frps's certificate (empty = the address $ACC_FRP_ADDR itself, which must then be in the certificate)" || return 2
                 ACC_FRP_TLS_NAME=$(trim "$ACC_FRP_TLS_NAME")
                 [ -z "$ACC_FRP_TLS_NAME" ] || is_name "$ACC_FRP_TLS_NAME" && break
                 warn "not a valid host name: $ACC_FRP_TLS_NAME"
@@ -280,7 +309,7 @@ access_ask() {
     say "  letsencrypt Let's Encrypt issues and renews it automatically (DNS challenge through Cloudflare:"
     say "              the domain's DNS must be at Cloudflare)"
     while :; do
-        ask ACC_CERT_MODE "Certificate (manual or letsencrypt)" manual
+        ask ACC_CERT_MODE "Certificate (manual or letsencrypt)" manual || return 2
         ACC_CERT_MODE=${ACC_CERT_MODE,,}
         case $ACC_CERT_MODE in
             manual) break ;;
@@ -297,12 +326,12 @@ access_ask() {
     say "the single zone of $ACC_HOST. Don't use the Global API Key or a broader token: it is stored in this server's"
     say ".env (chmod 600)."
     while :; do
-        ask ACC_EMAIL "E-mail address for Let's Encrypt"
+        ask ACC_EMAIL "E-mail address for Let's Encrypt" || return 2
         is_email "$ACC_EMAIL" && break
         warn "not a valid e-mail address: $ACC_EMAIL"
     done
     while :; do
-        ask_secret ACC_CF_TOKEN "Cloudflare API token (not shown, kept in .env)"
+        ask_secret ACC_CF_TOKEN "Cloudflare API token (not shown, kept in .env)" || return 2
         is_secret "$ACC_CF_TOKEN" && break
         warn "that doesn't look like a Cloudflare API token (letters, digits and . _ ~ : @ / + = - only)"
     done
@@ -430,7 +459,7 @@ dc_env_or() {  # dc_env_or KEY DEFAULT: the .env value, or DEFAULT (a fresh .env
 dc_ask_ip() {
     local exclude=$1 addrs
     while :; do
-        ask DC_IP "The domain controller's own LAN IPv4 address (an extra address of this server)"
+        ask DC_IP "The domain controller's own LAN IPv4 address (an extra address of this server)" || return 2
         if ! ip_to_int "$DC_IP" >/dev/null; then warn "not an IPv4 address: $DC_IP"; continue; fi
         if [ "$DC_IP" = "$exclude" ]; then warn "$DC_IP is this server's own address (DNS sinkhole): the DC needs a different one"; continue; fi
         if ip_in_cidr "$DC_IP" "$(dc_env_or SMP_DOCKER_SUBNET 172.31.255.0/24)"; then warn "$DC_IP is inside SMP's docker network (SMP_DOCKER_SUBNET)"; continue; fi
@@ -472,7 +501,7 @@ dc_ask_external() {
     say "The external domain controller: the school's own (Windows Server AD or compatible). SMP reads its users"
     say "and groups over LDAP with a read-only account. It needs the DC's address and a certificate SMP can check."
     while :; do
-        ask DC_DOMAIN "AD domain name of that domain (e.g. school.lan)"
+        ask DC_DOMAIN "AD domain name of that domain (e.g. school.lan)" || return 2
         DC_DOMAIN=$(trim "${DC_DOMAIN,,}")
         if ! is_ad_domain "$DC_DOMAIN" local_ok; then  # an existing domain: .local is accepted (SMP's own DC refuses it)
             warn "not a valid domain name: $DC_DOMAIN (2 or more labels of letters, digits and -, e.g. school.lan)"
@@ -485,45 +514,45 @@ dc_ask_external() {
         [[ $DC_DOMAIN != *.local ]] || warn "$DC_DOMAIN ends in .local, which clashes with mDNS: the PCs must use the DC's DNS (set the DNS upstream in Settings) for it to work"
         break
     done
-    ext_dc_ask_ip "${lan:-}"
+    ext_dc_ask_ip "${lan:-}" || return 2
     while :; do
-        ask EXT_ENC "Encryption of the LDAP connection: ldaps (TLS on port 636) or starttls (port 389)" ldaps
+        ask EXT_ENC "Encryption of the LDAP connection: ldaps (TLS on port 636) or starttls (port 389)" ldaps || return 2
         EXT_ENC=$(trim "${EXT_ENC,,}")
         case $EXT_ENC in ldaps | starttls) break ;; esac
         warn "type ldaps or starttls"
     done
     while :; do
-        ask EXT_TLS_NAME "The DC's DNS host name, as in its certificate (e.g. dc1.$DC_DOMAIN)"
+        ask EXT_TLS_NAME "The DC's DNS host name, as in its certificate (e.g. dc1.$DC_DOMAIN)" || return 2
         EXT_TLS_NAME=$(trim "${EXT_TLS_NAME,,}")
         is_name "$EXT_TLS_NAME" && ! is_ipv4 "$EXT_TLS_NAME" && break
         warn "not a valid host name: $EXT_TLS_NAME"
     done
     while :; do
-        ask EXT_CA "CA certificate file (PEM) that signed the DC's certificate; empty = the system's trusted CAs"
+        ask EXT_CA "CA certificate file (PEM) that signed the DC's certificate; empty = the system's trusted CAs" || return 2
         EXT_CA=$(trim "$EXT_CA")
         EXT_CA=${EXT_CA/#\~\//$HOME/}
         [ -n "$EXT_CA" ] || break
         ca_check "$EXT_CA" && break
     done
     while :; do
-        ask EXT_USER "Read-only bind account (e.g. smp-read@$DC_DOMAIN, or its DN)"
+        ask EXT_USER "Read-only bind account (e.g. smp-read@$DC_DOMAIN, or its DN)" || return 2
         EXT_USER=$(trim "$EXT_USER")
         case $EXT_USER in '' | *[\|\&\\\$\#\"\'\`]*) ;; *) break ;; esac
         warn "empty, or has a character that .env can't hold (| & \\ \$ # quotes)"
     done
     while :; do
-        ask_secret EXT_PASS "The bind account's password (not shown, kept in secrets/ext_dc/bind_password)"
+        ask_secret EXT_PASS "The bind account's password (not shown, kept in secrets/ext_dc/bind_password)" || return 2
         [ -n "$EXT_PASS" ] && break
         warn "the password is empty"
     done
     say ""
     say "Which AD groups are the students and the staff: their members (nested groups included) become SMP students"
     say "and teachers. A group's name (sAMAccountName) or its full DN; empty = map it later in Settings -> Directory."
-    local g var
+    local g var yn
     for g in "EXT_STUDENTS|students" "EXT_STAFF|staff"; do
         var=${g%%|*}
         while :; do
-            ask "$var" "AD group of the ${g#*|}, or empty"
+            ask "$var" "AD group of the ${g#*|}, or empty" || return 2
             printf -v "$var" %s "$(trim "${!var}")"
             case ${!var} in *[\|\&\\\$\#\"\'\`]*) ;; *) break ;; esac
             warn "has a character that .env can't hold (| & \\ \$ # quotes)"
@@ -532,10 +561,12 @@ dc_ask_external() {
     say ""
     say "SMP can also join the PCs to this domain: it then creates, removes and resets their computer accounts in ONE OU"
     say "of the domain, with the bind account's delegated rights (nothing else in the domain). Not yet tested against a real Windows DC."
-    if yesno "Let SMP join PCs to this domain? (needs the bind account's delegated rights on one OU, see docs/domain-controller.md)" n SMP_EXT_DC_JOIN; then
+    yn=0; yesno "Let SMP join PCs to this domain? (needs the bind account's delegated rights on one OU, see docs/domain-controller.md)" n SMP_EXT_DC_JOIN || yn=$?
+    [ $yn -ne 2 ] || return 2
+    if [ $yn -eq 0 ]; then
         EXT_JOIN=yes
         while :; do
-            ask EXT_JOIN_OU "The OU for the computer accounts, as a full DN (e.g. OU=SMP Computers,DC=${DC_DOMAIN//./,DC=})"
+            ask EXT_JOIN_OU "The OU for the computer accounts, as a full DN (e.g. OU=SMP Computers,DC=${DC_DOMAIN//./,DC=})" || return 2
             EXT_JOIN_OU=$(trim "$EXT_JOIN_OU")
             case ${EXT_JOIN_OU^^} in *[\|\&\\\$\#\"\'\`]*) warn "has a character that .env can't hold (| & \\ \$ # quotes)"; continue ;; esac
             [[ ${EXT_JOIN_OU^^} == OU=* && ${EXT_JOIN_OU^^} == *DC=* ]] && break
@@ -553,7 +584,7 @@ dc_ask_external() {
 # ext_dc_ask_ip EXCLUDE: the external DC's IPv4 address in DC_IP; never EXCLUDE (this server's own: the DNS sinkhole's)
 ext_dc_ask_ip() {
     while :; do
-        ask DC_IP "The external domain controller's IPv4 address (the PCs use it as the DNS server of the domain)"
+        ask DC_IP "The external domain controller's IPv4 address (the PCs use it as the DNS server of the domain)" || return 2
         DC_IP=$(trim "$DC_IP")
         if ! ip_to_int "$DC_IP" >/dev/null; then warn "not an IPv4 address: $DC_IP"; continue; fi
         [ "$DC_IP" != "$1" ] || { warn "$DC_IP is this server's own address: the external DC is another machine"; continue; }
@@ -576,7 +607,7 @@ dc_ask() {
         [ $ext_ok = no ] || say "  2  no: connect to an EXTERNAL domain controller the school already has (Windows AD or compatible)"
         say "  3  no domain controller"
         while :; do
-            ask DC_MODE "Windows domain controller (1, 2 or 3)" 3
+            ask DC_MODE "Windows domain controller (1, 2 or 3)" 3 || return 2
             case ${DC_MODE,,} in
                 1 | samba | y | yes) DC_MODE=samba ;;
                 2 | external)
@@ -590,7 +621,7 @@ dc_ask() {
     fi
     case $DC_MODE in
         none) return 0 ;;
-        external) dc_ask_external; return 0 ;;
+        external) dc_ask_external; return ;;
     esac
     DC_ON=yes
     say ""
@@ -598,7 +629,7 @@ dc_ask() {
     say "and different from the name people use to open SMP (the PCs send the whole domain to the DC)."
     [ -z "${ACC_HOST:-}" ] || def=ad.$ACC_HOST
     while :; do
-        ask DC_DOMAIN "AD domain name" "$def"
+        ask DC_DOMAIN "AD domain name" "$def" || return 2
         DC_DOMAIN=$(trim "${DC_DOMAIN,,}")
         if ! is_ad_domain "$DC_DOMAIN"; then
             warn "not a valid domain name: $DC_DOMAIN (2 or more labels of letters, digits and -, e.g. ad.iskola.hu; not .local)"
@@ -612,7 +643,7 @@ dc_ask() {
     done
     def=$(netbios_from "$DC_DOMAIN")
     while :; do
-        ask DC_NETBIOS "NetBIOS (short) domain name, up to 15 letters/digits/-" "$def"
+        ask DC_NETBIOS "NetBIOS (short) domain name, up to 15 letters/digits/-" "$def" || return 2
         DC_NETBIOS=$(trim "${DC_NETBIOS^^}")
         is_netbios "$DC_NETBIOS" && break
         warn "not valid: $DC_NETBIOS (1-15 characters A-Z 0-9 -, not only digits)"
@@ -626,14 +657,14 @@ dc_ask() {
     def=off
     [ "$ACC_MODE" != local ] || def=on
     while :; do
-        ask DC_LAN "LAN access to the DC (off, allowlist or on)" "$def"
+        ask DC_LAN "LAN access to the DC (off, allowlist or on)" "$def" || return 2
         DC_LAN=${DC_LAN,,}
         case $DC_LAN in off | allowlist | on) break ;; esac
         warn "type off, allowlist or on"
     done
     if [ "$DC_LAN" = allowlist ]; then
         while :; do
-            ask DC_ALLOW "Addresses allowed to reach the DC (IPv4 addresses or CIDR ranges, comma separated)"
+            ask DC_ALLOW "Addresses allowed to reach the DC (IPv4 addresses or CIDR ranges, comma separated)" || return 2
             DC_ALLOW=$(trim "${DC_ALLOW// /}")
             is_ip_list "$DC_ALLOW" && break
             warn "not a list of IPv4 addresses / ranges like 192.168.1.50,192.168.2.0/24: $DC_ALLOW"
@@ -649,7 +680,7 @@ dc_ask() {
         say ""
         say "On the LAN the DC needs an address of its own: an EXTRA IPv4 address of this server (not ${lan:-its main one}, which"
         say "the DNS sinkhole uses). Add it to the server's network interface permanently (e.g. in /etc/network/interfaces or netplan)."
-        dc_ask_ip "${lan:-}"
+        dc_ask_ip "${lan:-}" || return 2
     fi
 }
 
@@ -864,14 +895,14 @@ backup_ask() {
     say "SMP can back itself up on a schedule (encrypted, into backups/scheduled/ in this folder):"
     say "the database, and the domain controller if you set one up."
     while :; do
-        ask BK_INTERVAL "Scheduled backups (off, hourly, daily or weekly)" daily
+        ask BK_INTERVAL "Scheduled backups (off, hourly, daily or weekly)" daily || return 2
         BK_INTERVAL=${BK_INTERVAL,,}
         is_backup_interval "$BK_INTERVAL" && break
         warn "type off, hourly, daily or weekly"
     done
     [ "$BK_INTERVAL" != off ] || return 0
     while :; do
-        ask BK_KEEP "Keep the backups for how many days (the newest one is always kept)" 14
+        ask BK_KEEP "Keep the backups for how many days (the newest one is always kept)" 14 || return 2
         is_days "$BK_KEEP" && break
         warn "not a number of days (a whole number, 1 or more): $BK_KEEP"
     done
@@ -900,26 +931,44 @@ files_ask() {
     say "  path:  a folder this server mounts itself, e.g. /mnt/smp-files (writable by uid 10001)"
     say "It can be moved later with tools/files-storage.sh."
     while :; do
-        ask FILES_KIND "Users' files (local, nfs, smb or path)" local
+        ask FILES_KIND "Users' files (local, nfs, smb or path)" local || return 2
         FILES_KIND=${FILES_KIND,,}
         is_files_kind "$FILES_KIND" && break
         warn "type local, nfs, smb or path"
     done
     case $FILES_KIND in
         local) return 0 ;;
-        nfs) ask FILES_ADDR "The NFS export (HOST:/EXPORT)" ;;
+        nfs) ask FILES_ADDR "The NFS export (HOST:/EXPORT)" || return 2 ;;
         smb)
-            ask FILES_ADDR "The SMB share (//HOST/SHARE)"
-            ask FILES_USER "The account on the file server"
-            ask_secret FILES_PASS "Its password (not shown; kept only in the Docker volume's options, not in .env)"
+            ask FILES_ADDR "The SMB share (//HOST/SHARE)" || return 2
+            ask FILES_USER "The account on the file server" || return 2
+            ask_secret FILES_PASS "Its password (not shown; kept only in the Docker volume's options, not in .env)" || return 2
             ;;
-        path) ask FILES_ADDR "The folder on this server (where the share is mounted)" ;;
+        path) ask FILES_ADDR "The folder on this server (where the share is mounted)" || return 2 ;;
     esac
-    [ "$FILES_KIND" = path ] || ask FILES_OPTS "Extra mount options (comma separated, Enter for none)" "-"
+    [ "$FILES_KIND" = path ] || ask FILES_OPTS "Extra mount options (comma separated, Enter for none)" "-" || return 2
     [ "$FILES_OPTS" != - ] || FILES_OPTS=""
     # checked now, before anything is written (the same checks as the tool's)
     (source tools/files-storage.sh && fs_check_args "$FILES_KIND" "$FILES_ADDR" "$FILES_USER" "$FILES_PASS" "$FILES_OPTS") \
         || die "the file server's answers were refused (see above): run ./install.sh again"
+}
+
+# setup_ask: the fresh-install questions. At a terminal "<" goes back: it restarts the section, or goes to the previous one
+# at a section's first question. The sections only ask and check (nothing is written until *_save).
+# Side effect: a function called in an `||` context runs with errexit off, so a failing command inside a section carries on.
+setup_ask() {
+    local sections=(access_ask dc_ask backup_ask files_ask) i=0 rc
+    [ -n "$ANSWERS" ] || [ ! -t 0 ] || { BACK_OK=1; say "Typed a wrong answer? Type < and press Enter to go back."; }
+    while [ $i -lt ${#sections[@]} ]; do
+        SECTION_ASKED=0 rc=0
+        "${sections[i]}" || rc=$?
+        if [ $rc -eq 2 ]; then  # only 2 means back: a section may end with any other status
+            [ "$SECTION_ASKED" -gt 0 ] || [ $i -eq 0 ] || i=$((i - 1))
+            continue
+        fi
+        i=$((i + 1))
+    done
+    BACK_OK=""
 }
 
 # files_save: the answers into .env (not the password): files_setup reads them, also when a run stopped before it
@@ -1435,10 +1484,7 @@ if [ ! -f .env ]; then
         say "old database removed"
     fi
     # Asked before .env exists: if this is interrupted, the next run asks again.
-    access_ask
-    dc_ask
-    backup_ask
-    files_ask
+    setup_ask
     cp .env.example .env
     chmod 600 .env  # holds the secrets (and the frp / Cloudflare tokens): readable by its owner only
     env_set SMP_DB_PASSWORD "$(secret)"

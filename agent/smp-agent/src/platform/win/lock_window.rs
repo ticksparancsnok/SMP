@@ -18,6 +18,10 @@
 //!     Task Manager set to "always on top", could have come up) and follows changes of
 //!     the monitor layout;
 //!   * the mouse pointer is hidden over it;
+//!   * a fullscreen game draws straight to the display, past every topmost window, until
+//!     it loses the focus. So a foreground window of another program that covers a whole
+//!     monitor is minimized, and the lock takes the focus with its thread attached to the
+//!     foreground's input (plain SetForegroundWindow is refused to background programs);
 //!   * the Start menu, search and the other shell panels (StartMenuExperienceHost.exe,
 //!     SearchHost.exe, ...) sit in a window band above every topmost window, so
 //!     re-raising can't beat them (and a touch swipe, or a menu that was already open
@@ -45,19 +49,19 @@ use windows::core::{w, BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, EnumDisplayMonitors, FillRect,
-    InvalidateRect, SelectObject, SetBkMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject, MONITORINFO, MONITOR_DEFAULTTONEAREST, SetBkMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER,
     DT_NOPREFIX, DT_WORDBREAK, FF_SWISS, FW_SEMIBOLD, HDC, HMONITOR, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
     TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_TERMINATE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, ShowWindowAsync, SW_MINIMIZE, GetWindowRect, GetWindowThreadProcessId, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
     SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -209,10 +213,45 @@ fn keep_on_top(window: HWND) {
     // SAFETY: our own window.
     unsafe {
         let _ = SetWindowPos(window, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        if GetForegroundWindow() != window {
-            let _ = SetForegroundWindow(window); // best effort: Windows may refuse
+        let foreground = GetForegroundWindow();
+        if foreground == window {
+            return;
+        }
+        if is_fullscreen(foreground) {
+            let _ = ShowWindowAsync(foreground, SW_MINIMIZE); // async: a hung game can't stall the lock
+        }
+        // Windows lets a program take the focus only from a thread sharing the foreground's input.
+        let theirs = GetWindowThreadProcessId(foreground, None);
+        let ours = GetCurrentThreadId();
+        let attached = theirs != 0 && theirs != ours && AttachThreadInput(ours, theirs, true).as_bool();
+        let _ = SetForegroundWindow(window); // best effort: Windows may still refuse
+        let _ = BringWindowToTop(window);
+        if attached {
+            let _ = AttachThreadInput(ours, theirs, false);
         }
     }
+}
+
+/// Does this window (another program's) cover its whole monitor, like a fullscreen game?
+/// The desktop itself (Progman, WorkerW) does too, and is left alone.
+fn is_fullscreen(window: HWND) -> bool {
+    // SAFETY: plain queries; the buffer outlives the call.
+    unsafe {
+        let mut class = [0u16; 16];
+        let len = GetClassNameW(window, &mut class) as usize;
+        if matches!(String::from_utf16_lossy(&class[..len]).as_str(), "Progman" | "WorkerW") {
+            return false;
+        }
+        let mut rect = RECT::default();
+        let mut monitor = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetWindowRect(window, &mut rect).is_ok()
+            && GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
+            && covers(rect, monitor.rcMonitor)
+    }
+}
+
+fn covers(window: RECT, monitor: RECT) -> bool {
+    window.left <= monitor.left && window.top <= monitor.top && window.right >= monitor.right && window.bottom >= monitor.bottom
 }
 
 /// Is this program file (full path) one of the shell's Start/search/panel hosts?
@@ -493,7 +532,16 @@ fn draw_image(dc: HDC, image: &Image, x: i32, y: i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::is_shell_panel;
+    use super::{covers, is_shell_panel};
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn a_window_covering_its_monitor_is_fullscreen() {
+        let monitor = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        assert!(covers(monitor, monitor));
+        assert!(covers(RECT { left: 1912, top: -8, right: 3848, bottom: 1088 }, monitor), "a borderless window a little larger");
+        assert!(!covers(RECT { left: 1920, top: 0, right: 3840, bottom: 1040 }, monitor), "taskbar left free");
+    }
 
     #[test]
     fn shell_panels_are_found_by_file_name() {

@@ -8,6 +8,7 @@ import { onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { api, errorText } from '../api/client'
 import { copyText } from '../clipboard'
 import type { ShortLink } from '../api/types'
+import DateTimeField from '../components/DateTimeField.vue'
 import Pager from '../components/Pager.vue'
 import { fmtDate, fromLocalInput } from '../format'
 import { t } from '../i18n'
@@ -100,7 +101,7 @@ async function copy(code: string) {
     </div>
     <div class="field">
       <label for="sl-f4">{{ t('common.expires') }}</label>
-      <input id="sl-f4" v-model="form.expires_at" type="datetime-local" />
+      <DateTimeField id="sl-f4" v-model="form.expires_at" type="datetime-local" />
     </div>
     <button>{{ t('shortlinks.create') }}</button>
   </form>

@@ -113,6 +113,7 @@ export interface Manifest {
   events: { subject: string; description: string }[]
   settings_schema: JsonSchema | null
   settings_permission: string | null
+  policy_permission: string | null
   policy_schema: JsonSchema | null
 }
 export type RoomAllowedItem = S['RoomAllowedItem']

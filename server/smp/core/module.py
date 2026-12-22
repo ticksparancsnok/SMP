@@ -128,6 +128,8 @@ class Module:
     # THIS module's settings of the school (GET/PUT /modules/<name>/settings), e.g. a school manager's DNS servers.
     settings_permission: ClassVar[str | None] = None
     policy_model: ClassVar[type[BaseModel] | None] = None
+    # An extra permission, needed school-wide, to create, change, delete, assign or unassign policies of this kind.
+    policy_permission: ClassVar[str | None] = None
     # Per-school switch: modules with the same `feature` are switched together (Modules page). None = always on.
     feature: ClassVar[str | None] = None
     # Modules that must be on (and present) before this one's feature can be switched on.
@@ -232,6 +234,7 @@ class Module:
             "settings_schema": self.settings_model.model_json_schema() if self.settings_model else None,
             "settings_permission": self.settings_permission,
             "policy_schema": self.policy_model.model_json_schema() if self.policy_model else None,
+            "policy_permission": self.policy_permission,
         }
 
 

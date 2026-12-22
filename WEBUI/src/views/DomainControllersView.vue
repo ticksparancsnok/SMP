@@ -7,7 +7,7 @@
 import { onMounted, ref } from 'vue'
 import { api, errorText } from '../api/client'
 import type { DcStatus } from '../api/types'
-import { fmtStamp } from '../format'
+import { fmtDate } from '../format'
 import { t, tOr } from '../i18n'
 
 const status = ref<DcStatus | null>(null)
@@ -38,7 +38,7 @@ onMounted(load)
     <template v-else>
       <div v-if="status.state === 'unknown'" class="alert warn" role="status">{{ t('dc.unknown') }}</div>
       <div v-else-if="status.state === 'stale'" class="alert warn" role="status">
-        {{ t('dc.stale', { at: fmtStamp(status.generated_at) }) }}
+        {{ t('dc.stale', { at: fmtDate(status.generated_at) }) }}
       </div>
       <div v-else-if="status.state === 'failing'" class="alert err" role="alert">{{ t('dc.failing') }}</div>
       <div v-if="status.error" class="alert err" role="alert">{{ t('dc.error', { error: status.error }) }}</div>
@@ -46,7 +46,7 @@ onMounted(load)
         {{ t('dc.unpublished', { ips: status.unpublished_ips.join(', ') }) }}
       </div>
       <p v-if="status.generated_at" class="small">
-        {{ t('dc.reported', { reporter: status.reporter, at: fmtStamp(status.generated_at) }) }}
+        {{ t('dc.reported', { reporter: status.reporter, at: fmtDate(status.generated_at) }) }}
       </p>
 
       <h2>{{ t('dc.controllers') }}</h2>
@@ -109,7 +109,7 @@ onMounted(load)
               <td class="small" :data-label="t('dc.direction')">{{ tOr(`dc.direction.${l.direction}`, l.direction) }}</td>
               <td class="mono small" :data-label="t('dc.naming_context')">{{ l.naming_context }}</td>
               <td class="small nowrap" :data-label="t('dc.last_success')">
-                {{ l.last_success ? fmtStamp(l.last_success) : t('dc.never') }}
+                {{ l.last_success ? fmtDate(l.last_success) : t('dc.never') }}
               </td>
               <td :data-label="t('dc.failures')">
                 <span class="badge" :class="l.failing ? 'danger' : 'ok'">{{ l.consecutive_failures }}</span>

@@ -35,7 +35,7 @@ version = "1.1.6 B"
 
 [agent] # marks the version of the monitoring agent (files located under /agent)
 name = "smp-monitoring-agent"
-version = "1.1.5"
+version = "1.1.6 A"
 
 [Site-blocker] # marks the version of the DNS webblocker (files located under /Site-blocker)
 name = "smp-website-blocker"

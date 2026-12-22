@@ -102,6 +102,7 @@ const hu: Dictionary = {
   'module.directory': 'Tartományi címtár',
   'module.agentdns': 'Ügynök DNS',
   'module.domainjoin': 'Tartományba léptetés',
+  'module.registry': 'Beállításjegyzék-értékek',
 
   'perm.core.users.read': 'Felhasználók megtekintése',
   'perm.core.users.write': 'Felhasználók létrehozása, szerkesztése, törlése és szerepkörök kiosztása',
@@ -139,6 +140,7 @@ const hu: Dictionary = {
   'perm.directory.staff_session': 'Dolgozónak számít a közös gépeken: bejelentkezve nincs rajta képernyőzár, megfigyelés és távvezérlés',
   'perm.directory.manage': 'A tartományi címtár-szinkron állapotának megtekintése és futtatása',
   'perm.domainjoin.manage': 'A számítógépek tartományba léptetésének újrapróbálása és a tartományi bizalom javítása',
+  'perm.registry.write': 'Beállításjegyzék-szabályok létrehozása, módosítása és hozzárendelése',
   'perm.agentdns.unfiltered': 'Az iskola DNS-szűrésének kihagyása, amíg közös számítógépen van bejelentkezve',
   'perm.agentdns.settings.manage': 'Az Ügynök DNS beállításainak módosítása (az iskola webszűrője által megkérdezett DNS-kiszolgálók)',
   'perm.agent.rollout.manage': 'Az ügynökfrissítések pilot számítógépeinek kijelölése, és egy kiadás élesítése az összes gépen',
@@ -178,6 +180,8 @@ const hu: Dictionary = {
   'password.rules':
     'Legalább 8 karakter, betű és szám is legyen benne; ne legyen gyakori jelszó, és ne tartalmazza a felhasználónevet.',
   'password.mismatch': 'A két új jelszó nem egyezik.',
+  'password.show': 'Jelszó megjelenítése',
+  'password.hide': 'Jelszó elrejtése',
 
   // ------------------------------------------------------------ errors
   'error.not_signed_in': 'Nincs bejelentkezve.',
@@ -374,6 +378,18 @@ const hu: Dictionary = {
   'account.change_password': 'Jelszó módosítása',
   'account.current_password': 'Jelenlegi jelszó',
   'account.changed': 'Jelszó megváltoztatva. A többi eszközön kijelentkeztettünk.',
+  'account.datetime': 'Dátum és idő',
+  'account.date_format': 'Dátum sorrendje',
+  'account.date_format.ymd': 'Év, hónap, nap',
+  'account.date_format.dmy': 'Nap, hónap, év',
+  'account.date_format.mdy': 'Hónap, nap, év',
+  'account.time_format': 'Órák',
+  'account.time_format.24h': '24 órás',
+  'account.time_format.12h': 'de./du.',
+  'datetime.invalid_date': 'Adj meg érvényes dátumot a mutatott formában.',
+  'datetime.invalid_time': 'Adj meg érvényes időt a mutatott formában.',
+  'datetime.pick_date': 'Dátum kiválasztása',
+  'datetime.time': 'Idő',
 
   // ------------------------------------------------------------ dashboard
   'dashboard.greeting': 'Szia, {name}! Áttekintés – {org}',
@@ -848,6 +864,7 @@ const hu: Dictionary = {
   'policies.owner': 'Épület',
   'policies.school_wide': 'Egész iskola',
   'policies.owner_hint_org': 'Egész iskola: csak az iskolavezetők és az adminisztrátorok szerkeszthetik; az épületvezetők hozzárendelhetik.',
+  'policies.owner_hint_org_own': 'Egész iskola: csak az szerkesztheti és rendelheti hozzá, akinek erre a fajtára joga van.',
   'policies.owner_hint_manager': 'Ehhez az épülethez tartozik; csak a vezetői szerkeszthetik.',
   'policies.no_schedules': 'Nincs időbeosztás.',
   'policies.filter_placeholder': 'Szűrés…',
@@ -869,6 +886,19 @@ const hu: Dictionary = {
     'A számítógépeket, amelyekhez ezt a szabályt hozzárendelik, magától a tartományba léptet, ha jóváhagyták őket. Egyszer hozzárendelve az egész iskolához minden jóváhagyott számítógép az ügynök telepítése után csatlakozik. Töröld a „Jóváhagyott számítógépek tartományba léptetése” jelölést, ha ki kell kapcsolni ott, ahol egy tágabb hozzárendelés bekapcsolta. Amelyik számítógépnek nincs Tartományba léptetés-hozzárendelése, azt nem léptetik tartományba.',
   'policies.assign_help.domainjoin':
     'Először a nagyobb prioritás nyer, és csak utána a konkrétabb cél (gép, terem, épület, iskola). Ezért egy nagyobb prioritású épület-hozzárendelés felülírja a gép szintűt: egy Tartományba léptetés-bevezetés hozzárendeléseinek adj azonos prioritást.',
+  'policies.kind_help.registry':
+    'Értékeket állít be a számítógépek beállításjegyzékében (csak a HKEY_LOCAL_MACHINE ágban). Számítógépenként egy szabály érvényes: egy terem beállításjegyzék-szabálya leváltja az iskoláét, a listák nem adódnak össze. A már meglévő értéket felülírja; a régi érték visszakerül, amikor a szabály már nem érvényes, kivéve ha közben valaki megváltoztatta. Az SMP saját értékeit kihagyja. Ne tárolj itt jelszavakat: a tanárok olvashatják a szabályokat.',
+  'policies.assign_help.registry':
+    'Először a nagyobb prioritás nyer, és csak utána a konkrétabb cél (gép, terem, épület, iskola). Egy számítógépre csak egy beállításjegyzék-szabály érvényes: az összes értékét tedd egy szabályba.',
+  'policies.registry.key': 'Kulcs (a HKEY_LOCAL_MACHINE alatt)',
+  'policies.registry.name': 'Érték neve (üres: alapértelmezett)',
+  'policies.registry.type': 'Típus',
+  'policies.registry.type_string': 'Szöveg',
+  'policies.registry.type_dword': 'Szám',
+  'policies.registry.data': 'Adat',
+  'policies.registry.add': 'Érték hozzáadása',
+  'policies.registry.remove': 'Eltávolítás',
+  'policies.registry.empty': 'Még nincs érték.',
   'policies.invalid_json': 'A beállítások mező nem érvényes JSON.',
   'policies.data_form': 'Beállítások',
   'policies.edit_json': 'Szerkesztés JSON-ként',

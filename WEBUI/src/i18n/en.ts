@@ -105,6 +105,7 @@ const en = {
   'module.directory': 'Domain directory',
   'module.agentdns': 'Agent DNS',
   'module.domainjoin': 'Domain join',
+  'module.registry': 'Registry values',
 
   // permission descriptions, by code (API token form)
   'perm.core.users.read': 'View users',
@@ -143,6 +144,7 @@ const en = {
   'perm.directory.staff_session': 'Count as staff at shared computers: no screen lock, monitoring or remote control while logged in there',
   'perm.directory.manage': 'See the state of the domain directory sync and run it',
   'perm.domainjoin.manage': 'Retry the domain join and repair the domain trust of computers',
+  'perm.registry.write': 'Create, change and assign registry policies',
   'perm.agentdns.unfiltered': "Skip the school's DNS filtering while logged in at a shared computer",
   'perm.agentdns.settings.manage': 'Change the Agent DNS settings (the DNS servers the school web filter asks)',
   'perm.agent.rollout.manage': 'Set pilot computers for agent updates and promote a build to all',
@@ -182,6 +184,8 @@ const en = {
   'password.rules':
     'At least 8 characters, with both letters and digits; not a common password, and not containing the username.',
   'password.mismatch': 'The two new passwords do not match.',
+  'password.show': 'Show password',
+  'password.hide': 'Hide password',
 
   // ------------------------------------------------------------ errors
   'error.not_signed_in': 'You are not signed in.',
@@ -381,6 +385,18 @@ const en = {
   'account.change_password': 'Change password',
   'account.current_password': 'Current password',
   'account.changed': 'Password changed. You have been signed out on your other devices.',
+  'account.datetime': 'Date and time',
+  'account.date_format': 'Date order',
+  'account.date_format.ymd': 'Year, month, day',
+  'account.date_format.dmy': 'Day, month, year',
+  'account.date_format.mdy': 'Month, day, year',
+  'account.time_format': 'Hours',
+  'account.time_format.24h': '24-hour',
+  'account.time_format.12h': 'AM/PM',
+  'datetime.invalid_date': 'Enter a valid date in the shown format.',
+  'datetime.invalid_time': 'Enter a valid time in the shown format.',
+  'datetime.pick_date': 'Pick a date',
+  'datetime.time': 'Time',
 
   // ------------------------------------------------------------ dashboard
   'dashboard.greeting': 'Hi, {name}! Overview – {org}',
@@ -856,6 +872,7 @@ const en = {
   'policies.owner': 'Building',
   'policies.school_wide': 'Whole school',
   'policies.owner_hint_org': 'Whole school: only school managers and administrators can edit it; building managers can still assign it.',
+  'policies.owner_hint_org_own': 'Whole school: only those allowed to set this kind can edit or assign it.',
   'policies.owner_hint_manager': 'It belongs to this building; only its managers can edit it.',
   'policies.no_schedules': 'No schedules.',
   'policies.filter_placeholder': 'Filter…',
@@ -877,6 +894,19 @@ const en = {
     'Joins the approved computers this policy is assigned to to the school\'s Windows domain, by themselves. Assign it once to the school and every approved computer joins after the agent is installed. Clear "Join approved computers to the domain" to switch it off where a broader assignment switched it on. A computer without any Domain join assignment is not joined.',
   'policies.assign_help.domainjoin':
     'The highest priority wins first, and only then the most specific target (device, room, building, school). So a building assignment with a higher priority beats a device assignment: give the assignments of one Domain join rollout the same priority.',
+  'policies.kind_help.registry':
+    "Sets values in the computers' registry (HKEY_LOCAL_MACHINE only). One policy wins per computer: a room's registry policy replaces the school's, the lists are not added together. A value that is already there is overwritten; the old value comes back when the policy no longer applies, unless someone changed it in the meantime. Values SMP manages itself are skipped. Don't store passwords here: teachers can read policies.",
+  'policies.assign_help.registry':
+    'The highest priority wins first, and only then the most specific target (device, room, building, school). Only one registry policy applies to a computer: put all its values in one policy.',
+  'policies.registry.key': 'Key (under HKEY_LOCAL_MACHINE)',
+  'policies.registry.name': 'Value name (empty: default)',
+  'policies.registry.type': 'Type',
+  'policies.registry.type_string': 'Text',
+  'policies.registry.type_dword': 'Number',
+  'policies.registry.data': 'Data',
+  'policies.registry.add': 'Add value',
+  'policies.registry.remove': 'Remove',
+  'policies.registry.empty': 'No values yet.',
   'policies.invalid_json': 'The settings field is not valid JSON.',
   'policies.data_form': 'Settings',
   'policies.edit_json': 'Edit as JSON',

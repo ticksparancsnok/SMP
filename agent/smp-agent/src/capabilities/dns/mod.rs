@@ -35,7 +35,7 @@ pub mod backend;
 pub mod cache;
 pub mod config;
 pub mod packet;
-#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))] // registry_values reads its names on every platform
 pub mod policies;
 pub mod resolver;
 pub mod server;

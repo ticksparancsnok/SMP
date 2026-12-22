@@ -87,9 +87,10 @@ step() { printf '\n%s==> %s%s\n' "$B" "$*" "$N"; }
 warn() { printf '%s%s%s\n' "$Y" "$*" "$N"; }
 die()  { printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
 yesno() {  # yesno "question" y|n   -> exit status 0 for yes
-    local reply="" hint="y/N"
+    local reply="" hint="y/N" ed=()
     [ "$2" = y ] && hint="Y/n"
-    read -r -p "$1 [$hint]: " reply || true
+    [ ! -t 0 ] || ed=(-e)  # at a terminal: line editing
+    read -r ${ed[@]+"${ed[@]}"} -p "$1 [$hint]: " reply || true
     reply=${reply:-$2}
     [[ $reply =~ ^[Yy] ]]
 }

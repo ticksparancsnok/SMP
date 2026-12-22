@@ -174,8 +174,9 @@ lock() {
 
 confirm() {
     [ "$yes" = no ] || return 0
-    local reply=""
-    read -r -p "$1 [y/N]: " reply || true
+    local reply="" ed=()
+    [ ! -t 0 ] || ed=(-e)  # at a terminal: line editing
+    read -r ${ed[@]+"${ed[@]}"} -p "$1 [y/N]: " reply || true
     [[ $reply =~ ^[Yy] ]] || fs_die "stopped; nothing was changed"
 }
 

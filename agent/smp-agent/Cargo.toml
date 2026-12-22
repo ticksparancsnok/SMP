@@ -50,7 +50,11 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_ApplicationInstallationAndServicing", # Windows Installer (software: .msi product codes)
     "Win32_Globalization",                    # system UI language (tray tooltip HU/EN)
-    "Win32_Graphics_Gdi",                     # screen capture (BitBlt)
+    "Win32_Graphics_Direct3D",                # screen capture: Desktop Duplication (device type)
+    "Win32_Graphics_Direct3D11",              # screen capture: Desktop Duplication (device, staging texture)
+    "Win32_Graphics_Dxgi",                    # screen capture: Desktop Duplication (full-screen games)
+    "Win32_Graphics_Dxgi_Common",             # screen capture: pixel format, rotation
+    "Win32_Graphics_Gdi",                     # screen capture (BitBlt, fallback) and the pointer
     "Win32_NetworkManagement_IpHelper",       # tunnel adapter: address, routes, MTU
     "Win32_NetworkManagement_NetManagement",  # domain join: NetGetJoinInformation, NetRequestOfflineDomainJoin, Netlogon
     "Win32_NetworkManagement_Ndis",           # (the adapter's LUID)

@@ -11311,6 +11311,37 @@
        }
       ],
       "title": "Locale"
+     },
+     "date_format": {
+      "anyOf": [
+       {
+        "type": "string",
+        "enum": [
+         "ymd",
+         "dmy",
+         "mdy"
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Date Format"
+     },
+     "time_format": {
+      "anyOf": [
+       {
+        "type": "string",
+        "enum": [
+         "24h",
+         "12h"
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Time Format"
      }
     },
     "type": "object",
@@ -11357,12 +11388,43 @@
        }
       ],
       "title": "Locale"
+     },
+     "date_format": {
+      "anyOf": [
+       {
+        "type": "string",
+        "enum": [
+         "ymd",
+         "dmy",
+         "mdy"
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Date Format"
+     },
+     "time_format": {
+      "anyOf": [
+       {
+        "type": "string",
+        "enum": [
+         "24h",
+         "12h"
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Time Format"
      }
     },
     "additionalProperties": false,
     "type": "object",
     "title": "PreferencesPatch",
-    "description": "Merged into the stored preferences: only the fields sent change. A null page size\nremoves that list's choice; \"locale\": null forgets the language."
+    "description": "Merged into the stored preferences: only the fields sent change. A null page size\nremoves that list's choice; \"locale\", \"date_format\" and \"time_format\": null forgets the choice."
    },
    "PromoteIn": {
     "properties": {
