@@ -49,3 +49,16 @@ it('signs out also when the pending delete fails', async () => {
   expect(restore).toHaveBeenCalledOnce()
   expect(calls).toEqual(['POST /auth/logout'])
 })
+
+it('does not wait for ever for a delete that is never answered', async () => {
+  vi.useFakeTimers()
+  try {
+    undoable('gone', { hide() {}, restore() {}, commit: () => new Promise(() => {}) })
+    const out = logout()
+    await vi.advanceTimersByTimeAsync(5000)
+    await out
+    expect(calls).toEqual(['POST /auth/logout'])
+  } finally {
+    vi.useRealTimers()
+  }
+})

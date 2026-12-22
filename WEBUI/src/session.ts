@@ -55,9 +55,13 @@ async function doLoadSession(): Promise<void> {
   }
 }
 
+const FLUSH_LIMIT_MS = 5000
+
 export async function logout(): Promise<void> {
-  await flushUndo() // deletes still in their Undo time: after the sign-out the server would refuse them
-  await flushPreferences() // e.g. a language picked just before logging out
+  // Deletes still in their Undo time, and e.g. a language just picked: after the sign-out the server would refuse them.
+  // Not for ever: a server that doesn't answer must not keep the user signed in.
+  const unsent = Promise.all([flushUndo(), flushPreferences()])
+  await Promise.race([unsent, new Promise((r) => window.setTimeout(r, FLUSH_LIMIT_MS))])
   try {
     await api.post('/auth/logout')
   } catch {
