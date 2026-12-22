@@ -67,7 +67,8 @@ impl Found {
 pub trait RegOps: Send {
     fn get(&self, key: &str, name: &str) -> Option<Found>;
     fn set(&self, key: &str, name: &str, data: &Data) -> Result<(), String>;
-    fn delete(&self, key: &str, name: &str);
+    /// A value that isn't there counts as deleted.
+    fn delete(&self, key: &str, name: &str) -> Result<(), String>;
 }
 
 /// One value the server wants.
@@ -199,10 +200,13 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) {
                     return true;
                 }
             },
-            None => {
-                ops.delete(&e.key, &e.name);
-                log::info!("registry: removed {}", label(&e.key, &e.name));
-            }
+            None => match ops.delete(&e.key, &e.name) {
+                Ok(()) => log::info!("registry: removed {}", label(&e.key, &e.name)),
+                Err(err) => {
+                    log::warn!("registry: can't remove {} ({err}); will try again", label(&e.key, &e.name));
+                    return true;
+                }
+            },
         }
         false
     });

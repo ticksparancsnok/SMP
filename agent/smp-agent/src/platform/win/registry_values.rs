@@ -30,7 +30,7 @@ impl RegOps for WinRegOps {
         }
     }
 
-    fn delete(&self, key: &str, name: &str) {
-        registry::delete_value(HKEY_LOCAL_MACHINE, key, name);
+    fn delete(&self, key: &str, name: &str) -> Result<(), String> {
+        registry::try_delete_value(HKEY_LOCAL_MACHINE, key, name)
     }
 }

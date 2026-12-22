@@ -223,7 +223,9 @@ pub fn registry_ops() -> Box<dyn crate::capabilities::registry_values::RegOps> {
         fn set(&self, _key: &str, _name: &str, _data: &Data) -> Result<(), String> {
             Err("registry policies need Windows".into())
         }
-        fn delete(&self, _key: &str, _name: &str) {}
+        fn delete(&self, _key: &str, _name: &str) -> Result<(), String> {
+            Ok(())
+        }
     }
     Box::new(NoRegistry)
 }

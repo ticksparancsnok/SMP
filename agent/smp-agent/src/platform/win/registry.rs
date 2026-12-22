@@ -6,7 +6,7 @@
 //! resolver's backend (dns.rs): one value at a time, by key path, creating keys on write.
 
 use windows::core::{HSTRING, PWSTR};
-use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteKeyValueW, RegDeleteKeyW, RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW, HKEY,
     KEY_READ, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_ANY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
@@ -74,9 +74,17 @@ pub(super) fn set_string(root: HKEY, path: &str, name: &str, value: &str) -> Res
 }
 
 pub(super) fn delete_value(root: HKEY, path: &str, name: &str) {
+    let _ = try_delete_value(root, path, name);
+}
+
+/// Like `delete_value`, but says when it failed. A value (or key) that isn't there is fine.
+pub(super) fn try_delete_value(root: HKEY, path: &str, name: &str) -> Result<(), String> {
     // SAFETY: plain registry call with valid strings.
-    unsafe {
-        let _ = RegDeleteKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name));
+    let err = unsafe { RegDeleteKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name)) };
+    if err == ERROR_SUCCESS || err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(format!("deleting {path}\\{name} ({})", err.0))
     }
 }
 

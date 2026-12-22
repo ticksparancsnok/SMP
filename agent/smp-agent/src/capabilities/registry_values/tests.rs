@@ -44,8 +44,12 @@ impl RegOps for FakeRegistry {
         self.put(key, name, found);
         Ok(())
     }
-    fn delete(&self, key: &str, name: &str) {
+    fn delete(&self, key: &str, name: &str) -> Result<(), String> {
+        if *self.fail_writes.lock().unwrap() {
+            return Err("access denied".into());
+        }
         self.values.lock().unwrap().remove(&id(key, name));
+        Ok(())
     }
 }
 
@@ -155,6 +159,19 @@ fn a_crash_between_the_record_and_the_write_is_finished_next_time() {
     save(dir.path(), &[Entry { key: KEY.into(), name: "B".into(), wrote: Data::Dword(1), previous: None }]).unwrap();
     apply(&reg, dir.path(), &[number(KEY, "B", 1)]);
     assert_eq!(reg.get(KEY, "B"), Some(Found::Dword(1)));
+}
+
+#[test]
+fn a_failed_delete_is_tried_again() {
+    let (reg, dir) = (FakeRegistry::default(), tempfile::tempdir().unwrap());
+    apply(&reg, dir.path(), &[number(KEY, "A", 1)]);
+    *reg.fail_writes.lock().unwrap() = true;
+    apply(&reg, dir.path(), &[]);
+    assert_eq!(record_of(dir.path()).len(), 1, "still remembered");
+    *reg.fail_writes.lock().unwrap() = false;
+    apply(&reg, dir.path(), &[]);
+    assert_eq!(reg.get(KEY, "A"), None);
+    assert!(record_of(dir.path()).is_empty());
 }
 
 #[test]
