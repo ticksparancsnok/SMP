@@ -609,7 +609,7 @@ Unattended: `SMP_DC_MODE=external` in the `--answers` file, with `SMP_AD_DOMAIN`
 
 ### Joining PCs to the external domain (optional)
 
-**Built, but not yet tested against a real Windows DC.** The delegation snippet below was never run on one; it is a draft. Test it on a lab domain first.
+**Built and tested against a Samba DC, not yet against a Windows DC.** The delegation snippet below was never run on Windows; it is a draft. Test it on a lab domain first.
 
 By default SMP does not join PCs to an external domain: its own admins join them by hand. A school can opt in so that SMP joins them, with the same Domain join policy and offline-join flow as with SMP's own DC (`docs/domainjoin.md`); the agents need no change. The installer asks "Let SMP join PCs to this domain?" (default no) and then for the full DN of the computers OU, e.g. `OU=SMP Computers,DC=school,DC=lan`. Yes writes `SMP_EXT_DC_JOIN=on` and `SMP_EXT_DC_COMPUTERS_OU` into `.env`, and adds `docker-compose.ext-join.yml` to `COMPOSE_FILE`; no writes `SMP_EXT_DC_JOIN=off` and leaves that file out (switching to no removes it again). Without it no join container exists and the external DC stays read-only, exactly as before.
 
@@ -620,7 +620,12 @@ The decisions:
 - **One account.** The read account (`smp-read`) gets the join rights too; there is no second join account. So the server container, which reads the same password file, holds a credential that can create, delete and reset the passwords of computer accounts in that one OU (nothing on users, groups or other OUs): see `docs/security.md`.
 - **Protected Users is required** for that account (Kerberos with AES only, no NTLM, 4-hour tickets). The reason: with it the stolen password alone is useless over NTLM and the account cannot be delegated.
 - **One flat OU.** SMP puts every computer in `SMP_EXT_DC_COMPUTERS_OU` and creates no OUs and holds no rights on OUs.
-- **PCs joined by hand are never adopted.** An account of the same name outside the OU (or one SMP did not create) is refused as "name taken"; delete it in AD and retry. The Domain join policy must not target PCs that are already joined by hand.
+- **PCs joined by hand are never adopted, and never unjoined.** An account of the same name outside the OU (or one SMP did not create) is refused as "name taken"; delete it in AD and retry. A PC that is already in the domain and that SMP never joined (no join file was ever delivered for it) stays `joined`:
+  - Domain off, a retire and a delete's leave step skip it, so it stays in the domain. Devices shows "Not joined by SMP (external domain controller)".
+  - **Repair trust** is refused for it (409 `domainjoin.not_repairable`): fix it by hand.
+  - It is not counted in `will_leave` on the Modules page.
+  - A PC whose device row was deleted and enrolled again counts as joined by hand too.
+  - Exception: uninstalling a 1.1.x agent by hand on that PC still makes it leave the domain (the agent does it, the server cannot stop it).
 - **Retire and delete leave the account enabled.** SMP's sync is read-only here, so the AD admin disables or deletes the computer account of a retired PC. The PC itself leaves the domain without credentials, as with SMP's own DC.
 - **The helper is opt-in** (see above).
 
@@ -656,7 +661,7 @@ Set-ADDomain -Identity (Get-ADDomain) -Replace @{'ms-DS-MachineAccountQuota'=0}
 Add-ADGroupMember 'Protected Users' smp-read    # required
 ```
 
-`ms-DS-MachineAccountQuota=0` is recommended: the delegated create right works without the quota, and with 0 no ordinary user (and no leaked read account without this delegation) can create computers. Whether `net offlinejoin provision` needs more rights than these on a real Windows DC is not yet known; add only what a test shows is denied. Also not tested: whether the account's simple LDAPS bind for the sync and the sign-in lookups still works as a Protected Users member (it should: Protected Users blocks NTLM and RC4, not simple binds over TLS). If it does not, tell the maintainers before relying on this.
+`ms-DS-MachineAccountQuota=0` is recommended: the delegated create right works without the quota, and with 0 no ordinary user (and no leaked read account without this delegation) can create computers. Against a Samba DC (`samba-dc/tests/run.sh`) the offline join worked with exactly these seven rights and nothing more. Whether `net offlinejoin provision` needs more on a real Windows DC is not yet known; add only what a test shows is denied. Also not tested: whether the account's simple LDAPS bind for the sync and the sign-in lookups still works as a Protected Users member (it should: Protected Users blocks NTLM and RC4, not simple binds over TLS). If it does not, tell the maintainers before relying on this.
 
 **Ports to open** on the DC's firewall, from the SMP server's address only (Docker cannot filter the container's egress): 636 (LDAPS), 88 (Kerberos, TCP and UDP) and 464 (password change). `net` may also need 445 (SMB) and 135 (RPC endpoint mapper, plus the dynamic RPC range); this is not yet known. Kerberos needs the clocks within 5 minutes: keep the SMP host on NTP. The helper finds the DC by name through the compose `extra_hosts` entry (`SMP_EXT_DC_TLS_NAME` at `SMP_DC_IP`), so the DC's certificate name is also its Kerberos host name.
 
@@ -680,6 +685,7 @@ Add-ADGroupMember 'Protected Users' smp-read    # required
 - **The log shows `samba_dnsupdate ... Failed`**: Samba's DNS self-update. The service sets `dns: 127.0.0.1` in `docker-compose.yml` so that the container asks Samba's DNS for the AD zone and Docker's DNS for everything else; check that line if the entries `Record already exists` flood the log.
 - **Windows says the time is wrong or Kerberos fails**: check the PC's clock against the server; check the host's own time.
 - **External DC: the directory says `directory.unavailable` with `Hostname mismatch` (ldaps) or `hostname does not match name in peer certificate` (StartTLS)** (often right after an upgrade): the DC's certificate does not carry `SMP_EXT_DC_TLS_NAME`. See "Upgrading from server 1.1.1 B or earlier" in "External domain controller". `presented a certificate other than the one checked`: the two `ldaps` connections reached DCs with different certificates (a load balancer); see "How the certificate is checked".
+- **External DC: `ext-join` logs "the bind account is not in Protected Users (docs/domain-controller.md requires it)"** (`docker compose logs ext-join`): add the account to Protected Users. The helper checks after each NetBIOS refresh and logs once per change; joins still work meanwhile. "cannot check Protected Users membership: ..." means the check itself failed (the reason follows); it changes nothing. Nothing of this shows in the UI.
 - **`samba-tool domain backup restore` instead of `dc-restore`**: do not; see "Backups and restore".
 
 ## Not covered here
