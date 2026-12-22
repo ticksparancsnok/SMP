@@ -4,6 +4,7 @@
 
 // Labels and formatting. Everything here follows the selected UI language, so these
 // are functions (called during render) rather than constant tables.
+import { reactive } from 'vue'
 import { intlLocale, locale, t, tOr, type Locale, type Params } from './i18n'
 import { serverNow } from './serverClock'
 
@@ -118,13 +119,77 @@ export function fmtFingerprint(fp: string | null | undefined): string {
 /** A module's title in the UI language (falls back to the manifest's English title). */
 export const moduleTitle = (m: { name: string; title: string }) => tOr(`module.${m.name}`, m.title)
 
-export function fmtDate(iso: string | null | undefined): string {
-  if (!iso) return '–'
-  return new Date(iso).toLocaleString(intlLocale(), { dateStyle: 'short', timeStyle: 'short' })
+export type DateFormat = 'ymd' | 'dmy' | 'mdy'
+export type TimeFormat = '24h' | '12h'
+
+/** The account's date and time choice (session.ts fills it from the preferences; defaults: 2026-12-22, 14:05). */
+export const clock = reactive({ date: 'ymd' as DateFormat, time: '24h' as TimeFormat })
+
+const pad = (n: number) => String(n).padStart(2, '0')
+const DAY_RE = /^(\d{4})-(\d{2})-(\d{2})/
+const CLOCK_RE = /^(\d{2}):(\d{2})(?::(\d{2}))?$/
+
+/** A day by the chosen order: 2026-12-22, 22.12.2026 or 12/22/2026. A string is 'YYYY-MM-DD'; a Date is read in local time. */
+export function fmtDay(d: Date | string): string {
+  let y: string, m: string, day: string
+  if (typeof d === 'string') {
+    const p = DAY_RE.exec(d)
+    if (!p) return d
+    ;[, y, m, day] = p
+  } else {
+    ;[y, m, day] = [String(d.getFullYear()), pad(d.getMonth() + 1), pad(d.getDate())]
+  }
+  return clock.date === 'dmy' ? `${day}.${m}.${y}` : clock.date === 'mdy' ? `${m}/${day}/${y}` : `${y}-${m}-${day}`
 }
 
-/** Date and time the same everywhere in a table, in local time and whatever the UI language: 2026-12-06 14:31. */
-export const fmtStamp = (iso: string | null | undefined): string => (iso ? toLocalInput(iso).replace('T', ' ') : '–')
+/** A time of day by the chosen hours: 14:05 or 02:05 PM (AM/PM stay literal in every language). A string is 'HH:MM'. */
+export function fmtClock(d: Date | string, seconds = false): string {
+  let h: number, min: string, sec: string
+  if (typeof d === 'string') {
+    const p = CLOCK_RE.exec(d)
+    if (!p) return d
+    ;[h, min, sec] = [Number(p[1]), p[2], p[3] ?? '00']
+  } else {
+    ;[h, min, sec] = [d.getHours(), pad(d.getMinutes()), pad(d.getSeconds())]
+  }
+  const tail = seconds ? `:${sec}` : ''
+  if (clock.time === '24h') return `${pad(h)}:${min}${tail}`
+  return `${pad(h % 12 || 12)}:${min}${tail} ${h < 12 ? 'AM' : 'PM'}`
+}
+
+export function fmtDate(iso: string | null | undefined): string {
+  if (!iso) return '–'
+  const d = new Date(iso)
+  return `${fmtDay(d)} ${fmtClock(d)}`
+}
+
+/** 'YYYY-MM-DD' for text typed in the chosen order (any of . / - as separator), or null when it is not a real day. */
+export function parseDay(text: string): string | null {
+  const p = /^(\d{1,4})\s*[-./]\s*(\d{1,2})\s*[-./]\s*(\d{1,4})\.?$/.exec(text.trim())
+  if (!p) return null
+  const [a, b, c] = [Number(p[1]), Number(p[2]), Number(p[3])]
+  const [y, m, d] = clock.date === 'dmy' ? [c, b, a] : clock.date === 'mdy' ? [c, a, b] : [a, b, c]
+  const yearText = clock.date === 'ymd' ? p[1] : p[3]
+  if (yearText.length !== 4) return null
+  const dt = new Date(y, m - 1, d)
+  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return null
+  return `${String(y).padStart(4, '0')}-${pad(m)}-${pad(d)}`
+}
+
+/** 'HH:MM' for typed text: 14:05, 14.05, 1405, 2:05 pm, 2pm, 12 am. Null when it is not a time. */
+export function parseClock(text: string): string | null {
+  const p = /^(\d{1,2})(?:\s*[:.]?\s*(\d{2}))?(?:\s*([ap])\.?m?\.?)?$/i.exec(text.trim())
+  if (!p) return null
+  let h = Number(p[1])
+  const min = Number(p[2] ?? 0)
+  const ampm = p[3]?.toLowerCase()
+  if (min > 59) return null
+  if (ampm) {
+    if (h < 1 || h > 12) return null
+    h = (h % 12) + (ampm === 'p' ? 12 : 0)
+  } else if (h > 23) return null
+  return `${pad(h)}:${pad(min)}`
+}
 
 /** A readable name of an audit action (core.auth.password_change -> "Password changed"); the raw code when untranslated. */
 export const auditActionLabel = (code: string) =>
@@ -144,9 +209,7 @@ export function fmtBytes(bytes: number): string {
   return `${value.toLocaleString(intlLocale(), { maximumFractionDigits: digits })} ${units[i]}`
 }
 
-export function fmtTime(d: Date): string {
-  return d.toLocaleTimeString(intlLocale())
-}
+export const fmtTime = (d: Date): string => fmtClock(d, true)
 
 const rtfCache = new Map<Locale, Intl.RelativeTimeFormat>()
 function rtf(): Intl.RelativeTimeFormat {
@@ -185,7 +248,7 @@ export function fromLocalInput(v: string): string | null {
 
 export function describeWindows(windows: { days?: number[]; start?: string; end?: string }[]): string {
   return windows
-    .map((w) => `${(w.days ?? []).map(dayLabel).join(',')} ${w.start}–${w.end}`)
+    .map((w) => `${(w.days ?? []).map(dayLabel).join(',')} ${fmtClock(w.start ?? '')}–${fmtClock(w.end ?? '')}`)
     .join(' · ')
 }
 

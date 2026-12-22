@@ -172,6 +172,8 @@ const en = {
   'password.rules':
     'At least 8 characters, with both letters and digits; not a common password, and not containing the username.',
   'password.mismatch': 'The two new passwords do not match.',
+  'password.show': 'Show password',
+  'password.hide': 'Hide password',
 
   // ------------------------------------------------------------ errors
   'error.not_signed_in': 'You are not signed in.',
@@ -371,6 +373,18 @@ const en = {
   'account.change_password': 'Change password',
   'account.current_password': 'Current password',
   'account.changed': 'Password changed. You have been signed out on your other devices.',
+  'account.datetime': 'Date and time',
+  'account.date_format': 'Date order',
+  'account.date_format.ymd': 'Year, month, day',
+  'account.date_format.dmy': 'Day, month, year',
+  'account.date_format.mdy': 'Month, day, year',
+  'account.time_format': 'Hours',
+  'account.time_format.24h': '24-hour',
+  'account.time_format.12h': 'AM/PM',
+  'datetime.invalid_date': 'Enter a valid date in the shown format.',
+  'datetime.invalid_time': 'Enter a valid time in the shown format.',
+  'datetime.pick_date': 'Pick a date',
+  'datetime.time': 'Time',
 
   // ------------------------------------------------------------ dashboard
   'dashboard.greeting': 'Hi, {name}! Overview – {org}',

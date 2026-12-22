@@ -7,7 +7,7 @@
 import { onMounted, ref } from 'vue'
 import { api, errorText } from '../api/client'
 import type { Versions } from '../api/types'
-import { fmtStamp } from '../format'
+import { fmtDate } from '../format'
 import { t, tOr } from '../i18n'
 
 const ORDER = ['release', 'server', 'WEBUI', 'agent', 'Site-blocker']
@@ -41,7 +41,7 @@ onMounted(async () => {
     <div v-else-if="data.update" class="alert ok" role="status">
       {{ t(`versions.update.${data.update.kind}`, { version: data.update.version }) }}
       <template v-if="data.update.published_at">
-        {{ t('versions.published', { at: fmtStamp(data.update.published_at) }) }}.
+        {{ t('versions.published', { at: fmtDate(data.update.published_at) }) }}.
       </template>
       <a :href="data.update.url" target="_blank" rel="noopener noreferrer">{{ t('versions.notes') }}</a>
     </div>
@@ -68,6 +68,6 @@ onMounted(async () => {
       </table>
     </div>
 
-    <p v-if="data.checked_at" class="small">{{ t('versions.checked', { at: fmtStamp(data.checked_at) }) }}</p>
+    <p v-if="data.checked_at" class="small">{{ t('versions.checked', { at: fmtDate(data.checked_at) }) }}</p>
   </template>
 </template>

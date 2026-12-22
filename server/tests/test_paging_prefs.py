@@ -98,14 +98,14 @@ async def test_assignments_carry_target_names_the_caller_may_read(app, admin):
 
 
 async def test_page_sizes_are_saved_per_user(app, admin):
-    assert (await admin.get("/api/v1/auth/me")).json()["preferences"] == {"page_size": {}, "locale": None}
+    assert (await admin.get("/api/v1/auth/me")).json()["preferences"] == {"page_size": {}, "locale": None, "date_format": None, "time_format": None}
 
     r = await admin.patch("/api/v1/auth/preferences", json={"page_size": {"dns.blocklist": 500, "users": 10}})
     assert r.status_code == 200, r.text
-    assert r.json() == {"page_size": {"dns.blocklist": 500, "users": 10}, "locale": None}
+    assert r.json() == {"page_size": {"dns.blocklist": 500, "users": 10}, "locale": None, "date_format": None, "time_format": None}
     # merged, and null forgets one list's choice
     r = await admin.patch("/api/v1/auth/preferences", json={"page_size": {"users": None, "audit": 100}})
-    assert r.json() == {"page_size": {"dns.blocklist": 500, "audit": 100}, "locale": None}
+    assert r.json() == {"page_size": {"dns.blocklist": 500, "audit": 100}, "locale": None, "date_format": None, "time_format": None}
     assert (await admin.get("/api/v1/auth/me")).json()["preferences"]["page_size"] == {"dns.blocklist": 500, "audit": 100}
 
     # only the sizes the UI offers, sane keys, nothing else
@@ -120,7 +120,7 @@ async def test_page_sizes_are_saved_per_user(app, admin):
 
     # another user's preferences are their own
     async with login_as(app, admin, "pref.teacher", [{"role": "teacher"}]) as t:
-        assert (await t.get("/api/v1/auth/me")).json()["preferences"] == {"page_size": {}, "locale": None}
+        assert (await t.get("/api/v1/auth/me")).json()["preferences"] == {"page_size": {}, "locale": None, "date_format": None, "time_format": None}
         assert (await t.patch("/api/v1/auth/preferences", json={"page_size": {"users": 100}})).status_code == 200
     assert (await admin.get("/api/v1/auth/me")).json()["preferences"]["page_size"] == {"dns.blocklist": 500, "audit": 100}
 
@@ -137,12 +137,14 @@ async def test_preferences_total_is_capped(admin):
 
 async def test_language_is_saved_on_the_account(admin):
     r = await admin.patch("/api/v1/auth/preferences", json={"locale": "en", "page_size": {"users": 100}})
-    assert r.json() == {"page_size": {"users": 100}, "locale": "en"}
+    assert r.json() == {"page_size": {"users": 100}, "locale": "en", "date_format": None, "time_format": None}
     # fields that are not sent stay as they were
     assert (await admin.patch("/api/v1/auth/preferences", json={"page_size": {"audit": 10}})).json()["locale"] == "en"
     assert (await admin.patch("/api/v1/auth/preferences", json={"locale": "hu"})).json() == {
         "page_size": {"users": 100, "audit": 10},
         "locale": "hu",
+        "date_format": None,
+        "time_format": None,
     }
     assert (await admin.get("/api/v1/auth/me")).json()["preferences"]["locale"] == "hu"
     # null forgets it; only the UI's languages
@@ -164,3 +166,25 @@ async def test_language_can_be_saved_before_the_forced_password_change(app, admi
         assert r.status_code == 200, r.text
         assert (await c.get("/api/v1/auth/me")).json()["preferences"]["locale"] == "en"
         assert (await c.get("/api/v1/users")).json()["code"] == "auth.password_change_required"
+
+
+async def test_date_and_time_format_are_saved_on_the_account(app, admin):
+    url = "/api/v1/auth/preferences"
+    r = await admin.patch(url, json={"date_format": "dmy", "time_format": "12h"})
+    assert r.status_code == 200, r.text
+    assert (r.json()["date_format"], r.json()["time_format"]) == ("dmy", "12h")
+    # fields that are not sent stay as they were
+    r = await admin.patch(url, json={"time_format": "24h"})
+    assert (r.json()["date_format"], r.json()["time_format"]) == ("dmy", "24h")
+    prefs = (await admin.get("/api/v1/auth/me")).json()["preferences"]
+    assert (prefs["date_format"], prefs["time_format"]) == ("dmy", "24h")
+    # only the offered formats
+    for bad in ({"date_format": "iso"}, {"date_format": ""}, {"time_format": "am"}, {"time_format": 12}):
+        assert (await admin.patch(url, json=bad)).status_code == 422, bad
+    # another user's preferences are their own
+    async with login_as(app, admin, "fmt.teacher", [{"role": "teacher"}]) as t:
+        prefs = (await t.get("/api/v1/auth/me")).json()["preferences"]
+        assert (prefs["date_format"], prefs["time_format"]) == (None, None)
+    # null forgets them
+    r = await admin.patch(url, json={"date_format": None, "time_format": None})
+    assert (r.json()["date_format"], r.json()["time_format"]) == (None, None)

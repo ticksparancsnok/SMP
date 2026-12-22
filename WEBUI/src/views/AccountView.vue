@@ -4,11 +4,28 @@
   Attribution required in modified versions: see NOTICE
 -->
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { reactive, ref, toRaw } from 'vue'
 import { api, errorText } from '../api/client'
-import { passwordRules, roleLabel } from '../format'
+import PasswordInput from '../components/PasswordInput.vue'
+import { clock, fmtClock, fmtDay, passwordRules, roleLabel, type DateFormat, type TimeFormat } from '../format'
 import { t } from '../i18n'
-import { session } from '../session'
+import { savePreferences, session } from '../session'
+
+const DATE_FORMATS: DateFormat[] = ['ymd', 'dmy', 'mdy']
+const TIME_FORMATS: TimeFormat[] = ['24h', '12h']
+
+/** Today as one option would show it. The raw clock is swapped and restored, so nothing else re-renders. */
+function example(choice: Partial<typeof clock>): string {
+  const raw = toRaw(clock)
+  const keep = { ...raw }
+  Object.assign(raw, choice)
+  try {
+    const now = new Date()
+    return choice.date ? fmtDay(now) : fmtClock(now)
+  } finally {
+    Object.assign(raw, keep)
+  }
+}
 
 const pw = reactive({ current: '', next: '', again: '' })
 const msg = ref<{ ok: boolean; text: string } | null>(null)
@@ -63,21 +80,49 @@ async function changePassword() {
       </details>
     </div>
 
+    <div v-if="session.me.kind === 'user'" class="card stack">
+      <h2>{{ t('account.datetime') }}</h2>
+      <div class="field">
+        <label for="acc-date">{{ t('account.date_format') }}</label>
+        <select
+          id="acc-date"
+          :value="session.me.preferences.date_format ?? 'ymd'"
+          @change="savePreferences({ date_format: ($event.target as HTMLSelectElement).value as DateFormat })"
+        >
+          <option v-for="f in DATE_FORMATS" :key="f" :value="f">
+            {{ t(`account.date_format.${f}`) }} ({{ example({ date: f }) }})
+          </option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="acc-time">{{ t('account.time_format') }}</label>
+        <select
+          id="acc-time"
+          :value="session.me.preferences.time_format ?? '24h'"
+          @change="savePreferences({ time_format: ($event.target as HTMLSelectElement).value as TimeFormat })"
+        >
+          <option v-for="f in TIME_FORMATS" :key="f" :value="f">
+            {{ t(`account.time_format.${f}`) }} ({{ example({ time: f }) }})
+          </option>
+        </select>
+      </div>
+    </div>
+
     <form class="card stack" @submit.prevent="changePassword">
       <h2>{{ t('account.change_password') }}</h2>
       <div v-if="msg" class="alert" :class="msg.ok ? 'ok' : 'err'">{{ msg.text }}</div>
       <div class="field">
         <label for="acc-f1">{{ t('account.current_password') }}</label>
-        <input id="acc-f1" v-model="pw.current" type="password" autocomplete="current-password" required />
+        <PasswordInput id="acc-f1" v-model="pw.current" autocomplete="current-password" required />
       </div>
       <div class="field">
         <label for="acc-f2">{{ t('pwchange.new') }}</label>
-        <input id="acc-f2" v-model="pw.next" type="password" autocomplete="new-password" minlength="8" required />
+        <PasswordInput id="acc-f2" v-model="pw.next" autocomplete="new-password" minlength="8" required />
         <span class="muted small">{{ passwordRules() }}</span>
       </div>
       <div class="field">
         <label for="acc-f3">{{ t('pwchange.again') }}</label>
-        <input id="acc-f3" v-model="pw.again" type="password" autocomplete="new-password" minlength="8" required />
+        <PasswordInput id="acc-f3" v-model="pw.again" autocomplete="new-password" minlength="8" required />
       </div>
       <button :disabled="busy">{{ t('common.save') }}</button>
     </form>

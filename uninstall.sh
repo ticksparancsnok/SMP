@@ -54,7 +54,9 @@ fi
 
 echo "This removes all SMP containers of the compose project \"$project\" ($here) and DELETES ALL ITS DATA"
 echo "(users, settings, audit log, domain)."
-read -r -p "Type DELETE to continue: " answer || true
+ed=()
+[ ! -t 0 ] || ed=(-e)  # at a terminal: line editing
+read -r ${ed[@]+"${ed[@]}"} -p "Type DELETE to continue: " answer || true
 [ "$answer" = DELETE ] || { echo "stopped, nothing removed"; exit 1; }
 
 # The backup timer first: it must not start a backup of data that is being deleted. Works without .env.
