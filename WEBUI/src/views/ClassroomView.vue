@@ -555,8 +555,8 @@ watch(devices, (list) => {
 // ---------------------------------------------------------------- screen lock
 type LockGroup = { room: string; ids: string[] | null } // ids null: the whole room
 // Who the open dialog locks, settled when it opens: PCs that go off or leave meanwhile must not widen it to the whole
-// room. `count`: the ticked PCs, 0 for whole rooms.
-const lockTarget = ref<{ device: ScreenDevice | null; count: number; groups: LockGroup[] } | null>(null)
+// room. `ticked`: the ticked PCs, none for whole rooms.
+const lockTarget = ref<{ device: ScreenDevice | null; ticked: ScreenDevice[]; groups: LockGroup[] } | null>(null)
 const lockMessage = ref('')
 const lockError = ref('')
 const lockBusy = ref(false)
@@ -585,15 +585,16 @@ function openLock(device: ScreenDevice | null) {
   skipped.value = unsupported.value = 0
   lockMessage.value = lockView.value?.lock_message ?? '' // the school's suggestion (settings)
   lockError.value = ''
-  lockTarget.value = { device, count: device ? 1 : chosen.value.length, groups: lockGroups(device) }
+  const ticked = device ? [device] : [...chosen.value]
+  lockTarget.value = { device, ticked, groups: lockGroups(ticked) }
 }
 
-/** Who a lock goes to, per room (only rooms where the teacher may lock): one PC; the ticked PCs; else the whole
- *  room (ids null). */
-function lockGroups(device: ScreenDevice | null): LockGroup[] {
-  if (device || chosen.value.length) {
+/** Who a lock goes to, per room (only rooms where the teacher may lock): these PCs, in the rooms they are in now;
+ *  none given: every shown room (ids null). */
+function lockGroups(pcs: ScreenDevice[]): LockGroup[] {
+  if (pcs.length) {
     const byRoom = new Map<string, string[]>()
-    for (const d of device ? [device] : chosen.value) {
+    for (const d of pcs) {
       const room = deviceRoom.value.get(d.id)
       if (room && views.value[room]?.can_lock) byRoom.set(room, [...(byRoom.get(room) ?? []), d.id])
     }
@@ -633,15 +634,18 @@ async function runLock(kind: 'lock' | 'unlock', groups: LockGroup[]): Promise<un
 
 async function lock() {
   if (!lockTarget.value) return
+  const { ticked, groups } = lockTarget.value
+  // A PC that left meanwhile must not stop the others. All of them left: the server says so.
+  const now = ticked.length ? lockGroups(ticked) : []
   lockBusy.value = true
-  const failure = await runLock('lock', lockTarget.value.groups)
+  const failure = await runLock('lock', now.length ? now : groups)
   lockBusy.value = false
   if (failure) lockError.value = errorText(failure)
   else lockTarget.value = null
 }
 
 async function unlock(device: ScreenDevice | null) {
-  const failure = await runLock('unlock', lockGroups(device))
+  const failure = await runLock('unlock', lockGroups(device ? [device] : chosen.value))
   if (failure) error.value = errorText(failure)
 }
 
@@ -653,7 +657,7 @@ function toggleLock(d: ScreenDevice) {
 const lockTitle = computed(() => {
   const d = lockTarget.value?.device
   if (d) return t('classroom.lock_title_one', { hostname: d.hostname })
-  if (lockTarget.value?.count) return t('classroom.lock_title_selected', { count: lockTarget.value.count })
+  if (lockTarget.value?.ticked.length) return t('classroom.lock_title_selected', { count: lockTarget.value.ticked.length })
   return many.value ? t('classroom.lock_title_rooms', { count: roomRows.value.length }) : t('classroom.lock_title_room', { room: single.value?.view.name ?? '' })
 })
 

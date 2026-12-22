@@ -482,13 +482,28 @@ describe('ClassroomView several rooms', () => {
     const wrapper = mountBoth()
     await vi.waitFor(() => expect(tiles(wrapper)).toHaveLength(3))
     await tiles(wrapper)[1]!.find('.pick input').setValue(true) // A-2
-    await wrapper.findAll('.toolbar button').find((b) => b.text() === t('classroom.lock_selected', { count: 1 }))!.trigger('click')
+    const lockButton = (count: number) => wrapper.findAll('.toolbar button').find((b) => b.text() === t('classroom.lock_selected', { count }))!
+    await lockButton(1).trigger('click')
     pcsOf.r1 = [pc('A-1', { locked: true })]
     document.dispatchEvent(new Event('visibilitychange'))
     await vi.waitFor(() => expect(tiles(wrapper)).toHaveLength(2))
     document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
     await flushPromises()
-    expect(postsTo('/lock').map(([p, b]) => [p, b.device_ids])).toEqual([['/classroom/rooms/r1/lock', ['A-2']]])
+    expect(postsTo('/lock').map(([p, b]) => [p, b.device_ids])).toEqual([['/classroom/rooms/r1/lock', ['A-2']]]) // the server refuses it
+
+    // with others ticked, the one that left is left out and the others are locked
+    pcsOf.r1 = [pc('A-1'), pc('A-2')]
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.waitFor(() => expect(tiles(wrapper)).toHaveLength(3))
+    await tiles(wrapper)[0]!.find('.pick input').setValue(true)
+    await tiles(wrapper)[1]!.find('.pick input').setValue(true)
+    await lockButton(2).trigger('click')
+    pcsOf.r1 = [pc('A-1')]
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.waitFor(() => expect(tiles(wrapper)).toHaveLength(2))
+    document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+    await flushPromises()
+    expect(postsTo('/lock').at(-1)!.map((x) => x.device_ids ?? x)).toEqual(['/classroom/rooms/r1/lock', ['A-1']])
     wrapper.unmount()
   })
 
