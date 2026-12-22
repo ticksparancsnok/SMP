@@ -20,8 +20,8 @@
 //!   * the mouse pointer is hidden over it;
 //!   * a fullscreen game draws straight to the display, past every topmost window, until
 //!     it loses the focus. So a foreground window of another program that covers a whole
-//!     monitor is minimized, and the lock takes the focus with its thread attached to the
-//!     foreground's input (plain SetForegroundWindow is refused to background programs);
+//!     monitor is minimized, and the lock takes the focus, on a thread of its own: if that
+//!     program hangs just then, the call may never return (seen on Windows 11);
 //!   * the Start menu, search and the other shell panels (StartMenuExperienceHost.exe,
 //!     SearchHost.exe, ...) sit in a window band above every topmost window, so
 //!     re-raising can't beat them (and a touch swipe, or a menu that was already open
@@ -38,11 +38,13 @@
 //! capabilities/lock/mod.rs).
 //!
 //! Like the tray icon, the window lives on its own thread with a message loop; other
-//! threads talk to it by posting messages.
+//! threads talk to it by messages. The unlock is sent, not posted: a thread that waits for
+//! a hung program still handles sent messages, but no posted ones.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread::JoinHandle;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use windows::core::{w, BOOL, PWSTR};
@@ -60,12 +62,13 @@ use windows::Win32::System::Threading::{
     PROCESS_TERMINATE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, ShowWindowAsync, SW_MINIMIZE, GetWindowRect, GetWindowThreadProcessId, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
     SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNA, WM_APP, WM_CLOSE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WS_POPUP, PeekMessageW, PM_NOREMOVE,
+    SendNotifyMessageW, SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
 };
 
 use super::input_inject;
@@ -74,6 +77,8 @@ use crate::capabilities::lock::picture::{self, Image, BACKGROUND, TEXT};
 const WM_UPDATE: u32 = WM_APP + 1; // the message or logo changed
 const WM_UNLOCK: u32 = WM_APP + 2; // close for good
 const KEEP_ON_TOP_TIMER: usize = 1;
+/// Longest wait for the lock's thread to end after an unlock.
+const UNLOCK_WAIT: Duration = Duration::from_secs(2);
 const KEEP_ON_TOP_MS: u32 = 500;
 const SHELL_WATCH_TIMER: usize = 2;
 const SHELL_WATCH_MS: u32 = 150;
@@ -94,7 +99,8 @@ struct Content {
 pub struct LockWindow {
     window: isize, // HWND as a number: HWND itself may not cross threads
     content: Arc<Mutex<Content>>,
-    thread: Option<JoinHandle<()>>,
+    /// Closed when the window's thread ends.
+    ended: mpsc::Receiver<()>,
 }
 
 impl LockWindow {
@@ -103,10 +109,13 @@ impl LockWindow {
         let content = Arc::new(Mutex::new(Content { text, png }));
         let (started, result) = mpsc::channel();
         let for_thread = content.clone();
-        let thread = std::thread::Builder::new().name("lock-window".into()).spawn(move || {
+        let (alive, ended) = mpsc::channel::<()>();
+        std::thread::Builder::new().name("lock-window".into()).spawn(move || {
+            let _alive = alive;
             match create_window(for_thread) {
                 Ok(window) => {
                     let _ = started.send(Ok(window.0 as isize));
+                    keep_on_top(window); // takes the focus
                     message_loop();
                 }
                 Err(e) => {
@@ -116,7 +125,7 @@ impl LockWindow {
         })?;
         let window = result.recv().map_err(|_| anyhow!("the lock window thread ended"))??;
         log::info!("lock screen shown");
-        Ok(Self { window, content, thread: Some(thread) })
+        Ok(Self { window, content, ended })
     }
 
     /// Show another message or logo.
@@ -133,10 +142,11 @@ impl LockWindow {
 
 impl Drop for LockWindow {
     fn drop(&mut self) {
-        // SAFETY: posting to our own window; its thread destroys it and ends.
-        let _ = unsafe { PostMessageW(Some(self.hwnd()), WM_UNLOCK, WPARAM(0), LPARAM(0)) };
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        // SAFETY: sent to our own window; its thread destroys it and ends.
+        let _ = unsafe { SendNotifyMessageW(self.hwnd(), WM_UNLOCK, WPARAM(0), LPARAM(0)) };
+        if self.ended.recv_timeout(UNLOCK_WAIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+            // the window is gone; the thread ends when the program it waits for does
+            log::warn!("the lock's thread still waits for a program that doesn't respond");
         }
         log::info!("lock screen closed");
     }
@@ -199,8 +209,7 @@ fn create_window(content: Arc<Mutex<Content>>) -> Result<HWND> {
             None,
         )
         .context("creating the lock window")?;
-        let _ = ShowWindow(window, SW_SHOW);
-        let _ = SetForegroundWindow(window);
+        let _ = ShowWindow(window, SW_SHOWNA); // the focus comes later: it could hang
         SetTimer(Some(window), KEEP_ON_TOP_TIMER, KEEP_ON_TOP_MS, None);
         SetTimer(Some(window), SHELL_WATCH_TIMER, SHELL_WATCH_MS, None);
         Ok(window)
@@ -220,15 +229,40 @@ fn keep_on_top(window: HWND) {
         if is_fullscreen(foreground) {
             let _ = ShowWindowAsync(foreground, SW_MINIMIZE); // async: a hung game can't stall the lock
         }
-        // Windows lets a program take the focus only from a thread sharing the foreground's input.
-        let theirs = GetWindowThreadProcessId(foreground, None);
-        let ours = GetCurrentThreadId();
-        let attached = theirs != 0 && theirs != ours && AttachThreadInput(ours, theirs, true).as_bool();
-        let _ = SetForegroundWindow(window); // best effort: Windows may still refuse
-        let _ = BringWindowToTop(window);
-        if attached {
-            let _ = AttachThreadInput(ours, theirs, false);
+    }
+    take_focus(window);
+}
+
+/// Take the focus, never on the lock's own thread: with a program that hangs just then, the
+/// calls may not return. One at a time, so at most one thread is stuck.
+fn take_focus(window: HWND) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let window = window.0 as isize; // HWND itself may not cross threads
+    let spawned = std::thread::Builder::new().name("lock-focus".into()).spawn(move || {
+        let window = HWND(window as *mut _);
+        // SAFETY: plain calls; a window that is gone meanwhile only makes them fail.
+        unsafe {
+            let _ = SetForegroundWindow(window);
+            let foreground = GetForegroundWindow();
+            // refused: Windows allows it to a thread that shares the foreground's input
+            if foreground != window {
+                let mut message = MSG::default();
+                let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE); // sharing needs a message queue
+                let ours = GetCurrentThreadId();
+                let theirs = GetWindowThreadProcessId(foreground, None);
+                if theirs != 0 && AttachThreadInput(ours, theirs, true).as_bool() {
+                    let _ = SetForegroundWindow(window);
+                    let _ = AttachThreadInput(ours, theirs, false);
+                }
+            }
         }
+        BUSY.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        BUSY.store(false, Ordering::Release);
     }
 }
 
@@ -347,8 +381,12 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         }
         WM_CLOSE => LRESULT(0), // only the teacher closes it (WM_UNLOCK)
         WM_UNLOCK => {
-            // SAFETY: our own window, on its own thread.
-            let _ = unsafe { DestroyWindow(window) };
+            // SAFETY: our own window, on its own thread. Hidden first, without touching the focus:
+            // destroying the active window activates another program's, which may hang.
+            unsafe {
+                let _ = SetWindowPos(window, None, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+                let _ = DestroyWindow(window);
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
