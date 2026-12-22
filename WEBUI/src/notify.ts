@@ -53,7 +53,7 @@ export const saved = () => toast(t('common.saved'))
 
 // A delete that is sent only when the Undo time is over (or the page is left), so Undo
 // needs no request at all. Closing the browser drops it: the item stays (the safe side).
-const pending = new Set<() => void>()
+const pending = new Set<() => Promise<void>>()
 
 export function undoable(text: string, o: { hide(): void; restore(): void; commit(): Promise<unknown> }): void {
   o.hide()
@@ -61,10 +61,13 @@ export function undoable(text: string, o: { hide(): void; restore(): void; commi
   const send = () => {
     pending.delete(send)
     close()
-    o.commit().catch((e) => {
-      o.restore()
-      toast(errorText(e), { error: true })
-    })
+    return o.commit().then(
+      () => {},
+      (e) => {
+        o.restore()
+        toast(errorText(e), { error: true })
+      },
+    )
   }
   const undo = () => {
     pending.delete(send)
@@ -75,8 +78,9 @@ export function undoable(text: string, o: { hide(): void; restore(): void; commi
   pending.add(send)
 }
 
-export function flushUndo(): void {
-  for (const run of [...pending]) run()
+/** Sends every waiting delete now; resolves when all are answered (it never rejects: a failed one shows its error). */
+export async function flushUndo(): Promise<void> {
+  await Promise.all([...pending].map((run) => run()))
 }
 
 export function ask(text: string, o?: { ok?: string; danger?: boolean }): Promise<boolean> {
