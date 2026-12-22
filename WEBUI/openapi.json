@@ -7,7 +7,7 @@
    "name": "AGPL-3.0-or-later",
    "identifier": "AGPL-3.0-or-later"
   },
-  "version": "1.1.6 A"
+  "version": "1.1.6 B"
  },
  "paths": {
   "/api/v1/auth/login": {
@@ -5142,6 +5142,173 @@
       }
      }
     }
+   },
+   "delete": {
+    "tags": [
+     "classroom"
+    ],
+    "summary": "Reset Layout",
+    "description": "Forget the room's own plan: the admin's prebuilt plan shows again (or the default one).",
+    "operationId": "reset_layout_api_v1_classroom_rooms__room_id__layout_delete",
+    "parameters": [
+     {
+      "name": "room_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Room Id"
+      }
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "Successful Response"
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/classroom/layouts": {
+   "get": {
+    "tags": [
+     "classroom"
+    ],
+    "summary": "Get Set Layout",
+    "description": "The shared seating plan of several rooms shown together (the default one until someone saves it).",
+    "operationId": "get_set_layout_api_v1_classroom_layouts_get",
+    "parameters": [
+     {
+      "name": "rooms",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "description": "2 to 10 room ids, separated by commas",
+       "title": "Rooms"
+      },
+      "description": "2 to 10 room ids, separated by commas"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SetLayoutView"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   },
+   "put": {
+    "tags": [
+     "classroom"
+    ],
+    "summary": "Put Set Layout",
+    "operationId": "put_set_layout_api_v1_classroom_layouts_put",
+    "parameters": [
+     {
+      "name": "rooms",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "description": "2 to 10 room ids, separated by commas",
+       "title": "Rooms"
+      },
+      "description": "2 to 10 room ids, separated by commas"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LayoutModel"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LayoutModel"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   },
+   "delete": {
+    "tags": [
+     "classroom"
+    ],
+    "summary": "Reset Set Layout",
+    "operationId": "reset_set_layout_api_v1_classroom_layouts_delete",
+    "parameters": [
+     {
+      "name": "rooms",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "description": "2 to 10 room ids, separated by commas",
+       "title": "Rooms"
+      },
+      "description": "2 to 10 room ids, separated by commas"
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "Successful Response"
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
    }
   },
   "/api/v1/classroom/rooms/{room_id}/lock": {
@@ -5234,6 +5401,60 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/LockOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/v1/classroom/rooms/{room_id}/actions": {
+   "post": {
+    "tags": [
+     "classroom"
+    ],
+    "summary": "Run Action",
+    "description": "Shut down, restart or sign out the room's computers (or `device_ids`), open a link on them, or wake them (`wake`: the\nones that are off and have a MAC; online PCs on their network send the packet, see `_wake`). One-shot: the\norder waits two minutes for the PC's agent, then is dropped. Only online computers whose agent can do it are told;\nthe others are counted (`offline`, `unsupported`, and `skipped` for a staff member logged in), and written\nin the audit entry with the signed-in users.",
+    "operationId": "run_action_api_v1_classroom_rooms__room_id__actions_post",
+    "parameters": [
+     {
+      "name": "room_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uuid",
+       "title": "Room Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ActionIn"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ActionOut"
         }
        }
       }
@@ -7003,6 +7224,101 @@
  },
  "components": {
   "schemas": {
+   "ActionIn": {
+    "properties": {
+     "kind": {
+      "type": "string",
+      "enum": [
+       "shutdown",
+       "reboot",
+       "logoff",
+       "open_url",
+       "wake"
+      ],
+      "title": "Kind"
+     },
+     "device_ids": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string",
+         "format": "uuid"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Device Ids"
+     },
+     "url": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Url"
+     },
+     "browser": {
+      "type": "string",
+      "enum": [
+       "default",
+       "edge",
+       "chrome",
+       "firefox"
+      ],
+      "title": "Browser",
+      "default": "default"
+     }
+    },
+    "type": "object",
+    "required": [
+     "kind"
+    ],
+    "title": "ActionIn"
+   },
+   "ActionOut": {
+    "properties": {
+     "sent": {
+      "type": "integer",
+      "title": "Sent"
+     },
+     "offline": {
+      "type": "integer",
+      "title": "Offline",
+      "default": 0
+     },
+     "unsupported": {
+      "type": "integer",
+      "title": "Unsupported",
+      "default": 0
+     },
+     "skipped": {
+      "type": "integer",
+      "title": "Skipped",
+      "default": 0
+     },
+     "already_on": {
+      "type": "integer",
+      "title": "Already On",
+      "default": 0
+     },
+     "no_relay": {
+      "type": "integer",
+      "title": "No Relay",
+      "default": 0
+     }
+    },
+    "type": "object",
+    "required": [
+     "sent"
+    ],
+    "title": "ActionOut"
+   },
    "AllowEntryOut": {
     "properties": {
      "id": {
@@ -10786,7 +11102,8 @@
      "preferences": {
       "$ref": "#/components/schemas/PreferencesOut",
       "default": {
-       "page_size": {}
+       "page_size": {},
+       "favourite_rooms": []
       }
      },
      "guests_available": {
@@ -11312,6 +11629,15 @@
       ],
       "title": "Locale"
      },
+     "favourite_rooms": {
+      "items": {
+       "type": "string",
+       "format": "uuid"
+      },
+      "type": "array",
+      "title": "Favourite Rooms",
+      "default": []
+     },
      "date_format": {
       "anyOf": [
        {
@@ -11419,12 +11745,28 @@
        }
       ],
       "title": "Time Format"
+     },
+     "favourite_rooms": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string",
+         "format": "uuid"
+        },
+        "type": "array",
+        "maxItems": 50
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Favourite Rooms"
      }
     },
     "additionalProperties": false,
     "type": "object",
     "title": "PreferencesPatch",
-    "description": "Merged into the stored preferences: only the fields sent change. A null page size\nremoves that list's choice; \"locale\", \"date_format\" and \"time_format\": null forgets the choice."
+    "description": "Merged into the stored preferences: only the fields sent change. A null page size\nremoves that list's choice; \"locale\", \"date_format\" and \"time_format\": null forgets the choice;\nfavourite_rooms replaces the list."
    },
    "PromoteIn": {
     "properties": {
@@ -11888,6 +12230,16 @@
       "maxItems": 256,
       "title": "Subnets",
       "default": []
+     },
+     "layout": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/RoomLayout"
+       },
+       {
+        "type": "null"
+       }
+      ]
      }
     },
     "type": "object",
@@ -11895,6 +12247,48 @@
      "name"
     ],
     "title": "RoomIn"
+   },
+   "RoomLayout": {
+    "properties": {
+     "rows": {
+      "type": "integer",
+      "maximum": 20.0,
+      "minimum": 1.0,
+      "title": "Rows",
+      "default": 4
+     },
+     "cols": {
+      "type": "integer",
+      "maximum": 20.0,
+      "minimum": 1.0,
+      "title": "Cols",
+      "default": 6
+     },
+     "positions": {
+      "additionalProperties": {
+       "prefixItems": [
+        {
+         "type": "integer"
+        },
+        {
+         "type": "integer"
+        }
+       ],
+       "type": "array",
+       "maxItems": 2,
+       "minItems": 2
+      },
+      "propertyNames": {
+       "format": "uuid"
+      },
+      "type": "object",
+      "title": "Positions",
+      "default": {}
+     }
+    },
+    "type": "object",
+    "title": "RoomLayout",
+    "description": "The prebuilt seating plan of a room (the Monitoring page starts from it): `rows` x `cols` cells, and\n`positions` maps device id -> (row, col), 0-based."
    },
    "RoomOut": {
     "properties": {
@@ -11933,6 +12327,16 @@
       },
       "type": "array",
       "title": "Subnets"
+     },
+     "layout": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/RoomLayout"
+       },
+       {
+        "type": "null"
+       }
+      ]
      },
      "device_count": {
       "type": "integer",
@@ -12038,6 +12442,16 @@
        }
       ],
       "title": "Subnets"
+     },
+     "layout": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/RoomLayout"
+       },
+       {
+        "type": "null"
+       }
+      ]
      }
     },
     "type": "object",
@@ -12058,6 +12472,16 @@
      "layout": {
       "$ref": "#/components/schemas/LayoutModel"
      },
+     "room_layout": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/LayoutModel"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
      "devices": {
       "items": {
        "$ref": "#/components/schemas/ScreenDevice"
@@ -12076,6 +12500,14 @@
      "can_control": {
       "type": "boolean",
       "title": "Can Control"
+     },
+     "can_power": {
+      "type": "boolean",
+      "title": "Can Power"
+     },
+     "can_open_url": {
+      "type": "boolean",
+      "title": "Can Open Url"
      },
      "lock_message": {
       "type": "string",
@@ -12100,6 +12532,8 @@
      "can_edit_layout",
      "can_lock",
      "can_control",
+     "can_power",
+     "can_open_url",
      "lock_message",
      "lock_default",
      "params"
@@ -12328,6 +12762,21 @@
       "title": "Can Remote",
       "default": false
      },
+     "can_power": {
+      "type": "boolean",
+      "title": "Can Power",
+      "default": false
+     },
+     "can_logoff": {
+      "type": "boolean",
+      "title": "Can Logoff",
+      "default": false
+     },
+     "can_open_url": {
+      "type": "boolean",
+      "title": "Can Open Url",
+      "default": false
+     },
      "controlled_by": {
       "anyOf": [
        {
@@ -12364,6 +12813,23 @@
      "online"
     ],
     "title": "ScreenDevice"
+   },
+   "SetLayoutView": {
+    "properties": {
+     "layout": {
+      "$ref": "#/components/schemas/LayoutModel"
+     },
+     "can_edit": {
+      "type": "boolean",
+      "title": "Can Edit"
+     }
+    },
+    "type": "object",
+    "required": [
+     "layout",
+     "can_edit"
+    ],
+    "title": "SetLayoutView"
    },
    "SoftwareAssignmentIn": {
     "properties": {
@@ -14431,6 +14897,21 @@
      "can_remote": {
       "type": "boolean",
       "title": "Can Remote",
+      "default": false
+     },
+     "can_power": {
+      "type": "boolean",
+      "title": "Can Power",
+      "default": false
+     },
+     "can_logoff": {
+      "type": "boolean",
+      "title": "Can Logoff",
+      "default": false
+     },
+     "can_open_url": {
+      "type": "boolean",
+      "title": "Can Open Url",
       "default": false
      },
      "controlled_by": {

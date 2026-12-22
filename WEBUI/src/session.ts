@@ -75,7 +75,7 @@ let saveTimer: number | undefined
 
 async function flushPreferences(): Promise<void> {
   window.clearTimeout(saveTimer)
-  if (!Object.keys(unsaved.page_size).length && !('locale' in unsaved) && !('date_format' in unsaved) && !('time_format' in unsaved)) return
+  if (!Object.keys(unsaved.page_size).length && !('locale' in unsaved) && !('date_format' in unsaved) && !('time_format' in unsaved) && !('favourite_rooms' in unsaved)) return
   const body = unsaved
   unsaved = nothingUnsaved()
   try {
@@ -93,6 +93,7 @@ export function savePreferences(patch: {
   locale?: 'hu' | 'en'
   date_format?: DateFormat
   time_format?: TimeFormat
+  favourite_rooms?: string[]
 }) {
   const me = session.me
   if (!me || me.kind !== 'user') return // API tokens have no account to store them on

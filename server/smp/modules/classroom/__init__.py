@@ -24,6 +24,12 @@ through a WebSocket between browser and server; the PC sends frames and fetches 
 input with signed HTTP requests (remote.py, api.py). Sessions live in memory and end
 with the WebSocket. A locked PC can't be controlled, and locking ends control.
 
+Power and session actions: teachers shut down, restart or sign out a room's PCs, or open a link on them. One-shot
+orders (classroom_actions) ride in the PC's config ("actions") until its agent confirms them (POST /agent/actions/done)
+or they expire after two minutes. Only agents that report the capability get them ("power", "logoff", "open_url",
+"wol"). A wake order goes not to the sleeping PC but to up to two online PCs on its network that report "wol"
+(api.py: payload {"macs": [...]}).
+
 Staff sessions (staff_session.py): with the setting `staff_exemption` on, a PC
 where a staff member is logged in (`device.staff_session`, set from the heartbeat) gets
 no lock, no monitoring and no remote control; room locks skip it and stay stored for
@@ -36,6 +42,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter
@@ -82,6 +89,9 @@ class ClassroomPolicy(BaseModel):
     detail_interval_s: int | None = Field(None, ge=1, le=60)
     jpeg_quality: int | None = Field(None, ge=20, le=95)
 
+
+# The capability an agent reports for each kind of action; an agent without it never gets that kind.
+ACTION_MARKERS = {"shutdown": "power", "reboot": "power", "logoff": "logoff", "open_url": "open_url", "wake": "wol"}
 
 LOCK_LOGO_AGENT_PATH = "/api/v1/classroom/agent/lock-logo"
 REMOTE_FRAME_PATH = "/api/v1/classroom/agent/remote/frame"
@@ -177,6 +187,24 @@ async def lock_config(db: AsyncSession, device) -> dict[str, Any] | None:
     }
 
 
+async def actions_config(db: AsyncSession, device) -> list[dict[str, Any]] | None:
+    """The "actions" entry of a PC's config: its open orders, only of the kinds its agent reports it can do. None when
+    it reports none of them (agents from before power actions must never see the key)."""
+    from sqlalchemy import select
+
+    from smp.modules.classroom.models import ClassroomAction
+
+    caps = set(device.agent_capabilities or [])
+    kinds = [k for k, marker in ACTION_MARKERS.items() if marker in caps]
+    if not kinds:
+        return None
+    rows = (await db.execute(
+        select(ClassroomAction).where(ClassroomAction.device_id == device.id, ClassroomAction.kind.in_(kinds),
+                                      ClassroomAction.expires_at > datetime.now(UTC)).order_by(ClassroomAction.created_at, ClassroomAction.id)
+    )).scalars()
+    return [{"id": str(a.id), "kind": a.kind, **a.payload} for a in rows]
+
+
 async def screen_params(db: AsyncSession, org_id, *, device=None, room_id=None) -> dict[str, Any]:
     """The school's settings, overridden by the effective classroom policy."""
     from smp.core.models import ModuleSetting
@@ -203,6 +231,8 @@ class ClassroomModule(Module):
                    room_scoped=True),
         Permission("classroom.screens.control", "Control a room's computers remotely (screen, mouse, keyboard)",
                    ("teacher",), room_scoped=True),
+        Permission("classroom.power", "Shut down, restart or sign out a room's computers", ("teacher",), room_scoped=True),
+        Permission("classroom.open_url", "Open a link on a room's computers", ("teacher",), room_scoped=True),
     )
     ui_routes = (UiRoute("/classroom", "Monitoring", "🖥️", "classroom.screens.view", "services"),)
     events = (
@@ -274,7 +304,7 @@ class ClassroomModule(Module):
 
         from smp.core import db as database
         from smp.core.models import AuditLog, Organization
-        from smp.modules.classroom.models import ClassroomLock
+        from smp.modules.classroom.models import ClassroomAction, ClassroomLock
 
         async with database.sessionmaker()() as s:
             org = await s.get(Organization, org_id)
@@ -287,6 +317,7 @@ class ClassroomModule(Module):
                 s.add(AuditLog(org_id=org_id, actor_type="user", actor_id=str(v.user_id), actor_name=v.user_name,
                                action="classroom.watch.stop", target_type="room", target_id=str(room_id),
                                details={"reason": "monitoring switched off"}, building_ids=room_building_ids(room_id)))
+            await s.execute(delete(ClassroomAction).where(ClassroomAction.org_id == org_id))  # no order outlives the switch
             unlocked = (await s.execute(delete(ClassroomLock).where(ClassroomLock.org_id == org_id)
                                         .returning(ClassroomLock.device_id))).scalars().all()
             if unlocked:
@@ -308,6 +339,8 @@ class ClassroomModule(Module):
                 section["lock"] = lock  # unlocked PCs get no "lock" key at all
             elif (remote := await self._remote_config(db, device)) is not None:
                 section["remote"] = remote  # likewise: only the one PC being controlled, and never while it is locked
+            if (actions := await actions_config(db, device)) is not None:
+                section["actions"] = actions  # shut down, restart, sign out, open a link (also for a locked PC)
         if exemption and device.logged_in_user:
             section["session_user"] = device.logged_in_user  # whom this config was made for (the agent's session guard)
         if exemption and self._siblings().get("directory") is not None and (sid := await staff_group_sid(db, device.org_id)):

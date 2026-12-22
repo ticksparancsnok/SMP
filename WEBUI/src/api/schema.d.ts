@@ -1608,7 +1608,33 @@ export interface paths {
         /** Put Layout */
         put: operations["put_layout_api_v1_classroom_rooms__room_id__layout_put"];
         post?: never;
-        delete?: never;
+        /**
+         * Reset Layout
+         * @description Forget the room's own plan: the admin's prebuilt plan shows again (or the default one).
+         */
+        delete: operations["reset_layout_api_v1_classroom_rooms__room_id__layout_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/classroom/layouts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Set Layout
+         * @description The shared seating plan of several rooms shown together (the default one until someone saves it).
+         */
+        get: operations["get_set_layout_api_v1_classroom_layouts_get"];
+        /** Put Set Layout */
+        put: operations["put_set_layout_api_v1_classroom_layouts_put"];
+        post?: never;
+        /** Reset Set Layout */
+        delete: operations["reset_set_layout_api_v1_classroom_layouts_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1650,6 +1676,30 @@ export interface paths {
         put?: never;
         /** Unlock Screens */
         post: operations["unlock_screens_api_v1_classroom_rooms__room_id__unlock_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/classroom/rooms/{room_id}/actions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Action
+         * @description Shut down, restart or sign out the room's computers (or `device_ids`), open a link on them, or wake them (`wake`: the
+         *     ones that are off and have a MAC; online PCs on their network send the packet, see `_wake`). One-shot: the
+         *     order waits two minutes for the PC's agent, then is dropped. Only online computers whose agent can do it are told;
+         *     the others are counted (`offline`, `unsupported`, and `skipped` for a staff member logged in), and written
+         *     in the audit entry with the signed-in users.
+         */
+        post: operations["run_action_api_v1_classroom_rooms__room_id__actions_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2267,6 +2317,54 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** ActionIn */
+        ActionIn: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "shutdown" | "reboot" | "logoff" | "open_url" | "wake";
+            /** Device Ids */
+            device_ids?: string[] | null;
+            /** Url */
+            url?: string | null;
+            /**
+             * Browser
+             * @default default
+             * @enum {string}
+             */
+            browser: "default" | "edge" | "chrome" | "firefox";
+        };
+        /** ActionOut */
+        ActionOut: {
+            /** Sent */
+            sent: number;
+            /**
+             * Offline
+             * @default 0
+             */
+            offline: number;
+            /**
+             * Unsupported
+             * @default 0
+             */
+            unsupported: number;
+            /**
+             * Skipped
+             * @default 0
+             */
+            skipped: number;
+            /**
+             * Already On
+             * @default 0
+             */
+            already_on: number;
+            /**
+             * No Relay
+             * @default 0
+             */
+            no_relay: number;
+        };
         /** AllowEntryOut */
         AllowEntryOut: {
             /** Id */
@@ -3700,7 +3798,8 @@ export interface components {
             must_change_password: boolean;
             /**
              * @default {
-             *       "page_size": {}
+             *       "page_size": {},
+             *       "favourite_rooms": []
              *     }
              */
             preferences: components["schemas"]["PreferencesOut"];
@@ -3899,6 +3998,11 @@ export interface components {
             };
             /** Locale */
             locale?: ("hu" | "en") | null;
+            /**
+             * Favourite Rooms
+             * @default []
+             */
+            favourite_rooms: string[];
             /** Date Format */
             date_format?: ("ymd" | "dmy" | "mdy") | null;
             /** Time Format */
@@ -3907,7 +4011,8 @@ export interface components {
         /**
          * PreferencesPatch
          * @description Merged into the stored preferences: only the fields sent change. A null page size
-         *     removes that list's choice; "locale", "date_format" and "time_format": null forgets the choice.
+         *     removes that list's choice; "locale", "date_format" and "time_format": null forgets the choice;
+         *     favourite_rooms replaces the list.
          */
         PreferencesPatch: {
             /**
@@ -3923,6 +4028,8 @@ export interface components {
             date_format?: ("ymd" | "dmy" | "mdy") | null;
             /** Time Format */
             time_format?: ("24h" | "12h") | null;
+            /** Favourite Rooms */
+            favourite_rooms?: string[] | null;
         };
         /** PromoteIn */
         PromoteIn: {
@@ -4096,6 +4203,34 @@ export interface components {
              * @default []
              */
             subnets: string[];
+            layout?: components["schemas"]["RoomLayout"] | null;
+        };
+        /**
+         * RoomLayout
+         * @description The prebuilt seating plan of a room (the Monitoring page starts from it): `rows` x `cols` cells, and
+         *     `positions` maps device id -> (row, col), 0-based.
+         */
+        RoomLayout: {
+            /**
+             * Rows
+             * @default 4
+             */
+            rows: number;
+            /**
+             * Cols
+             * @default 6
+             */
+            cols: number;
+            /**
+             * Positions
+             * @default {}
+             */
+            positions: {
+                [key: string]: [
+                    number,
+                    number
+                ];
+            };
         };
         /** RoomOut */
         RoomOut: {
@@ -4114,6 +4249,7 @@ export interface components {
             description: string;
             /** Subnets */
             subnets: string[];
+            layout?: components["schemas"]["RoomLayout"] | null;
             /**
              * Device Count
              * @default 0
@@ -4152,6 +4288,7 @@ export interface components {
             description?: string | null;
             /** Subnets */
             subnets?: string[] | null;
+            layout?: components["schemas"]["RoomLayout"] | null;
         };
         /** RoomView */
         RoomView: {
@@ -4163,6 +4300,7 @@ export interface components {
             /** Name */
             name: string;
             layout: components["schemas"]["LayoutModel"];
+            room_layout?: components["schemas"]["LayoutModel"] | null;
             /** Devices */
             devices: components["schemas"]["ScreenDevice"][];
             /** Can Edit Layout */
@@ -4171,6 +4309,10 @@ export interface components {
             can_lock: boolean;
             /** Can Control */
             can_control: boolean;
+            /** Can Power */
+            can_power: boolean;
+            /** Can Open Url */
+            can_open_url: boolean;
             /** Lock Message */
             lock_message: string;
             /** Lock Default */
@@ -4274,6 +4416,21 @@ export interface components {
              * @default false
              */
             can_remote: boolean;
+            /**
+             * Can Power
+             * @default false
+             */
+            can_power: boolean;
+            /**
+             * Can Logoff
+             * @default false
+             */
+            can_logoff: boolean;
+            /**
+             * Can Open Url
+             * @default false
+             */
+            can_open_url: boolean;
             /** Controlled By */
             controlled_by?: string | null;
             /**
@@ -4291,6 +4448,12 @@ export interface components {
              * @default false
              */
             foreign_desktop: boolean;
+        };
+        /** SetLayoutView */
+        SetLayoutView: {
+            layout: components["schemas"]["LayoutModel"];
+            /** Can Edit */
+            can_edit: boolean;
         };
         /** SoftwareAssignmentIn */
         SoftwareAssignmentIn: {
@@ -5056,6 +5219,21 @@ export interface components {
              * @default false
              */
             can_remote: boolean;
+            /**
+             * Can Power
+             * @default false
+             */
+            can_power: boolean;
+            /**
+             * Can Logoff
+             * @default false
+             */
+            can_logoff: boolean;
+            /**
+             * Can Open Url
+             * @default false
+             */
+            can_open_url: boolean;
             /** Controlled By */
             controlled_by?: string | null;
             /**
@@ -8565,6 +8743,133 @@ export interface operations {
             };
         };
     };
+    reset_layout_api_v1_classroom_rooms__room_id__layout_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                room_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_set_layout_api_v1_classroom_layouts_get: {
+        parameters: {
+            query: {
+                /** @description 2 to 10 room ids, separated by commas */
+                rooms: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SetLayoutView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_set_layout_api_v1_classroom_layouts_put: {
+        parameters: {
+            query: {
+                /** @description 2 to 10 room ids, separated by commas */
+                rooms: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LayoutModel"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LayoutModel"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reset_set_layout_api_v1_classroom_layouts_delete: {
+        parameters: {
+            query: {
+                /** @description 2 to 10 room ids, separated by commas */
+                rooms: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     lock_screens_api_v1_classroom_rooms__room_id__lock_post: {
         parameters: {
             query?: never;
@@ -8622,6 +8927,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LockOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    run_action_api_v1_classroom_rooms__room_id__actions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                room_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ActionIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionOut"];
                 };
             };
             /** @description Validation Error */

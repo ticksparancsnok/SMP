@@ -283,7 +283,7 @@ fn session_info(id: u32, disconnected: bool) -> Result<Option<UserSession>> {
 }
 
 /// The restart API needs SeShutdownPrivilege, which SYSTEM has but disabled by default.
-fn enable_shutdown_privilege() -> Result<()> {
+pub(super) fn enable_shutdown_privilege() -> Result<()> {
     // SAFETY: the token handle is closed on every path; the structures are ours.
     unsafe {
         let mut token = HANDLE::default();

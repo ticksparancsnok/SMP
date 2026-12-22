@@ -3,6 +3,7 @@
 # Attribution required in modified versions: see NOTICE
 
 import asyncio
+import contextlib
 import logging
 import time
 import uuid
@@ -95,13 +96,15 @@ class PreferencesOut(BaseModel):
     page_size: dict[str, PageSize] = {}
     # None = not chosen on this account yet (the UI then keeps the browser's choice).  # ruff: ignore[line-too-long]
     locale: Locale | None = None
+    favourite_rooms: list[uuid.UUID] = []  # shown first on the monitoring page
     date_format: DateFormat | None = None
     time_format: TimeFormat | None = None
 
 
 class PreferencesPatch(BaseModel):
     """Merged into the stored preferences: only the fields sent change. A null page size
-    removes that list's choice; "locale", "date_format" and "time_format": null forgets the choice.
+    removes that list's choice; "locale", "date_format" and "time_format": null forgets the choice;
+    favourite_rooms replaces the list.
     """  # ruff: ignore[line-too-long, missing-blank-line-after-summary]
 
     model_config = ConfigDict(extra="forbid")
@@ -110,6 +113,15 @@ class PreferencesPatch(BaseModel):
     locale: Locale | None = None
     date_format: DateFormat | None = None
     time_format: TimeFormat | None = None
+    favourite_rooms: list[uuid.UUID] | None = Field(None, max_length=50)
+
+
+def _favourite_rooms(raw: object) -> list[uuid.UUID]:
+    ids: list[uuid.UUID] = []
+    for v in raw if isinstance(raw, list) else []:
+        with contextlib.suppress(ValueError, TypeError, AttributeError):
+            ids.append(uuid.UUID(v))
+    return ids[:50]
 
 
 def _preferences(user: User | None) -> PreferencesOut:
@@ -125,6 +137,7 @@ def _preferences(user: User | None) -> PreferencesOut:
         locale=locale,
         date_format=date_format,
         time_format=time_format,
+        favourite_rooms=_favourite_rooms(raw.get("favourite_rooms")),
     )
 
 
@@ -493,9 +506,10 @@ async def update_preferences(body: PreferencesPatch, ctx: Ctx = Depends(get_ctx)
     locale = body.locale if "locale" in body.model_fields_set else current.locale
     date_format = body.date_format if "date_format" in body.model_fields_set else current.date_format
     time_format = body.time_format if "time_format" in body.model_fields_set else current.time_format
-    updated = PreferencesOut(page_size=sizes, locale=locale, date_format=date_format, time_format=time_format)
+    favourites = body.favourite_rooms if body.favourite_rooms is not None else current.favourite_rooms
+    updated = PreferencesOut(page_size=sizes, locale=locale, date_format=date_format, time_format=time_format, favourite_rooms=favourites)  # ruff: ignore[line-too-long]
     # Assign a new dict: in-place changes to a JSON column are not detected.
-    user.preferences = {**(user.preferences or {}), **updated.model_dump()}
+    user.preferences = {**(user.preferences or {}), **updated.model_dump(mode="json")}
     await ctx.commit()
     return updated
 

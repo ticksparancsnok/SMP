@@ -4,58 +4,105 @@
   Attribution required in modified versions: see NOTICE
 -->
 <script setup lang="ts">
-// Monitoring: the screens of a room's computers.
+// Monitoring: the screens of one room's computers, or of several rooms at once.
 //
-// While this page is open and visible it "watches" the room: it sends a keep-alive
-// every few seconds, and only then do the room's PCs send screens (thumbnails; full
-// size only for the one enlarged). Hidden tab / leaving the page stops watching at
-// once, so PCs stop sending and the server drops the frames (it keeps none).
+// While this page is open and visible it "watches" the chosen rooms: it sends a keep-alive
+// per room every few seconds (one session id for all), and only then do those rooms' PCs
+// send screens (thumbnails; full size only for the one enlarged). Hidden tab / leaving the
+// page stops watching at once, so PCs stop sending and the server drops the frames (it
+// keeps none).
 //
-// Screen lock: teachers lock the whole room or single PCs with a message; the PCs show
-// it with the school's logo and block keyboard and mouse until unlocked. Unlike
-// watching, a lock stays when this page closes (it's stored on the server).
+// Screen lock: teachers lock the chosen computers (the ticked ones, else all) with a message;
+// the PCs show it with the school's logo and block keyboard and mouse until unlocked. Unlike
+// watching, a lock stays when this page closes (it's stored on the server). Every right
+// (lock, remote control, power, links, seating plan) is checked per room: a PC's buttons follow
+// its own room.
+//
+// Power and links (components/PcActionsDialog.vue): shut down, restart, sign out, open a link on
+// the ticked computers (else all shown).
 //
 // Remote control (🖱): one PC's screen live, with mouse and keyboard, in its own view
-// (components/RemoteControl.vue); it ends when that view closes.
+// (components/RemoteControl.vue); it ends when that view closes. Not on a phone.
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ApiError, api, errorText } from '../api/client'
 import type {
+  ActionOut,
   ClassroomLayout,
   ClassroomRoom,
   ClassroomRoomView,
   FrameInfo,
   LockOut,
   ScreenDevice,
+  SetLayoutView,
   WatchDevice,
   WatchOut,
 } from '../api/types'
 import Modal from '../components/Modal.vue'
+import PcActionsDialog, { type ActionKind } from '../components/PcActionsDialog.vue'
 import RemoteControl from '../components/RemoteControl.vue'
 import RoomAllowedSites from '../components/RoomAllowedSites.vue'
-import { fmtRelative, roomLabels } from '../format'
+import { fmtRelative, fmtTime, roomLabels } from '../format'
 import { createFrameLoader } from '../frameLoader'
 import { t } from '../i18n'
-import { can, hasModule } from '../session'
+import { can, hasModule, savePreferences, session as account } from '../session'
 import { serverNow } from '../serverClock'
 import { TILE_MAX, TILE_MIN, fitTileWidth } from '../tileFit'
 
-const rooms = ref<ClassroomRoom[]>([])
+const MAX_ROOMS = 10 // what the combined seating plan accepts (GET /classroom/layouts)
+const ROOMS_KEY = 'smp.classroom.rooms'
+
+const serverRooms = ref<ClassroomRoom[]>([])
+// The account's favourite rooms come first, then the server's order; ids of rooms that are gone are ignored.
+const favourites = computed(() => account.me?.preferences.favourite_rooms ?? [])
+const rooms = computed(() => {
+  const fav = favourites.value
+  return [...serverRooms.value.filter((r) => fav.includes(r.id)), ...serverRooms.value.filter((r) => !fav.includes(r.id))]
+})
+const canStar = computed(() => account.me?.kind === 'user')
+function toggleFavourite(id: string) {
+  const fav = favourites.value
+  savePreferences({ favourite_rooms: fav.includes(id) ? fav.filter((x) => x !== id) : [...fav, id] })
+}
 // A teacher may have rooms of the same name in two buildings: such rooms are told apart by their building.
 const roomLabel = computed(() => roomLabels(rooms.value))
-const roomId = ref<string>(localStorageGet('smp.classroom.room') ?? '')
-const view = ref<ClassroomRoomView | null>(null)
-const live = ref<Record<string, WatchDevice>>({})
-const status = ref<WatchOut | null>(null)
+const label = (id: string) => roomLabel.value.get(id) ?? rooms.value.find((r) => r.id === id)?.name ?? ''
+
+/** The rooms shown, as remembered: a JSON list; the single room of earlier versions is the list of one. */
+function storedRooms(): string[] {
+  try {
+    const list: unknown = JSON.parse(localStorageGet(ROOMS_KEY) ?? 'null')
+    if (Array.isArray(list)) return list.filter((x): x is string => typeof x === 'string')
+  } catch {
+    /* damaged: start over */
+  }
+  const old = localStorageGet('smp.classroom.room')
+  return old ? [old] : []
+}
+const selected = ref<string[]>(storedRooms())
+const several = ref(selected.value.length > 1) // the "Several rooms" switch: a click adds or removes a room
+const views = ref<Record<string, ClassroomRoomView>>({}) // by room id
+const setLayout = ref<SetLayoutView | null>(null) // the combined plan, when several rooms are shown
+const statuses = ref<Record<string, WatchOut>>({}) // the last keep-alive answer of each room
 const error = ref('')
+// A short message that isn't an error (remote control on a phone, an action's result), shown as a toast at the
+// bottom of the screen: the tile just tapped can be far below the top of the page. It goes away by itself.
+const notice = ref<{ text: string; ok: boolean; at: string } | null>(null)
+let noticeTimer: number | undefined
+function say(text: string, ok: boolean) {
+  window.clearTimeout(noticeTimer)
+  notice.value = { text, ok, at: fmtTime(new Date()) } // the time tells two equal answers apart
+  noticeTimer = window.setTimeout(() => (notice.value = null), 10000)
+}
 const enlarged = ref<ScreenDevice | null>(null)
 const allowedOpen = ref(false)
 const session = crypto.randomUUID()
 let timer: number | undefined
-let watching = '' // room id we told the server we watch
-let wanted = '' // room the current keep-alive loop is for ('' once stopped)
+const watching = new Set<string>() // rooms we told the server we watch
+let wanted = new Set<string>() // rooms the current keep-alive loop is for (empty once stopped)
 let generation = 0 // bumped by every tick/stop: only the newest keep-alive loop continues
-// Set when the page is left. Loading the room is awaited before the first keep-alive,
-// so a tick can still be started after that: it must not watch the room again.
+let loadGeneration = 0 // bumped by every load: only the newest answer is used
+// Set when the page is left. Loading the rooms is awaited before the first keep-alive,
+// so a tick can still be started after that: it must not watch the rooms again.
 let unmounted = false
 
 function localStorageGet(key: string): string | null {
@@ -66,27 +113,60 @@ function localStorageGet(key: string): string | null {
   }
 }
 
+// What every PC has been told, by device id (the keep-alive answers carry who is logged in, what is locked now...).
+const live = computed(() => Object.fromEntries(Object.values(statuses.value).flatMap((s) => s.devices.map((d) => [d.id, d]))))
+// Monitoring is "off" only when it is off in every shown room; the rhythm is the first room's.
+const status = computed(() => {
+  const all = Object.values(statuses.value)
+  const first = all[0]
+  return first ? { ...first, enabled: all.some((s) => s.enabled) } : null
+})
+
 // ---------------------------------------------------------------- loading
 async function loadRooms() {
   try {
-    rooms.value = await api.get<ClassroomRoom[]>('/classroom/rooms')
-    if (!rooms.value.some((r) => r.id === roomId.value)) roomId.value = rooms.value[0]?.id ?? ''
+    serverRooms.value = await api.get<ClassroomRoom[]>('/classroom/rooms')
+    const ids = new Set(rooms.value.map((r) => r.id))
+    const keep = selected.value.filter((id) => ids.has(id)).slice(0, MAX_ROOMS)
+    const next = keep.length ? keep : rooms.value[0] ? [rooms.value[0].id] : []
+    if (next.join() !== selected.value.join()) selected.value = next // the watcher loads them
   } catch (e) {
     error.value = errorText(e)
   }
 }
 
-async function loadRoom() {
-  view.value = null
-  live.value = {}
+/** The key of the combined plan: the room ids, sorted, so any order of picking finds the same plan. */
+const setKey = computed(() => (selected.value.length > 1 ? [...selected.value].sort().join(',') : ''))
+const layoutUrl = computed(() =>
+  setKey.value ? `/classroom/layouts?rooms=${setKey.value}` : `/classroom/rooms/${selected.value[0]}/layout`,
+)
+
+async function loadViews() {
+  const mine = ++loadGeneration
+  views.value = {}
+  setLayout.value = null
+  statuses.value = {}
+  picked.clear()
   clearThumbs()
-  status.value = null
-  if (!roomId.value) return
-  try {
-    view.value = await api.get<ClassroomRoomView>(`/classroom/rooms/${roomId.value}`)
-    error.value = ''
-  } catch (e) {
-    error.value = errorText(e)
+  const ids = [...selected.value]
+  if (!ids.length) return
+  const key = setKey.value
+  const answers = await Promise.allSettled([
+    ...ids.map((id) => api.get<ClassroomRoomView>(`/classroom/rooms/${id}`)),
+    ...(key ? [api.get<SetLayoutView>(`/classroom/layouts?rooms=${key}`)] : []),
+  ])
+  if (mine !== loadGeneration) return
+  const failed = answers.find((a) => a.status === 'rejected')
+  error.value = failed ? errorText((failed as PromiseRejectedResult).reason) : ''
+  const found: Record<string, ClassroomRoomView> = {}
+  ids.forEach((id, i) => {
+    const a = answers[i]!
+    if (a.status === 'fulfilled') found[id] = a.value as ClassroomRoomView
+  })
+  views.value = found
+  if (key) {
+    const a = answers[ids.length]!
+    setLayout.value = a.status === 'fulfilled' ? (a.value as SetLayoutView) : { layout: { mode: 'auto', rows: 4, cols: 6, positions: {} }, can_edit: false }
   }
 }
 
@@ -94,30 +174,42 @@ async function loadRoom() {
 async function tick() {
   window.clearTimeout(timer)
   const mine = ++generation
-  const room = roomId.value
-  if (unmounted || document.hidden || !room) return
-  wanted = room
-  try {
-    const out = await api.post<WatchOut>(`/classroom/rooms/${room}/watch`, {
-      session,
-      detail_device_id: enlarged.value?.id ?? null,
+  const ids = [...selected.value]
+  if (unmounted || document.hidden || !ids.length) return
+  wanted = new Set(ids)
+  const detail = enlarged.value?.id ?? null
+  const answers = await Promise.allSettled(
+    ids.map((room) =>
+      api.post<WatchOut>(`/classroom/rooms/${room}/watch`, {
+        session,
+        // only the enlarged PC's own room may be asked for its full-size screen
+        detail_device_id: detail && deviceRoom.value.get(detail) === room ? detail : null,
+      }),
+    ),
+  )
+  if (mine !== generation) {
+    // Stopped, or a newer tick started, while the requests were in flight. The server
+    // now has a session for each answered room: if no loop watches that room any more
+    // (page left, tab hidden, other rooms chosen), end it instead of leaving the
+    // PCs uploading until it times out. A newer loop for the same room keeps it.
+    answers.forEach((a, i) => {
+      if (a.status !== 'fulfilled') return
+      if (wanted.has(ids[i]!)) watching.add(ids[i]!)
+      else sendStop(ids[i]!)
     })
-    if (mine !== generation) {
-      // Stopped, or a newer tick started, while this request was in flight. The
-      // server now has a session for `room`: if no loop watches that room any more
-      // (page left, tab hidden, other room chosen), end it instead of leaving the
-      // PCs uploading until it times out. A newer loop for the same room keeps it.
-      if (wanted === room) watching = room
-      else sendStop(room)
-      return
-    }
-    watching = room
-    status.value = out
-    live.value = Object.fromEntries(out.devices.map((d) => [d.id, d]))
-    queueThumbs(out.devices)
-    error.value = ''
-  } catch (e) {
-    if (mine !== generation) return
+    return
+  }
+  const next: Record<string, WatchOut> = {}
+  answers.forEach((a, i) => {
+    if (a.status !== 'fulfilled') return
+    watching.add(ids[i]!)
+    next[ids[i]!] = a.value
+  })
+  statuses.value = next
+  queueThumbs(Object.values(next).flatMap((s) => s.devices))
+  const failure = answers.find((a) => a.status === 'rejected') as PromiseRejectedResult | undefined
+  if (failure) {
+    const e = failure.reason
     if (e instanceof ApiError && e.status === 404 && enlarged.value) {
       enlarged.value = null // the enlarged PC left the room: close it and carry on
       timer = window.setTimeout(tick, 0)
@@ -125,12 +217,11 @@ async function tick() {
     }
     error.value = errorText(e)
     if (e instanceof ApiError && e.code === 'module.disabled') {
-      live.value = {} // Monitoring was switched off: no stale thumbnails, no "Live"
-      status.value = null
+      statuses.value = {} // Monitoring was switched off: no stale thumbnails, no "Live"
       clearThumbs()
       return
     }
-  }
+  } else error.value = ''
   // Fast while a screen is enlarged; at most 5 s so the server keeps the session.
   const every = enlarged.value ? (status.value?.detail_interval_s ?? 2) : (status.value?.interval_s ?? 5)
   timer = window.setTimeout(tick, Math.min(Math.max(every, 1), 5) * 1000)
@@ -139,11 +230,9 @@ async function tick() {
 function stopWatching(keepalive = false) {
   window.clearTimeout(timer)
   generation++
-  wanted = ''
-  if (!watching) return
-  const room = watching
-  watching = ''
-  sendStop(room, keepalive)
+  wanted = new Set()
+  for (const room of watching) sendStop(room, keepalive)
+  watching.clear()
 }
 
 function sendStop(room: string, keepalive = false) {
@@ -158,19 +247,38 @@ function onVisibility() {
 }
 const onPageHide = () => stopWatching(true)
 
-watch(roomId, async (id, old) => {
-  if (old) stopWatching()
+function remember(ids: string[]) {
   try {
-    if (id) localStorage.setItem('smp.classroom.room', id)
+    localStorage.setItem(ROOMS_KEY, JSON.stringify(ids))
+    localStorage.removeItem('smp.classroom.room') // moved to the list
   } catch {
     /* not remembered */
   }
+}
+
+watch(selected, async (ids, old) => {
+  if (old.length) stopWatching()
+  remember(ids)
   enlarged.value = null
   editing.value = false
-  skipped.value = 0
-  await loadRoom()
+  skipped.value = unsupported.value = 0
+  notice.value = null
+  await loadViews()
   tick()
 })
+
+/** Show only this room, or (`add`) add it to the shown ones / take it away (at least one stays). */
+function pickRoom(id: string, add: boolean) {
+  const cur = selected.value
+  let next: string[]
+  if (!add) next = [id]
+  else if (cur.includes(id)) next = cur.length > 1 ? cur.filter((x) => x !== id) : cur
+  else next = cur.length < MAX_ROOMS ? [...cur, id] : cur
+  if (next.join() === cur.join()) return
+  selected.value = rooms.value.map((r) => r.id).filter((x) => next.includes(x)) // the order of the list
+}
+const onChip = (id: string, e: MouseEvent) => pickRoom(id, several.value || e.ctrlKey || e.metaKey)
+const optionText = (r: ClassroomRoom) => t('classroom.room_option', { name: label(r.id), online: r.online, total: r.devices })
 
 // Escape closes the viewer, unless the lock dialog opened over it is the one meant (its own Escape runs after this).
 function onEscape(e: KeyboardEvent) {
@@ -181,10 +289,11 @@ onMounted(async () => {
   window.addEventListener('keydown', onEscape)
   document.addEventListener('visibilitychange', onVisibility)
   window.addEventListener('pagehide', onPageHide)
-  const stored = roomId.value
-  await loadRooms() // may pick another room: then the roomId watcher loads it
-  if (roomId.value === stored) {
-    await loadRoom()
+  const stored = selected.value.join()
+  await loadRooms() // may pick other rooms: then the selected watcher loads them
+  if (selected.value.join() === stored) {
+    if (selected.value.length) remember(selected.value)
+    await loadViews()
     tick()
   }
 })
@@ -193,6 +302,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onEscape)
   document.removeEventListener('visibilitychange', onVisibility)
   window.removeEventListener('pagehide', onPageHide)
+  window.clearTimeout(noticeTimer)
   stopWatching()
   clearThumbs()
 })
@@ -201,10 +311,32 @@ onBeforeUnmount(() => {
 const naturalSort = (a: ScreenDevice, b: ScreenDevice) =>
   a.hostname.localeCompare(b.hostname, undefined, { numeric: true, sensitivity: 'base' })
 
-// The keep-alive answer has the room's PCs as they are now (laptops that moved
-// rooms, new names, who is logged in); the first load is only the starting point.
-const devices = computed<ScreenDevice[]>(() => [...(status.value?.devices ?? view.value?.devices ?? [])].sort(naturalSort))
-const layout = computed<ClassroomLayout | null>(() => (editing.value ? draft : view.value?.layout) ?? null)
+const ready = computed(() => selected.value.some((id) => views.value[id]))
+// The keep-alive answer has a room's PCs as they are now (laptops that moved rooms, new names, who is
+// logged in); the first load is only the starting point.
+const roomRows = computed(() =>
+  selected.value.flatMap((id) => {
+    const view = views.value[id]
+    return view ? [{ id, label: label(id) || view.name, view, devices: [...(statuses.value[id]?.devices ?? view.devices)].sort(naturalSort) }] : []
+  }),
+)
+const devices = computed<ScreenDevice[]>(() => roomRows.value.flatMap((r) => r.devices).sort(naturalSort))
+const deviceRoom = computed(() => new Map(roomRows.value.flatMap((r) => r.devices.map((d) => [d.id, r.id] as const))))
+const viewOf = (d: ScreenDevice): ClassroomRoomView | undefined => views.value[deviceRoom.value.get(d.id) ?? '']
+const many = computed(() => roomRows.value.length > 1)
+const single = computed(() => (many.value ? null : (roomRows.value[0] ?? null)))
+
+/** The saved plan of what is shown: the room's own, or the combined one of several rooms. */
+const plan = computed<ClassroomLayout | null>(() => (many.value ? setLayout.value?.layout : single.value?.view.layout) ?? null)
+const canEditLayout = computed(() => (many.value ? !!setLayout.value?.can_edit : !!single.value?.view.can_edit_layout))
+const layout = computed<ClassroomLayout | null>(() => (editing.value ? draft : plan.value) ?? null)
+const summaryText = computed(() => {
+  const only = rooms.value.find((r) => r.id === selected.value[0])
+  return selected.value.length === 1 && only ? optionText(only) : t('classroom.rooms_count', { count: selected.value.length })
+})
+const roomText = (d: ScreenDevice) => label(deviceRoom.value.get(d.id) ?? '')
+const hasPlaced = computed(() => Object.keys(layout.value?.positions ?? {}).length > 0)
+const lockView = computed(() => roomRows.value.find((r) => r.view.can_lock)?.view ?? roomRows.value[0]?.view)
 
 function cellDevice(r: number, c: number): ScreenDevice | undefined {
   const positions = layout.value?.positions ?? {}
@@ -212,6 +344,7 @@ function cellDevice(r: number, c: number): ScreenDevice | undefined {
   return id ? devices.value.find((d) => d.id === id) : undefined
 }
 const unplaced = computed(() => devices.value.filter((d) => !(d.id in (layout.value?.positions ?? {}))))
+
 
 // "Online only" (#35): by name, hides offline PCs from the tile list, remembered per browser. The seating plan keeps
 // every seat (it is the room's real layout; an offline seat is greyed), and editing always shows everything.
@@ -253,11 +386,19 @@ const tileColumns = computed(() => {
 })
 
 const shown = computed(() => (layout.value?.mode === 'grid' ? devices.value : visible(devices.value)))
+// the by-name tiles, one list per room (with a heading each when several rooms are shown)
+const listed = computed(() =>
+  roomRows.value.map((r) => ({
+    id: r.id,
+    label: r.label,
+    devices: visible(layout.value?.mode === 'auto' ? r.devices : r.devices.filter((d) => !(d.id in (layout.value?.positions ?? {})))),
+  })),
+)
 // the tallest screen decides the tile height, so every tile fits
 const fitRatio = computed(() => Math.min(16 / 9, ...shown.value.map((d) => aspectNumber(live.value[d.id]?.thumb))))
 const fitKey = computed(() => {
   const l = layout.value
-  return [l?.mode, l?.rows, l?.cols, shown.value.length, fitRatio.value, editing.value, !!unplaced.value.length].join()
+  return [l?.mode, l?.rows, l?.cols, shown.value.length, fitRatio.value, editing.value, !!unplaced.value.length, roomRows.value.length].join()
 })
 function aspectNumber(f: FrameInfo | null | undefined): number {
   return f && f.screen_width && f.screen_height ? f.screen_width / f.screen_height : 16 / 9
@@ -273,8 +414,12 @@ function refit() {
   // the name/user/button strip under each screen, as drawn (the buttons are taller on a touch screen)
   const strip = Math.max(0, ...[...el.querySelectorAll('figcaption')].map((c) => c.offsetHeight)) || 80
   const seats = l.mode === 'grid'
+  // shortcut: the room headings of several rooms cost their height and one slot each; a group's partly
+  // empty last row isn't counted, so a page may scroll a little. Fine until it bothers someone.
+  const heads = seats ? [] : [...el.querySelectorAll<HTMLElement>('.room-head')]
+  const headHeight = heads.reduce((sum, h) => sum + h.offsetHeight + 12, 0)
   fitWidth.value = fitTileWidth(
-    seats ? l.rows * l.cols : shown.value.length, el.clientWidth, window.innerHeight - top - free - 1,
+    seats ? l.rows * l.cols : shown.value.length + heads.length, el.clientWidth, window.innerHeight - top - free - 1 - headHeight,
     fitRatio.value, strip + 2, seats ? 10 : 12, seats ? l.cols : undefined,
   )
 }
@@ -381,8 +526,32 @@ function closeEnlarged() {
   tick()
 }
 
+// ---------------------------------------------------------------- ticked computers
+// A tick on a tile selects it for lock, power and link actions; with none ticked those act on every shown PC.
+const picked = reactive(new Set<string>())
+/** Any action of the PC's own room can be done to it: it gets a tick box. */
+function actionable(d: ScreenDevice): boolean {
+  const v = viewOf(d)
+  return !!v && (v.can_lock || v.can_power || v.can_open_url)
+}
+const chosen = computed(() => shown.value.filter((d) => picked.has(d.id)))
+const actionableShown = computed(() => (editing.value ? [] : shown.value.filter(actionable)))
+const allPicked = computed(() => actionableShown.value.length > 0 && actionableShown.value.every((d) => picked.has(d.id)))
+function toggleAll() {
+  if (allPicked.value) picked.clear()
+  else actionableShown.value.forEach((d) => picked.add(d.id))
+}
+function togglePick(id: string) {
+  if (!picked.delete(id)) picked.add(id)
+}
+watch(devices, (list) => {
+  // PCs that left the shown rooms or went out of sight (online only) are no longer ticked
+  const here = new Set(list.map((d) => d.id))
+  for (const id of picked) if (!here.has(id)) picked.delete(id)
+})
+
 // ---------------------------------------------------------------- screen lock
-const lockTarget = ref<{ device: ScreenDevice | null } | null>(null) // device null: the whole room
+const lockTarget = ref<{ device: ScreenDevice | null } | null>(null) // device null: the ticked PCs, else every shown room
 const lockMessage = ref('')
 const lockError = ref('')
 const lockBusy = ref(false)
@@ -391,70 +560,143 @@ function isLocked(d: ScreenDevice): boolean {
   return (live.value[d.id] ?? d).locked
 }
 
-/** What the PC's agent says its screen really shows (agents that report it; fields of newer servers). */
-type Shown = ScreenDevice & { lock_not_applied?: boolean; foreign_desktop?: boolean }
-/** Locked in SMP, but the PC's lock screen isn't up (its agent says so). */
+/** What the PC's agent says its screen really shows: locked in SMP, but the PC's lock screen isn't up. */
 function lockNotApplied(d: ScreenDevice): boolean {
-  return isLocked(d) && !!((live.value[d.id] ?? d) as Shown).lock_not_applied
+  return isLocked(d) && !!(live.value[d.id] ?? d).lock_not_applied
 }
 /** The PC's screen is on a desktop of a program's own: the lock and the pictures don't reach it. */
 function onForeignDesktop(d: ScreenDevice): boolean {
-  return isOnline(d) && !!((live.value[d.id] ?? d) as Shown).foreign_desktop
+  return isOnline(d) && !!(live.value[d.id] ?? d).foreign_desktop
 }
 const notAppliedCount = computed(() => devices.value.filter((d) => lockNotApplied(d) && !isStaff(d)).length)
 // A stored lock on a staff PC has no effect while the staff member is there: not counted.
 const lockedCount = computed(() => devices.value.filter((d) => isLocked(d) && !isStaff(d)).length)
-const anyLocked = computed(() => devices.value.some(isLocked)) // for "Unlock all", staff PCs included
+// for "Unlock", staff PCs included
+const anyLocked = computed(() => (chosen.value.length ? chosen.value : devices.value).some(isLocked))
 const skipped = ref(0) // PCs the last lock left alone because staff is logged in there
 const unsupported = ref(0) // ...and because their agent can't lock the screen
 
 function openLock(device: ScreenDevice | null) {
   skipped.value = unsupported.value = 0
-  lockMessage.value = view.value?.lock_message ?? '' // the school's suggestion (settings)
+  lockMessage.value = lockView.value?.lock_message ?? '' // the school's suggestion (settings)
   lockError.value = ''
   lockTarget.value = { device }
 }
 
-/** Show the server's answer at once, without waiting for the next keep-alive. */
-function showLocked(out: LockOut) {
+/** Who a lock goes to, per room (only rooms where the teacher may lock): one PC; the ticked PCs; else the whole
+ *  room (ids null). */
+function lockGroups(device: ScreenDevice | null): { room: string; ids: string[] | null }[] {
+  if (device || chosen.value.length) {
+    const byRoom = new Map<string, string[]>()
+    for (const d of device ? [device] : chosen.value) {
+      const room = deviceRoom.value.get(d.id)
+      if (room && views.value[room]?.can_lock) byRoom.set(room, [...(byRoom.get(room) ?? []), d.id])
+    }
+    return [...byRoom].map(([room, ids]) => ({ room, ids }))
+  }
+  return roomRows.value.filter((r) => r.view.can_lock && r.devices.length).map((r) => ({ room: r.id, ids: null }))
+}
+
+/** Show the server's answer at once, without waiting for the next keep-alive: only that room's PCs. */
+function showLocked(room: string, out: LockOut) {
   const locked = new Set(out.locked)
-  for (const d of [...(view.value?.devices ?? []), ...Object.values(live.value)]) d.locked = locked.has(d.id)
+  for (const d of [...(views.value[room]?.devices ?? []), ...(statuses.value[room]?.devices ?? [])]) d.locked = locked.has(d.id)
+}
+
+/** One request per room; the answers are added up. Returns the first failure, if any. */
+async function runLock(kind: 'lock' | 'unlock', device: ScreenDevice | null): Promise<unknown> {
+  const groups = lockGroups(device)
+  const answers = await Promise.allSettled(
+    groups.map((g) =>
+      api.post<LockOut>(`/classroom/rooms/${g.room}/${kind}`, {
+        ...(kind === 'lock' ? { message: lockMessage.value } : {}),
+        device_ids: g.ids,
+      }),
+    ),
+  )
+  let failure: unknown
+  skipped.value = unsupported.value = 0
+  answers.forEach((a, i) => {
+    if (a.status === 'rejected') failure ??= a.reason
+    else {
+      showLocked(groups[i]!.room, a.value)
+      skipped.value += a.value.skipped
+      unsupported.value += a.value.unsupported
+    }
+  })
+  return failure
 }
 
 async function lock() {
   if (!lockTarget.value) return
-  const device = lockTarget.value.device
   lockBusy.value = true
-  try {
-    const out = await api.post<LockOut>(`/classroom/rooms/${roomId.value}/lock`, {
-      message: lockMessage.value,
-      device_ids: device ? [device.id] : null,
-    })
-    showLocked(out)
-    skipped.value = out.skipped
-    unsupported.value = (out as LockOut & { unsupported?: number }).unsupported ?? 0
-    lockTarget.value = null
-  } catch (e) {
-    lockError.value = errorText(e)
-  } finally {
-    lockBusy.value = false
-  }
+  const failure = await runLock('lock', lockTarget.value.device)
+  lockBusy.value = false
+  if (failure) lockError.value = errorText(failure)
+  else lockTarget.value = null
 }
 
 async function unlock(device: ScreenDevice | null) {
-  skipped.value = unsupported.value = 0
-  try {
-    showLocked(await api.post<LockOut>(`/classroom/rooms/${roomId.value}/unlock`, {
-      device_ids: device ? [device.id] : null,
-    }))
-  } catch (e) {
-    error.value = errorText(e)
-  }
+  const failure = await runLock('unlock', device)
+  if (failure) error.value = errorText(failure)
 }
 
 function toggleLock(d: ScreenDevice) {
   if (isLocked(d)) unlock(d)
   else openLock(d)
+}
+
+const lockTitle = computed(() => {
+  const d = lockTarget.value?.device
+  if (d) return t('classroom.lock_title_one', { hostname: d.hostname })
+  if (chosen.value.length) return t('classroom.lock_title_selected', { count: chosen.value.length })
+  return many.value ? t('classroom.lock_title_rooms', { count: roomRows.value.length }) : t('classroom.lock_title_room', { room: single.value?.view.name ?? '' })
+})
+
+// ---------------------------------------------------------------- power, sign out, open a link
+const powerMenu = ref<HTMLDetailsElement | null>(null)
+const action = ref<{ kind: ActionKind; targets: { roomId: string; device: ScreenDevice }[]; leftOut: number } | null>(null)
+const canLockAny = computed(() => roomRows.value.some((r) => r.view.can_lock))
+const canPower = computed(() => roomRows.value.some((r) => r.view.can_power))
+const canOpenUrl = computed(() => roomRows.value.some((r) => r.view.can_open_url))
+
+/** The dialog gets the ticked PCs (else all shown) whose room grants the right; it leaves out those whose agent can't. */
+function openAction(kind: ActionKind) {
+  if (powerMenu.value) powerMenu.value.open = false
+  const right = kind === 'open_url' ? 'can_open_url' : 'can_power'
+  const targets = (chosen.value.length ? chosen.value : shown.value).flatMap((device) => {
+    const roomId = deviceRoom.value.get(device.id)
+    return roomId && views.value[roomId]?.[right] ? [{ roomId, device }] : []
+  })
+  // PCs whose agent can't do it are left out by the dialog: counted here, so the result can say so
+  const able = { shutdown: 'can_power', reboot: 'can_power', logoff: 'can_logoff', open_url: 'can_open_url' }[kind] as
+    | 'can_power' | 'can_logoff' | 'can_open_url'
+  if (targets.length) action.value = { kind, targets, leftOut: targets.filter((x) => !x.device[able]).length }
+}
+
+/** "Turn on": the ticked PCs (else all shown) that are off, per room. The server has a PC on the same network that is on send the packet. */
+async function wake() {
+  if (powerMenu.value) powerMenu.value.open = false
+  const byRoom = new Map<string, string[]>()
+  for (const d of chosen.value.length ? chosen.value : shown.value) {
+    const roomId = deviceRoom.value.get(d.id)
+    if (roomId && views.value[roomId]?.can_power && !isOnline(d)) byRoom.set(roomId, [...(byRoom.get(roomId) ?? []), d.id])
+  }
+  const total = { sent: 0, already_on: 0, no_relay: 0, unsupported: 0 }
+  try {
+    for (const [roomId, ids] of byRoom) {
+      const out = await api.post<ActionOut>(`/classroom/rooms/${roomId}/actions`, { kind: 'wake', device_ids: ids })
+      for (const k of Object.keys(total) as (keyof typeof total)[]) total[k] += out[k] ?? 0
+    }
+  } catch (e) {
+    return say(errorText(e), false)
+  }
+  say(t('classroom.wake_result', total) + (total.sent ? ` ${t('classroom.wake_hint')}` : ''), total.sent > 0)
+}
+
+function actionDone(out: ActionOut) {
+  const leftOut = action.value?.leftOut ?? 0
+  say(t('classroom.actions.result', { ...out, unsupported: out.unsupported + leftOut }), out.sent > 0)
 }
 
 // ---------------------------------------------------------------- remote control
@@ -466,12 +708,16 @@ function controlledBy(d: ScreenDevice): string | null {
 
 /** Offered for PCs that are on, not locked, without staff logged in, and whose agent can do it. */
 function canControl(d: ScreenDevice): boolean {
-  return !!view.value?.can_control && (live.value[d.id] ?? d).can_remote && isOnline(d) && !isLocked(d) && !isStaff(d)
+  return !!viewOf(d)?.can_control && (live.value[d.id] ?? d).can_remote && isOnline(d) && !isLocked(d) && !isStaff(d)
 }
+
+/** A phone is too small to steer a PC: the button says so instead (a tablet or a computer will do). */
+const onPhone = () => typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse) and (max-width: 600px)').matches
 
 function startControl(d: ScreenDevice) {
   enlarged.value = null
-  controlling.value = d
+  if (onPhone()) say(t('classroom.control_phone'), false)
+  else controlling.value = d
 }
 
 // ---------------------------------------------------------------- seating plan editor
@@ -483,8 +729,8 @@ const dragging = ref<string | null>(null)
 watch([fitKey, zoom], refit, { flush: 'post' })
 
 function startEditing() {
-  const l = view.value!.layout
-  // drop PCs that have left the room since the plan was saved
+  const l = plan.value!
+  // drop PCs that have left the shown rooms since the plan was saved
   const here = new Set(devices.value.map((d) => d.id))
   const positions = Object.fromEntries(Object.entries(l.positions).filter(([id]) => here.has(id)))
   Object.assign(draft, { mode: 'grid', rows: l.rows, cols: l.cols, positions })
@@ -529,10 +775,15 @@ watch(
   },
 )
 
+function storePlan(saved: ClassroomLayout) {
+  if (many.value) {
+    if (setLayout.value) setLayout.value.layout = saved
+  } else if (single.value) single.value.view.layout = saved
+}
+
 async function saveLayout() {
   try {
-    const saved = await api.put<ClassroomLayout>(`/classroom/rooms/${roomId.value}/layout`, draft)
-    view.value!.layout = saved
+    storePlan(await api.put<ClassroomLayout>(layoutUrl.value, draft))
     editing.value = false
   } catch (e) {
     editError.value = errorText(e)
@@ -540,35 +791,77 @@ async function saveLayout() {
 }
 
 async function setMode(mode: 'auto' | 'grid') {
-  if (!view.value) return
+  if (!plan.value) return
+  // nothing placed yet: saving the mode would store an empty plan, so open the editor instead
+  if (mode === 'grid' && plan.value.mode !== 'grid' && !Object.keys(plan.value.positions).length) return startEditing()
   try {
-    view.value.layout = await api.put<ClassroomLayout>(`/classroom/rooms/${roomId.value}/layout`, { ...view.value.layout, mode })
+    storePlan(await api.put<ClassroomLayout>(layoutUrl.value, { ...plan.value, mode }))
   } catch (e) {
     error.value = errorText(e)
   }
 }
+
+/** Forget the saved plan: a room goes back to the admin's prebuilt plan (or the default one), several rooms to the default. */
+async function resetLayout() {
+  if (!confirm(many.value || !single.value?.view.room_layout ? t('classroom.layout_reset_confirm') : t('classroom.layout_reset_confirm_room'))) return
+  try {
+    await api.del(layoutUrl.value)
+    editing.value = false
+    if (many.value) setLayout.value = await api.get<SetLayoutView>(layoutUrl.value)
+    else if (single.value) {
+      const fresh = await api.get<ClassroomRoomView>(`/classroom/rooms/${single.value.id}`)
+      Object.assign(single.value.view, { layout: fresh.layout, room_layout: fresh.room_layout })
+    }
+  } catch (e) {
+    editError.value = errorText(e)
+  }
+}
+const resetText = computed(() => (!many.value && single.value?.view.room_layout ? t('classroom.layout_reset_room') : t('classroom.layout_reset')))
 </script>
 
 <template>
-  <div class="page-head spread">
-    <div>
-      <h1>{{ t('nav./classroom') }}</h1>
-      <p>{{ t('classroom.subtitle') }}</p>
+  <div class="page-head">
+    <h1>{{ t('nav./classroom') }}</h1>
+    <p>{{ t('classroom.subtitle') }}</p>
+  </div>
+  <div v-if="rooms.length" class="room-bar">
+    <!-- wide screens: one button per room; "Several rooms" (or Ctrl/Cmd+click) adds and removes rooms -->
+    <div class="room-chips" role="group" :aria-label="t('classroom.rooms')">
+      <span v-for="r in rooms" :key="r.id" class="chip-wrap">
+        <button v-if="canStar" type="button" class="ghost small star" :aria-pressed="favourites.includes(r.id)"
+                :title="t('classroom.favourite')" :aria-label="`${t('classroom.favourite')}: ${label(r.id)}`"
+                @click="toggleFavourite(r.id)">{{ favourites.includes(r.id) ? '★' : '☆' }}</button>
+        <button type="button" class="ghost small chip" :class="{ active: selected.includes(r.id) }"
+                :aria-pressed="selected.includes(r.id)" @click="onChip(r.id, $event)">
+          <span v-if="several" aria-hidden="true">{{ selected.includes(r.id) ? '☑' : '☐' }}</span>
+          {{ optionText(r) }}
+        </button>
+      </span>
+      <button v-if="rooms.length > 1" type="button" class="ghost small" :class="{ active: several }" :aria-pressed="several"
+              :title="t('classroom.several_hint')" @click="several = !several">{{ t('classroom.several') }}</button>
     </div>
-    <div v-if="rooms.length" class="field">
-      <label for="classroom-room">{{ t('common.room') }}</label>
-      <select id="classroom-room" v-model="roomId">
-        <option v-for="r in rooms" :key="r.id" :value="r.id">
-          {{ t('classroom.room_option', { name: roomLabel.get(r.id) ?? r.name, online: r.online, total: r.devices }) }}
-        </option>
-      </select>
-    </div>
+    <!-- phones: a dropdown with a tick box per room -->
+    <details class="menu room-list">
+      <summary class="button ghost">{{ summaryText }}</summary>
+      <div class="menu-items card room-checks">
+        <div v-for="r in rooms" :key="r.id" class="room-check">
+          <label class="check">
+            <input type="checkbox" :checked="selected.includes(r.id)" :disabled="selected.length === 1 && selected.includes(r.id)"
+                   @change="pickRoom(r.id, true)" />
+            {{ optionText(r) }}
+          </label>
+          <button v-if="canStar" type="button" class="ghost small star" :aria-pressed="favourites.includes(r.id)"
+                  :title="t('classroom.favourite')" :aria-label="`${t('classroom.favourite')}: ${label(r.id)}`"
+                  @click="toggleFavourite(r.id)">{{ favourites.includes(r.id) ? '★' : '☆' }}</button>
+        </div>
+      </div>
+    </details>
   </div>
 
   <div v-if="error" class="alert err">{{ error }}</div>
   <p v-if="!rooms.length && !error" class="empty">{{ t('classroom.no_rooms') }}</p>
 
-  <template v-if="view">
+  <template v-if="ready">
     <div class="toolbar">
       <span v-if="status && !status.enabled" class="badge warning">{{ t('classroom.disabled') }}</span>
       <span v-else-if="status" class="badge ok" :title="t('classroom.privacy_note')">
@@ -579,9 +872,30 @@ async function setMode(mode: 'auto' | 'grid') {
         {{ t('classroom.lock_not_applied_count', { count: notAppliedCount }) }}
       </span>
       <span class="grow"></span>
-      <template v-if="!editing && view.can_lock && devices.length">
-        <button class="ghost small" @click="openLock(null)">{{ t('classroom.lock_all') }}</button>
-        <button v-if="anyLocked" class="ghost small" @click="unlock(null)">{{ t('classroom.unlock_all') }}</button>
+      <template v-if="!editing">
+        <button v-if="actionableShown.length" class="ghost small" :aria-pressed="allPicked" @click="toggleAll">
+          {{ allPicked ? t('classroom.select_none') : t('classroom.select_all') }}
+        </button>
+        <template v-if="canLockAny && devices.length">
+          <button class="ghost small" @click="openLock(null)">
+            {{ chosen.length ? t('classroom.lock_selected', { count: chosen.length }) : t('classroom.lock_all') }}
+          </button>
+          <button v-if="anyLocked" class="ghost small" @click="unlock(null)">
+            {{ chosen.length ? t('classroom.unlock_selected', { count: chosen.length }) : t('classroom.unlock_all') }}
+          </button>
+        </template>
+        <details v-if="canPower && devices.length" ref="powerMenu" class="menu small">
+          <summary>{{ t('classroom.actions.menu') }}</summary>
+          <div class="menu-items card power-items">
+            <button class="ghost small" @click="openAction('shutdown')">{{ t('classroom.actions.menu_shutdown') }}</button>
+            <button class="ghost small" @click="openAction('reboot')">{{ t('classroom.actions.menu_reboot') }}</button>
+            <button class="ghost small" @click="openAction('logoff')">{{ t('classroom.actions.menu_logoff') }}</button>
+            <button class="ghost small" :title="t('classroom.wake_hint')" @click="wake">{{ t('classroom.wake') }}</button>
+          </div>
+        </details>
+        <button v-if="canOpenUrl && devices.length" class="ghost small" @click="openAction('open_url')">
+          {{ t('classroom.actions.open_link') }}
+        </button>
       </template>
       <div class="zoom">
         <input type="range" :min="TILE_MIN" :max="TILE_MAX" step="10" :value="tileWidth" :aria-label="t('classroom.zoom')"
@@ -590,19 +904,19 @@ async function setMode(mode: 'auto' | 'grid') {
                 @click="zoom = zoom === 'fit' ? tileWidth : 'fit'">{{ t('classroom.zoom_fit') }}</button>
       </div>
       <template v-if="!editing">
-        <div v-if="view.layout.mode === 'auto'" class="segmented">
+        <div v-if="plan?.mode === 'auto'" class="segmented">
           <button class="ghost small" :class="{ active: onlineOnly }" :aria-pressed="onlineOnly" @click="onlineOnly = !onlineOnly">
             {{ t('classroom.online_only') }}
           </button>
         </div>
         <div class="segmented">
-          <button class="ghost small" :class="{ active: view.layout.mode === 'auto' }" :disabled="!view.can_edit_layout"
+          <button class="ghost small" :class="{ active: plan?.mode === 'auto' }" :disabled="!canEditLayout"
                   @click="setMode('auto')">{{ t('classroom.mode_auto') }}</button>
-          <button class="ghost small" :class="{ active: view.layout.mode === 'grid' }" :disabled="!view.can_edit_layout"
+          <button class="ghost small" :class="{ active: plan?.mode === 'grid' }" :disabled="!canEditLayout"
                   @click="setMode('grid')">{{ t('classroom.mode_grid') }}</button>
         </div>
-        <button v-if="view.can_edit_layout" class="ghost small" @click="startEditing">{{ t('classroom.edit_layout') }}</button>
-        <button v-if="hasModule('dns') && can('dns.room_allow', roomId)" class="ghost small" @click="allowedOpen = true">
+        <button v-if="canEditLayout" class="ghost small" @click="startEditing">{{ t('classroom.edit_layout') }}</button>
+        <button v-if="single && hasModule('dns') && can('dns.room_allow', single.id)" class="ghost small" @click="allowedOpen = true">
           {{ t('classroom.allowed_sites') }}
         </button>
       </template>
@@ -616,6 +930,7 @@ async function setMode(mode: 'auto' | 'grid') {
           <input v-model.number="draft.cols" type="number" min="1" max="20" />
         </div>
         <button class="ghost small" @click="autoFill">{{ t('classroom.auto_fill') }}</button>
+        <button class="ghost small" @click="resetLayout">{{ resetText }}</button>
         <button class="ghost small" @click="editing = false">{{ t('common.cancel') }}</button>
         <button class="small" @click="saveLayout">{{ t('common.save') }}</button>
       </template>
@@ -633,14 +948,18 @@ async function setMode(mode: 'auto' | 'grid') {
     <p v-if="!devices.length" class="empty">{{ t('classroom.no_devices') }}</p>
 
     <!-- seating plan: rows x cols as the PCs stand in the room -->
-    <div v-if="layout && layout.mode === 'grid' && devices.length" ref="seatGrid" class="seat-grid"
+    <p v-if="layout?.mode === 'grid' && !editing && !hasPlaced && devices.length" class="empty">
+      {{ t('classroom.no_plan') }}
+      <button v-if="canEditLayout" class="ghost small" @click="startEditing">{{ t('classroom.edit_layout') }}</button>
+    </p>
+    <div v-if="layout && layout.mode === 'grid' && devices.length && (editing || hasPlaced)" ref="seatGrid" class="seat-grid"
          :style="{ gridTemplateColumns: seatColumns }">
       <template v-for="r in layout.rows" :key="r">
         <div v-for="c in layout.cols" :key="`${r}-${c}`" class="seat"
              :class="{ droppable: editing }"
              @dragover.prevent @drop="onDrop(r - 1, c - 1)">
           <template v-if="cellDevice(r - 1, c - 1)">
-            <figure class="screen" :class="{ offline: !isOnline(cellDevice(r - 1, c - 1)!) }"
+            <figure class="screen" :class="{ offline: !isOnline(cellDevice(r - 1, c - 1)!), picked: picked.has(cellDevice(r - 1, c - 1)!.id) }"
                     :draggable="editing" @dragstart="dragging = cellDevice(r - 1, c - 1)!.id"
                     :tabindex="editing ? undefined : 0" :role="editing ? undefined : 'button'"
                     @click="enlarge(cellDevice(r - 1, c - 1)!)"
@@ -664,10 +983,15 @@ async function setMode(mode: 'auto' | 'grid') {
               <figcaption>
                 <strong class="mono" :title="cellDevice(r - 1, c - 1)!.hostname">{{ cellDevice(r - 1, c - 1)!.hostname }}</strong>
                 <span class="muted" :title="userOf(cellDevice(r - 1, c - 1)!) ?? ''">👤 {{ userOf(cellDevice(r - 1, c - 1)!) ?? '–' }}</span>
+                <span v-if="many" class="muted">{{ roomText(cellDevice(r - 1, c - 1)!) }}</span>
                 <div class="tile-actions">
+                  <label v-if="!editing && actionable(cellDevice(r - 1, c - 1)!)" class="pick" @click.stop>
+                    <input type="checkbox" :checked="picked.has(cellDevice(r - 1, c - 1)!.id)"
+                           :aria-label="t('classroom.select_one', { hostname: cellDevice(r - 1, c - 1)!.hostname })" @change="togglePick(cellDevice(r - 1, c - 1)!.id)" />
+                  </label>
                   <button v-if="editing" class="ghost small" :aria-label="t('classroom.unplace')"
                           @click.stop="unplace(cellDevice(r - 1, c - 1)!.id)">✕</button>
-                  <button v-else-if="view.can_lock" class="ghost small lock-toggle"
+                  <button v-else-if="viewOf(cellDevice(r - 1, c - 1)!)?.can_lock" class="ghost small lock-toggle"
                           :title="isLocked(cellDevice(r - 1, c - 1)!) ? t('classroom.unlock') : t('classroom.lock')"
                           :aria-label="isLocked(cellDevice(r - 1, c - 1)!) ? t('classroom.unlock') : t('classroom.lock')"
                           @click.stop="toggleLock(cellDevice(r - 1, c - 1)!)">{{ isLocked(cellDevice(r - 1, c - 1)!) ? '🔓' : '🔒' }}</button>
@@ -693,8 +1017,10 @@ async function setMode(mode: 'auto' | 'grid') {
     <template v-if="layout && devices.length && (layout.mode === 'auto' || unplaced.length)">
       <h3 v-if="layout.mode === 'grid'" class="muted small">{{ t('classroom.unplaced') }}</h3>
       <div ref="screenGrid" class="screen-grid" :style="{ gridTemplateColumns: tileColumns }" @dragover.prevent @drop="onDrop(null, null)">
-        <figure v-for="d in visible(layout.mode === 'auto' ? devices : unplaced)" :key="d.id" class="screen"
-                :class="{ offline: !isOnline(d) }" :draggable="editing" @dragstart="dragging = d.id"
+        <template v-for="g in listed" :key="g.id">
+        <h3 v-if="many && g.devices.length" class="room-head">{{ g.label }}</h3>
+        <figure v-for="d in g.devices" :key="d.id" class="screen"
+                :class="{ offline: !isOnline(d), picked: picked.has(d.id) }" :draggable="editing" @dragstart="dragging = d.id"
                 :tabindex="editing ? undefined : 0" :role="editing ? undefined : 'button'" @click="enlarge(d)"
                 @keydown.enter.self.prevent="enlarge(d)" @keydown.space.self.prevent="enlarge(d)">
           <div class="shot" :style="{ aspectRatio: aspect(live[d.id]?.thumb) }">
@@ -713,7 +1039,11 @@ async function setMode(mode: 'auto' | 'grid') {
             <strong class="mono" :title="d.hostname">{{ d.hostname }}</strong>
             <span class="muted" :title="userOf(d) ?? ''">👤 {{ userOf(d) ?? '–' }}</span>
             <div class="tile-actions">
-              <button v-if="view.can_lock && !editing" class="ghost small lock-toggle"
+              <label v-if="!editing && actionable(d)" class="pick" @click.stop>
+                <input type="checkbox" :checked="picked.has(d.id)" :aria-label="t('classroom.select_one', { hostname: d.hostname })"
+                       @change="togglePick(d.id)" />
+              </label>
+              <button v-if="viewOf(d)?.can_lock && !editing" class="ghost small lock-toggle"
                       :title="isLocked(d) ? t('classroom.unlock') : t('classroom.lock')"
                       :aria-label="isLocked(d) ? t('classroom.unlock') : t('classroom.lock')"
                       @click.stop="toggleLock(d)">{{ isLocked(d) ? '🔓' : '🔒' }}</button>
@@ -722,6 +1052,7 @@ async function setMode(mode: 'auto' | 'grid') {
             </div>
           </figcaption>
         </figure>
+        </template>
       </div>
     </template>
   </template>
@@ -755,7 +1086,7 @@ async function setMode(mode: 'auto' | 'grid') {
             <button v-if="canControl(enlarged)" class="ghost small" @click="startControl(enlarged)">
               🖱 {{ t('classroom.control') }}
             </button>
-            <button v-if="view?.can_lock" class="small" :class="{ ghost: isLocked(enlarged) }" @click="toggleLock(enlarged)">
+            <button v-if="viewOf(enlarged)?.can_lock" class="small" :class="{ ghost: isLocked(enlarged) }" @click="toggleLock(enlarged)">
               {{ isLocked(enlarged) ? t('classroom.unlock') : t('classroom.lock') }}
             </button>
           </div>
@@ -764,12 +1095,15 @@ async function setMode(mode: 'auto' | 'grid') {
     </div>
   </Teleport>
 
+  <div v-if="notice" class="toast alert spread" :class="notice.ok ? 'ok' : 'warn'" role="status">
+    <span>{{ notice.text }} <span class="muted small">{{ notice.at }}</span></span>
+    <button class="ghost small" :aria-label="t('common.close')" @click="notice = null">✕</button>
+  </div>
   <RemoteControl v-if="controlling" :device="controlling" @close="controlling = null" />
-  <RoomAllowedSites v-if="allowedOpen && view" :room-id="roomId" :room-name="roomLabel.get(roomId) ?? view.name" @close="allowedOpen = false" />
+  <RoomAllowedSites v-if="allowedOpen && single" :room-id="single.id" :room-name="single.label" @close="allowedOpen = false" />
+  <PcActionsDialog v-if="action" :kind="action.kind" :targets="action.targets" @close="action = null" @done="actionDone" />
 
-  <Modal v-if="lockTarget" :title="lockTarget.device
-           ? t('classroom.lock_title_one', { hostname: lockTarget.device.hostname })
-           : t('classroom.lock_title_room', { room: view?.name ?? '' })" @close="lockTarget = null">
+  <Modal v-if="lockTarget" :title="lockTitle" @close="lockTarget = null">
     <form class="stack" @submit.prevent="lock">
       <div v-if="lockError" class="alert err">{{ lockError }}</div>
       <div class="field">
@@ -777,9 +1111,9 @@ async function setMode(mode: 'auto' | 'grid') {
         <!-- lock_default: what the PCs show without a text, in the school's block page
              language (not this browser's): the server decides it -->
         <textarea v-model="lockMessage" maxlength="500" rows="3" autofocus
-                  :placeholder="view?.lock_default"></textarea>
+                  :placeholder="lockView?.lock_default"></textarea>
         <span v-if="!lockMessage.trim()" class="muted small">
-          {{ t('classroom.lock_default_hint', { text: view?.lock_default ?? '' }) }}
+          {{ t('classroom.lock_default_hint', { text: lockView?.lock_default ?? '' }) }}
         </span>
       </div>
       <p class="muted small" style="margin: 0">{{ t('classroom.lock_hint') }}</p>
@@ -863,6 +1197,11 @@ async function setMode(mode: 'auto' | 'grid') {
 .screen:focus-visible {
   border-color: var(--accent);
   outline: 2px solid var(--accent);
+}
+.screen.picked {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .screen.offline {
   opacity: 0.5;
@@ -983,13 +1322,97 @@ figcaption .muted {
 }
 .tile-actions {
   display: none; /* no buttons for this tile: no empty row */
+  flex-wrap: wrap; /* a narrow tile on a touch screen: the 44 px buttons go on a second row */
   gap: 6px;
   margin-top: 2px;
 }
-.tile-actions:has(> button) {
+.tile-actions:has(> button, > label) {
   display: flex;
+  align-items: center;
+}
+.pick {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  cursor: pointer;
+}
+.pick input {
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+.room-bar {
+  margin-bottom: 14px;
+}
+.room-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chip-wrap {
+  display: inline-flex;
+  gap: 2px;
+}
+.room-check {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.star[aria-pressed='true'] {
+  color: var(--accent);
+}
+.room-chips button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.room-list {
+  display: none; /* phones only */
+}
+.room-checks {
+  padding: 10px 12px; /* the phone rule in app.css puts it between the 14 px gutters */
+  gap: 8px;
+}
+.toast {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  position: fixed;
+  left: 16px;
+  right: 16px;
+  bottom: 16px;
+  max-width: 520px;
+  margin: 0 auto;
+  z-index: 30; /* over the enlarged screen (20) */
+  box-shadow: 0 10px 30px #00000080;
+}
+.toast > span {
+  flex: 1;
+  min-width: 0;
+}
+.power-items {
+  min-width: 160px;
+}
+.room-head {
+  grid-column: 1 / -1; /* a heading across the grid, the room's tiles under it */
+  margin: 4px 0 0;
+  font-size: 15px;
+}
+.room-head:first-child {
+  margin-top: 0;
 }
 @media (pointer: coarse) {
+  .pick {
+    min-width: 44px;
+    min-height: 44px;
+    justify-content: center;
+  }
+  .pick input {
+    width: 22px;
+    height: 22px;
+  }
   .lock-toggle {
     min-width: 44px;
     min-height: 44px;
@@ -999,6 +1422,12 @@ figcaption .muted {
   }
 }
 @media (max-width: 600px) {
+  .room-chips {
+    display: none;
+  }
+  .room-list {
+    display: block;
+  }
   .zoom {
     flex: 1 1 100%;
   }

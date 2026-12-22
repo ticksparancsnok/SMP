@@ -7,9 +7,10 @@
 import { computed, onMounted, reactive, ref, shallowRef } from 'vue'
 import { RouterLink } from 'vue-router'
 import { api, errorText } from '../api/client'
-import type { Building, Room } from '../api/types'
+import type { Building, Device, Page, Room } from '../api/types'
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
+import SeatLayoutEditor from '../components/SeatLayoutEditor.vue'
 import { t } from '../i18n'
 import { ask, saved } from '../notify'
 import { usePage } from '../paging'
@@ -45,6 +46,24 @@ const edit = ref<Room | null>(null)
 const open = ref(false)
 const form = reactive({ name: '', building_id: '', description: '', subnets: '' })
 const formError = ref('')
+// the prebuilt seat plan: off = the room has none (the Monitoring page then starts from the PCs' order)
+const useLayout = ref(false)
+const layout = ref<NonNullable<Room['layout']>>({ rows: 4, cols: 6, positions: {} })
+const roomDevices = shallowRef<{ id: string; hostname: string }[]>([])
+
+async function loadRoomDevices(id: string) {
+  try {
+    const items = (await api.get<Page<Device>>('/devices', { room_id: id, limit: 2000 })).items
+    if (edit.value?.id !== id) return // another room was opened meanwhile
+    roomDevices.value = items
+    // PCs that left the room since: their seats go, or the server refuses the whole plan
+    const here = new Set(roomDevices.value.map((d) => d.id))
+    const positions = Object.fromEntries(Object.entries(layout.value.positions).filter(([d]) => here.has(d)))
+    layout.value = { ...layout.value, positions }
+  } catch {
+    roomDevices.value = [] // no right to read the PCs: the plan can still be sized
+  }
+}
 
 function openEdit(r: Room | null) {
   edit.value = r
@@ -55,6 +74,10 @@ function openEdit(r: Room | null) {
     description: r?.description ?? '',
     subnets: (r?.subnets ?? []).join('\n'),
   })
+  useLayout.value = !!r?.layout
+  layout.value = r?.layout ? structuredClone(r.layout) : { rows: 4, cols: 6, positions: {} }
+  roomDevices.value = []
+  if (r) loadRoomDevices(r.id)
   formError.value = ''
   open.value = true
 }
@@ -64,6 +87,7 @@ async function save() {
     name: form.name,
     building_id: form.building_id || null,
     description: form.description,
+    layout: useLayout.value ? layout.value : null,
     // only school-wide writers may set subnets: the server refuses them from others
     ...(orgWide.value ? { subnets: form.subnets.split(/[\s,]+/).filter(Boolean) } : {}),
   }
@@ -137,7 +161,7 @@ async function remove(r: Room) {
     <Pager v-model:offset="roomPage.offset" v-model:limit="roomPage.limit" :total="roomPage.total" />
   </div>
 
-  <Modal v-if="open" :title="edit ? t('rooms.edit_title') : t('rooms.new_title')" @close="open = false">
+  <Modal v-if="open" :title="edit ? t('rooms.edit_title') : t('rooms.new_title')" :wide="useLayout" @close="open = false">
     <form class="stack" @submit.prevent="save">
       <div v-if="formError" class="alert err">{{ formError }}</div>
       <div class="row">
@@ -171,6 +195,14 @@ async function remove(r: Room) {
         <label for="room-f4">{{ t('common.description') }}</label>
         <input id="room-f4" v-model="form.description" autocomplete="off" />
       </div>
+      <div class="field">
+        <label class="check"><input v-model="useLayout" type="checkbox" /> {{ t('rooms.layout.use') }}</label>
+        <span class="muted small">{{ t('rooms.layout.help') }}</span>
+      </div>
+      <template v-if="useLayout">
+        <SeatLayoutEditor v-model="layout" :devices="roomDevices" />
+        <p v-if="!edit" class="muted small">{{ t('rooms.layout.new_room') }}</p>
+      </template>
       <div class="modal-foot">
         <button type="button" class="ghost" @click="open = false">{{ t('common.cancel') }}</button>
         <button>{{ t('common.save') }}</button>

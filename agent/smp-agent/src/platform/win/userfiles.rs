@@ -35,7 +35,7 @@ impl WindowsUserFiles {
 }
 
 /// A logon token, closed when dropped.
-struct Token(HANDLE);
+pub(super) struct Token(pub(super) HANDLE);
 
 impl Drop for Token {
     fn drop(&mut self) {
@@ -44,13 +44,18 @@ impl Drop for Token {
     }
 }
 
-/// The token of the user at the screen, if that is `sid`.
-fn token_of(sid: &str) -> Result<Token> {
+/// The logon token of whoever is at the screen (an error when nobody is signed in).
+pub(super) fn screen_token() -> Result<Token> {
     let session = wts::interactive_session().context("nobody is at the screen")?;
     let mut handle = HANDLE::default();
     // SAFETY: plain call; the handle is closed by `Token`.
     unsafe { WTSQueryUserToken(session, &mut handle) }.context("asking for the user's logon")?;
-    let token = Token(handle);
+    Ok(Token(handle))
+}
+
+/// The token of the user at the screen, if that is `sid`.
+fn token_of(sid: &str) -> Result<Token> {
+    let token = screen_token()?;
     match wts::token_user_sid(token.0) {
         Some(at_screen) if at_screen.eq_ignore_ascii_case(sid) => Ok(token),
         Some(_) => bail!("another user is at the screen now"),
