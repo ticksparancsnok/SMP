@@ -247,6 +247,7 @@ pub fn uninstall() -> Result<()> {
         Ok(what) => println!("{what}."),
         Err(e) => println!("Couldn't undo all of the DNS changes ({e}); run `smp-agent dns-restore` again, or fix the adapters' DNS settings by hand."),
     }
+    crate::capabilities::registry_values::restore_all(super::registry_ops().as_ref(), &super::state_dir());
     // After the service is gone (it would join again as a new device) and its DNS resolver
     // is undone (the server's name resolves again), before the identity is deleted below
     // (it signs this). A failure never stops the uninstall.

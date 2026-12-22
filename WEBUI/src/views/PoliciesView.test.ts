@@ -6,18 +6,21 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { t } from '../i18n'
+import { session } from '../session'
 import PoliciesView from './PoliciesView.vue'
 
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn() }))
 vi.mock('../api/client', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api/client')>()), api }))
+const denied = vi.hoisted(() => new Set<string>())
 vi.mock('../session', () => ({
-  session: { me: null, modules: [] },
-  can: () => true,
+  session: { me: null, modules: [] as unknown[] },
+  can: (code: string) => !denied.has(code),
   canAnywhere: () => true,
   canInBuilding: () => true,
   hasModule: () => true,
 }))
-vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }), RouterLink: { template: '<a><slot /></a>' } }))
+const route = vi.hoisted(() => ({ query: {} as Record<string, string> }))
+vi.mock('vue-router', () => ({ useRoute: () => route, RouterLink: { template: '<a><slot /></a>' } }))
 
 const policy = { id: 'p1', kind: 'dns', name: 'Lesson filter', building_id: null, description: '', data: {}, updated_at: '' }
 const lessons = {
@@ -45,6 +48,8 @@ beforeEach(() => {
 })
 afterEach(() => {
   vi.useRealTimers()
+  denied.clear()
+  session.modules = []
 })
 
 const badges = (w: ReturnType<typeof mount>) => w.findAll('tbody .badge.ok, tbody .badge.closed').map((b) => b.text())
@@ -104,5 +109,71 @@ describe('PoliciesView exam preset', () => {
     expect(options()).toEqual(['p1'])
     expect((wrapper.find('#pol-f8').element as HTMLSelectElement).value).toBe('p1')
     wrapper.unmount()
+  })
+})
+
+describe('PoliciesView registry kind', () => {
+  const registry = { ...policy, id: 'p3', kind: 'registry', name: 'Browser home', data: { items: [{ key: 'SOFTWARE\\X', name: 'Home', type: 'string', data: 'a' }] } }
+  const mod = (name: string, policy_permission: string | null) => ({ name, title: name, policy_schema: { type: 'object', properties: {} }, policy_permission })
+  const Modal = { template: '<div><slot /></div>' }
+  const stubs = { Modal, Pager: true, RemotePicker: true }
+  const click = (w: ReturnType<typeof mount>, label: string) => w.findAll('button').find((b) => b.text() === label)!.trigger('click')
+  async function mountView(tab: string) {
+    route.query = { tab }
+    api.get.mockImplementation((path: string) => Promise.resolve(path === '/policies' ? [registry, policy] : []))
+    api.patch.mockResolvedValue({})
+    session.modules = [mod('dns', null), mod('registry', 'registry.write')] as never
+    const w = mount(PoliciesView, { global: { stubs } })
+    await flushPromises()
+    return w
+  }
+  afterEach(() => {
+    route.query = {}
+  })
+
+  it('edits the values as rows and saves them as {items}', async () => {
+    const w = await mountView('policies')
+    await click(w, t('common.edit')) // the first row is the registry policy
+    await flushPromises()
+    expect(w.find('#pol-f1').exists()).toBe(true)
+    const key = w.find<HTMLInputElement>('input.mono')
+    expect(key.element.value).toBe('SOFTWARE\\X')
+    await key.setValue('SOFTWARE\\Y')
+    await w.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.patch).toHaveBeenCalledWith('/policies/p3', expect.objectContaining({ data: { items: [{ key: 'SOFTWARE\\Y', name: 'Home', type: 'string', data: 'a' }] } }))
+    w.unmount()
+  })
+
+  it('opens JSON that is not {items: [...]} as text', async () => {
+    registry.data = { items: 'x' } as never
+    const w = await mountView('policies')
+    await click(w, t('common.edit'))
+    await flushPromises()
+    expect(w.find('textarea.mono').exists()).toBe(true)
+    registry.data = { items: [{ key: 'SOFTWARE\\X', name: 'Home', type: 'string', data: 'a' }] }
+    w.unmount()
+  })
+
+  it('hides the kind from users without its permission', async () => {
+    denied.add('registry.write')
+    const w = await mountView('policies')
+    await click(w, t('policies.new_policy'))
+    expect(w.findAll('#pol-f1 option').map((o) => o.attributes('value'))).toEqual(['dns'])
+    w.unmount()
+
+    route.query = {}
+    const a = await mountView('assignments')
+    await click(a, t('policies.new_assignment'))
+    await flushPromises()
+    expect(a.findAll('#pol-f8 option').map((o) => o.attributes('value'))).toEqual(['p1'])
+    a.unmount()
+  })
+
+  it('offers the kind and its policies to users with the permission', async () => {
+    const w = await mountView('policies')
+    await click(w, t('policies.new_policy'))
+    expect(w.findAll('#pol-f1 option').map((o) => o.attributes('value'))).toEqual(['dns', 'registry'])
+    w.unmount()
   })
 })

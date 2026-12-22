@@ -99,7 +99,7 @@ export const TARGET_TYPES = ['org', 'building', 'room', 'group', 'device', 'user
 export const targetTypeLabel = (type: string) => tOr(`target.${type}`, type)
 /** The modules' policies apply to computers (room, building), never to whoever is logged in: the server refuses
  *  group and user targets for these kinds (core/api/policies.py COMPUTER_KINDS; keep them equal). */
-export const COMPUTER_KINDS: readonly string[] = ['dns', 'agentdns', 'classroom', 'tunnel', 'domainjoin']
+export const COMPUTER_KINDS: readonly string[] = ['dns', 'agentdns', 'classroom', 'tunnel', 'domainjoin', 'registry']
 /** Does an assignment of this kind to this target type reach any computer? */
 export const targetApplies = (kind: string | undefined, type: string) =>
   !(kind && COMPUTER_KINDS.includes(kind) && (type === 'group' || type === 'user'))
