@@ -19,8 +19,10 @@
 //! The heartbeat repeats the config, so an action comes again until the server deletes it.
 //! That is why the agent acknowledges it first (POST /api/v1/classroom/agent/actions/done,
 //! `{"ids": [...]}`, signed like every request) and only runs it when the server took the
-//! acknowledgement: a restart must never repeat after the PC comes back, and an action whose
-//! acknowledgement failed is simply tried again with the next heartbeat. Ids already handled
+//! acknowledgement: a restart must never repeat after the PC comes back. An action whose
+//! acknowledgement failed is tried again every few seconds (an unchanged config isn't applied
+//! again, so waiting for the next one would lose it), while the config still has it and at most as
+//! long as the server keeps it: a PC that slept in between must not restart later. Ids already handled
 //! (the last 256) are never run twice in one run, even if the server still sends them.
 //!
 //! The agent reports "power" (shut down, restart), "logoff", "open_url" and "wol", so the server
@@ -31,9 +33,10 @@ pub mod launch;
 pub mod wol;
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde::Deserialize;
@@ -46,6 +49,10 @@ use crate::core::capability::Capability;
 const ACK_PATH: &str = "/api/v1/classroom/agent/actions/done";
 /// How many handled ids are remembered.
 const REMEMBER: usize = 256;
+/// How long to wait before acknowledging again what the server didn't take.
+const RETRY: Duration = Duration::from_secs(5);
+/// How long an action is good for after it arrived (the server's own limit, ACTION_TTL).
+const GOOD_FOR: Duration = Duration::from_secs(120);
 /// The longest action id accepted (the server's are UUIDs).
 const MAX_ID_CHARS: usize = 64;
 
@@ -159,18 +166,19 @@ impl Handled {
 }
 
 /// Acknowledge, then run. `ack` tells the server the action was taken (Err: it didn't take it).
-fn handle(action: &Action, handled: &mut Handled, ack: &dyn Fn(&str) -> Result<(), String>, backend: &dyn PowerBackend) {
+/// False: not acknowledged, try again.
+fn handle(action: &Action, handled: &mut Handled, ack: &dyn Fn(&str) -> Result<(), String>, backend: &dyn PowerBackend) -> bool {
     if handled.contains(&action.id) {
-        return;
+        return true;
     }
     if let Kind::Unknown(kind) = &action.kind {
         log::warn!("power: action {} has a kind this agent doesn't know ({kind}), ignored", action.id);
         handled.add(&action.id); // said once; not acknowledged, so a newer agent can still do it
-        return;
+        return true;
     }
     if let Err(e) = ack(&action.id) {
-        log::warn!("power: couldn't acknowledge action {} ({e}): not run now, the next heartbeat tries again", action.id);
-        return;
+        log::warn!("power: couldn't acknowledge action {} ({e}): not run now, will try again", action.id);
+        return false;
     }
     handled.add(&action.id);
     let result = match &action.kind {
@@ -181,16 +189,41 @@ fn handle(action: &Action, handled: &mut Handled, ack: &dyn Fn(&str) -> Result<(
             Some(url) => backend.open_url(url, action.browser),
             None => {
                 log::warn!("power: action {} has no valid http(s) link, skipped", action.id);
-                return;
+                return true;
             }
         },
         Kind::Wake => wol::wake(&action.macs),
-        Kind::Unknown(_) => return,
+        Kind::Unknown(_) => return true,
     };
     match result {
         Ok(()) => log::info!("power: action {} ({:?}) done", action.id, action.kind),
         Err(e) => log::warn!("power: action {} ({:?}) failed: {e:#}", action.id, action.kind),
     }
+    true
+}
+
+/// One round of the worker: `news` (a new config's actions) replaces what was waiting, then everything
+/// still good is handled; what the server didn't take stays in `waiting`, with the time it arrived.
+fn round(
+    waiting: &mut Vec<(Action, Instant)>,
+    news: Option<Vec<Action>>,
+    now: &dyn Fn() -> Instant,
+    handled: &mut Handled,
+    ack: &dyn Fn(&str) -> Result<(), String>,
+    backend: &dyn PowerBackend,
+) {
+    if let Some(actions) = news {
+        let before = std::mem::take(waiting);
+        let arrived = |a: &Action| before.iter().find(|(b, _)| b.id == a.id).map_or_else(now, |(_, at)| *at);
+        *waiting = actions.into_iter().map(|a| { let at = arrived(&a); (a, at) }).collect();
+    }
+    waiting.retain(|(action, at)| {
+        if now().duration_since(*at) >= GOOD_FOR {
+            log::warn!("power: action {} is too old, not run", action.id);
+            return false;
+        }
+        !handle(action, handled, ack, backend)
+    });
 }
 
 pub struct Power {
@@ -213,9 +246,17 @@ impl Power {
 fn run(client: &Client, backend: &dyn PowerBackend, inbox: &Receiver<Vec<Action>>) {
     let mut handled = Handled::default();
     let ack = |id: &str| client.post_no_answer(ACK_PATH, &json!({ "ids": [id] })).map_err(|e| e.to_string());
-    while let Ok(actions) = inbox.recv() {
-        for action in &actions {
-            handle(action, &mut handled, &ack, backend);
+    let mut waiting = Vec::new();
+    loop {
+        let news = if waiting.is_empty() {
+            inbox.recv().map(Some).map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            inbox.recv_timeout(RETRY).map(Some)
+        };
+        match news {
+            Ok(news) => round(&mut waiting, news, &Instant::now, &mut handled, &ack, backend),
+            Err(RecvTimeoutError::Timeout) => round(&mut waiting, None, &Instant::now, &mut handled, &ack, backend),
+            Err(RecvTimeoutError::Disconnected) => return,
         }
     }
 }
@@ -236,10 +277,7 @@ impl Capability for Power {
     }
 
     fn apply_config(&mut self, section: Option<&Value>) {
-        let actions = parse(section);
-        if actions.is_empty() {
-            return;
-        }
+        let actions = parse(section); // also none: what still waits is no longer wanted
         if let Some(tx) = &self.to_worker {
             let _ = tx.send(actions);
         }
@@ -347,6 +385,32 @@ mod tests {
         assert!(backend.calls.borrow().is_empty());
         handle(&shutdown, &mut handled, &|_| Ok(()), &backend);
         assert_eq!(*backend.calls.borrow(), ["shutdown"]);
+    }
+
+    #[test]
+    fn what_the_server_did_not_take_waits_until_it_does_is_withdrawn_or_too_old() {
+        let backend = Fake::default();
+        let mut handled = Handled::default();
+        let mut waiting = vec![];
+        let start = Instant::now();
+        let down = |_: &str| Err("down".to_string());
+        let up = |_: &str| Ok(());
+        let reboot = || vec![action("1", Kind::Reboot, None)];
+
+        round(&mut waiting, Some(reboot()), &|| start, &mut handled, &down, &backend);
+        assert_eq!(waiting.len(), 1);
+        round(&mut waiting, None, &|| start + RETRY, &mut handled, &up, &backend); // no new config needed
+        assert!(waiting.is_empty());
+        assert_eq!(*backend.calls.borrow(), ["reboot"]);
+
+        // withdrawn: the next config doesn't have it
+        round(&mut waiting, Some(vec![action("2", Kind::Shutdown, None)]), &|| start, &mut handled, &down, &backend);
+        round(&mut waiting, Some(vec![]), &|| start, &mut handled, &up, &backend);
+        // too old, also when a later config repeated it (the PC slept)
+        round(&mut waiting, Some(vec![action("3", Kind::Shutdown, None)]), &|| start, &mut handled, &down, &backend);
+        round(&mut waiting, Some(vec![action("3", Kind::Shutdown, None)]), &|| start + GOOD_FOR, &mut handled, &up, &backend);
+        assert!(waiting.is_empty());
+        assert_eq!(*backend.calls.borrow(), ["reboot"]);
     }
 
     #[test]
