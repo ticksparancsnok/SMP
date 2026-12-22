@@ -368,6 +368,13 @@ async def replace_schedule(
     await _check_owner(ctx, old_owner)
     if new_owner != old_owner:
         await _check_owner(ctx, new_owner)
+    # Its times decide when the policies assigned with it apply, so their kinds' extra permission counts here too.
+    kinds = await ctx.db.scalars(
+        select(Policy.kind).join(PolicyAssignment, PolicyAssignment.policy_id == Policy.id)
+        .where(PolicyAssignment.org_id == ctx.org_id, PolicyAssignment.schedule_id == s.id).distinct()
+    )
+    for kind in kinds:
+        _check_kind_perm(ctx, kind)
     for k, v in values.items():
         setattr(s, k, v)
     owners = [b for b in {old_owner, new_owner} if b is not None]

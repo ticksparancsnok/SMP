@@ -132,6 +132,21 @@ async def test_only_registry_writers_create_change_assign_and_unassign(app, admi
         assert (await u.delete(f"{API}/policies/{r.json()['id']}")).status_code == 204
 
 
+async def test_a_schedule_used_by_a_registry_policy_needs_the_permission(app, admin):
+    b, rooms = await make_building("RegSched", ["R1"])
+    body = {"name": "times", "building_id": b, "windows": [{"days": [0], "start": "08:00", "end": "09:00"}]}
+    sid = (await admin.post(f"{API}/schedules", json=body)).json()["id"]
+    pid = (await admin.post(f"{API}/policies", json={"kind": "registry", "name": "reg", "data": {"items": [item()]}})).json()["id"]
+    async with login_scoped(app, "mgr", [{"role": "manager", "building_id": b}]) as m:
+        assert (await m.put(f"{API}/schedules/{sid}", json=body)).status_code == 200  # not used by one yet
+        a = await admin.post(f"{API}/policy-assignments", json={"policy_id": pid, "target_type": "room", "target_id": rooms[0], "schedule_id": sid})
+        assert a.status_code == 201, a.text
+        r = await m.put(f"{API}/schedules/{sid}", json={**body, "windows": []})
+        assert (r.status_code, r.json()["params"]["permission"]) == (403, "registry.write"), r.text
+    async with login_scoped(app, "unit", [{"role": "unit_manager"}]) as u:
+        assert (await u.put(f"{API}/schedules/{sid}", json=body)).status_code == 200
+
+
 async def section(app, agent):
     async with db.sessionmaker()() as s:
         device = (await s.execute(select(Device).where(Device.agent_id == agent.fingerprint))).scalar_one()
