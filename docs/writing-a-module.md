@@ -255,6 +255,7 @@ class DnsModule(Module):
 
 - The Policies page offers the kind and builds a form when the fields are simple (booleans, numbers, strings, string choices, lists of strings). Otherwise it shows JSON.
 - Read the winning policy of a PC: `await effective_policies(ctx.db, ctx.org_id, device=d, kinds={"dns"})` (from `smp.core.policy`). It returns `{kind: EffectivePolicy}`, with the data in `.policy.data`.
+- `policy_permission = "<module>.<permission>"` (optional) is an extra school-wide permission needed to create, change, delete, assign or unassign policies of the kind; use it when a policy runs as SYSTEM on the PCs.
 - Override `check_assignment(...)` to refuse an assignment that would break another feature.
 - Optional help text: i18n key `policies.kind_help.<kind>`.
 

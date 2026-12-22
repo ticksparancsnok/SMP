@@ -48,6 +48,7 @@ mod lock_window;
 mod power;
 mod profile;
 mod registry;
+mod registry_values;
 mod security;
 mod session;
 mod software;
@@ -385,6 +386,11 @@ pub fn dns_backend(state_dir: PathBuf) -> Box<dyn crate::capabilities::dns::back
 /// Joining the school's domain (capabilities/domain): the Windows side.
 pub fn domain_backend() -> Box<dyn crate::capabilities::domain::backend::DomainBackend> {
     Box::new(domain::WindowsDomain)
+}
+
+/// Registry policy values (capabilities/registry_values): HKLM.
+pub fn registry_ops() -> Box<dyn crate::capabilities::registry_values::RegOps> {
+    Box::new(registry_values::WinRegOps)
 }
 
 /// My files (capabilities/files): the Documents folder of the user at the screen, as that user.

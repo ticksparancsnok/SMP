@@ -941,6 +941,10 @@ never repeats. An action older than 2 minutes is dropped by the server.
 The code: `src/capabilities/power/` (actions, `launch.rs` link rules, tested on Linux) and
 `src/platform/win/power.rs` (the Windows calls).
 
+## Registry values
+
+The server's `registry` section (sent only to agents that report the `registry` capability) is a list of HKLM values, text or number. The agent writes them and saves what was there before in `registry_values.json` (state folder) first; when a value leaves the list, the policy ends, or the agent is uninstalled, the old value is put back, unless someone changed it since. Values SMP manages itself and values of other types (binary, expandable text) are skipped; keys are never deleted. Log: `registry:` lines in agent.log.
+
 ## How it works
 
 ```
@@ -1069,6 +1073,7 @@ agent/
                                 (endpoint.rs), the adapter trait + a fake (tun.rs), the
                                 tunnel itself (session.rs), the control thread (worker.rs),
                                 embedded wintun.dll on disk (wintun_file.rs), tests (tests.rs)
+        registry_values/       registry policy values: write, remember, put back (mod.rs), tests (tests.rs)
         guest/                  guest accounts: who to wipe (pending.rs), the worker (mod.rs)
         power/                  teacher actions: the worker, config, acknowledgement (mod.rs),
                                 link rules + command line (launch.rs)

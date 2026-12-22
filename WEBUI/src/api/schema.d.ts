@@ -4003,11 +4003,16 @@ export interface components {
              * @default []
              */
             favourite_rooms: string[];
+            /** Date Format */
+            date_format?: ("ymd" | "dmy" | "mdy") | null;
+            /** Time Format */
+            time_format?: ("24h" | "12h") | null;
         };
         /**
          * PreferencesPatch
          * @description Merged into the stored preferences: only the fields sent change. A null page size
-         *     removes that list's choice; "locale": null forgets the language; favourite_rooms replaces the list.
+         *     removes that list's choice; "locale", "date_format" and "time_format": null forgets the choice;
+         *     favourite_rooms replaces the list.
          */
         PreferencesPatch: {
             /**
@@ -4019,6 +4024,10 @@ export interface components {
             };
             /** Locale */
             locale?: ("hu" | "en") | null;
+            /** Date Format */
+            date_format?: ("ymd" | "dmy" | "mdy") | null;
+            /** Time Format */
+            time_format?: ("24h" | "12h") | null;
             /** Favourite Rooms */
             favourite_rooms?: string[] | null;
         };

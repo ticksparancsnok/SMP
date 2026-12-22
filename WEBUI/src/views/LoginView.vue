@@ -10,6 +10,7 @@ import { api, errorText } from '../api/client'
 import LangSwitch from '../components/LangSwitch.vue'
 import ThemeSwitch from '../components/ThemeSwitch.vue'
 import LegalNotice from '../components/LegalNotice.vue'
+import PasswordInput from '../components/PasswordInput.vue'
 import { t } from '../i18n'
 import { loadSession } from '../session'
 
@@ -61,7 +62,7 @@ async function submit() {
       </div>
       <div class="field">
         <label for="p">{{ t('common.password') }}</label>
-        <input id="p" v-model="form.password" type="password" autocomplete="current-password" required />
+        <PasswordInput id="p" v-model="form.password" autocomplete="current-password" required />
       </div>
       <button :disabled="busy">{{ busy ? t('login.submitting') : t('login.submit') }}</button>
       <LegalNotice />

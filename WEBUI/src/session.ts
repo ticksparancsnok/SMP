@@ -7,7 +7,7 @@
 import { reactive, watch } from 'vue'
 import { api, ApiError, errorText } from './api/client'
 import type { Manifest, Me, PreferencesPatch, UiRoute } from './api/types'
-import { ROLE_TABLE, ROLES, type RoleName } from './format'
+import { clock, ROLE_TABLE, ROLES, type DateFormat, type RoleName, type TimeFormat } from './format'
 import { locale, tOr } from './i18n'
 
 export const session = reactive({
@@ -75,7 +75,7 @@ let saveTimer: number | undefined
 
 async function flushPreferences(): Promise<void> {
   window.clearTimeout(saveTimer)
-  if (!Object.keys(unsaved.page_size).length && !('locale' in unsaved) && !('favourite_rooms' in unsaved)) return
+  if (!Object.keys(unsaved.page_size).length && !('locale' in unsaved) && !('date_format' in unsaved) && !('time_format' in unsaved) && !('favourite_rooms' in unsaved)) return
   const body = unsaved
   unsaved = nothingUnsaved()
   try {
@@ -88,7 +88,13 @@ async function flushPreferences(): Promise<void> {
 
 /** Save some of the signed-in user's UI settings. Applied locally at once; sent after a
  *  short pause, so clicking through options sends one request with the last choice. */
-export function savePreferences(patch: { page_size?: Record<string, 10 | 50 | 100 | 500>; locale?: 'hu' | 'en'; favourite_rooms?: string[] }) {
+export function savePreferences(patch: {
+  page_size?: Record<string, 10 | 50 | 100 | 500>
+  locale?: 'hu' | 'en'
+  date_format?: DateFormat
+  time_format?: TimeFormat
+  favourite_rooms?: string[]
+}) {
   const me = session.me
   if (!me || me.kind !== 'user') return // API tokens have no account to store them on
   const page_size = { ...me.preferences.page_size, ...patch.page_size }
@@ -111,6 +117,17 @@ function applyLanguage(me: Me) {
 watch(locale, (l) => {
   if (session.me && session.me.preferences.locale !== l) savePreferences({ locale: l })
 })
+
+// The date and time choice follows the account's preferences (default: 2026-12-22, 14:05). Sync, so a
+// choice shows at once; an API token or a signed-out page has none and gets the defaults.
+watch(
+  () => session.me?.preferences,
+  (p) => {
+    clock.date = p?.date_format ?? 'ymd'
+    clock.time = p?.time_format ?? '24h'
+  },
+  { flush: 'sync' },
+)
 
 /** Org-wide permission, or (with roomId) org-wide, granted for that room, or granted for
  *  the building the room is in (a manager's admin-type permissions only exist per

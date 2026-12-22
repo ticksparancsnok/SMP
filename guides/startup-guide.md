@@ -171,6 +171,8 @@ Most installs need none. `bash install.sh --help` lists all.
 The installer asks these, in this order, **only on a fresh install**. Later runs keep
 what is in `.env`. **Must answer** means no default.
 
+Typed a wrong answer? Type `<` and press Enter to go back.
+
 **How people reach SMP**
 
 | Question | What to answer |

@@ -8,6 +8,7 @@ import { computed, onMounted, reactive, ref, shallowRef, useId } from 'vue'
 import { api, errorText } from '../api/client'
 import type { components } from '../api/schema'
 import type { DirectoryStatus as DirectoryStatusData, JsonSchema, Token, TokenCreated, TunnelGateway } from '../api/types'
+import DateTimeField from '../components/DateTimeField.vue'
 import DirectoryStatus from '../components/DirectoryStatus.vue'
 import FilesStorage from '../components/FilesStorage.vue'
 import LangSwitch from '../components/LangSwitch.vue'
@@ -274,7 +275,7 @@ async function revoke(token: Token) {
         </div>
         <div class="field">
           <label :for="`${uid}-expiry`">{{ t('tokens.expiry') }}</label>
-          <input :id="`${uid}-expiry`" v-model="tokenForm.expires_at" type="datetime-local" />
+          <DateTimeField :id="`${uid}-expiry`" v-model="tokenForm.expires_at" type="datetime-local" />
         </div>
       </div>
       <div class="check-list">

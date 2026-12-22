@@ -79,6 +79,10 @@ PageSize = Literal[10, 50, 100, 500]
 # The UI languages (WEBUI/src/i18n/index.ts LOCALES).
 Locale = Literal["hu", "en"]
 
+# How the UI writes dates and times (WEBUI date/time fields).
+DateFormat = Literal["ymd", "dmy", "mdy"]
+TimeFormat = Literal["24h", "12h"]
+
 # A list's key in the UI, e.g. "dns.blocklist" or "users".
 PrefKey = Annotated[str, StringConstraints(pattern=r"^[a-z0-9_.-]{1,64}$")]
 
@@ -93,17 +97,22 @@ class PreferencesOut(BaseModel):
     # None = not chosen on this account yet (the UI then keeps the browser's choice).  # ruff: ignore[line-too-long]
     locale: Locale | None = None
     favourite_rooms: list[uuid.UUID] = []  # shown first on the monitoring page
+    date_format: DateFormat | None = None
+    time_format: TimeFormat | None = None
 
 
 class PreferencesPatch(BaseModel):
     """Merged into the stored preferences: only the fields sent change. A null page size
-    removes that list's choice; "locale": null forgets the language; favourite_rooms replaces the list.
+    removes that list's choice; "locale", "date_format" and "time_format": null forgets the choice;
+    favourite_rooms replaces the list.
     """  # ruff: ignore[line-too-long, missing-blank-line-after-summary]
 
     model_config = ConfigDict(extra="forbid")
 
     page_size: dict[PrefKey, PageSize | None] = Field(default={}, max_length=MAX_PAGE_SIZE_KEYS)  # ruff: ignore[line-too-long]
     locale: Locale | None = None
+    date_format: DateFormat | None = None
+    time_format: TimeFormat | None = None
     favourite_rooms: list[uuid.UUID] | None = Field(None, max_length=50)
 
 
@@ -121,7 +130,15 @@ def _preferences(user: User | None) -> PreferencesOut:
     stored_sizes = raw.get("page_size")
     sizes = stored_sizes if isinstance(stored_sizes, dict) else {}
     locale = raw.get("locale") if raw.get("locale") in {"hu", "en"} else None
-    return PreferencesOut(page_size={k: v for k, v in sizes.items() if v in {10, 50, 100, 500}}, locale=locale, favourite_rooms=_favourite_rooms(raw.get("favourite_rooms")))  # ruff: ignore[line-too-long]
+    date_format = raw.get("date_format") if raw.get("date_format") in {"ymd", "dmy", "mdy"} else None
+    time_format = raw.get("time_format") if raw.get("time_format") in {"24h", "12h"} else None
+    return PreferencesOut(
+        page_size={k: v for k, v in sizes.items() if v in {10, 50, 100, 500}},
+        locale=locale,
+        date_format=date_format,
+        time_format=time_format,
+        favourite_rooms=_favourite_rooms(raw.get("favourite_rooms")),
+    )
 
 
 class MeOut(BaseModel):  # ruff: ignore[undocumented-public-class]
@@ -487,8 +504,10 @@ async def update_preferences(body: PreferencesPatch, ctx: Ctx = Depends(get_ctx)
     if len(sizes) > MAX_PAGE_SIZE_KEYS:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "too many saved page sizes")
     locale = body.locale if "locale" in body.model_fields_set else current.locale
+    date_format = body.date_format if "date_format" in body.model_fields_set else current.date_format
+    time_format = body.time_format if "time_format" in body.model_fields_set else current.time_format
     favourites = body.favourite_rooms if body.favourite_rooms is not None else current.favourite_rooms
-    updated = PreferencesOut(page_size=sizes, locale=locale, favourite_rooms=favourites)
+    updated = PreferencesOut(page_size=sizes, locale=locale, date_format=date_format, time_format=time_format, favourite_rooms=favourites)  # ruff: ignore[line-too-long]
     # Assign a new dict: in-place changes to a JSON column are not detected.
     user.preferences = {**(user.preferences or {}), **updated.model_dump(mode="json")}
     await ctx.commit()

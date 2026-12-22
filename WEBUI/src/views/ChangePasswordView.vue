@@ -11,6 +11,7 @@ import { reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, errorText } from '../api/client'
 import LangSwitch from '../components/LangSwitch.vue'
+import PasswordInput from '../components/PasswordInput.vue'
 import ThemeSwitch from '../components/ThemeSwitch.vue'
 import { passwordRules } from '../format'
 import { t } from '../i18n'
@@ -63,16 +64,16 @@ async function signOut() {
       <div v-if="error" class="alert err">{{ error }}</div>
       <div class="field">
         <label for="cur">{{ t('pwchange.current') }}</label>
-        <input id="cur" v-model="pw.current" type="password" autocomplete="current-password" required autofocus />
+        <PasswordInput id="cur" v-model="pw.current" autocomplete="current-password" required autofocus />
       </div>
       <div class="field">
         <label for="new">{{ t('pwchange.new') }}</label>
-        <input id="new" v-model="pw.next" type="password" autocomplete="new-password" minlength="8" required />
+        <PasswordInput id="new" v-model="pw.next" autocomplete="new-password" minlength="8" required />
         <span class="muted small">{{ passwordRules() }}</span>
       </div>
       <div class="field">
         <label for="again">{{ t('pwchange.again') }}</label>
-        <input id="again" v-model="pw.again" type="password" autocomplete="new-password" minlength="8" required />
+        <PasswordInput id="again" v-model="pw.again" autocomplete="new-password" minlength="8" required />
       </div>
       <button :disabled="busy">{{ t('pwchange.submit') }}</button>
       <button type="button" class="ghost" @click="signOut">{{ t('common.sign_out') }}</button>

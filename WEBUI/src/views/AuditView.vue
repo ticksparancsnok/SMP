@@ -8,8 +8,9 @@ import { computed, onMounted, reactive, ref, shallowRef, useId, watch } from 'vu
 import { useRoute } from 'vue-router'
 import { api, errorText } from '../api/client'
 import type { AuditEntry, Building } from '../api/types'
+import DateTimeField from '../components/DateTimeField.vue'
 import Pager from '../components/Pager.vue'
-import { fmtStamp, fromLocalInput } from '../format'
+import { fmtDate, fromLocalInput } from '../format'
 import { t } from '../i18n'
 import { usePageSize } from '../paging'
 import { canAnywhere } from '../session'
@@ -107,11 +108,11 @@ onMounted(async () => {
     </div>
     <div class="field">
       <label :for="`${uid}-since`">{{ t('audit.since') }}</label>
-      <input :id="`${uid}-since`" v-model="filters.since" type="datetime-local" />
+      <DateTimeField :id="`${uid}-since`" v-model="filters.since" type="datetime-local" />
     </div>
     <div class="field">
       <label :for="`${uid}-until`">{{ t('audit.until') }}</label>
-      <input :id="`${uid}-until`" v-model="filters.until" type="datetime-local" />
+      <DateTimeField :id="`${uid}-until`" v-model="filters.until" type="datetime-local" />
     </div>
     <button>{{ t('audit.filter') }}</button>
   </form>
@@ -133,7 +134,7 @@ onMounted(async () => {
       </thead>
       <tbody>
         <tr v-for="e in entries" :key="e.id">
-          <td class="small nowrap" :data-label="t('audit.time')">{{ fmtStamp(e.at) }}</td>
+          <td class="small nowrap" :data-label="t('audit.time')">{{ fmtDate(e.at) }}</td>
           <td class="nowrap" :data-label="t('audit.who')">{{ e.actor_name || e.actor_type }}</td>
           <td class="nowrap" :data-label="t('audit.action')">
             <a href="#" class="mono" @click.prevent="(filters.action = e.action), firstPage()">{{ e.action }}</a>
