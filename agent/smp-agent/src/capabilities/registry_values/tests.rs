@@ -208,6 +208,31 @@ fn the_section_takes_values_and_none_takes_them_back() {
 }
 
 #[test]
+fn what_failed_is_tried_again_later_without_a_new_config() {
+    let (reg, dir) = (FakeRegistry::default(), tempfile::tempdir().unwrap());
+    let mut cap = RegistryValues::new(dir.path().to_path_buf(), Box::new(reg.clone()));
+    let on = json!({"items": [{"key": KEY, "name": "A", "type": "dword", "data": 5}]});
+    let due = |cap: &mut RegistryValues| cap.retry.as_mut().unwrap().1 = Instant::now();
+    *reg.fail_writes.lock().unwrap() = true;
+    cap.apply_config(Some(&on));
+    *reg.fail_writes.lock().unwrap() = false;
+    cap.tick();
+    assert_eq!(reg.get(KEY, "A"), None, "not before its time");
+    due(&mut cap);
+    cap.tick();
+    assert_eq!(reg.get(KEY, "A"), Some(Found::Dword(5)));
+    assert!(cap.retry.is_none());
+
+    *reg.fail_writes.lock().unwrap() = true;
+    cap.apply_config(None);
+    *reg.fail_writes.lock().unwrap() = false;
+    due(&mut cap);
+    cap.tick();
+    assert_eq!(reg.get(KEY, "A"), None);
+    assert!(cap.retry.is_none());
+}
+
+#[test]
 fn restore_all_puts_everything_back() {
     let (reg, dir) = (FakeRegistry::default(), tempfile::tempdir().unwrap());
     reg.put(KEY, "A", Found::Str("old".into()));

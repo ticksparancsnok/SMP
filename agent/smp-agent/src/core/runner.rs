@@ -340,6 +340,8 @@ impl Agent {
                         registry.apply(&resp.config);
                         last_config = Some(resp.config.clone());
                         version = Some(resp.config_version);
+                    } else {
+                        registry.tick();
                     }
                     delay = 1;
                 }

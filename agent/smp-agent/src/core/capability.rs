@@ -35,6 +35,10 @@ pub trait Capability: Send {
     /// sends nothing for this capability (it should then stop / stay idle).
     fn apply_config(&mut self, section: Option<&Value>);
 
+    /// Called after every heartbeat whose config is the one already applied: the time to try again what
+    /// failed. Must be quick when there is nothing to do.
+    fn tick(&mut self) {}
+
     /// The server doesn't accept this device (removed, or its identity was reset), so its
     /// answer says nothing about this capability: stop what depends on the server. By
     /// default the same as "no section"; a capability that keeps a saved copy of its
@@ -59,6 +63,13 @@ impl Registry {
     pub fn apply(&mut self, config: &Value) {
         for cap in &mut self.capabilities {
             cap.apply_config(config.get(cap.section()));
+        }
+    }
+
+    /// The config didn't change: capabilities may retry what failed (see `Capability::tick`).
+    pub fn tick(&mut self) {
+        for cap in &mut self.capabilities {
+            cap.tick();
         }
     }
 

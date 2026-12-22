@@ -14,6 +14,7 @@
 //! The decisions are plain Rust over `RegOps`; platform/win/registry_values.rs is the registry.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -161,13 +162,15 @@ fn save(state_dir: &Path, record: &[Entry]) -> anyhow::Result<()> {
 }
 
 /// Make the registry match `desired`: write what is new or changed, put back what is no longer wanted.
-fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) {
+/// False: something failed and is worth another try.
+fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) -> bool {
+    let mut done = true;
     let mut record = match load(state_dir) {
         Ok(r) => r,
         Err(e) => {
             // can't tell what was there before: change nothing
             log::warn!("registry: can't read {RECORD_FILE} ({e:#}); leaving the registry alone");
-            return;
+            return false;
         }
     };
     let mut saved = record.clone();
@@ -197,6 +200,7 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) {
                 Ok(()) => log::info!("registry: put the old value back at {}", label(&e.key, &e.name)),
                 Err(err) => {
                     log::warn!("registry: can't put {} back ({err}); will try again", label(&e.key, &e.name));
+                    done = false;
                     return true;
                 }
             },
@@ -204,6 +208,7 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) {
                 Ok(()) => log::info!("registry: removed {}", label(&e.key, &e.name)),
                 Err(err) => {
                     log::warn!("registry: can't remove {} ({err}); will try again", label(&e.key, &e.name));
+                    done = false;
                     return true;
                 }
             },
@@ -236,7 +241,7 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) {
     if record != saved {
         if let Err(e) = save(state_dir, &record) {
             log::warn!("registry: can't save {RECORD_FILE} ({e:#}); writing nothing");
-            return;
+            return false;
         }
         saved = record.clone();
     }
@@ -249,7 +254,8 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) {
                 }
             }
             Err(err) => {
-                log::warn!("registry: can't write {} ({err})", label(&item.key, &item.name));
+                log::warn!("registry: can't write {} ({err}); will try again", label(&item.key, &item.name));
+                done = false;
                 if new {
                     record.retain(|e| !(same(&e.key, &item.key) && same(&e.name, &item.name)));
                 }
@@ -259,8 +265,10 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) {
     if record != saved {
         if let Err(e) = save(state_dir, &record) {
             log::warn!("registry: can't save {RECORD_FILE} ({e:#})");
+            done = false;
         }
     }
+    done
 }
 
 /// Put everything back and forget it (the uninstall).
@@ -268,14 +276,24 @@ pub fn restore_all(ops: &dyn RegOps, state_dir: &Path) {
     apply(ops, state_dir, &[]);
 }
 
+/// How long to wait before trying again what failed.
+const RETRY: Duration = Duration::from_secs(600);
+
 pub struct RegistryValues {
     ops: Box<dyn RegOps>,
     state_dir: PathBuf,
+    /// The wanted items, when something failed with them, and when to try again.
+    retry: Option<(Vec<Item>, Instant)>,
 }
 
 impl RegistryValues {
     pub fn new(state_dir: PathBuf, ops: Box<dyn RegOps>) -> Self {
-        Self { ops, state_dir }
+        Self { ops, state_dir, retry: None }
+    }
+
+    fn make(&mut self, items: Vec<Item>) {
+        let done = apply(self.ops.as_ref(), &self.state_dir, &items);
+        self.retry = (!done).then(|| (items, Instant::now() + RETRY));
     }
 }
 
@@ -287,11 +305,17 @@ impl Capability for RegistryValues {
 
     fn apply_config(&mut self, section: Option<&Value>) {
         match section {
-            None => apply(self.ops.as_ref(), &self.state_dir, &[]),
+            None => self.make(vec![]),
             Some(s) => match parse(s) {
-                Some(items) => apply(self.ops.as_ref(), &self.state_dir, &items),
+                Some(items) => self.make(items),
                 None => log::warn!("registry: the section has no list of items; ignoring it"),
             },
+        }
+    }
+
+    fn tick(&mut self) {
+        if let Some((items, _)) = self.retry.take_if(|(_, at)| Instant::now() >= *at) {
+            self.make(items);
         }
     }
 
