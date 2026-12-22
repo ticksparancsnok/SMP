@@ -32,11 +32,21 @@ def _normalise_subnets(v: list[str] | None) -> list[str] | None:
 MAX_SUBNETS = 256
 
 
+class RoomLayout(BaseModel):
+    """The prebuilt seating plan of a room (the Monitoring page starts from it): `rows` x `cols` cells, and
+    `positions` maps device id -> (row, col), 0-based."""
+
+    rows: int = Field(4, ge=1, le=20)
+    cols: int = Field(6, ge=1, le=20)
+    positions: dict[uuid.UUID, tuple[int, int]] = {}
+
+
 class RoomIn(BaseModel):
     name: Name
     building_id: uuid.UUID | None = None
     description: FreeText = ""
     subnets: list[str] = Field([], max_length=MAX_SUBNETS)
+    layout: RoomLayout | None = None
 
     v_subnets = field_validator("subnets")(_normalise_subnets)
 
@@ -48,6 +58,7 @@ class RoomUpdate(BaseModel):
     building_id: uuid.UUID | None = None  # null moves the room out of its building
     description: FreeText | None = None
     subnets: list[str] | None = Field(None, max_length=MAX_SUBNETS)
+    layout: RoomLayout | None = None  # null clears the prebuilt seating plan
 
     v_subnets = field_validator("subnets")(_normalise_subnets)
     v_null = field_validator("name", "description", "subnets", mode="before")(not_null)
@@ -60,6 +71,7 @@ class RoomOut(ORMModel):
     building: str  # the building's name, "" if none (read-only: set building_id)
     description: str
     subnets: list[str]
+    layout: RoomLayout | None = None  # the prebuilt seating plan, if any
     device_count: int = 0
 
 
@@ -72,6 +84,7 @@ def _out(room: Room, count: int = 0) -> RoomOut:
         building=b.name if b else "",
         description=room.description,
         subnets=room.subnets,
+        layout=RoomLayout.model_validate(room.layout) if room.layout else None,
         device_count=count,
     )
 
@@ -123,6 +136,29 @@ async def _check_name_free(ctx: Ctx, name: str, building: Building | None, own_i
         )
 
 
+async def _layout_json(ctx: Ctx, room_id: uuid.UUID | None, layout: RoomLayout | None) -> dict | None:
+    """The layout as stored, after checking that its computers are in the room (a new room has none) and sit on
+    distinct cells of the grid."""
+    if layout is None:
+        return None
+    in_room: set[uuid.UUID] = set()
+    if room_id is not None:
+        in_room = set((await ctx.db.execute(select(Device.id).where(Device.org_id == ctx.org_id, Device.room_id == room_id))).scalars())
+    seen: set[tuple[int, int]] = set()
+    for device_id, (r, c) in layout.positions.items():
+        if device_id not in in_room:
+            raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "rooms.bad_layout", "a placed computer isn't in this room")
+        if not (0 <= r < layout.rows and 0 <= c < layout.cols) or (r, c) in seen:
+            raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "rooms.bad_layout", "positions must be distinct cells of the grid")
+        seen.add((r, c))
+    return {"rows": layout.rows, "cols": layout.cols, "positions": {str(k): list(v) for k, v in layout.positions.items()}}
+
+
+def _layout_audit(stored: dict | None) -> dict | None:
+    """What the audit entry says about a layout: its size and how many computers are placed, not the whole plan."""
+    return None if stored is None else {"rows": stored["rows"], "cols": stored["cols"], "placed": len(stored["positions"])}
+
+
 async def _device_count(ctx: Ctx, room_id: uuid.UUID) -> int:
     return (await ctx.db.scalar(select(func.count()).where(Device.room_id == room_id))) or 0
 
@@ -153,10 +189,11 @@ async def create_room(body: RoomIn, ctx: Ctx = Depends(require("core.rooms.write
         _check_subnets(ctx)
     building = await _building(ctx, body.building_id)
     await _check_name_free(ctx, body.name, building)
-    room = Room(org_id=ctx.org_id, building=building, **body.model_dump(exclude={"building_id"}))
+    layout = await _layout_json(ctx, None, body.layout)
+    room = Room(org_id=ctx.org_id, building=building, layout=layout, **body.model_dump(exclude={"building_id", "layout"}))
     ctx.db.add(room)
     await ctx.db.flush()
-    ctx.audit("core.room.create", room, body.model_dump(mode="json"))
+    ctx.audit("core.room.create", room, body.model_dump(mode="json", exclude={"layout"}) | {"layout": _layout_audit(layout)})
     ctx.emit("core.room.created", _event(room))
     await ctx.commit()
     return _out(room)
@@ -178,6 +215,10 @@ async def update_room(
     changes = body.model_dump(exclude_unset=True)
     if "subnets" in changes and changes["subnets"] is None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "subnets cannot be null")
+    stored = None
+    if "layout" in changes:  # checked and stored as JSON; the audit entry gets its size only
+        stored = await _layout_json(ctx, room.id, body.layout)
+        changes["layout"] = _layout_audit(stored)
     subnets_changed = "subnets" in changes and changes["subnets"] != room.subnets
     if subnets_changed:
         _check_subnets(ctx)
@@ -197,8 +238,10 @@ async def update_room(
     elif "name" in changes:
         await _check_name_free(ctx, changes["name"], room.building, own_id=room.id)
     for k, v in changes.items():
-        if k != "building_id":
+        if k not in ("building_id", "layout"):
             setattr(room, k, v)
+    if "layout" in changes:
+        room.layout = stored
     ctx.audit("core.room.update", room, changes, building_ids=audit_buildings)
     ctx.emit("core.room.updated", _event(room))
     if subnets_changed or moved:  # IP -> room mapping changed, or the room's building-level policies

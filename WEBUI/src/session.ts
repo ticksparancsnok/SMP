@@ -75,7 +75,7 @@ let saveTimer: number | undefined
 
 async function flushPreferences(): Promise<void> {
   window.clearTimeout(saveTimer)
-  if (!Object.keys(unsaved.page_size).length && !('locale' in unsaved)) return
+  if (!Object.keys(unsaved.page_size).length && !('locale' in unsaved) && !('favourite_rooms' in unsaved)) return
   const body = unsaved
   unsaved = nothingUnsaved()
   try {
@@ -88,7 +88,7 @@ async function flushPreferences(): Promise<void> {
 
 /** Save some of the signed-in user's UI settings. Applied locally at once; sent after a
  *  short pause, so clicking through options sends one request with the last choice. */
-export function savePreferences(patch: { page_size?: Record<string, 10 | 50 | 100 | 500>; locale?: 'hu' | 'en' }) {
+export function savePreferences(patch: { page_size?: Record<string, 10 | 50 | 100 | 500>; locale?: 'hu' | 'en'; favourite_rooms?: string[] }) {
   const me = session.me
   if (!me || me.kind !== 'user') return // API tokens have no account to store them on
   const page_size = { ...me.preferences.page_size, ...patch.page_size }

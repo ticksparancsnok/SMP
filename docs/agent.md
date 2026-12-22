@@ -925,6 +925,22 @@ deleted on the server) is recorded like a seen guest first, so a profile of it s
 server sends these keys whether or not Monitoring is on for the unit (then in a `classroom` section with
 `"active": false`; an older server sent them only while it was on). Log: `guest profile ... wiped` in agent.log.
 
+## Power actions
+
+Teachers' one-shot actions from the Monitoring page arrive in the `classroom` config section
+(`actions`, only for agents that report the capability; a 1.1.x agent gets none). The agent
+acknowledges an action first and runs it only if the server took the acknowledgement, so a restart
+never repeats. An action older than 2 minutes is dropped by the server.
+
+| Action | What the agent does |
+|---|---|
+| shut down, restart | `InitiateShutdownW`, forced, no grace period |
+| sign out | `WTSLogoffSession` on the session at the screen |
+| open a link | starts the browser as the signed-in user (their token, environment and `winsta0\default`), never as SYSTEM; only `http(s)` links, passed as one argument |
+
+The code: `src/capabilities/power/` (actions, `launch.rs` link rules, tested on Linux) and
+`src/platform/win/power.rs` (the Windows calls).
+
 ## How it works
 
 ```
@@ -1054,6 +1070,8 @@ agent/
                                 tunnel itself (session.rs), the control thread (worker.rs),
                                 embedded wintun.dll on disk (wintun_file.rs), tests (tests.rs)
         guest/                  guest accounts: who to wipe (pending.rs), the worker (mod.rs)
+        power/                  teacher actions: the worker, config, acknowledgement (mod.rs),
+                                link rules + command line (launch.rs)
         domain/                 domain join: config (config.rs), the join data (blob.rs, wiped after use),
                                 plain rules (rules.rs), domainjoin.json (store.rs), the signed requests
                                 (api.rs), the OS trait (backend.rs), the state machine (engine.rs),
@@ -1071,6 +1089,7 @@ agent/
                                 the tunnel's Wintun adapter (tunnel.rs),
                                 the DNS resolver's sockets, adapters and browser policies (dns.rs),
                                 the domain join: offline join, sessions, restart (domain.rs),
+                                shut down, sign out, open a link as the user (power.rs),
                                 registry helpers (registry.rs),
                                 DPAPI, ACLs (mod.rs explains how they fit together)
 ```

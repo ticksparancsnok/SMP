@@ -3,8 +3,9 @@
 # Attribution required in modified versions: see NOTICE
 
 import uuid
+from datetime import datetime
 
-from sqlalchemy import ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import DateTime, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from smp.core.db import Base, OrgScoped, Timestamps, UUIDPk
@@ -26,6 +27,33 @@ class ClassroomLayout(UUIDPk, Timestamps, OrgScoped, Base):
     rows: Mapped[int] = mapped_column(Integer, default=4)
     cols: Mapped[int] = mapped_column(Integer, default=6)
     positions: Mapped[dict] = mapped_column(JSONType, default=dict)
+
+
+class ClassroomSetLayout(UUIDPk, Timestamps, OrgScoped, Base):
+    """The seating plan of several rooms shown together (shared by the teachers who edit them). `key`: the rooms'
+    ids, sorted and joined by ","; the other columns are those of ClassroomLayout."""
+
+    __tablename__ = "classroom_set_layouts"
+    __table_args__ = (UniqueConstraint("org_id", "key"),)
+
+    key: Mapped[str] = mapped_column(String(400))
+    mode: Mapped[str] = mapped_column(String(8), default="auto")
+    rows: Mapped[int] = mapped_column(Integer, default=4)
+    cols: Mapped[int] = mapped_column(Integer, default=6)
+    positions: Mapped[dict] = mapped_column(JSONType, default=dict)
+
+
+class ClassroomAction(UUIDPk, Timestamps, OrgScoped, Base):
+    """A one-shot order for a computer (shut down, restart, sign out, open a link), sent in its heartbeat config until
+    its agent confirms it, or until `expires_at` (a PC that was off doesn't do it hours later)."""
+
+    __tablename__ = "classroom_actions"
+
+    device_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("devices.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(16))
+    payload: Mapped[dict] = mapped_column(JSONType, default=dict)  # open_url: url, browser
+    created_by: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class ClassroomLock(UUIDPk, Timestamps, OrgScoped, Base):

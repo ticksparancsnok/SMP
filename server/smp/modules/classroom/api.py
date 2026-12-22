@@ -8,6 +8,7 @@ Agents:   PUT  /frames                      latest screen of a PC (signed, JPEG 
           GET  /agent/lock-logo             the school's lock screen logo (signed, PNG)
           PUT  /agent/remote/frame          the controlled PC's screen (signed, JPEG body)
           GET  /agent/remote/input          the teacher's input for it (signed, long poll)
+          POST /agent/actions/done          the orders it has taken over (signed JSON; they are deleted)
           POST /agent/screen-state          what the PC's screen really shows: the lock up or not, another
                                             desktop (signed JSON; memory only, shown on the room's PCs)
 Viewers:  GET  /rooms                       rooms the caller may watch
@@ -16,15 +17,18 @@ Viewers:  GET  /rooms                       rooms the caller may watch
           DELETE /rooms/{id}/watch          stop watching
           GET  /devices/{id}/frame          the latest JPEG (thumb | detail)
 Editors:  PUT  /rooms/{id}/layout           auto order or seating-plan grid
+          DELETE /rooms/{id}/layout         back to the room's prebuilt plan (or the default)
+          GET|PUT|DELETE /layouts?rooms=a,b the shared plan of several rooms shown together
 Lockers:  POST /rooms/{id}/lock             lock all / some PCs of a room, with a message
                                             (PCs in a staff session are skipped and counted)
           POST /rooms/{id}/unlock           unlock all / some
+Power:    POST /rooms/{id}/actions          shut down / restart / sign out / open a link on some or all PCs
 Control:  WS   /devices/{id}/remote         remote control of one PC (see remote.py)
 Admins:   GET|POST|DELETE /lock-logo        the school's logo on locked screens (PNG)
           GET  /lock-logo/info              its size and fingerprint, or null
 
 Every viewing session is audited (start, stop or time-out, which PC was enlarged),
-and so is every lock, unlock, logo change and remote control session. A PC with a staff
+and so is every lock, unlock, power action, logo change and remote control session. A PC with a staff
 member logged in (staff_session.py) sends no pictures, can't be locked or controlled.
 """
 
@@ -33,29 +37,44 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import ipaddress
 import json
 import logging
 import struct
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Request, Response, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, Depends, Query, Request, Response, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from smp.core import db
-from smp.core.context import Ctx, require, websocket_ctx
+from smp.core.context import Ctx, get_ctx, require, websocket_ctx
 from smp.core.dashboard import ONLINE_WINDOW
 from smp.core.errors import AppError
 from smp.core.events import Event
 from smp.core.models import AuditLog, Device, Room
 from smp.core.uploads import read_limited
 from smp.modules.agent.api import _json, authenticate_agent
-from smp.modules.classroom import ClassroomSettings, lock_default_text, room_building_ids, screen_params, staff_exemption_enabled
-from smp.modules.classroom.models import ClassroomLayout, ClassroomLock, ClassroomLockLogo
+from smp.modules.classroom import (
+    ACTION_MARKERS,
+    ClassroomSettings,
+    lock_default_text,
+    room_building_ids,
+    screen_params,
+    staff_exemption_enabled,
+)
+from smp.modules.classroom.models import (
+    ClassroomAction,
+    ClassroomLayout,
+    ClassroomLock,
+    ClassroomLockLogo,
+    ClassroomSetLayout,
+)
 from smp.modules.classroom.remote import RemoteFrame, RemoteSession, RemoteSessions, clean_events
 from smp.modules.classroom.staff_session import device_in_staff_session, is_staff
 from smp.modules.classroom.watch import Frame, ScreenStates
@@ -67,6 +86,10 @@ VIEW = "classroom.screens.view"
 EDIT = "classroom.layout.edit"
 LOCK = "classroom.screens.lock"
 CONTROL = "classroom.screens.control"
+POWER = "classroom.power"
+OPEN_URL = "classroom.open_url"
+ACTION_TTL = timedelta(seconds=120)  # a PC that was off doesn't shut down when it starts hours later
+MAX_URL = 2048
 MAX_FRAME_BYTES = 3 * 1024 * 1024
 MAX_LOGO_BYTES = 1024 * 1024  # the web UI shrinks logos to 1024 px before uploading: far less
 MAX_LOGO_SIDE = 2048  # the agent accepts at most this (capabilities/lock/picture.rs)
@@ -184,6 +207,21 @@ async def put_screen_state(request: Request):
     _mod(request).screens.put(device.id, state.lock, state.foreign_desktop)
 
 
+class ActionsDoneIn(BaseModel):
+    ids: list[uuid.UUID] = Field(max_length=50)
+
+
+@router.post("/agent/actions/done", status_code=204, include_in_schema=False)
+async def actions_done(request: Request):
+    """An agent confirms the orders it took over (before doing them, so a restart can't repeat one): they are deleted.
+    Only this PC's own."""
+    device, body = await authenticate_agent(request)
+    done = _json(body, ActionsDoneIn)
+    async with db.sessionmaker()() as s:
+        await s.execute(delete(ClassroomAction).where(ClassroomAction.device_id == device.id, ClassroomAction.id.in_(done.ids)))
+        await s.commit()
+
+
 # --------------------------------------------------------------------------- viewers
 
 
@@ -230,6 +268,9 @@ class ScreenDevice(BaseModel):
     locked: bool = False  # screen lock on (the PC shows it once it gets the config); never for a PC that can't lock
     can_lock: bool = False  # its agent can lock the screen (reports the "lock" capability); others are skipped by a lock
     can_remote: bool = False  # its agent can be remote controlled (reports the "remote" capability)
+    can_power: bool = False  # its agent can shut down and restart ("power" capability)
+    can_logoff: bool = False  # its agent can sign the user out ("logoff" capability)
+    can_open_url: bool = False  # its agent can open a link ("open_url" capability)
     controlled_by: str | None = None  # who controls it right now
     staff_session: bool = False  # a staff member is logged in (online PCs only): no lock, pictures or remote control
     lock_not_applied: bool = False  # locked, but its agent says the lock screen isn't up (online PCs only)
@@ -239,11 +280,14 @@ class ScreenDevice(BaseModel):
 class RoomView(BaseModel):
     id: uuid.UUID
     name: str
-    layout: LayoutModel
+    layout: LayoutModel  # the room's own plan; else the admin's prebuilt one (room_layout); else the default
+    room_layout: LayoutModel | None = None  # the admin's prebuilt plan, if any (what "reset" goes back to)
     devices: list[ScreenDevice]
     can_edit_layout: bool
     can_lock: bool
     can_control: bool
+    can_power: bool  # may shut down, restart and sign out PCs of this room
+    can_open_url: bool  # may open a link on them
     lock_message: str  # the school's suggested lock text (settings), to start the lock dialog with
     lock_default: str  # what locked PCs show without a message (block page language)
     params: dict  # interval_s, thumb_width, ..., enabled
@@ -275,9 +319,13 @@ def _can_lock(d: Device) -> bool:
     return "lock" in (d.agent_capabilities or [])
 
 
+def _online(d: Device) -> bool:
+    return d.last_seen_at is not None and d.last_seen_at >= datetime.now(UTC) - ONLINE_WINDOW
+
+
 def _screen_device(d: Device, locked: set[uuid.UUID], controllers: dict[uuid.UUID, str],
                    staff_exemption: bool = False, screens: ScreenStates | None = None) -> ScreenDevice:
-    online = d.last_seen_at is not None and d.last_seen_at >= datetime.now(UTC) - ONLINE_WINDOW
+    online = _online(d)
     lockable = _can_lock(d)
     is_locked = lockable and d.id in locked
     # What the agent says its screen shows (agents that can tell); only while the PC still reports.
@@ -286,29 +334,42 @@ def _screen_device(d: Device, locked: set[uuid.UUID], controllers: dict[uuid.UUI
     return ScreenDevice(id=d.id, hostname=d.hostname, display_name=d.display_name,
                         user=d.logged_in_user if online else None, online=online, locked=is_locked,
                         can_lock=lockable,
-                        can_remote="remote" in (d.agent_capabilities or []), controlled_by=controllers.get(d.id),
+                        can_remote="remote" in (d.agent_capabilities or []),
+                        can_power="power" in (d.agent_capabilities or []), can_logoff="logoff" in (d.agent_capabilities or []),
+                        can_open_url="open_url" in (d.agent_capabilities or []), controlled_by=controllers.get(d.id),
                         staff_session=online and is_staff(d, staff_exemption),
                         lock_not_applied=is_locked and shown is not None and shown.lock == "not_applied",
                         foreign_desktop=shown is not None and shown.foreign_desktop)
 
 
+def _layout_model(row: ClassroomLayout | ClassroomSetLayout) -> LayoutModel:
+    return LayoutModel(mode=row.mode, rows=row.rows, cols=row.cols, positions={uuid.UUID(k): tuple(v) for k, v in row.positions.items()})
+
+
 @router.get("/rooms/{room_id}", response_model=RoomView)
 async def get_room(room_id: uuid.UUID, ctx: Ctx = Depends(require(VIEW, any_room=True))):
     room = await _room(ctx, room_id)
+    devices = await _devices(ctx, room.id)
     row = (await ctx.db.execute(ctx.select(ClassroomLayout).where(ClassroomLayout.room_id == room.id))).scalar_one_or_none()
-    layout = LayoutModel() if row is None else LayoutModel(mode=row.mode, rows=row.rows, cols=row.cols,
-                                                          positions={uuid.UUID(k): tuple(v) for k, v in row.positions.items()})
+    # The admin's plan, without computers that left the room.
+    in_room = {d.id for d in devices}
+    prebuilt = None if not room.layout else LayoutModel(
+        mode="grid", rows=room.layout["rows"], cols=room.layout["cols"],
+        positions={uuid.UUID(k): tuple(v) for k, v in room.layout["positions"].items() if uuid.UUID(k) in in_room})
+    layout = _layout_model(row) if row is not None else prebuilt or LayoutModel()
     locked = await _locked(ctx, room.id)
     settings = await ctx.settings("classroom")
     assert isinstance(settings, ClassroomSettings)
     return RoomView(
-        id=room.id, name=room.name, layout=layout,
+        id=room.id, name=room.name, layout=layout, room_layout=prebuilt,
         devices=[_screen_device(d, locked, _mod(ctx.request).remote.controllers(), settings.staff_exemption,
                                 _mod(ctx.request).screens)
-                 for d in await _devices(ctx, room.id)],
+                 for d in devices],
         can_edit_layout=ctx.principal.can(EDIT, room.id),
         can_lock=ctx.principal.can(LOCK, room.id),
         can_control=ctx.principal.can(CONTROL, room.id),
+        can_power=ctx.principal.can(POWER, room.id),
+        can_open_url=ctx.principal.can(OPEN_URL, room.id),
         lock_message=settings.lock_message,
         lock_default=await lock_default_text(ctx.db, ctx.org_id),
         params=await screen_params(ctx.db, ctx.org_id, room_id=room.id),
@@ -418,29 +479,121 @@ async def get_frame(device_id: uuid.UUID, request: Request, kind: Literal["thumb
 # --------------------------------------------------------------------------- layout
 
 
-@router.put("/rooms/{room_id}/layout", response_model=LayoutModel)
-async def put_layout(room_id: uuid.UUID, body: LayoutModel, request: Request,
-                     ctx: Ctx = Depends(require(EDIT, any_room=True))):
-    room = await _room(ctx, room_id, EDIT)
-    in_room = {d.id for d in await _devices(ctx, room.id)}
+def _check_layout(body: LayoutModel, allowed: set[uuid.UUID]) -> None:
+    """The placed computers are `allowed` ones, on distinct cells of the grid."""
     seen: set[tuple[int, int]] = set()
     for device_id, (r, c) in body.positions.items():
-        if device_id not in in_room:
+        if device_id not in allowed:
             raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "classroom.bad_layout", "a placed computer isn't in this room")
         if not (0 <= r < body.rows and 0 <= c < body.cols) or (r, c) in seen:
             raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "classroom.bad_layout", "positions must be distinct cells of the grid")
         seen.add((r, c))
+
+
+def _store_layout(row: ClassroomLayout | ClassroomSetLayout, body: LayoutModel) -> None:
+    row.mode, row.rows, row.cols = body.mode, body.rows, body.cols
+    row.positions = {str(k): list(v) for k, v in body.positions.items()}
+
+
+@router.put("/rooms/{room_id}/layout", response_model=LayoutModel)
+async def put_layout(room_id: uuid.UUID, body: LayoutModel, request: Request,
+                     ctx: Ctx = Depends(require(EDIT, any_room=True))):
+    room = await _room(ctx, room_id, EDIT)
+    _check_layout(body, {d.id for d in await _devices(ctx, room.id)})
     row = (await ctx.db.execute(ctx.select(ClassroomLayout).where(ClassroomLayout.room_id == room.id))).scalar_one_or_none()
     if row is None:
         row = ClassroomLayout(org_id=ctx.org_id, room_id=room.id)
         ctx.db.add(row)
-    row.mode, row.rows, row.cols = body.mode, body.rows, body.cols
-    row.positions = {str(k): list(v) for k, v in body.positions.items()}
+    _store_layout(row, body)
     ctx.audit("classroom.layout.update", room, {"mode": body.mode, "rows": body.rows, "cols": body.cols,
                                                 "placed": len(body.positions)})
     await ctx.commit()
     return body
 
+
+@router.delete("/rooms/{room_id}/layout", status_code=204)
+async def reset_layout(room_id: uuid.UUID, ctx: Ctx = Depends(require(EDIT, any_room=True))):
+    """Forget the room's own plan: the admin's prebuilt plan shows again (or the default one)."""
+    room = await _room(ctx, room_id, EDIT)
+    deleted = (await ctx.db.execute(delete(ClassroomLayout).where(ClassroomLayout.org_id == ctx.org_id,
+                                                                  ClassroomLayout.room_id == room.id)
+                                    .returning(ClassroomLayout.id))).first()
+    if deleted is not None:
+        ctx.audit("classroom.layout.reset", room, {})
+        await ctx.commit()
+
+
+# --------------------------------------------------------------------------- layout of several rooms
+
+MAX_SET_ROOMS = 10
+
+
+class SetLayoutView(BaseModel):
+    layout: LayoutModel
+    can_edit: bool  # may edit every one of the rooms
+
+
+async def _set_rooms(ctx: Ctx, rooms: str, perm: str) -> tuple[list[Room], str]:
+    """The rooms of `?rooms=a,b,...` (2 to 10 different ones), each needing `perm`, and the plan's key (their ids,
+    sorted and joined by ",")."""
+    try:
+        ids = [uuid.UUID(i) for i in rooms.split(",")]
+    except ValueError:
+        ids = []
+    if not 2 <= len(ids) <= MAX_SET_ROOMS or len(set(ids)) != len(ids):
+        raise AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "classroom.bad_rooms",
+                       f"name 2 to {MAX_SET_ROOMS} different rooms, as ids separated by commas")
+    return [await _room(ctx, i, perm) for i in ids], ",".join(sorted(str(i) for i in ids))
+
+
+def _buildings(rooms: list[Room]) -> list[uuid.UUID] | None:
+    """The rooms' buildings, whose managers may read the audit entry (None: none of them is in a building)."""
+    return list({r.building_id: None for r in rooms if r.building_id is not None}) or None
+
+
+async def _set_row(ctx: Ctx, key: str) -> ClassroomSetLayout | None:
+    return (await ctx.db.execute(ctx.select(ClassroomSetLayout).where(ClassroomSetLayout.key == key))).scalar_one_or_none()
+
+
+@router.get("/layouts", response_model=SetLayoutView)
+async def get_set_layout(rooms: str = Query(description="2 to 10 room ids, separated by commas"),
+                         ctx: Ctx = Depends(require(VIEW, any_room=True))):
+    """The shared seating plan of several rooms shown together (the default one until someone saves it)."""
+    found, key = await _set_rooms(ctx, rooms, VIEW)
+    row = await _set_row(ctx, key)
+    return SetLayoutView(layout=LayoutModel() if row is None else _layout_model(row),
+                         can_edit=all(ctx.principal.can(EDIT, r.id) for r in found))
+
+
+@router.put("/layouts", response_model=LayoutModel)
+async def put_set_layout(body: LayoutModel, rooms: str = Query(description="2 to 10 room ids, separated by commas"),
+                         ctx: Ctx = Depends(require(EDIT, any_room=True))):
+    found, key = await _set_rooms(ctx, rooms, EDIT)
+    allowed = set((await ctx.db.execute(select(Device.id).where(Device.org_id == ctx.org_id, Device.room_id.in_([r.id for r in found]),
+                                                       Device.agent_id.is_not(None)))).scalars())
+    _check_layout(body, allowed)
+    row = await _set_row(ctx, key)
+    if row is None:
+        row = ClassroomSetLayout(org_id=ctx.org_id, key=key)
+        ctx.db.add(row)
+    _store_layout(row, body)
+    ctx.audit("classroom.layout.update", None, {"rooms": [r.name for r in found], "mode": body.mode, "rows": body.rows,
+                                                "cols": body.cols, "placed": len(body.positions)},
+              target_type="room_set", building_ids=_buildings(found))
+    await ctx.commit()
+    return body
+
+
+@router.delete("/layouts", status_code=204)
+async def reset_set_layout(rooms: str = Query(description="2 to 10 room ids, separated by commas"),
+                           ctx: Ctx = Depends(require(EDIT, any_room=True))):
+    found, key = await _set_rooms(ctx, rooms, EDIT)
+    row = await _set_row(ctx, key)
+    if row is not None:
+        await ctx.db.delete(row)
+        ctx.audit("classroom.layout.reset", None, {"rooms": [r.name for r in found]}, target_type="room_set",
+                  building_ids=_buildings(found))
+        await ctx.commit()
 
 
 # --------------------------------------------------------------------------- screen lock
@@ -530,6 +683,147 @@ async def unlock_screens(room_id: uuid.UUID, body: UnlockIn, request: Request,
     if unlocked:
         await _config_changed(request, ctx.org_id, "screens unlocked")
     return LockOut(locked=sorted(await _locked(ctx, room.id)))
+
+
+# --------------------------------------------------------------------------- power and session actions
+
+
+class ActionIn(BaseModel):
+    kind: Literal["shutdown", "reboot", "logoff", "open_url", "wake"]
+    device_ids: list[uuid.UUID] | None = None  # None: every computer in the room
+    url: str | None = None  # open_url only: an http(s) link
+    browser: Literal["default", "edge", "chrome", "firefox"] = "default"  # open_url only
+
+
+class ActionOut(BaseModel):
+    sent: int  # computers that were told
+    offline: int = 0  # asked for, but not told: not online now (an order is no use to a PC that is off)
+    unsupported: int = 0  # asked for, but not told: their agent can't do it (too old, or not reported yet)
+    skipped: int = 0  # asked for, but not told: a staff member is logged in at them
+    already_on: int = 0  # wake only: the PC is online already
+    no_relay: int = 0  # wake only: no online PC on its network can send the packet (`sent` counts the woken ones)
+
+
+def _bad_url(why: str) -> AppError:
+    return AppError(status.HTTP_422_UNPROCESSABLE_CONTENT, "classroom.bad_url", f"the link {why}", max_length=MAX_URL)
+
+
+def _checked_url(body: ActionIn) -> str | None:
+    """open_url needs an http(s) link without spaces, control characters or quotes (it is handed to a browser on the
+    student's PC); the other kinds take none."""
+    if body.kind != "open_url":
+        if body.url is not None:
+            raise _bad_url("is only for opening a link")
+        return None
+    url = (body.url or "").strip()
+    if not url:
+        raise _bad_url("is missing")
+    if len(url) > MAX_URL or any(c.isspace() or not c.isprintable() or c in "\"'`\\" for c in url):  # \ as the agent: it would escape the closing quote
+        raise _bad_url(f"must be at most {MAX_URL} characters without spaces, control characters, quotes or backslashes")
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:  # e.g. an unclosed [ of an IPv6 address
+        raise _bad_url("is not a valid address") from None
+    if parts.scheme not in ("http", "https") or not host:
+        raise _bad_url("must start with http:// or https://")
+    return url
+
+
+async def _action_ctx(ctx: Ctx = Depends(get_ctx)) -> Ctx:
+    """Whoever may power or open links in some room; which of them (and which room) is checked per request."""
+    if not any(ctx.principal.can_anywhere(p) for p in (POWER, OPEN_URL)):
+        raise AppError(status.HTTP_403_FORBIDDEN, "permission.missing", f"missing permission {POWER}", permission=POWER)
+    return ctx
+
+
+WAKE_RELAYS = 2  # online PCs per network that send the packets (one may be off or busy)
+WAKE_MACS = 200  # per order
+
+
+def _v4(text: str | None) -> ipaddress.IPv4Address | None:
+    try:
+        ip = ipaddress.ip_address(text or "")
+    except ValueError:
+        return None
+    return ip if isinstance(ip, ipaddress.IPv4Address) else None
+
+
+async def _wake(ctx: Ctx, request: Request, room: Room, chosen: list[Device], exemption: bool) -> ActionOut:
+    """Wake-on-LAN: the PC is off, so the order goes to online PCs on its network (the room's subnets, else the PC's
+    /24) that report "wol"; they broadcast the magic packet. Same-room PCs first, at most WAKE_RELAYS per network."""
+    on = [d for d in chosen if _online(d)]
+    off = [d for d in chosen if not _online(d)]
+    candidates = [d for d in off if d.mac]
+    room_nets = [n for n in (ipaddress.ip_network(s, strict=False) for s in room.subnets) if n.version == 4]
+    groups: dict[tuple[str, ...], list[Device]] = {}  # network(s) -> the PCs to wake there
+    for d in candidates:
+        ip = _v4(d.last_ip)
+        nets = tuple(str(n) for n in room_nets) or ((str(ipaddress.ip_network(f"{ip}/24", strict=False)),) if ip else ())
+        groups.setdefault(nets, []).append(d)
+    pool = [d for d in (await ctx.db.execute(ctx.select(Device).where(Device.agent_id.is_not(None), Device.last_ip.is_not(None)))).scalars()
+            if "wol" in (d.agent_capabilities or []) and _online(d) and not is_staff(d, exemption)]
+    pool.sort(key=lambda d: (d.room_id != room.id, d.hostname))
+    orders: dict[uuid.UUID, tuple[Device, list[str]]] = {}  # relay -> MACs
+    woken: list[Device] = []
+    for nets, pcs in groups.items():
+        found = [d for d in pool if (ip := _v4(d.last_ip)) is not None and any(ip in ipaddress.ip_network(n) for n in nets)]
+        if not found:
+            continue
+        woken += pcs
+        for relay in found[:WAKE_RELAYS]:
+            orders.setdefault(relay.id, (relay, []))[1].extend(d.mac for d in pcs if d.mac)
+    out = ActionOut(sent=len(woken), unsupported=len(off) - len(candidates), already_on=len(on),
+                    no_relay=len(candidates) - len(woken))
+    now = datetime.now(UTC)
+    await ctx.db.execute(delete(ClassroomAction).where(ClassroomAction.expires_at < now))
+    for relay, macs in orders.values():
+        for i in range(0, len(macs), WAKE_MACS):
+            ctx.db.add(ClassroomAction(org_id=ctx.org_id, device_id=relay.id, kind="wake", created_by=ctx.principal.id,
+                                       payload={"macs": macs[i:i + WAKE_MACS]}, expires_at=now + ACTION_TTL))
+    if chosen:
+        extra = {k: v for k, v in (("already_on", out.already_on), ("unsupported", out.unsupported), ("no_relay", out.no_relay)) if v}
+        ctx.audit("classroom.action.wake", room, _lock_details(woken, relays=[r.hostname for r, _ in orders.values()][:100], **extra))
+    await ctx.commit()
+    if orders:
+        await _config_changed(request, ctx.org_id, "action sent")
+    return out
+
+
+@router.post("/rooms/{room_id}/actions", response_model=ActionOut)
+async def run_action(room_id: uuid.UUID, body: ActionIn, request: Request, ctx: Ctx = Depends(_action_ctx)):
+    """Shut down, restart or sign out the room's computers (or `device_ids`), open a link on them, or wake them (`wake`: the
+    ones that are off and have a MAC; online PCs on their network send the packet, see `_wake`). One-shot: the
+    order waits two minutes for the PC's agent, then is dropped. Only online computers whose agent can do it are told;
+    the others are counted (`offline`, `unsupported`, and `skipped` for a staff member logged in), and written
+    in the audit entry with the signed-in users."""
+    perm = OPEN_URL if body.kind == "open_url" else POWER
+    ctx.check(perm, room_id)  # before the lookup: a 404 must not tell a stranger which rooms exist
+    room = await _room(ctx, room_id, perm)
+    url = _checked_url(body)
+    chosen = _chosen(await _devices(ctx, room.id), body.device_ids)
+    exemption = await staff_exemption_enabled(ctx.db, ctx.org_id)
+    if body.kind == "wake":
+        return await _wake(ctx, request, room, chosen, exemption)
+    able = [d for d in chosen if ACTION_MARKERS[body.kind] in (d.agent_capabilities or [])]
+    online = [d for d in able if _online(d)]
+    targets = [d for d in online if not is_staff(d, exemption)]
+    out = ActionOut(sent=len(targets), offline=len(able) - len(online), unsupported=len(chosen) - len(able),
+                    skipped=len(online) - len(targets))
+    now = datetime.now(UTC)
+    await ctx.db.execute(delete(ClassroomAction).where(ClassroomAction.expires_at < now))  # orders nobody took
+    ctx.db.add_all(ClassroomAction(org_id=ctx.org_id, device_id=d.id, kind=body.kind, created_by=ctx.principal.id,
+                                   payload={"url": url, "browser": body.browser} if url else {}, expires_at=now + ACTION_TTL)
+                   for d in targets)
+    if chosen:
+        extra = {k: v for k, v in (("offline", out.offline), ("unsupported", out.unsupported)) if v}
+        ctx.audit(f"classroom.action.{body.kind}", room, _lock_details(
+            targets, out.skipped, users=[d.logged_in_user for d in targets if d.logged_in_user][:100],
+            **({"url": url} if url else {}), **extra))
+    await ctx.commit()
+    if targets:
+        await _config_changed(request, ctx.org_id, "action sent")
+    return out
 
 
 # --------------------------------------------------------------------------- lock screen logo

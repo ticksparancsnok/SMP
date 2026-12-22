@@ -5,6 +5,8 @@
 """Server-side paging of the DNS blocklist, target names on policy assignments, and
 per-user UI preferences (rows per page)."""
 
+import uuid
+
 from tests.conftest import login_as
 
 # --------------------------------------------------------------------------- DNS blocklist paging
@@ -98,14 +100,14 @@ async def test_assignments_carry_target_names_the_caller_may_read(app, admin):
 
 
 async def test_page_sizes_are_saved_per_user(app, admin):
-    assert (await admin.get("/api/v1/auth/me")).json()["preferences"] == {"page_size": {}, "locale": None}
+    assert (await admin.get("/api/v1/auth/me")).json()["preferences"] == {"page_size": {}, "locale": None, "favourite_rooms": []}
 
     r = await admin.patch("/api/v1/auth/preferences", json={"page_size": {"dns.blocklist": 500, "users": 10}})
     assert r.status_code == 200, r.text
-    assert r.json() == {"page_size": {"dns.blocklist": 500, "users": 10}, "locale": None}
+    assert r.json() == {"page_size": {"dns.blocklist": 500, "users": 10}, "locale": None, "favourite_rooms": []}
     # merged, and null forgets one list's choice
     r = await admin.patch("/api/v1/auth/preferences", json={"page_size": {"users": None, "audit": 100}})
-    assert r.json() == {"page_size": {"dns.blocklist": 500, "audit": 100}, "locale": None}
+    assert r.json() == {"page_size": {"dns.blocklist": 500, "audit": 100}, "locale": None, "favourite_rooms": []}
     assert (await admin.get("/api/v1/auth/me")).json()["preferences"]["page_size"] == {"dns.blocklist": 500, "audit": 100}
 
     # only the sizes the UI offers, sane keys, nothing else
@@ -120,7 +122,7 @@ async def test_page_sizes_are_saved_per_user(app, admin):
 
     # another user's preferences are their own
     async with login_as(app, admin, "pref.teacher", [{"role": "teacher"}]) as t:
-        assert (await t.get("/api/v1/auth/me")).json()["preferences"] == {"page_size": {}, "locale": None}
+        assert (await t.get("/api/v1/auth/me")).json()["preferences"] == {"page_size": {}, "locale": None, "favourite_rooms": []}
         assert (await t.patch("/api/v1/auth/preferences", json={"page_size": {"users": 100}})).status_code == 200
     assert (await admin.get("/api/v1/auth/me")).json()["preferences"]["page_size"] == {"dns.blocklist": 500, "audit": 100}
 
@@ -137,18 +139,44 @@ async def test_preferences_total_is_capped(admin):
 
 async def test_language_is_saved_on_the_account(admin):
     r = await admin.patch("/api/v1/auth/preferences", json={"locale": "en", "page_size": {"users": 100}})
-    assert r.json() == {"page_size": {"users": 100}, "locale": "en"}
+    assert r.json() == {"page_size": {"users": 100}, "locale": "en", "favourite_rooms": []}
     # fields that are not sent stay as they were
     assert (await admin.patch("/api/v1/auth/preferences", json={"page_size": {"audit": 10}})).json()["locale"] == "en"
     assert (await admin.patch("/api/v1/auth/preferences", json={"locale": "hu"})).json() == {
         "page_size": {"users": 100, "audit": 10},
         "locale": "hu",
+        "favourite_rooms": [],
     }
     assert (await admin.get("/api/v1/auth/me")).json()["preferences"]["locale"] == "hu"
     # null forgets it; only the UI's languages
     assert (await admin.patch("/api/v1/auth/preferences", json={"locale": None})).json()["locale"] is None
     for bad in ("de", "HU", "", 1):
         assert (await admin.patch("/api/v1/auth/preferences", json={"locale": bad})).status_code == 422, bad
+
+
+async def test_favourite_rooms_are_saved_on_the_account(admin):
+    a, b = str(uuid.uuid4()), str(uuid.uuid4())
+    r = await admin.patch("/api/v1/auth/preferences", json={"favourite_rooms": [b, a]})
+    assert r.json()["favourite_rooms"] == [b, a]  # the order is the user's
+    # fields that are not sent (or null) leave it alone, and it leaves the others alone
+    assert (await admin.patch("/api/v1/auth/preferences", json={"locale": "en"})).json()["favourite_rooms"] == [b, a]
+    assert (await admin.patch("/api/v1/auth/preferences", json={"favourite_rooms": None})).json()["favourite_rooms"] == [b, a]
+    assert (await admin.get("/api/v1/auth/me")).json()["preferences"]["favourite_rooms"] == [b, a]
+    assert (await admin.patch("/api/v1/auth/preferences", json={"favourite_rooms": []})).json()["favourite_rooms"] == []
+    # ids only, at most 50
+    assert (await admin.patch("/api/v1/auth/preferences", json={"favourite_rooms": ["nope"]})).status_code == 422
+    assert (await admin.patch("/api/v1/auth/preferences", json={"favourite_rooms": [str(uuid.uuid4()) for _ in range(51)]})).status_code == 422
+    # a stored value that is no id is dropped rather than failing /auth/me
+    from sqlalchemy import select
+
+    from smp.core import db
+    from smp.core.models import User
+
+    async with db.sessionmaker()() as s:
+        user = (await s.execute(select(User).where(User.username == "admin"))).scalar_one()
+        user.preferences = {"favourite_rooms": [a, "junk", 5, None]}
+        await s.commit()
+    assert (await admin.get("/api/v1/auth/me")).json()["preferences"]["favourite_rooms"] == [a]
 
 
 async def test_language_can_be_saved_before_the_forced_password_change(app, admin):

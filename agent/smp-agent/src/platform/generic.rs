@@ -238,3 +238,24 @@ pub fn user_files() -> Box<dyn crate::capabilities::files::sync::UserSide> {
     }
     Box::new(NoUser)
 }
+
+/// No shutting down, signing out or opening links on someone's desktop here: the actions
+/// (capabilities/power) are only logged.
+pub fn power_backend() -> Box<dyn crate::capabilities::power::PowerBackend> {
+    struct NotHere;
+    impl crate::capabilities::power::PowerBackend for NotHere {
+        fn shutdown(&self, restart: bool) -> Result<()> {
+            log::info!("power: {} is not supported here", if restart { "restart" } else { "shut down" });
+            Ok(())
+        }
+        fn logoff(&self) -> Result<()> {
+            log::info!("power: sign out is not supported here");
+            Ok(())
+        }
+        fn open_url(&self, _url: &str, _browser: crate::capabilities::power::Browser) -> Result<()> {
+            log::info!("power: opening a link is not supported here");
+            Ok(())
+        }
+    }
+    Box::new(NotHere)
+}

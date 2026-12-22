@@ -331,6 +331,17 @@ details summary {
   filter: brightness(1.1);
   background: var(--bg-card);
 }
+/* a menu among small ghost buttons (the Monitoring toolbar): looks like them, and like them fills a phone's row */
+.menu.small > summary {
+  padding: 5px 9px;
+  font-size: 13px;
+  color: var(--text);
+}
+@media (width<=480px) {
+  .toolbar > .menu.small {
+    flex: 1 1 100%;
+  }
+}
 .menu-items {
   position: absolute;
   right: 0;
