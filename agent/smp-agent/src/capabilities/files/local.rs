@@ -349,7 +349,8 @@ mod tests {
         fs::write(root.join("notes/a.txt"), b"hello").unwrap();
         fs::write(root.join("big.bin"), vec![0u8; 11]).unwrap();
         fs::write(root.join("~$a.docx"), b"lock").unwrap();
-        fs::write(root.join("bad."), b"x").ok(); // Windows can't even create it
+        #[cfg(not(windows))] // Windows drops the dot: it would be a good file named "bad"
+        fs::write(root.join("bad."), b"x").unwrap();
         fs::create_dir_all(root.join(WORK_DIR)).unwrap();
         fs::write(root.join(WORK_DIR).join("x.part"), b"partial").unwrap();
         let s = scan(root, 10, 10).unwrap();
