@@ -316,18 +316,19 @@ done
 for g in SMP-Admins SMP-UnitManagers; do dc_exec samba-tool group add "$g" --groupou="OU=Roles,OU=SMP" >/dev/null; done
 ok "OUs and role groups made, as the directory sync would"
 
-# request ID JSON: written as the server writes it (a dot file, then renamed)
+# request ID JSON [CONTAINER]: written as the server writes it (a dot file, then renamed); CONTAINER is the one whose
+# /dc-jobs queue it goes to (default: the DC)
 request() {
-    dc_exec python3 -I -c 'import os, sys
+    docker exec -i "${3:-$dc}" python3 -I -c 'import os, sys
 d = "/dc-jobs/requests/"
 open(d + "." + sys.argv[1], "w").write(sys.argv[2])
 os.rename(d + "." + sys.argv[1], d + sys.argv[1] + ".json")' "$1" "$2"
 }
-result() {  # result ID: waits for the answer, prints ok, dn, sid prefix, whether a savefile came, error
-    local i
+result() {  # result ID [CONTAINER]: waits for the answer, prints ok, dn, sid prefix, whether a savefile came, error
+    local i c=${2:-$dc}
     for i in $(seq 60); do
-        if dc_exec test -f "/dc-jobs/results/$1.json" 2>/dev/null; then
-            dc_exec python3 -I -c 'import json, sys
+        if docker exec -i "$c" test -f "/dc-jobs/results/$1.json" 2>/dev/null; then
+            docker exec -i "$c" python3 -I -c 'import json, sys
 r = json.load(open("/dc-jobs/results/" + sys.argv[1] + ".json"))
 print(r["ok"], r.get("dn"), r.get("sid", "")[:9], len(r.get("savefile_b64", "")) > 100, r.get("error"))' "$1"
             return
@@ -367,8 +368,8 @@ expect_eq "reuse with the account's own SID gets a new offline-join file" \
 # Without a SID the server knows, an existing account is only reset for the device the DC made it for
 # (its id, "owner", is in the account's adminDescription): a PC renamed to the name of a leftover account
 # (a retired PC's, one made by hand, or one made before the tags) gets nothing.
-field() {  # field ID KEY: one key of a result already waited for
-    dc_exec python3 -I -c 'import json, sys
+field() {  # field ID KEY [CONTAINER]: one key of a result already waited for
+    docker exec -i "${3:-$dc}" python3 -I -c 'import json, sys
 print(json.load(open("/dc-jobs/results/" + sys.argv[1] + ".json")).get(sys.argv[2]))' "$1" "$2"
 }
 tag_of() { dc_exec samba-tool computer show "$1" --attributes=adminDescription 2>/dev/null | sed -n 's/^adminDescription: //p'; }
@@ -465,6 +466,108 @@ dc_exec sh -c 'rm -f /dc-jobs/settings/gpo.json && mkfifo /dc-jobs/settings/gpo.
 expect_eq "a FIFO as the server's settings file is not read" "$(timeout 20 docker exec "$dc" python3 -I /smp/gpo.py sig 2>&1)" none
 expect_ok "...and settle does not wait for it" timeout 120 docker exec "$dc" python3 -I /smp/gpo.py settle "$domain"
 dc_exec rm -f /dc-jobs/settings/gpo.json
+
+# ------------------------------------------------------------------ the external-DC helper against this DC
+
+section "joining against an external DC (serve-external, as docker-compose.ext-join.yml runs it)"
+# This DC stands in for a school's own: the helper is a second container of the same image that knows only the bind
+# account smp-ext (a plain user with the rights of docs/domain-controller.md on one OU, never an admin), LDAPS with
+# the published CA, and Kerberos. It binds over the network like the real one.
+ext_ou="OU=SMP Ext Computers,$base_dn"
+ext_pw='Ext-Bind-Pw-91x7'
+dc_exec samba-tool ou create "$ext_ou" >/dev/null
+dc_exec samba-tool user create smp-ext "$ext_pw" >/dev/null
+dc_exec samba-tool user setexpiry smp-ext --noexpiry >/dev/null
+ext_sid=$(dc_exec samba-tool user show smp-ext --attributes=objectSid 2>/dev/null | sed -n 's/^objectSid: //p')
+cc=bf967a86-0de6-11d0-a285-00aa003049e2   # the computer class
+# The rights of the documented snippet, in SDDL (one call with all seven ACEs; dsacl set only adds).
+expect_ok "smp-ext is delegated the documented rights on the OU" dc_exec samba-tool dsacl set --objectdn="$ext_ou" --sddl="\
+(OA;CI;CCDC;$cc;;$ext_sid)\
+(OA;CIIO;CR;00299570-246d-11d0-a768-00aa006e0529;$cc;$ext_sid)\
+(OA;CIIO;SW;72e39547-7b18-11d1-adef-00c04fd8d5cd;$cc;$ext_sid)\
+(OA;CIIO;SW;f3a64788-5306-11d1-a9c5-0000f80367c1;$cc;$ext_sid)\
+(OA;CIIO;WP;bf967a68-0de6-11d0-a285-00aa003049e2;$cc;$ext_sid)\
+(OA;CIIO;WP;bf967950-0de6-11d0-a285-00aa003049e2;$cc;$ext_sid)\
+(OA;CIIO;WP;bf967919-0de6-11d0-a285-00aa003049e2;$cc;$ext_sid)"
+
+dc_real_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$run\").IPAddress}}" "$dc")
+ext=$run-ext
+mkdir "$work/ext_dc"
+printf '%s' "$ext_pw" >"$work/ext_dc/bind_password"
+dc_exec cat /dc-share/ca.pem >"$work/ext_dc/ca.pem"
+chmod 755 "$work/ext_dc"
+chmod 644 "$work/ext_dc"/*
+
+ext_run() {  # ext_run NAME DC_IP: the helper as docker-compose.ext-join.yml runs it, against DC_IP
+    docker run -d --name "$1" --label "$label" --network "$run" --init --read-only --tmpfs /run/smp:mode=0700 \
+        --security-opt no-new-privileges:true --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+        --add-host "dc.$domain:$2" -v "$(volume "$1-jobs"):/dc-jobs" -v "$work/ext_dc:/run/ext_dc:ro" \
+        -e "SMP_AD_DOMAIN=$domain" -e "SMP_DC_IP=$2" -e "SMP_EXT_DC_TLS_NAME=dc.$domain" \
+        -e SMP_EXT_DC_CA_FILE=/run/ext_dc/ca.pem -e "SMP_EXT_DC_BIND_USER=smp-ext@$domain" \
+        -e SMP_EXT_DC_BIND_PASSWORD_FILE=/run/ext_dc/bind_password -e "SMP_EXT_DC_COMPUTERS_OU=$ext_ou" \
+        -e SMP_DC_JOBS_DIR=/dc-jobs --entrypoint /smp/dc-jobs.py "$image" serve-external >/dev/null
+}
+ext_info_written() { grep -q 'ext-info.json written' <<<"$(docker logs --since "${1:-1970-01-01T00:00:00Z}" "$ext" 2>&1)"; }
+ext_run "$ext" "$dc_real_ip"
+if until_ok 40 3 ext_info_written; then ok "the helper reads the NetBIOS name over LDAPS and Kerberos"; else
+    bad "the helper reads the NetBIOS name over LDAPS and Kerberos" "$(docker logs "$ext" 2>&1)"; fi
+expect_contains "ext-info.json names the domain's NetBIOS name and the OU" "$(docker exec "$ext" cat /dc-jobs/ext-info.json)" \
+    "\"netbios\": \"$netbios\"" "\"computers_ou\": \"$ext_ou\""
+expect_contains "the log says the bind account is not in Protected Users" "$(docker logs "$ext" 2>&1)" \
+    "the bind account is not in Protected Users"
+expect_lacks "no password in the log" "$(docker logs "$ext" 2>&1)" "$ext_pw"
+
+ext_join() {  # ext_join NAME OU REUSE OWNER [CONTAINER]: one request (its id goes to $work/last-id); prints the short result
+    local id
+    id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    printf '%s' "$id" >"$work/last-id"
+    request "$id" "{\"machine_name\": \"$1\", \"ou_dn\": \"$2\", \"reuse\": $3, \"owner\": \"$4\"}" "${5:-$ext}"
+    result "$id" "${5:-$ext}"
+}
+xdev1=aaaaaaaa-1111-4222-8333-444444444444
+xdev2=bbbbbbbb-1111-4222-8333-444444444444
+expect_eq "a join in the OU gets the offline-join file" "$(ext_join EXTPC01 "$ext_ou" false "$xdev1")" \
+    "True CN=EXTPC01,$ext_ou S-1-5-21- True None"
+expect_eq "...the account is tagged with the device's id" "$(tag_of EXTPC01)" "smp-device:$xdev1"
+before_pwd=$(pwd_set EXTPC01)
+expect_eq "reuse by the same device (its tag is the proof) gets the file" "$(ext_join EXTPC01 "$ext_ou" true "$xdev1")" \
+    "True CN=EXTPC01,$ext_ou S-1-5-21- True None"
+expect_lacks "...and a new password" "$(pwd_set EXTPC01)" "$before_pwd"
+before_pwd=$(pwd_set EXTPC01)
+expect_contains "the same name for another device is refused" "$(ext_join EXTPC01 "$ext_ou" true "$xdev2")" "False None  False"
+expect_eq "...as name_taken" "$(field "$(cat "$work/last-id")" code "$ext")" name_taken
+expect_eq "...and its password is left alone" "$(pwd_set EXTPC01)" "$before_pwd"
+expect_contains "a request outside the OU is refused" "$(ext_join EXTPC02 "CN=Computers,$base_dn" false "$xdev1")" \
+    "False None  False"
+expect_eq "...and no account is made for it" "$(dc_exec samba-tool computer show EXTPC02 >/dev/null 2>&1 && echo made || echo none)" none
+dc_exec samba-tool computer create EXTHAND >/dev/null   # made by hand, in CN=Computers
+expect_contains "an account of that name outside the OU is not touched" "$(ext_join EXTHAND "$ext_ou" true "$xdev1")" \
+    "already exists outside $ext_ou"
+
+# The bind account's password file is read again for every job: a wrong one is refused, the right one works at once.
+printf '%s' 'Wrong-Bind-Pw-1' >"$work/ext_dc/bind_password"
+expect_contains "a wrong password in the file: the bind account was refused" "$(ext_join EXTPC02 "$ext_ou" false "$xdev1")" \
+    "the bind account was refused"
+printf '%s' "$ext_pw" >"$work/ext_dc/bind_password"
+expect_eq "...and the right one works again without a restart (rotation)" "$(ext_join EXTPC02 "$ext_ou" false "$xdev1")" \
+    "True CN=EXTPC02,$ext_ou S-1-5-21- True None"
+
+# An address nothing answers on: the request is answered with the reason, not left waiting.
+ext_run "$ext-down" 10.254.254.254
+expect_contains "a domain controller that cannot be reached is said so" \
+    "$(ext_join EXTPC03 "$ext_ou" false "$xdev1" "$ext-down")" "cannot be reached"
+
+# A member of Protected Users: the warning goes away (after a restart: it is logged once per change) and joins still work.
+dc_exec samba-tool group addmembers "Protected Users" smp-ext >/dev/null
+since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+docker restart "$ext" >/dev/null
+if until_ok 40 3 ext_info_written "$since"; then ok "the helper starts again and reads the NetBIOS name"; else
+    bad "the helper starts again and reads the NetBIOS name" "$(docker logs --since "$since" "$ext" 2>&1)"; fi
+expect_lacks "as a member of Protected Users: no warning, no failed check" "$(docker logs --since "$since" "$ext" 2>&1)" \
+    "Protected Users"
+expect_eq "...and a reuse join still works" "$(ext_join EXTPC01 "$ext_ou" true "$xdev1")" \
+    "True CN=EXTPC01,$ext_ou S-1-5-21- True None"
+docker rm -f "$ext" "$ext-down" >/dev/null
 
 # ------------------------------------------------------------------ backup and restore
 

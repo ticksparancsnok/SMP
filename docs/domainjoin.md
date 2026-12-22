@@ -95,11 +95,15 @@ The reverse of a join. There is one mechanism and three triggers (`docs/architec
 
 ## An external domain controller
 
-**Built, but not yet tested against a real Windows DC.** By default SMP does not join PCs to a school's own (external) DC: its admins join them by hand, and the Domain card is locked. A school can opt in at install time ("Let SMP join PCs to this domain?", `SMP_EXT_DC_JOIN=on`, `SMP_EXT_DC_COMPUTERS_OU`; setup, delegation snippet, ports and rotation: `docs/domain-controller.md`, "Joining PCs to the external domain"). Then everything on this page works as with SMP's own DC (the states, the restart rules, leaving, retire, repair of the trust, the agents unchanged), with these differences:
+**Built and tested against a Samba DC, not yet against a Windows DC.** By default SMP does not join PCs to a school's own (external) DC: its admins join them by hand, and the Domain card is locked. A school can opt in at install time ("Let SMP join PCs to this domain?", `SMP_EXT_DC_JOIN=on`, `SMP_EXT_DC_COMPUTERS_OU`; setup, delegation snippet, ports and rotation: `docs/domain-controller.md`, "Joining PCs to the external domain"). Then everything on this page works as with SMP's own DC (the states, the restart rules, leaving, retire, repair of the trust, the agents unchanged), with these differences:
 
 - A small helper container `ext-join` answers the queue instead of `samba-dc` and builds the blob with Samba's `net` against the school's DC, as the same bind account the directory sync reads with. That account needs delegated rights on the one OU; the OU is flat (SMP creates no OUs there).
-- **PCs joined by hand are never adopted.** An account of the same name outside the OU, or one SMP did not create, shows "name taken": delete it in AD and retry. The Domain join policy must not target PCs that are already joined by hand.
+- **PCs joined by hand are never adopted, and never unjoined.** An account of the same name outside the OU, or one SMP did not create, shows "name taken": delete it in AD and retry. A PC in the domain for which SMP never delivered a join file (joined by hand, or its device row was deleted and enrolled again) stays `joined`:
+  - Domain off, retire and the leave step of a delete skip it; Devices shows "Not joined by SMP (external domain controller)".
+  - **Repair trust** answers 409 `domainjoin.not_repairable`; the Modules page does not count it in `will_leave`.
+  - Exception: uninstalling a 1.1.x agent by hand on that PC still makes it leave (the agent does it).
 - **Retire and delete leave the computer account enabled** in AD (the PC itself leaves the domain without credentials). The AD admin disables or deletes it. SMP's sync is read-only there, so it does not do it as it does for its own DC.
+- The helper logs once if the bind account is not in Protected Users (`docker compose logs ext-join`; `docs/domain-controller.md`, Troubleshooting). Joins still work.
 - A wrong or expired bind password, a DC that cannot be reached or a clock more than 5 minutes off (Kerberos) shows as "Waiting for the domain controller" on the Devices page, with the reason.
 
 ## Windows Home, names, other domains
@@ -132,7 +136,7 @@ The join results hold machine passwords, so the queue between `server` and `samb
 - **Trust repair** is a leave and a rejoin (see "Repair trust" above): the PC is out of the domain between its two restarts, and a PC whose agent is too old to leave (no `domain_leave`) cannot be repaired; re-join it by hand.
 - **Agents that haven't reported yet.** A PC is skipped until its agent's first heartbeat reports the `domain` capability (every 1.1.x agent has it).
 - One domain per school; joining is for approved PCs that have an agent.
-- SMP removes a PC from the domain only on a Domain-off or a retire (local unjoin, the account stays) and on a Delete or an uninstall of the agent (the account is deleted once the PC has left), never renames a PC and never touches a PC that is already in another domain.
+- SMP removes a PC from the domain only on a Domain-off or a retire (local unjoin, the account stays) and on a Delete or an uninstall of the agent (the account is deleted once the PC has left), never renames a PC and never touches a PC that is already in another domain. With an external DC it never removes a PC it did not join itself.
 - The reason text of a failure is English (it comes from the DC or the agent).
 
 ## Troubleshooting

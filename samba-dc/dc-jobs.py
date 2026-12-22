@@ -843,6 +843,37 @@ def read_netbios(samdb, domain):
     return pick_netbios([(str(r), str(m["nETBIOSName"][0])) for m in res if "dnsRoot" in m for r in m["dnsRoot"]], domain)
 
 
+def in_protected_users(account_sid, group_sids):
+    """True when one of GROUP_SIDS (strings) is <domain SID of the account>-525 (Protected Users). By SID: the group's
+    name is localized on non-English Windows."""
+    want = account_sid.rsplit("-", 1)[0] + "-525"
+    return any(g == want for g in group_sids)
+
+
+def check_protected_users(samdb, state):
+    """Log once per change when the bind account is not in Protected Users (or cannot be checked). Never raises."""
+    try:
+        import ldb
+        from samba.dcerpc import security
+        from samba.ndr import ndr_unpack
+
+        flt = "(&(objectClass=user)(sAMAccountName={}))".format(ldb.binary_encode(EXT["principal"].split("@")[0]))
+        res = samdb.search(base=samdb.get_default_basedn(), scope=ldb.SCOPE_SUBTREE, expression=flt, attrs=["objectSid"])
+        if len(res) != 1 or "objectSid" not in res[0]:
+            raise RuntimeError("the bind account was not found")
+        sid = str(ndr_unpack(security.dom_sid, res[0]["objectSid"][0]))
+        tok = samdb.search(base=res[0].dn, scope=ldb.SCOPE_BASE, attrs=["tokenGroups"])   # nested groups too
+        groups = [str(ndr_unpack(security.dom_sid, g)) for g in tok[0]["tokenGroups"]] if "tokenGroups" in tok[0] else []
+        msg = None if in_protected_users(sid, groups) else \
+            "the bind account is not in Protected Users (docs/domain-controller.md requires it)"
+    except Exception as e:  # noqa: BLE001
+        msg = "cannot check Protected Users membership: " + failure(e)
+    if msg != state.get("pu"):
+        state["pu"] = msg
+        if msg:
+            log(msg)
+
+
 def ext_info(cfg, netbios):
     return {"domain": cfg["domain"], "netbios": netbios, "computers_ou": cfg["ou"]}
 
@@ -856,7 +887,8 @@ def refresh_ext_info(cfg, state):
     try:
         if not ext_ready():
             raise RuntimeError("the domain controller cannot be reached")
-        netbios = read_netbios(open_samdb(), cfg["domain"])
+        samdb = open_samdb()
+        netbios = read_netbios(samdb, cfg["domain"])
         if netbios is None:
             raise RuntimeError(f"no NetBIOS name for {cfg['domain']} in CN=Partitions")
         info = ext_info(cfg, netbios)
@@ -865,6 +897,7 @@ def refresh_ext_info(cfg, state):
             write_ext_conf(cfg, netbios)
             state["info"] = info
             log(f"ext-info.json written (NetBIOS name {netbios})")
+        check_protected_users(samdb, state)
         state["next"] = now + EXT_INFO_REFRESH
         state["msg"] = None
     except Exception as e:  # noqa: BLE001
@@ -1094,6 +1127,12 @@ def selftest_external():
     if pick_netbios([("lsc.local", "bad;name")], "lsc.local") is not None:
         print("FAIL netbios with a bad character")
         fails += 1
+    me = "S-1-5-21-1-2-3-1105"
+    for groups, pu_want in ((["S-1-5-21-1-2-3-513", "S-1-5-21-1-2-3-525"], True), (["S-1-5-21-1-2-3-513"], False),
+                            (["S-1-5-21-9-9-9-525", "S-1-5-21-1-2-3-5250"], False), ([], False)):
+        if in_protected_users(me, groups) != pu_want:
+            print("FAIL protected users:", groups)
+            fails += 1
     reasons: list[tuple[str, str | None]] = [
         ("Clock skew too great", "clock skew"), ("KRB5KDC_ERR_PREAUTH_FAILED", "refused"),
         ("NT_STATUS_LOGON_FAILURE", "refused"), ("NT_STATUS_ACCOUNT_LOCKED_OUT", "refused"),

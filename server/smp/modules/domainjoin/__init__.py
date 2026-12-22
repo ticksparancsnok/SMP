@@ -131,6 +131,13 @@ def domain_off(org: Organization) -> bool:
     return KIND in (org.disabled_modules or ())
 
 
+def hand_joined(row: DomainJoin) -> bool:
+    """A PC in the external domain that SMP never joined (no join file was ever delivered: someone joined it by hand, or its
+    device row was deleted and enrolled again). Not SMP's to unjoin: SMP never makes it leave, and the row stays `joined`.
+    Samba mode and an external DC without joins are unchanged (the first never has such a row, the second has no leave)."""
+    return row.state in m.JOINED_TO_OURS and get_settings().external_join and row.delivered_at is None
+
+
 def leave_wanted_for(org: Organization, device: Device, row: DomainJoin | None = None) -> bool:
     """Must the PC leave: it is being retired, its school has Domain off, or (given its row) its trust is being repaired."""
     return (device.status == DeviceStatus.ACTIVE and device.agent_public_key is not None
@@ -153,6 +160,8 @@ def begin_leave(row: DomainJoin) -> bool:
     if row.state in m.LEAVE_IN_PROGRESS:
         return True
     if row.state == m.LEFT:
+        return False
+    if hand_joined(row):
         return False
     row.last_error, row.attempts, row.next_attempt_at = None, 0, None
     if row.state in m.JOINED_TO_OURS:
@@ -185,8 +194,8 @@ async def start_leave(db: AsyncSession, device: Device) -> bool:
 
 async def needs_leave(db: AsyncSession, device: Device) -> bool:
     """Is the PC joined to our domain, or on its way out of it (so a retire has to wait for it)?"""
-    state = await db.scalar(select(DomainJoin.state).where(DomainJoin.device_id == device.id))
-    return state in m.NEEDS_LEAVE
+    row = (await db.execute(select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
+    return row is not None and row.state in m.NEEDS_LEAVE and not hand_joined(row)
 
 
 class DomainJoinModule(Module):
@@ -224,7 +233,7 @@ class DomainJoinModule(Module):
         if "domain_leave" not in (device.agent_capabilities or []):
             return False  # too old to leave: it stays joined whatever is asked, so nothing to wait for
         row = (await db.execute(select(DomainJoin).where(DomainJoin.device_id == device.id))).scalar_one_or_none()
-        if row is None or row.state not in m.NEEDS_LEAVE:
+        if row is None or row.state not in m.NEEDS_LEAVE or hand_joined(row):
             return False
         org = await db.get(Organization, device.org_id)
         return org is not None and leave_wanted_for(org, device, row)
@@ -296,8 +305,8 @@ class DomainJoinModule(Module):
     async def _leave_section(db: AsyncSession, device: Device, org: Organization, school: School, row: DomainJoin | None) -> dict[str, Any] | None:
         """`leave: true`, no blob. Needs neither a ready DC nor the policy: the unjoin is local-only. The agent only has
         to know which domain it is to leave (a PC joined to another domain is left alone)."""
-        if row is None or row.state not in m.NEEDS_LEAVE:
-            return None  # nothing to leave: left already, or never joined (the next pass settles those rows as left)
+        if row is None or row.state not in m.NEEDS_LEAVE or hand_joined(row):
+            return None  # nothing to leave: left already, never joined (the next pass settles those rows as left), or not joined by SMP
         info = ldapconn.readiness(school).info
         domain = info.domain if info else school.ad_domain or row.reported_domain
         if not domain:
@@ -326,16 +335,16 @@ class DomainJoinModule(Module):
         SMP: a school whose DC files disappeared must still be able to make them leave (the unjoin is local on the PC).
         With an external DC "off" stays refused. Otherwise: how many PCs the switch will move."""
         reason = await self.feature_available(db, org)
-        rows = (await db.execute(select(DomainJoin.state, Device).join(
+        rows = (await db.execute(select(DomainJoin, Device).join(
             Device, Device.id == DomainJoin.device_id).where(
             DomainJoin.org_id == org.id, Device.status == DeviceStatus.ACTIVE))).all()
-        leave = [device for state, device in rows if state in m.JOINED_TO_OURS]
+        leave = [device for row, device in rows if row.state in m.JOINED_TO_OURS and not hand_joined(row)]
         if reason and (enabled or (get_settings().external_dc and not get_settings().external_join) or not leave):
             raise AppError(409, "module.unavailable", reason, feature=self.feature)
         # A PC that is too old to leave stays joined: not counted in will_leave.
         too_old = sum(1 for d in leave if "domain_leave" not in (d.agent_capabilities or []))
         will_join = 0
-        again = [d for state, d in rows if state in (m.LEFT, m.LEFT_PENDING_REBOOT) and d.retiring_at is None]
+        again = [d for row, d in rows if row.state in (m.LEFT, m.LEFT_PENDING_REBOOT) and d.retiring_at is None]
         if again:
             # Only the PCs the policy targets are provisioned again; look as if Domain were already on.
             will_join = sum([await domainjoin_policy(db, d, even_if_off=True) is not None for d in again])
