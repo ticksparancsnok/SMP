@@ -507,7 +507,7 @@ ext_run() {  # ext_run NAME DC_IP: the helper as docker-compose.ext-join.yml run
         -e SMP_EXT_DC_BIND_PASSWORD_FILE=/run/ext_dc/bind_password -e "SMP_EXT_DC_COMPUTERS_OU=$ext_ou" \
         -e SMP_DC_JOBS_DIR=/dc-jobs --entrypoint /smp/dc-jobs.py "$image" serve-external >/dev/null
 }
-ext_info_written() { docker logs --since "${1:-1970-01-01T00:00:00Z}" "$ext" 2>&1 | grep -q 'ext-info.json written'; }
+ext_info_written() { grep -q 'ext-info.json written' <<<"$(docker logs --since "${1:-1970-01-01T00:00:00Z}" "$ext" 2>&1)"; }
 ext_run "$ext" "$dc_real_ip"
 if until_ok 40 3 ext_info_written; then ok "the helper reads the NetBIOS name over LDAPS and Kerberos"; else
     bad "the helper reads the NetBIOS name over LDAPS and Kerberos" "$(docker logs "$ext" 2>&1)"; fi
