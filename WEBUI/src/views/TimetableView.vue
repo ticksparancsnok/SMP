@@ -10,9 +10,10 @@ import { computed, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { api, errorText } from '../api/client'
 import type { BellPeriod, BellsSaved, Building, DayOff, Group, HeldLesson, LessonSaved, Page, Room, TimetableWeek, User } from '../api/types'
+import DateTimeField from '../components/DateTimeField.vue'
 import Modal from '../components/Modal.vue'
 import RemotePicker from '../components/RemotePicker.vue'
-import { DAY_INDEXES, dayLabel, groupLabels, roomLabels, TEACHING_ROLES } from '../format'
+import { DAY_INDEXES, dayLabel, fmtClock, groupLabels, roomLabels, TEACHING_ROLES } from '../format'
 import { intlLocale, t } from '../i18n'
 import { serverNow } from '../serverClock'
 import { can, canAnywhere, session } from '../session'
@@ -125,8 +126,7 @@ const title = computed(() => {
   const monday = mondayOf(day.value)
   return `${shortDate(monday)} – ${shortDate(addDays(monday, 6))}`
 })
-const pickDay = (e: Event) => {
-  const v = (e.target as HTMLInputElement).value
+const pickDay = (v: string) => {
   if (v) day.value = v
 }
 /** Is the lesson, as held that day, not in the room (or with the teacher) whose timetable is shown? */
@@ -213,7 +213,7 @@ function periods(x: { start_time: string; end_time: string }): string {
   if (!first || !last) return ''
   return first === last ? `${first.number}.` : `${first.number}–${last.number}.`
 }
-const lessonText = (x: HeldLesson['lesson']) => `${x.group_name}, ${x.subject}, ${dayLabel(x.weekday)} ${x.start_time}–${x.end_time}`
+const lessonText = (x: HeldLesson['lesson']) => `${x.group_name}, ${x.subject}, ${dayLabel(x.weekday)} ${fmtClock(x.start_time)}–${fmtClock(x.end_time)}`
 
 // ---------------------------------------------------------------- the lesson dialog
 /** null entry: a new lesson. scope: what "Save" changes, the lesson of that day or the weekly one. */
@@ -311,7 +311,7 @@ function save() {
     overlaps.value = saved.overlaps.map((o) =>
       t('timetable.overlap', {
         same: o.same.map((s) => t(`timetable.same.${s}`)).join(', '),
-        group: o.lesson.group_name, subject: o.lesson.subject, time: `${o.lesson.start_time}–${o.lesson.end_time}`,
+        group: o.lesson.group_name, subject: o.lesson.subject, time: `${fmtClock(o.lesson.start_time)}–${fmtClock(o.lesson.end_time)}`,
       }),
     )
   })
@@ -425,7 +425,7 @@ const swapWeeks = () => {
         <button class="ghost" :aria-label="t(`timetable.previous_${view}`)" :title="t(`timetable.previous_${view}`)" @click="step(-1)">‹</button>
         <button class="ghost" @click="day = today()">{{ t(`timetable.this_${view}`) }}</button>
         <button class="ghost" :aria-label="t(`timetable.next_${view}`)" :title="t(`timetable.next_${view}`)" @click="step(1)">›</button>
-        <input type="date" :value="day" :aria-label="t('timetable.go_to_date')" @change="pickDay" />
+        <DateTimeField type="date" :model-value="day" :aria-label="t('timetable.go_to_date')" @update:model-value="pickDay" />
       </div>
     </div>
 
@@ -452,7 +452,7 @@ const swapWeeks = () => {
             :type="e.lesson.can_write ? 'button' : undefined"
             @click="e.lesson.can_write && openEntry(e)"
           >
-            <span class="time"><strong v-if="periods(e.lesson)">{{ periods(e.lesson) }}</strong> {{ e.lesson.start_time }}–{{ e.lesson.end_time }}</span>
+            <span class="time"><strong v-if="periods(e.lesson)">{{ periods(e.lesson) }}</strong> {{ fmtClock(e.lesson.start_time) }}–{{ fmtClock(e.lesson.end_time) }}</span>
             <strong class="subject">{{ e.lesson.subject }}</strong>
             <span v-if="by !== 'group'">{{ e.lesson.group_name }}</span>
             <span v-if="by !== 'room' || movedAway(e)">{{ e.room_name ?? t('timetable.no_room') }}</span>
@@ -487,8 +487,8 @@ const swapWeeks = () => {
             <tr v-for="(b, i) in bellForm" :key="i">
               <template v-if="canManageCalendar">
                 <td><input v-model.number="b.number" type="number" min="0" max="20" required :aria-label="t('timetable.period')" /></td>
-                <td><input v-model="b.start_time" type="time" required :aria-label="t('timetable.start')" /></td>
-                <td><input v-model="b.end_time" type="time" required :aria-label="t('timetable.end')" /></td>
+                <td><DateTimeField v-model="b.start_time" type="time" required :aria-label="t('timetable.start')" /></td>
+                <td><DateTimeField v-model="b.end_time" type="time" required :aria-label="t('timetable.end')" /></td>
                 <td class="actions">
                   <button type="button" class="ghost small" :aria-label="t('timetable.remove_period', { n: b.number })"
                           :title="t('timetable.remove_period', { n: b.number })" @click="bellForm.splice(i, 1)">✕</button>
@@ -496,8 +496,8 @@ const swapWeeks = () => {
               </template>
               <template v-else>
                 <td><strong>{{ b.number }}.</strong></td>
-                <td>{{ b.start_time }}</td>
-                <td>{{ b.end_time }}</td>
+                <td>{{ fmtClock(b.start_time) }}</td>
+                <td>{{ fmtClock(b.end_time) }}</td>
                 <td></td>
               </template>
             </tr>
@@ -533,11 +533,11 @@ const swapWeeks = () => {
         </div>
         <div class="field">
           <label for="tt-o2">{{ t('timetable.first_day') }}</label>
-          <input id="tt-o2" v-model="offForm.first_day" type="date" required />
+          <DateTimeField id="tt-o2" v-model="offForm.first_day" type="date" required />
         </div>
         <div class="field">
           <label for="tt-o3">{{ t('timetable.last_day') }}</label>
-          <input id="tt-o3" v-model="offForm.last_day" type="date" :min="offForm.first_day" />
+          <DateTimeField id="tt-o3" v-model="offForm.last_day" type="date" :min="offForm.first_day" />
         </div>
         <button>{{ t('timetable.add') }}</button>
       </form>
@@ -580,7 +580,7 @@ const swapWeeks = () => {
     <template v-else>
       <p>{{ t('timetable.bells_move') }}</p>
       <ul class="lessons">
-        <li v-for="m in bellCheck.moved" :key="m.lesson.id">{{ lessonText(m.lesson) }} → <strong>{{ m.start_time }}–{{ m.end_time }}</strong></li>
+        <li v-for="m in bellCheck.moved" :key="m.lesson.id">{{ lessonText(m.lesson) }} → <strong>{{ fmtClock(m.start_time) }}–{{ fmtClock(m.end_time) }}</strong></li>
       </ul>
       <div class="modal-foot">
         <button type="button" class="ghost" @click="bellCheck = null">{{ t('common.cancel') }}</button>
@@ -655,14 +655,14 @@ const swapWeeks = () => {
           <div class="field">
             <label for="tt-f5">{{ t('timetable.first_period') }}</label>
             <select id="tt-f5" v-model="form.start_time" required @change="startPicked">
-              <option v-for="b in bells" :key="b.number" :value="b.start_time">{{ b.number }}. ({{ b.start_time }}–{{ b.end_time }})</option>
+              <option v-for="b in bells" :key="b.number" :value="b.start_time">{{ b.number }}. ({{ fmtClock(b.start_time) }}–{{ fmtClock(b.end_time) }})</option>
             </select>
           </div>
           <div class="field">
             <label for="tt-f6">{{ t('timetable.last_period') }}</label>
             <select id="tt-f6" v-model="form.end_time" required>
               <option v-for="b in bells.filter((x) => x.end_time > form.start_time)" :key="b.number" :value="b.end_time">
-                {{ b.number }}. ({{ b.start_time }}–{{ b.end_time }})
+                {{ b.number }}. ({{ fmtClock(b.start_time) }}–{{ fmtClock(b.end_time) }})
               </option>
             </select>
           </div>
@@ -670,11 +670,11 @@ const swapWeeks = () => {
         <div v-else class="row">
           <div class="field">
             <label for="tt-f5">{{ t('timetable.start') }}</label>
-            <input id="tt-f5" v-model="form.start_time" type="time" required />
+            <DateTimeField id="tt-f5" v-model="form.start_time" type="time" required />
           </div>
           <div class="field">
             <label for="tt-f6">{{ t('timetable.end') }}</label>
-            <input id="tt-f6" v-model="form.end_time" type="time" required />
+            <DateTimeField id="tt-f6" v-model="form.end_time" type="time" required />
           </div>
         </div>
         <div class="field">

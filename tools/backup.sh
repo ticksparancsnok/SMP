@@ -75,9 +75,10 @@ warn() { printf '%s%s%s\n' "$Y" "$*" "$N"; }
 # A die inside $(...) runs in a subshell: its LAST_ERROR is lost, so a run also leaves the reason in ERR_FILE for the EXIT trap.
 die()  { LAST_ERROR=$*; [ -z "${ERR_FILE:-}" ] || printf '%s' "$*" >"$ERR_FILE"; printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
 yesno() {  # yesno "question" y|n   -> exit status 0 for yes
-    local reply="" hint="y/N"
+    local reply="" hint="y/N" ed=()
     [ "$2" = y ] && hint="Y/n"
-    read -r -p "$1 [$hint]: " reply || true
+    [ ! -t 0 ] || ed=(-e)  # at a terminal: line editing
+    read -r ${ed[@]+"${ed[@]}"} -p "$1 [$hint]: " reply || true
     reply=${reply:-$2}
     [[ $reply =~ ^[Yy] ]]
 }

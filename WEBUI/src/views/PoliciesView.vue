@@ -8,6 +8,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch 
 import { RouterLink, useRoute } from 'vue-router'
 import { api, errorText } from '../api/client'
 import type { Assignment, Building, Device, Group, Page, Policy, Room, Schedule, TargetType, User } from '../api/types'
+import DateTimeField from '../components/DateTimeField.vue'
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
 import RegistryItems from '../components/RegistryItems.vue'
@@ -761,9 +762,9 @@ async function saveAssign() {
                 <input type="checkbox" :checked="w.days.includes(di)" style="display: none" @change="toggleDay(w, di)" />{{ dayLabel(di) }}
               </label>
             </div>
-            <input v-model="w.start" type="time" required />
+            <DateTimeField v-model="w.start" type="time" required />
             <span>–</span>
-            <input v-model="w.end" type="time" required />
+            <DateTimeField v-model="w.end" type="time" required />
             <button type="button" class="ghost small" @click="sForm.windows.splice(i, 1)">✕</button>
           </div>
           <div>
@@ -850,11 +851,11 @@ async function saveAssign() {
       <div class="row">
         <div class="field">
           <label for="pol-f12">{{ t('policies.starts') }}</label>
-          <input id="pol-f12" v-model="aForm.starts_at" type="datetime-local" />
+          <DateTimeField id="pol-f12" v-model="aForm.starts_at" type="datetime-local" />
         </div>
         <div class="field">
           <label for="pol-f13">{{ t('policies.ends') }}</label>
-          <input id="pol-f13" v-model="aForm.ends_at" type="datetime-local" />
+          <DateTimeField id="pol-f13" v-model="aForm.ends_at" type="datetime-local" />
         </div>
       </div>
       <div class="field">

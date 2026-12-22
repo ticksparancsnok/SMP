@@ -170,6 +170,8 @@ const hu: Dictionary = {
   'password.rules':
     'Legalább 8 karakter, betű és szám is legyen benne; ne legyen gyakori jelszó, és ne tartalmazza a felhasználónevet.',
   'password.mismatch': 'A két új jelszó nem egyezik.',
+  'password.show': 'Jelszó megjelenítése',
+  'password.hide': 'Jelszó elrejtése',
 
   // ------------------------------------------------------------ errors
   'error.not_signed_in': 'Nincs bejelentkezve.',
@@ -366,6 +368,18 @@ const hu: Dictionary = {
   'account.change_password': 'Jelszó módosítása',
   'account.current_password': 'Jelenlegi jelszó',
   'account.changed': 'Jelszó megváltoztatva. A többi eszközön kijelentkeztettünk.',
+  'account.datetime': 'Dátum és idő',
+  'account.date_format': 'Dátum sorrendje',
+  'account.date_format.ymd': 'Év, hónap, nap',
+  'account.date_format.dmy': 'Nap, hónap, év',
+  'account.date_format.mdy': 'Hónap, nap, év',
+  'account.time_format': 'Órák',
+  'account.time_format.24h': '24 órás',
+  'account.time_format.12h': 'de./du.',
+  'datetime.invalid_date': 'Adj meg érvényes dátumot a mutatott formában.',
+  'datetime.invalid_time': 'Adj meg érvényes időt a mutatott formában.',
+  'datetime.pick_date': 'Dátum kiválasztása',
+  'datetime.time': 'Idő',
 
   // ------------------------------------------------------------ dashboard
   'dashboard.greeting': 'Szia, {name}! Áttekintés – {org}',
