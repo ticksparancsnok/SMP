@@ -18,6 +18,7 @@ import Pager from '../components/Pager.vue'
 import RemotePicker from '../components/RemotePicker.vue'
 import { deviceStatusClass, deviceStatusLabel, fmtDate, fmtFingerprint, fmtRelative, isOnline, roomLabels } from '../format'
 import { t, tOr } from '../i18n'
+import { ask, saved } from '../notify'
 import { usePage, usePageSize } from '../paging'
 import { serverNow } from '../serverClock'
 import { can, canAnywhere, hasModule } from '../session'
@@ -35,7 +36,7 @@ const rooms = ref<Room[]>([])
 const error = ref('')
 // '' = all, '__none' = no room, otherwise a room id. Kept in the URL so dashboard/room links work.
 const roomFilter = ref(typeof route.query.room_id === 'string' ? route.query.room_id : '')
-const q = ref('')
+const q = ref(typeof route.query.q === 'string' ? route.query.q : '')
 // '' = all, otherwise a device status, or 'online' (seen in the last 90 s).
 // The list API has no status parameter, so this filters in the browser (see load()).
 const statusFilter = ref('')
@@ -51,7 +52,7 @@ const columnChoices = computed(() => [
   { key: 'os', label: 'OS' },
   { key: 'agent', label: t('devices.agent') },
 ])
-const colCount = computed(() => 2 + columnChoices.value.filter((c) => cols.value.includes(c.key)).length)
+const colCount = computed(() => 2 + (canWrite.value ? 1 : 0) + columnChoices.value.filter((c) => cols.value.includes(c.key)).length)
 // A manager writes the computers of their buildings (the permission exists per building).
 const canWrite = computed(() => canAnywhere('core.devices.write'))
 const canWriteDevice = (d: Device) => can('core.devices.write', d.room_id)
@@ -59,6 +60,57 @@ const canWriteDevice = (d: Device) => can('core.devices.write', d.room_id)
 // their rooms (the server enforces it too).
 const orgWide = computed(() => can('core.devices.write'))
 const writableRooms = computed(() => rooms.value.filter((r) => can('core.devices.write', r.id)))
+
+// Selected PCs (only those the person may change), kept across pages, cleared on a filter change.
+const selected = reactive(new Map<string, Device>())
+const pageWritable = computed(() => devices.value.filter(canWriteDevice))
+const allOnPageSelected = computed(() => pageWritable.value.length > 0 && pageWritable.value.every((d) => selected.has(d.id)))
+function toggleRow(d: Device) {
+  if (!selected.delete(d.id)) selected.set(d.id, d)
+}
+function toggleAll() {
+  const all = allOnPageSelected.value
+  for (const d of pageWritable.value) {
+    if (all) selected.delete(d.id)
+    else selected.set(d.id, d)
+  }
+}
+
+const moving = ref(false)
+const moveRoom = ref('')
+const moveDone = ref(0)
+const moveTotal = ref(0)
+const moveBusy = ref(false)
+const moveErrors = ref<string[]>([])
+function openMove() {
+  moveRoom.value = ''
+  moveDone.value = 0
+  moveErrors.value = []
+  moving.value = true
+}
+// One PATCH per PC (the server checks the old and the new room each time).
+// shortcut: sequential, parallelize if moving a whole building is too slow.
+async function moveSelected() {
+  moveBusy.value = true
+  moveErrors.value = []
+  moveDone.value = 0
+  moveTotal.value = selected.size
+  for (const d of [...selected.values()]) {
+    try {
+      await api.patch(`/devices/${d.id}`, { room_id: moveRoom.value || null, room_mode: 'fixed' })
+      selected.delete(d.id)
+    } catch (e) {
+      moveErrors.value.push(`${d.hostname}: ${errorText(e)}`)
+    }
+    moveDone.value++
+  }
+  moveBusy.value = false
+  if (!moveErrors.value.length) {
+    moving.value = false
+    saved()
+  }
+  load()
+}
 
 // Two buildings may each have a room of the same name: such rooms are told apart by their building.
 const roomLabel = computed(() => roomLabels(rooms.value))
@@ -340,6 +392,7 @@ const canForce = (d: Device) => {
 
 /** Back to the first page after a filter change; the [limit, offset] watcher loads it. */
 function firstPage() {
+  selected.clear()
   if (offset.value) offset.value = 0
   else load()
 }
@@ -353,6 +406,21 @@ watch(roomFilter, (v) => {
   router.replace({ query: v ? { room_id: v } : {} })
   firstPage()
 })
+// The search palette and dashboard link here with ?q= or ?room_id=, also while this page is open.
+watch(
+  () => route.query.q,
+  (v) => {
+    if (typeof v !== 'string') return
+    q.value = v
+    roomFilter.value = ''
+    statusFilter.value = ''
+    router.replace({ query: {} }) // so the same link works again after the search is edited
+  },
+)
+watch(
+  () => route.query.room_id,
+  (v) => (roomFilter.value = typeof v === 'string' ? v : ''),
+)
 watch(statusFilter, firstPage)
 // One watcher, so a page-size change (which also moves the offset) loads once.
 watch([limit, offset], load)
@@ -427,6 +495,7 @@ async function save() {
     }
     else await api.post('/devices', { ...common, hostname: form.hostname })
     open.value = false
+    saved()
     load()
   } catch (e) {
     formError.value = errorText(e)
@@ -434,7 +503,7 @@ async function save() {
 }
 
 async function resetIdentity(d: Device) {
-  if (!confirm(t('devices.confirm_reset_identity', { hostname: d.hostname }))) return
+  if (!(await ask(t('devices.confirm_reset_identity', { hostname: d.hostname }), { danger: true }))) return
   try {
     await api.post(`/agent/devices/${d.id}/reset-identity`)
     open.value = false
@@ -603,7 +672,7 @@ async function approve() {
 }
 
 async function reject(r: JoinRequest) {
-  if (!confirm(t('devices.confirm_reject', { hostname: r.hostname }))) return
+  if (!(await ask(t('devices.confirm_reject', { hostname: r.hostname }), { danger: true }))) return
   try {
     await api.post(`/agent/join-requests/${r.id}/reject`)
     loadJoinRequests()
@@ -717,6 +786,12 @@ async function showPolicies(d: Device) {
 
   <div v-if="error" class="alert err">{{ error }}</div>
 
+  <div v-if="selected.size" class="toolbar">
+    <span>{{ t('common.selected', { count: selected.size }) }}</span>
+    <button class="ghost small" @click="selected.clear()">{{ t('common.clear_selection') }}</button>
+    <button class="small" @click="openMove">{{ t('devices.bulk_move') }}</button>
+  </div>
+
   <!-- machines whose agent asks to be managed: compare the fingerprint with the PC's screen -->
   <div v-if="joinRequests.length" class="card">
     <h2>{{ t('devices.join_title', { count: joinRequests.length }) }}</h2>
@@ -792,6 +867,7 @@ async function showPolicies(d: Device) {
     <table class="stack">
       <thead>
         <tr>
+          <th v-if="canWrite"><input type="checkbox" :checked="allOnPageSelected" :disabled="!pageWritable.length" :aria-label="t('common.select_page')" @change="toggleAll" /></th>
           <th>{{ t('devices.device') }}</th>
           <th v-if="cols.includes('room')">{{ t('common.room') }}</th>
           <th v-if="cols.includes('net')">MAC / IP</th>
@@ -804,6 +880,7 @@ async function showPolicies(d: Device) {
       </thead>
       <tbody>
         <tr v-for="d in devices" :key="d.id">
+          <td v-if="canWrite"><input v-if="canWriteDevice(d)" type="checkbox" :checked="selected.has(d.id)" :aria-label="t('common.select_row')" @change="toggleRow(d)" /></td>
           <td :data-label="t('devices.device')">
             <strong class="mono nowrap" :title="d.hostname">{{ d.hostname }}</strong>
             <br v-if="d.display_name" /><span class="muted small">{{ d.display_name }}</span>
@@ -986,6 +1063,24 @@ async function showPolicies(d: Device) {
         </button>
       </div>
     </div>
+  </Modal>
+
+  <Modal v-if="moving" :title="t('devices.bulk_move_title', { count: selected.size })" @close="moving = false">
+    <form class="stack" @submit.prevent="moveSelected">
+      <select v-model="moveRoom" :required="!orgWide" :aria-label="t('common.room')">
+        <option v-if="orgWide" value="">{{ t('devices.none') }}</option>
+        <option v-for="r in writableRooms" :key="r.id" :value="r.id">{{ roomName(r.id) }}</option>
+      </select>
+      <p v-if="moveBusy" class="muted">{{ t('common.bulk_progress', { done: moveDone, count: moveTotal }) }}</p>
+      <div v-if="moveErrors.length" class="alert err">
+        {{ t('common.bulk_failed', { count: moveErrors.length }) }}
+        <ul><li v-for="m in moveErrors" :key="m">{{ m }}</li></ul>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="ghost" @click="moving = false">{{ t('common.cancel') }}</button>
+        <button type="submit" :disabled="moveBusy || !selected.size">{{ t('devices.bulk_move') }}</button>
+      </div>
+    </form>
   </Modal>
 
   <Modal v-if="removing" :title="t('common.delete')" @close="removing = null">

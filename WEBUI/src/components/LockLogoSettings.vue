@@ -14,6 +14,7 @@ import { onMounted, ref } from 'vue'
 import { api, errorText } from '../api/client'
 import type { LockLogoInfo } from '../api/types'
 import { t } from '../i18n'
+import { saved } from '../notify'
 
 const props = defineProps<{ disabled?: boolean }>()
 
@@ -87,7 +88,7 @@ async function remove() {
   try {
     await api.del('/classroom/lock-logo')
     info.value = null
-    status.value = { ok: true, text: t('common.saved') }
+    saved()
   } catch (e) {
     status.value = { ok: false, text: errorText(e) }
   } finally {

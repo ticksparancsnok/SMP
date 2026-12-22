@@ -15,6 +15,7 @@ import Modal from '../components/Modal.vue'
 import RemotePicker from '../components/RemotePicker.vue'
 import { DAY_INDEXES, dayLabel, fmtClock, groupLabels, roomLabels, TEACHING_ROLES } from '../format'
 import { intlLocale, t } from '../i18n'
+import { saved, undoable } from '../notify'
 import { serverNow } from '../serverClock'
 import { can, canAnywhere, session } from '../session'
 
@@ -279,6 +280,7 @@ async function act(what: () => Promise<unknown>) {
   try {
     await what()
     dlg.value = null
+    saved()
     await loadWeek()
   } catch (e) {
     formError.value = errorText(e)
@@ -305,10 +307,10 @@ function save() {
   }
   return act(async () => {
     const body = { ...form, teacher_id: form.teacher_id || null, room_id: form.room_id || null }
-    const saved = entry
+    const result = entry
       ? await api.put<LessonSaved>(`/timetable/lessons/${entry.lesson.id}`, body)
       : await api.post<LessonSaved>('/timetable/lessons', body)
-    overlaps.value = saved.overlaps.map((o) =>
+    overlaps.value = result.overlaps.map((o) =>
       t('timetable.overlap', {
         same: o.same.map((s) => t(`timetable.same.${s}`)).join(', '),
         group: o.lesson.group_name, subject: o.lesson.subject, time: `${fmtClock(o.lesson.start_time)}–${fmtClock(o.lesson.end_time)}`,
@@ -319,8 +321,17 @@ function save() {
 
 function removeLesson() {
   const entry = dlg.value!.entry!
-  if (!confirm(t('timetable.confirm_delete', { subject: entry.lesson.subject, group: entry.lesson.group_name }))) return
-  return act(() => api.del(`/timetable/lessons/${entry.lesson.id}`))
+  undoable(t('common.removed', { what: entry.lesson.subject }), {
+    hide() {
+      dlg.value = null
+      if (week.value) week.value = { ...week.value, entries: week.value.entries.filter((e) => e.lesson.id !== entry.lesson.id) }
+    },
+    restore: loadWeek,
+    async commit() {
+      await api.del(`/timetable/lessons/${entry.lesson.id}`)
+      await loadWeek()
+    },
+  })
 }
 
 // ---------------------------------------------------------------- days without school, A/B weeks
@@ -348,7 +359,14 @@ const addDayOff = () =>
     Object.assign(offForm, { name: '', first_day: '', last_day: '' })
   })
 function removeDayOff(d: DayOff) {
-  if (confirm(t('common.confirm_delete', { what: d.name }))) void changeCalendar(() => api.del(`/timetable/days-off/${d.id}`))
+  undoable(t('common.removed', { what: d.name }), {
+    hide: () => (daysOff.value = daysOff.value.filter((x) => x.id !== d.id)),
+    restore: loadDaysOff,
+    async commit() {
+      await api.del(`/timetable/days-off/${d.id}`)
+      await Promise.all([loadDaysOff(), loadWeek()])
+    },
+  })
 }
 
 // The letter of this week needs no class or room: asked from the server, which knows the school's setting.

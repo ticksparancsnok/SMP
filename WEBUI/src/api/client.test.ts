@@ -45,3 +45,12 @@ describe('background requests', () => {
     expect(sentHeaders()[BACKGROUND_HEADER]).toBeUndefined()
   })
 })
+
+describe('keepalive', () => {
+  it('is set on DELETE only', async () => {
+    await api.get('/x')
+    expect((fetchMock.mock.calls.at(-1)?.[1] as RequestInit).keepalive).toBe(false)
+    await api.del('/x')
+    expect((fetchMock.mock.calls.at(-1)?.[1] as RequestInit).keepalive).toBe(true)
+  })
+})

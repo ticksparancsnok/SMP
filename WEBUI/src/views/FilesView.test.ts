@@ -8,10 +8,12 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../api/client'
 import { t } from '../i18n'
+import { ask } from '../notify'
 import FilesView from './FilesView.vue'
 
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), del: vi.fn(), uploadWithProgress: vi.fn() }))
 vi.mock('../api/client', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api/client')>()), api }))
+vi.mock('../notify', async (importOriginal) => ({ ...(await importOriginal<typeof import('../notify')>()), ask: vi.fn() }))
 const route = vi.hoisted(() => ({ query: {} as Record<string, string> }))
 vi.mock('vue-router', () => ({ useRoute: () => route, useRouter: () => ({ push: vi.fn() }) }))
 
@@ -115,11 +117,12 @@ describe('FilesView', () => {
   })
 
   it('deletes a file by its version and a folder with its contents', async () => {
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    vi.mocked(ask).mockResolvedValue(true)
     api.del.mockResolvedValue(undefined)
     const wrapper = await mountView()
     const deletes = wrapper.findAll('button').filter((b) => b.text() === t('common.delete'))
     await deletes[1]!.trigger('click') // the file (folders come first)
+    await flushPromises()
     await deletes[0]!.trigger('click')
     await flushPromises()
     expect(api.del.mock.calls.map(([p]) => p)).toEqual([

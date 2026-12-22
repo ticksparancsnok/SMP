@@ -15,6 +15,7 @@ const stack: symbol[] = []
 // closes, the focus goes back to where it was.
 import { nextTick, onBeforeUnmount, onMounted, ref, useId } from 'vue'
 import { t } from '../i18n'
+import { ask } from '../notify'
 
 defineProps<{ title: string; wide?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
@@ -26,8 +27,8 @@ let returnFocus: HTMLElement | null = null
 
 const token = Symbol('modal')
 
-function closeUnlessEdited() {
-  if (edited.value && !confirm(t('common.discard_changes'))) return
+async function closeUnlessEdited() {
+  if (edited.value && !(await ask(t('common.discard_changes')))) return
   emit('close')
 }
 
@@ -64,7 +65,10 @@ onMounted(async () => {
   window.addEventListener('keydown', onKey)
   await nextTick()
   // A field with autofocus keeps it; otherwise the dialog itself takes the focus.
-  if (dialog.value && !dialog.value.contains(document.activeElement)) dialog.value.focus()
+  // Focused by hand: the browser's own autofocus on a freshly inserted field comes too late.
+  if (dialog.value && !dialog.value.contains(document.activeElement)) {
+    ;(dialog.value.querySelector<HTMLElement>('[autofocus]') ?? dialog.value).focus()
+  }
 })
 onBeforeUnmount(() => {
   const i = stack.indexOf(token)

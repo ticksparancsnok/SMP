@@ -18,7 +18,10 @@ vi.mock('../session', () => ({
   hasModule: () => false,
   savePreferences: () => {},
 }))
-vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }), useRouter: () => ({ replace: vi.fn() }) }))
+const ask = vi.hoisted(() => vi.fn())
+vi.mock('../notify', () => ({ ask, saved: vi.fn(), toast: vi.fn() }))
+const route = vi.hoisted(() => ({ query: {} as Record<string, string> }))
+vi.mock('vue-router', () => ({ useRoute: () => route, useRouter: () => ({ replace: vi.fn() }) }))
 
 // The requests onMounted awaits, answered by the test.
 let slow: Record<string, (v: unknown) => void>
@@ -100,6 +103,68 @@ describe('DevicesView approve as an existing device', () => {
     api.post.mockResolvedValueOnce({})
     await vm.approve()
     expect(api.post).toHaveBeenLastCalledWith('/agent/join-requests/r1/approve', expect.objectContaining({ device_id: 'd1', replace_online: true }))
+    wrapper.unmount()
+  })
+})
+
+describe('DevicesView select and move', () => {
+  const dev = (id: string, room_id: string) => ({ id, hostname: id, room_id, status: 'active' })
+
+  it('moves each selected PC to the room as fixed, only those the person may write', async () => {
+    const session = await import('../session')
+    vi.spyOn(session, 'can').mockImplementation(((_p: string, room?: string | null) => room !== 'ro') as typeof session.can)
+    api.get.mockImplementation((path: string) => {
+      if (path === '/devices') return Promise.resolve({ items: [dev('a', 'r1'), dev('b', 'r1'), dev('c', 'ro')], total: 3 })
+      return Promise.resolve([])
+    })
+    api.patch.mockResolvedValue({})
+    const wrapper = shallowMount(DevicesView)
+    await flushPromises()
+    const vm = wrapper.vm as any
+    vm.toggleAll()
+    expect([...vm.selected.keys()]).toEqual(['a', 'b']) // c is read-only
+    vm.openMove()
+    vm.moveRoom = 'r2'
+    await vm.moveSelected()
+    expect(api.patch.mock.calls).toEqual([
+      ['/devices/a', { room_id: 'r2', room_mode: 'fixed' }],
+      ['/devices/b', { room_id: 'r2', room_mode: 'fixed' }],
+    ])
+    expect(vm.selected.size).toBe(0)
+    wrapper.unmount()
+  })
+
+  it('keeps a failed PC selected and lists the error', async () => {
+    api.get.mockImplementation((path: string) => Promise.resolve(path === '/devices' ? { items: [dev('a', 'r1')], total: 1 } : []))
+    api.patch.mockRejectedValue(new Error('nope'))
+    const wrapper = shallowMount(DevicesView)
+    await flushPromises()
+    const vm = wrapper.vm as any
+    vm.toggleAll()
+    await vm.moveSelected()
+    expect(vm.moveErrors).toHaveLength(1)
+    expect(vm.selected.size).toBe(1)
+    wrapper.unmount()
+  })
+})
+
+describe('DevicesView deep link and questions', () => {
+  it('starts the search from ?q=', async () => {
+    route.query = { q: 'PC-07' }
+    const wrapper = shallowMount(DevicesView)
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledWith('/devices', expect.objectContaining({ q: 'PC-07' }))
+    route.query = {}
+    wrapper.unmount()
+  })
+
+  it('asks (not confirm) before rejecting a join request', async () => {
+    ask.mockResolvedValue(false)
+    const wrapper = shallowMount(DevicesView)
+    await flushPromises()
+    await (wrapper.vm as any).reject({ id: 'r1', hostname: 'PC-01' })
+    expect(ask).toHaveBeenCalledWith(expect.any(String), { danger: true })
+    expect(api.post).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })

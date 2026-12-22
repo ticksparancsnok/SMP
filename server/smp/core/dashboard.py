@@ -4,15 +4,28 @@
 
 """Home-page cards contributed by the core."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
+from urllib.parse import quote
 
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import ColumnElement, exists, func, or_, select
 
-from smp.core import dc_status
+from smp.core import backup_status, dc_status
 from smp.core.context import Ctx, Principal
 from smp.core.db import utcnow
-from smp.core.models import AuditLog, Building, Device, Group, PolicyAssignment, RoleAssignment, Room, User
+from smp.core.models import (
+    AuditLog,
+    Building,
+    Device,
+    DeviceStatus,
+    Group,
+    Policy,
+    PolicyAssignment,
+    Role,
+    RoleAssignment,
+    Room,
+    User,
+)
 from smp.core.module import Widget, WidgetItem
 from smp.core.orgs import feature_enabled, require_school
 from smp.core.policy import assignment_scope
@@ -21,6 +34,10 @@ from smp.core.policy import assignment_scope
 # (long poll), so 90 s without a heartbeat means it's off or off the network.
 # The web UI uses the same window (WEBUI/src/format.ts, isOnline).
 ONLINE_WINDOW = timedelta(seconds=90)
+# "Needs attention": an ACTIVE PC unheard of this long is reported (not just off for the night or a weekend).
+OFFLINE_AFTER = timedelta(days=7)
+ATTENTION_DEVICES = 10  # device items shown; the rest are one "more" item
+BACKUP_PROBLEMS = {"failed", "stale", "never", "remote_failed"}
 ROLE_LABELS = {
     "admin": ("admin", "admins"),
     "unit_manager": ("school manager", "school managers"),
@@ -39,6 +56,69 @@ def audit_in_scope(principal: Principal) -> ColumnElement[bool] | None:
     if buildings is None:
         return None
     return AuditLog.building_ids.overlap(list(buildings))
+
+
+async def _attention(ctx: Ctx, p: Principal, now: datetime) -> Widget | None:
+    """The "Needs attention" card. Items carry a code in `value` (the UI words it); see the table in
+    docs/plans/sprint-2026-12-22/issue-121-A.md (A4)."""
+    backup: list[WidgetItem] = []
+    if p.can("*") and (card := await backup_status.widget(ctx.db, ctx.org_id, now)):
+        if (state := card.data.get("state")) in BACKUP_PROBLEMS:
+            backup.append(WidgetItem(label="", value=f"backup_{state}"))
+    devices: list[WidgetItem] = []
+    if p.can_anywhere("core.devices.write"):
+        stmt = select(Device).where(
+            Device.org_id == ctx.org_id,
+            Device.status == DeviceStatus.ACTIVE,
+            or_(Device.last_seen_at < now - OFFLINE_AFTER, Device.update_failed["gave_up"].as_boolean().is_(True)),
+        )
+        if (rooms := p.rooms_with("core.devices.write")) is not None:
+            stmt = stmt.where(Device.room_id.in_(rooms))
+
+        def stopped(d: Device) -> bool:
+            return (d.update_failed or {}).get("gave_up") is True
+
+        # A PC both stopped and offline is listed once, as stopped. Oldest first.
+        for d in sorted((await ctx.db.scalars(stmt)).all(), key=lambda d: (not stopped(d), d.last_seen_at or now)):
+            devices.append(
+                WidgetItem(
+                    label=d.display_name or d.hostname,
+                    value="update_stopped" if stopped(d) else "offline",
+                    link=f"/devices?q={quote(d.hostname, safe='')}",
+                    at=d.last_seen_at,
+                )
+            )
+    if not backup and not devices:
+        return None
+    items = backup + devices[:ATTENTION_DEVICES]
+    if len(devices) > ATTENTION_DEVICES:
+        items.append(WidgetItem(label=str(len(devices) - ATTENTION_DEVICES), value="more", link="/devices"))
+    return Widget(id="core.attention", kind="list", title="Needs attention", icon="⚠️", order=1,
+                  value=len(backup) + len(devices), items=items)
+
+
+async def _setup(ctx: Ctx) -> Widget | None:
+    """The getting-started checklist for admins, until every step is done."""
+
+    async def exists_(stmt) -> bool:
+        return bool(await ctx.db.scalar(select(exists(stmt))))
+
+    o = ctx.org_id
+    done = {
+        "buildings": await exists_(select(Building.id).where(Building.org_id == o)),
+        "rooms": await exists_(select(Room.id).where(Room.org_id == o)),
+        "users": await exists_(select(RoleAssignment.id).where(RoleAssignment.org_id == o, RoleAssignment.role == Role.STUDENT)),
+        "device": await exists_(select(Device.id).where(Device.org_id == o, Device.status == DeviceStatus.ACTIVE)),
+        "policy": await exists_(select(Policy.id).where(Policy.org_id == o)),
+    }
+    if all(done.values()):
+        return None
+    links = {"buildings": "/buildings", "rooms": "/rooms", "users": "/users", "device": "/devices",
+             "policy": "/policies?tab=policies"}
+    return Widget(
+        id="core.setup", kind="list", title="Getting started", icon="🚀", order=0,
+        items=[WidgetItem(label=k, value="done" if v else "", link=links[k]) for k, v in done.items()],
+    )
 
 
 async def core_widgets(ctx: Ctx) -> list[Widget]:
@@ -178,6 +258,11 @@ async def core_widgets(ctx: Ctx) -> list[Widget]:
                 ],
             )
         )
+
+    if card := await _attention(ctx, p, now):
+        out.append(card)
+    if p.can("*") and (card := await _setup(ctx)):
+        out.append(card)
 
     if p.can("core.settings.read"):  # the Samba DC's replication health (not for an external DC)
         school = await require_school(ctx.db)

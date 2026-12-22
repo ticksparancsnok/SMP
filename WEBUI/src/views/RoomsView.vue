@@ -11,6 +11,7 @@ import type { Building, Room } from '../api/types'
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
 import { t } from '../i18n'
+import { ask, saved } from '../notify'
 import { usePage } from '../paging'
 import { can, canAnywhere, canInBuilding } from '../session'
 
@@ -70,6 +71,7 @@ async function save() {
     if (edit.value) await api.patch(`/rooms/${edit.value.id}`, body)
     else await api.post('/rooms', body)
     open.value = false
+    saved()
     load()
   } catch (e) {
     formError.value = errorText(e)
@@ -77,7 +79,7 @@ async function save() {
 }
 
 async function remove(r: Room) {
-  if (!confirm(t('rooms.confirm_delete', { name: r.name, devices: r.device_count }))) return
+  if (!(await ask(t('rooms.confirm_delete', { name: r.name, devices: r.device_count }), { danger: true }))) return
   try {
     await api.del(`/rooms/${r.id}`)
     load()

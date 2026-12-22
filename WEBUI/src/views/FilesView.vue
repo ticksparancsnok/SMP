@@ -17,6 +17,7 @@ import Modal from '../components/Modal.vue'
 import { allFolders, freeName, isWithin, joinPath, listFolder, nameOf, nameProblem, parentOf, pathKey } from '../files'
 import { fmtBytes, fmtDate } from '../format'
 import { intlLocale, t, tOr } from '../i18n'
+import { ask, saved } from '../notify'
 
 const route = useRoute()
 const router = useRouter()
@@ -268,6 +269,7 @@ async function createFolder() {
   try {
     await api.post('/files/folder', { path: joinPath(dir.value, name) })
     folderOpen.value = false
+    saved()
     await load()
   } catch (e) {
     folderError.value = errorText(e)
@@ -311,6 +313,7 @@ async function saveMove() {
   try {
     await api.post('/files/move', { from_path: m.path, to_path: to })
     moving.value = null
+    saved()
     await load()
   } catch (e) {
     moveError.value = errorText(e)
@@ -320,7 +323,7 @@ async function saveMove() {
 // ---------------------------------------------------------------- delete
 
 async function removeFile(e: FileEntry) {
-  if (!confirm(t('files.confirm_delete_file', { name: nameOf(e.path) }))) return
+  if (!(await ask(t('files.confirm_delete_file', { name: nameOf(e.path) }), { danger: true }))) return
   try {
     await api.del(`/files/content?${new URLSearchParams({ path: e.path, base: e.sha256 ?? 'new' })}`)
     error.value = ''
@@ -331,7 +334,7 @@ async function removeFile(e: FileEntry) {
 }
 
 async function removeFolder(path: string, count: number) {
-  if (!confirm(t('files.confirm_delete_folder', { name: nameOf(path), count }))) return
+  if (!(await ask(t('files.confirm_delete_folder', { name: nameOf(path), count }), { danger: true }))) return
   try {
     await api.del(`/files/folder?${new URLSearchParams({ path })}`)
     error.value = ''

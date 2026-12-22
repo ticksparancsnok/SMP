@@ -33,6 +33,7 @@ const lessons = {
 const base = { policy_id: 'p1', target_type: 'org', target_id: null, priority: 0, label: '', enabled: true, starts_at: null, ends_at: null }
 
 beforeEach(() => {
+  route.query = {}
   vi.resetAllMocks()
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
   api.get.mockImplementation((path: string) => {
@@ -175,5 +176,30 @@ describe('PoliciesView registry kind', () => {
     await click(w, t('policies.new_policy'))
     expect(w.findAll('#pol-f1 option').map((o) => o.attributes('value'))).toEqual(['dns', 'registry'])
     w.unmount()
+  })
+})
+
+describe('PoliciesView policies tab', () => {
+  const mountView = async () => {
+    route.query = { tab: 'policies', q: 'lesson' }
+    const wrapper = mount(PoliciesView, {
+      global: { stubs: { Modal: { template: '<div><slot /></div>' }, Pager: true, RemotePicker: true, SchemaForm: true } },
+    })
+    await flushPromises()
+    return wrapper
+  }
+
+  it('copies a policy as a new one with a new name, assignments not copied', async () => {
+    api.post.mockResolvedValue({})
+    const wrapper = await mountView()
+    expect((wrapper.find('input[type=search]').element as HTMLInputElement).value).toBe('lesson') // ?q= link
+    await wrapper.findAll('button').find((b) => b.text() === t('common.copy'))!.trigger('click')
+    await flushPromises()
+    expect((wrapper.find('#pol-f2').element as HTMLInputElement).value).toBe(t('policies.copy_name', { name: policy.name }))
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.post).toHaveBeenCalledWith('/policies', expect.objectContaining({ kind: 'dns', building_id: null }))
+    expect(api.patch).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 })
