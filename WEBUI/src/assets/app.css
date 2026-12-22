@@ -829,3 +829,36 @@ tbody tr,
   text-align: center;
   color: var(--muted);
 }
+
+/* ---------------------------------------------------------------- notices (toasts) */
+
+.notices {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30; /* above dialogs */
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  pointer-events: none;
+}
+.notice {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--bg-card);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px #00000080;
+  overflow-wrap: anywhere;
+}
+.notice.error {
+  border-color: var(--danger);
+}

@@ -16,6 +16,7 @@ import Pager from '../components/Pager.vue'
 import SchemaForm from '../components/SchemaForm.vue'
 import { fmtDate, fmtRelative, fromLocalInput, moduleTitle } from '../format'
 import { t, tOr } from '../i18n'
+import { ask, saved } from '../notify'
 import { usePage } from '../paging'
 import { can, hasModule, session } from '../session'
 
@@ -111,7 +112,7 @@ async function saveSettings(name: string) {
   status[name] = undefined
   try {
     values[name] = await api.put<Record<string, unknown>>(`/modules/${name}/settings`, values[name])
-    status[name] = { ok: true, text: t('common.saved') }
+    saved()
     if (name === 'directory') directoryReload.value++
     if (name === 'tunnel') await loadGateway()
     if (name === 'agent') await loadDcApplied()
@@ -152,7 +153,7 @@ async function createToken() {
 }
 
 async function revoke(token: Token) {
-  if (!confirm(t('tokens.confirm_revoke', { name: token.name }))) return
+  if (!(await ask(t('tokens.confirm_revoke', { name: token.name }), { danger: true }))) return
   try {
     await api.del(`/tokens/${token.id}`)
     loadTokens()

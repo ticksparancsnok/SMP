@@ -11,6 +11,7 @@ import type { ShortLink } from '../api/types'
 import Pager from '../components/Pager.vue'
 import { fmtDate, fromLocalInput } from '../format'
 import { t } from '../i18n'
+import { undoable } from '../notify'
 import { usePage } from '../paging'
 import { serverNow } from '../serverClock'
 import { can } from '../session'
@@ -62,14 +63,12 @@ async function toggle(l: ShortLink) {
   }
 }
 
-async function remove(l: ShortLink) {
-  if (!confirm(t('common.confirm_delete', { what: `/s/${l.code}` }))) return
-  try {
-    await api.del(`/shortlinks/links/${l.id}`)
-    load()
-  } catch (e) {
-    error.value = errorText(e)
-  }
+function remove(l: ShortLink) {
+  undoable(t('common.removed', { what: `/s/${l.code}` }), {
+    hide: () => (links.value = links.value.filter((x) => x.id !== l.id)),
+    restore: load,
+    commit: () => api.del(`/shortlinks/links/${l.id}`),
+  })
 }
 
 async function copy(code: string) {

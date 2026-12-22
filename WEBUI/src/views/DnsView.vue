@@ -23,6 +23,7 @@ import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
 import { fmtDate } from '../format'
 import { t, tOr, type Params } from '../i18n'
+import { ask, saved, undoable } from '../notify'
 import { DNS_PAGE_SIZES, usePage, usePageSize } from '../paging'
 import { can } from '../session'
 
@@ -314,6 +315,7 @@ async function createEntry() {
     } satisfies DnsEntryIn)
     createOpen.value = false
     count('entries', 1)
+    saved()
   } catch (e) {
     createError.value = errorText(e)
     if (!savedAnyway(e)) return
@@ -322,16 +324,27 @@ async function createEntry() {
   await loadBlocklist() // just the visible page
 }
 
-async function removeEntry(entry: DnsEntry) {
-  if (!confirm(t('common.confirm_delete', { what: entry.domain }))) return
-  try {
-    await api.del(`/dns/blocklist/${entry.id}`)
-  } catch (e) {
-    error.value = errorText(e)
-    if (!savedAnyway(e)) return
-  }
-  count('entries', -1)
-  await loadBlocklist()
+function removeEntry(entry: DnsEntry) {
+  undoable(t('common.removed', { what: entry.domain }), {
+    hide() {
+      entries.value = entries.value.filter((x) => x.id !== entry.id)
+      total.value = Math.max(0, total.value - 1)
+      count('entries', -1)
+    },
+    restore() {
+      count('entries', 1)
+      void loadBlocklist()
+    },
+    async commit() {
+      try {
+        await api.del(`/dns/blocklist/${entry.id}`)
+      } catch (e) {
+        if (!savedAnyway(e)) throw e
+        error.value = errorText(e)
+      }
+      await loadBlocklist()
+    },
+  })
 }
 
 function openAllow() {
@@ -351,6 +364,7 @@ async function createAllow() {
     allowOpen.value = false
     const list = [...(allowlist.value?.entries ?? []), entry].sort((a, b) => a.domain.localeCompare(b.domain))
     setAllowEntries(list)
+    saved()
   } catch (e) {
     allowError.value = errorText(e)
     if (!savedAnyway(e)) return
@@ -360,17 +374,27 @@ async function createAllow() {
   await loadBlocklist() // the "allowlisted" marks on the visible page may change
 }
 
-async function removeAllow(entry: DnsAllowEntry) {
-  if (!confirm(t('common.confirm_delete', { what: entry.domain }))) return
-  try {
-    await api.del(`/dns/allowlist/${entry.id}`)
-  } catch (e) {
-    error.value = errorText(e)
-    if (!savedAnyway(e)) return
-  }
-  setAllowEntries((allowlist.value?.entries ?? []).filter((x) => x.id !== entry.id))
-  count('allowlist_entries', -1)
-  await loadBlocklist()
+function removeAllow(entry: DnsAllowEntry) {
+  const before = allowlist.value?.entries ?? []
+  undoable(t('common.removed', { what: entry.domain }), {
+    hide() {
+      setAllowEntries(before.filter((x) => x.id !== entry.id))
+      count('allowlist_entries', -1)
+    },
+    restore() {
+      count('allowlist_entries', 1)
+      void loadAllowlist()
+    },
+    async commit() {
+      try {
+        await api.del(`/dns/allowlist/${entry.id}`)
+      } catch (e) {
+        if (!savedAnyway(e)) throw e
+        error.value = errorText(e)
+      }
+      await loadBlocklist()
+    },
+  })
 }
 
 // ---------------------------------------------------------------- imports on the list
@@ -398,7 +422,7 @@ async function openBatches() {
 }
 
 async function removeBatch(batch: ImportBatch) {
-  if (!confirm(t('dns.batch_confirm_delete', { count: batch.entries, when: fmtDate(batch.addedAt) }))) return
+  if (!(await ask(t('dns.batch_confirm_delete', { count: batch.entries, when: fmtDate(batch.addedAt) }), { danger: true }))) return
   removingBatch.value = true
   batchesError.value = ''
   try {

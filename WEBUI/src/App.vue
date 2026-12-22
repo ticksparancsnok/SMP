@@ -9,6 +9,8 @@ import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import LangSwitch from './components/LangSwitch.vue'
 import ThemeSwitch from './components/ThemeSwitch.vue'
 import LegalNotice from './components/LegalNotice.vue'
+import Notices from './components/Notices.vue'
+import SearchPalette from './components/SearchPalette.vue'
 import { roleLabel } from './format'
 import { t } from './i18n'
 import { canAnywhere, loadSession, logout, navSections, session } from './session'
@@ -110,6 +112,7 @@ async function signOut() {
         <img class="brand-logo" :src="logo" alt="SMP" width="164" height="144" />
       </div>
       <nav class="nav">
+        <SearchPalette />
         <template v-for="s in sections" :key="s.title">
           <div class="nav-group">{{ s.title }}</div>
           <RouterLink
@@ -152,4 +155,5 @@ async function signOut() {
     <p>{{ t('app.load_failed', { error: session.failed }) }}</p>
     <button @click="retryLoad">{{ t('app.retry') }}</button>
   </div>
+  <Notices />
 </template>

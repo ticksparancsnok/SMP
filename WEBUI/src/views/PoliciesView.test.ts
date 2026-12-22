@@ -17,7 +17,8 @@ vi.mock('../session', () => ({
   canInBuilding: () => true,
   hasModule: () => true,
 }))
-vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }), RouterLink: { template: '<a><slot /></a>' } }))
+const routeQuery = vi.hoisted(() => ({ value: {} as Record<string, string> }))
+vi.mock('vue-router', () => ({ useRoute: () => ({ query: routeQuery.value }), RouterLink: { template: '<a><slot /></a>' } }))
 
 const policy = { id: 'p1', kind: 'dns', name: 'Lesson filter', building_id: null, description: '', data: {}, updated_at: '' }
 const lessons = {
@@ -30,6 +31,7 @@ const lessons = {
 const base = { policy_id: 'p1', target_type: 'org', target_id: null, priority: 0, label: '', enabled: true, starts_at: null, ends_at: null }
 
 beforeEach(() => {
+  routeQuery.value = {}
   vi.resetAllMocks()
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
   api.get.mockImplementation((path: string) => {
@@ -103,6 +105,31 @@ describe('PoliciesView exam preset', () => {
     await wrapper.findAll('button').find((b) => b.text() === t('policies.exam', { minutes: 45 }))!.trigger('click')
     expect(options()).toEqual(['p1'])
     expect((wrapper.find('#pol-f8').element as HTMLSelectElement).value).toBe('p1')
+    wrapper.unmount()
+  })
+})
+
+describe('PoliciesView policies tab', () => {
+  const mountView = async () => {
+    routeQuery.value = { tab: 'policies', q: 'lesson' }
+    const wrapper = mount(PoliciesView, {
+      global: { stubs: { Modal: { template: '<div><slot /></div>' }, Pager: true, RemotePicker: true, SchemaForm: true } },
+    })
+    await flushPromises()
+    return wrapper
+  }
+
+  it('copies a policy as a new one with a new name, assignments not copied', async () => {
+    api.post.mockResolvedValue({})
+    const wrapper = await mountView()
+    expect((wrapper.find('input[type=search]').element as HTMLInputElement).value).toBe('lesson') // ?q= link
+    await wrapper.findAll('button').find((b) => b.text() === t('common.copy'))!.trigger('click')
+    await flushPromises()
+    expect((wrapper.find('#pol-f2').element as HTMLInputElement).value).toBe(t('policies.copy_name', { name: policy.name }))
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.post).toHaveBeenCalledWith('/policies', expect.objectContaining({ kind: 'dns', building_id: null }))
+    expect(api.patch).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })

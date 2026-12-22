@@ -7,6 +7,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { api, errorText } from '../api/client'
+import { ask, saved, undoable } from '../notify'
 import type { Assignment, Building, Device, Group, Page, Policy, Room, Schedule, TargetType, User } from '../api/types'
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
@@ -67,12 +68,19 @@ const canAssign = computed(() => canAnywhere('core.policies.assign'))
 const kinds = computed(() => session.modules.filter((m) => m.policy_schema))
 
 // ---------------------------------------------------------------- filtering & paging
-const searchQuery = ref('')
+const searchQuery = ref((route.query.q as string) || '')
 
 // Each tab has its own filter text; start the new tab unfiltered.
 watch(tab, () => {
   searchQuery.value = ''
 })
+// A link with ?q= (the search palette) fills the filter.
+watch(
+  () => route.query.q,
+  (q) => {
+    searchQuery.value = (q as string) || ''
+  },
+)
 
 const filteredAssignments = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
@@ -191,13 +199,26 @@ function isActiveNow(a: Assignment): boolean {
 }
 
 async function del(path: string, what: string) {
-  if (!confirm(t('common.confirm_delete', { what }))) return
+  if (!(await ask(t('common.confirm_delete', { what }), { danger: true }))) return
   try {
     await api.del(path)
     load()
   } catch (e) {
     error.value = errorText(e)
   }
+}
+
+// An assignment is deleted with Undo instead of a question.
+function delAssignment(a: Assignment) {
+  const what = t('policies.the_assignment')
+  undoable(t('common.removed', { what: what.charAt(0).toUpperCase() + what.slice(1) }), {
+    hide: () => (assignments.value = assignments.value.filter((x) => x.id !== a.id)),
+    restore: () => void loadAssignments(),
+    commit: async () => {
+      await api.del(`/policy-assignments/${a.id}`)
+      load()
+    },
+  })
 }
 
 // ---------------------------------------------------------------- policy dialog
@@ -293,6 +314,15 @@ function openPolicy(p: Policy | null) {
   policyDlg.value = { policy: p }
 }
 
+// A copy opens as a new policy (Save = POST); the assignments are not copied.
+function copyPolicy(p: Policy) {
+  openPolicy(p)
+  const over = t('policies.copy_name', { name: p.name }).length - 50 // the server's name limit
+  pForm.name = t('policies.copy_name', { name: over > 0 ? p.name.slice(0, -over).trimEnd() : p.name })
+  pForm.building_id = canEditOwner(p.building_id) ? (p.building_id ?? '') : defaultOwner()
+  policyDlg.value = { policy: null }
+}
+
 async function savePolicy() {
   let data: unknown
   if (pForm.mode === 'form') {
@@ -311,6 +341,7 @@ async function savePolicy() {
     if (p) await api.patch(`/policies/${p.id}`, { name: pForm.name, description: pForm.description, data, building_id })
     else await api.post('/policies', { kind: pForm.kind, name: pForm.name, description: pForm.description, data, building_id })
     policyDlg.value = null
+    saved()
     load()
   } catch (e) {
     pError.value = errorText(e)
@@ -363,6 +394,7 @@ async function saveSchedule() {
     if (s) await api.put(`/schedules/${s.id}`, body)
     else await api.post('/schedules', body)
     scheduleDlg.value = null
+    saved()
     load()
   } catch (e) {
     sError.value = errorText(e)
@@ -493,6 +525,7 @@ async function saveAssign() {
       label: aForm.label,
     })
     assignOpen.value = false
+    saved()
     load()
   } catch (e) {
     aError.value = errorText(e)
@@ -565,7 +598,7 @@ async function saveAssign() {
             </td>
             <td class="actions">
               <div v-if="canAssign" class="actions">
-                <button class="danger small" @click="del(`/policy-assignments/${a.id}`, t('policies.the_assignment'))">{{ t('common.delete') }}</button>
+                <button class="danger small" @click="delAssignment(a)">{{ t('common.delete') }}</button>
               </div>
             </td>
           </tr>
@@ -606,9 +639,12 @@ async function saveAssign() {
             <td class="small" :data-label="t('policies.owner')">{{ buildingName(p.building_id) }}</td>
             <td class="muted nowrap" :data-label="t('policies.modified')">{{ fmtDate(p.updated_at) }}</td>
             <td class="actions">
-              <div v-if="canEditOwner(p.building_id)" class="actions">
-                <button class="ghost small" @click="openPolicy(p)">{{ t('common.edit') }}</button>
-                <button class="danger small" @click="del(`/policies/${p.id}`, p.name)">{{ t('common.delete') }}</button>
+              <div v-if="canWrite || canEditOwner(p.building_id)" class="actions">
+                <button v-if="canWrite" class="ghost small" @click="copyPolicy(p)">{{ t('common.copy') }}</button>
+                <template v-if="canEditOwner(p.building_id)">
+                  <button class="ghost small" @click="openPolicy(p)">{{ t('common.edit') }}</button>
+                  <button class="danger small" @click="del(`/policies/${p.id}`, p.name)">{{ t('common.delete') }}</button>
+                </template>
               </div>
             </td>
           </tr>

@@ -10,6 +10,7 @@ import type { Building } from '../api/types'
 import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
 import { t } from '../i18n'
+import { ask, saved } from '../notify'
 import { usePage } from '../paging'
 import { can } from '../session'
 
@@ -47,6 +48,7 @@ async function save() {
     if (edit.value) await api.patch(`/buildings/${edit.value.id}`, body)
     else await api.post('/buildings', body)
     open.value = false
+    saved()
     load()
   } catch (e) {
     formError.value = errorText(e)
@@ -54,7 +56,7 @@ async function save() {
 }
 
 async function remove(b: Building) {
-  if (!confirm(t('buildings.confirm_delete', { name: b.name }))) return
+  if (!(await ask(t('buildings.confirm_delete', { name: b.name }), { danger: true }))) return
   try {
     await api.del(`/buildings/${b.id}`)
     load()

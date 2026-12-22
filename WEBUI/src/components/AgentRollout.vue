@@ -12,6 +12,7 @@ import type { components } from '../api/schema'
 import type { Device, Page, Room } from '../api/types'
 import { fmtRelative, roomLabels } from '../format'
 import { t } from '../i18n'
+import { ask } from '../notify'
 import { canAnywhere } from '../session'
 import RemotePicker from './RemotePicker.vue'
 
@@ -68,8 +69,8 @@ const buildVersion = computed(() => Object.values(data.value?.builds ?? {})[0] ?
 const canPromote = computed(
   () => canManage.value && !!data.value?.staged_rollout && !!buildVersion.value && buildVersion.value !== data.value.promoted_version,
 )
-function promote() {
-  if (!confirm(t('rollout.confirm_promote', { version: buildVersion.value }))) return
+async function promote() {
+  if (!(await ask(t('rollout.confirm_promote', { version: buildVersion.value }), { danger: true }))) return
   run(() => api.post<Rollout>('/agent/rollout/promote', { version: buildVersion.value }))
 }
 </script>

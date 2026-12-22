@@ -5,15 +5,18 @@
 -->
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { api, errorText } from '../api/client'
+import { useRoute } from 'vue-router'
+import { api, ApiError, errorText } from '../api/client'
 import type { Building, DirectoryWarning, Group, Page, PasswordReset, Room, User } from '../api/types'
 import ImportDialog from '../components/ImportDialog.vue'
 import Modal from '../components/Modal.vue'
 import OtpDisplay from '../components/OtpDisplay.vue'
+import OtpSheet from '../components/OtpSheet.vue'
 import Pager from '../components/Pager.vue'
 import UserDialog from '../components/UserDialog.vue'
 import { fmtDate, fmtRelative, groupLabels, roleLabel, roleScopeName, ROLES, warningText } from '../format'
 import { locale, t } from '../i18n'
+import { ask, saved as savedToast, toast } from '../notify'
 import { usePageSize } from '../paging'
 import { can, canAnywhere, session } from '../session'
 
@@ -23,7 +26,9 @@ const users = ref<User[]>([])
 const anyDomainAccount = computed(() => users.value.some((u) => u.auth_source === 'ldap'))
 const total = ref(0)
 const offset = ref(0)
-const q = ref('')
+const route = useRoute()
+// a search result (Ctrl+K) opens this page with ?q=
+const q = ref(typeof route.query.q === 'string' ? route.query.q : '')
 const role = ref('')
 const groupFilter = ref('')
 const rooms = ref<Room[]>([])
@@ -53,7 +58,7 @@ const importOpen = ref(false)
 const issued = ref<{ username: string; otp: string; until: string | null; warnings: DirectoryWarning[] } | null>(null)
 
 async function teacherReset(u: User) {
-  if (!confirm(t('users.confirm_reset', { name: u.display_name || u.username }))) return
+  if (!(await ask(t('users.confirm_reset', { name: u.display_name || u.username }), { danger: true }))) return
   try {
     const r = await api.post<PasswordReset>(`/users/${u.id}/password`, {})
     if (r.one_time_password)
@@ -61,6 +66,78 @@ async function teacherReset(u: User) {
     load()
   } catch (e) {
     error.value = errorText(e)
+  }
+}
+
+// Select rows (kept across pages, cleared when the filter changes) and act on all of them.
+const selected = ref(new Map<string, User>())
+const pageSelected = computed(() => users.value.length > 0 && users.value.every((u) => selected.value.has(u.id)))
+function toggleRow(u: User) {
+  if (!selected.value.delete(u.id)) selected.value.set(u.id, u)
+}
+function togglePage() {
+  const all = pageSelected.value
+  for (const u of users.value) {
+    if (all) selected.value.delete(u.id)
+    else selected.value.set(u.id, u)
+  }
+}
+
+// New one-time passwords: a confirmation with the count, then one request per person (the
+// server checks each). shortcut: sequential, parallelize if a class of 30 takes too long.
+const otpRun = ref<{ targets: User[]; skipped: number; done: number; running: boolean } | null>(null)
+const sheet = ref<{ rows: { name: string; username: string; otp: string; until: string | null }[]; failed: { name: string; error: string }[] } | null>(null)
+function bulkOtp() {
+  const targets = [...selected.value.values()].filter((u) => u.can_reset_password)
+  otpRun.value = { targets, skipped: selected.value.size - targets.length, done: 0, running: false }
+}
+async function runOtp() {
+  const run = otpRun.value
+  if (!run || run.running) return
+  run.running = true
+  const rows: NonNullable<typeof sheet.value>['rows'] = []
+  const failed: NonNullable<typeof sheet.value>['failed'] = []
+  let stopped = ''
+  for (const u of run.targets) {
+    const name = u.display_name || u.username
+    if (stopped) {
+      failed.push({ name, error: stopped }) // the domain controller is down: asking again only repeats it
+      continue
+    }
+    try {
+      const r = await api.post<PasswordReset>(`/users/${u.id}/password`, {})
+      if (r.one_time_password) rows.push({ name, username: u.username, otp: r.one_time_password, until: r.otp_expires_at ?? null })
+    } catch (e) {
+      failed.push({ name, error: errorText(e) })
+      if (e instanceof ApiError && e.code === 'directory.unavailable') stopped = errorText(e)
+    }
+    run.done++
+  }
+  otpRun.value = null
+  selected.value.clear()
+  sheet.value = { rows, failed }
+  load()
+}
+
+// Add to a group: the group's members plus the selected ones, in one request.
+// shortcut: a member added by someone else between the GET and the PUT can be lost; add POST /groups/{id}/members/add if this bites.
+const groupAdd = ref<{ gid: string; busy: boolean; error: string } | null>(null)
+async function runGroupAdd() {
+  const g = groupAdd.value
+  if (!g?.gid || g.busy) return
+  g.busy = true
+  g.error = ''
+  try {
+    const members = await api.get<{ id: string }[]>(`/groups/${g.gid}/members`)
+    const ids = new Set([...members.map((m) => m.id), ...selected.value.keys()])
+    await api.put(`/groups/${g.gid}/members`, [...ids])
+    toast(t('users.bulk_group_done', { count: selected.value.size, group: groupLabel.value.get(g.gid) ?? '' }))
+    groupAdd.value = null
+    selected.value.clear()
+    load()
+  } catch (e) {
+    g.busy = false
+    g.error = errorText(e)
   }
 }
 const exporting = ref(false)
@@ -126,9 +203,11 @@ function firstPage() {
 
 let debounce: number | undefined
 watch([q, role, groupFilter], () => {
+  selected.value.clear()
   window.clearTimeout(debounce)
   debounce = window.setTimeout(firstPage, 250)
 })
+watch(() => route.query.q, (v) => (q.value = typeof v === 'string' ? v : ''))
 // One watcher, so a page-size change (which also moves the offset) loads once.
 watch([limit, offset], load)
 
@@ -140,7 +219,7 @@ onMounted(async () => {
 })
 
 async function remove(u: User) {
-  if (!confirm(t('users.confirm_delete', { username: u.username }))) return
+  if (!(await ask(t('users.confirm_delete', { username: u.username }), { danger: true }))) return
   try {
     await api.del(`/users/${u.id}`)
     load()
@@ -151,6 +230,7 @@ async function remove(u: User) {
 
 function saved() {
   dialog.value = null
+  savedToast()
   load()
 }
 </script>
@@ -212,10 +292,23 @@ function saved() {
 
   <div v-if="error" class="alert err">{{ error }}</div>
 
+  <div v-if="selected.size" class="toolbar">
+    <strong>{{ t('common.selected', { count: selected.size }) }}</strong>
+    <button class="ghost small" @click="selected.clear()">{{ t('common.clear_selection') }}</button>
+    <span class="grow"></span>
+    <button v-if="canSlips" class="small" @click="bulkOtp">{{ t('users.bulk_otp') }}</button>
+    <button v-if="canAnywhere('core.groups.write')" class="small" @click="groupAdd = { gid: '', busy: false, error: '' }">
+      {{ t('users.bulk_group') }}
+    </button>
+  </div>
+
   <div class="card table-wrap">
     <table class="stack">
       <thead>
         <tr>
+          <th class="check-col">
+            <input type="checkbox" :checked="pageSelected" :aria-label="t('common.select_page')" :title="t('common.select_page')" @change="togglePage" />
+          </th>
           <th>{{ t('common.username') }}</th>
           <th>{{ t('common.name') }}</th>
           <th>{{ t('common.roles') }}</th>
@@ -227,6 +320,9 @@ function saved() {
       </thead>
       <tbody>
         <tr v-for="u in users" :key="u.id">
+          <td class="check-col" :data-label="t('common.select_row')">
+            <input type="checkbox" :checked="selected.has(u.id)" :aria-label="t('common.select_row')" @change="toggleRow(u)" />
+          </td>
           <td class="mono nowrap" :title="u.username" :data-label="t('common.username')">{{ u.username }}</td>
           <td :data-label="t('common.name')">
             {{ u.display_name }}<br v-if="u.email" /><span class="muted small">{{ u.email }}</span>
@@ -311,7 +407,7 @@ function saved() {
           </td>
         </tr>
         <tr v-if="!users.length">
-          <td colspan="7" class="empty">{{ t('common.no_matches') }}</td>
+          <td colspan="8" class="empty">{{ t('common.no_matches') }}</td>
         </tr>
       </tbody>
     </table>
@@ -325,6 +421,34 @@ function saved() {
       <button @click="issued = null">{{ t('common.done') }}</button>
     </div>
   </Modal>
+  <Modal v-if="otpRun" :title="t('users.bulk_otp')" @close="otpRun!.running || (otpRun = null)">
+    <div class="stack">
+      <p v-if="otpRun.targets.length">{{ t('users.bulk_otp_confirm', { count: otpRun.targets.length }) }}</p>
+      <p v-if="otpRun.skipped" class="muted small">{{ t('common.bulk_skipped', { count: otpRun.skipped }) }}</p>
+      <p v-if="otpRun.running">{{ t('common.bulk_progress', { done: otpRun.done, count: otpRun.targets.length }) }}</p>
+      <div class="modal-foot">
+        <button class="ghost" :disabled="otpRun.running" @click="otpRun = null">{{ t('common.cancel') }}</button>
+        <button class="danger" :disabled="otpRun.running || !otpRun.targets.length" @click="runOtp">{{ t('users.bulk_otp') }}</button>
+      </div>
+    </div>
+  </Modal>
+  <Modal v-if="groupAdd" :title="t('users.bulk_group_title', { count: selected.size })" @close="groupAdd = null">
+    <div class="stack">
+      <div v-if="groupAdd.error" class="alert err">{{ groupAdd.error }}</div>
+      <div class="field">
+        <label for="usr-g1">{{ t('common.class_or_group') }}</label>
+        <select id="usr-g1" v-model="groupAdd.gid">
+          <option value="" disabled></option>
+          <option v-for="g in groups" :key="g.id" :value="g.id">{{ groupLabel.get(g.id) ?? g.name }}</option>
+        </select>
+      </div>
+      <div class="modal-foot">
+        <button class="ghost" @click="groupAdd = null">{{ t('common.cancel') }}</button>
+        <button :disabled="!groupAdd.gid || groupAdd.busy" @click="runGroupAdd">{{ t('users.bulk_group') }}</button>
+      </div>
+    </div>
+  </Modal>
+  <OtpSheet v-if="sheet" :rows="sheet.rows" :failed="sheet.failed" @close="sheet = null" />
   <ImportDialog v-if="importOpen" :buildings="buildings" @close="importOpen = false" @imported="imported" />
   <UserDialog v-if="dialog" :user="dialog.user" :rooms="rooms" :groups="groups" :buildings="buildings"
     @changed="load"
@@ -332,6 +456,11 @@ function saved() {
 </template>
 
 <style scoped>
+@media (width>600px) {
+  .check-col {
+    width: 1%;
+  }
+}
 /* Phones: the three buttons share the row. */
 @media (width<=600px) {
   .toolbar > .menu,
