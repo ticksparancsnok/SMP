@@ -25,6 +25,7 @@ import Modal from '../components/Modal.vue'
 import RemotePicker from '../components/RemotePicker.vue'
 import { fmtRelative, roomLabels } from '../format'
 import { t, tOr } from '../i18n'
+import { ask, saved, undoable } from '../notify'
 import { can, canAnywhere } from '../session'
 
 const canEdit = computed(() => can('software.packages.write'))
@@ -172,7 +173,7 @@ async function addAssignment() {
 }
 
 async function setAction(a: SoftwareAssignment, action: 'install' | 'remove') {
-  if (action === 'remove' && !confirm(t('software.confirm_remove', { target: targetLabel(a) }))) return
+  if (action === 'remove' && !(await ask(t('software.confirm_remove', { target: targetLabel(a) }), { danger: true }))) return
   try {
     await api.patch(`/software/assignments/${a.id}`, { action })
     loadDetail()
@@ -182,15 +183,17 @@ async function setAction(a: SoftwareAssignment, action: 'install' | 'remove') {
   }
 }
 
-async function deleteAssignment(a: SoftwareAssignment) {
-  if (!confirm(t('software.confirm_unassign', { target: targetLabel(a) }))) return
-  try {
-    await api.del(`/software/assignments/${a.id}`)
-    loadDetail()
-    load()
-  } catch (e) {
-    detailError.value = errorText(e)
-  }
+function deleteAssignment(a: SoftwareAssignment) {
+  const before = assignments.value
+  undoable(t('common.removed', { what: targetLabel(a) }), {
+    hide: () => (assignments.value = before.filter((x) => x.id !== a.id)),
+    restore: () => (assignments.value = before),
+    commit: async () => {
+      await api.del(`/software/assignments/${a.id}`)
+      loadDetail()
+      load()
+    },
+  })
 }
 
 // ---------------------------------------------------------------- package dialog (admins)
@@ -304,6 +307,7 @@ async function savePackage() {
       selectedId.value = created.id
     }
     dialogOpen.value = false
+    saved()
     await load()
     loadDetail()
   } catch (e) {
@@ -312,7 +316,7 @@ async function savePackage() {
 }
 
 async function deletePackage(p: SoftwarePackage) {
-  if (!confirm(t('software.confirm_delete', { name: p.name }))) return
+  if (!(await ask(t('software.confirm_delete', { name: p.name }), { danger: true }))) return
   try {
     await api.del(`/software/packages/${p.id}`)
     if (selectedId.value === p.id) selectedId.value = null

@@ -9,6 +9,7 @@ import { api, errorText } from '../api/client'
 import type { Building, DirectoryStatus, DirectoryWarning, Group, PasswordReset, Role, Room, User, UserCreated } from '../api/types'
 import { groupKindLabel, groupLabels, passwordRules, roleLabel, roomLabels, ROLE_TABLE, ROLES, warningText } from '../format'
 import { t } from '../i18n'
+import { ask } from '../notify'
 import { can, canAnywhere, grantableRoles, hasModule } from '../session'
 import Modal from './Modal.vue'
 import OtpDisplay from './OtpDisplay.vue'
@@ -162,7 +163,7 @@ async function save() {
       const demoted =
         props.user!.roles.some((r) => managesTokens(r.role, !!(r.room_id || r.building_id))) &&
         !roleBody.some((r) => managesTokens(r.role, !!(r.room_id || r.building_id)))
-      if (demoted && !confirm(t('userdlg.confirm_demote', { username: props.user!.username }))) return
+      if (demoted && !(await ask(t('userdlg.confirm_demote', { username: props.user!.username }), { danger: true }))) return
       await api.patch(`/users/${id}`, { display_name: form.display_name, email: form.email || null, disabled: form.disabled })
       await api.put(`/users/${id}/roles`, roleBody)
       const changed =

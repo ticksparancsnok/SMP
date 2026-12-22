@@ -212,6 +212,22 @@ pub fn dns_backend(_state_dir: std::path::PathBuf) -> Box<dyn crate::capabilitie
     Box::new(crate::capabilities::dns::backend::fake::FakeBackend::default())
 }
 
+/// No registry here: nothing can be written, so a registry policy only logs.
+pub fn registry_ops() -> Box<dyn crate::capabilities::registry_values::RegOps> {
+    use crate::capabilities::registry_values::{Data, Found, RegOps};
+    struct NoRegistry;
+    impl RegOps for NoRegistry {
+        fn get(&self, _key: &str, _name: &str) -> Option<Found> {
+            None
+        }
+        fn set(&self, _key: &str, _name: &str, _data: &Data) -> Result<(), String> {
+            Err("registry policies need Windows".into())
+        }
+        fn delete(&self, _key: &str, _name: &str) {}
+    }
+    Box::new(NoRegistry)
+}
+
 /// The lock state the fake screen and the lock share (one per process).
 fn fake_lock() -> std::sync::Arc<std::sync::Mutex<Option<crate::capabilities::lock::LockScreen>>> {
     use std::sync::{Arc, Mutex, OnceLock};
@@ -237,4 +253,25 @@ pub fn user_files() -> Box<dyn crate::capabilities::files::sync::UserSide> {
         }
     }
     Box::new(NoUser)
+}
+
+/// No shutting down, signing out or opening links on someone's desktop here: the actions
+/// (capabilities/power) are only logged.
+pub fn power_backend() -> Box<dyn crate::capabilities::power::PowerBackend> {
+    struct NotHere;
+    impl crate::capabilities::power::PowerBackend for NotHere {
+        fn shutdown(&self, restart: bool) -> Result<()> {
+            log::info!("power: {} is not supported here", if restart { "restart" } else { "shut down" });
+            Ok(())
+        }
+        fn logoff(&self) -> Result<()> {
+            log::info!("power: sign out is not supported here");
+            Ok(())
+        }
+        fn open_url(&self, _url: &str, _browser: crate::capabilities::power::Browser) -> Result<()> {
+            log::info!("power: opening a link is not supported here");
+            Ok(())
+        }
+    }
+    Box::new(NotHere)
 }

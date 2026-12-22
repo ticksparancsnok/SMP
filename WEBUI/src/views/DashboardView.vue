@@ -21,7 +21,35 @@ const PLANNED_CARDS: { module: string; icon: string; link: string }[] = []
 // from widget.data so numbers and plurals fit the language.
 const cardTitle = (w: Widget) => tOr(`widget.${w.id}`, w.title)
 // Recent activity lists audit actions: show them as readable text (raw code when untranslated).
-const itemLabel = (w: Widget, label: string) => (w.id === 'core.recent_activity' ? auditActionLabel(label) : label)
+type Item = NonNullable<Widget['items']>[number]
+// Attention and setup items carry a code: the UI picks the text (the server label is the PC name or empty).
+const itemLabel = (w: Widget, it: Item) => {
+  if (w.id === 'core.recent_activity') return auditActionLabel(it.label)
+  if (w.id === 'core.attention') return it.value === 'more' ? t('attention.more', { count: it.label }) : it.label || tOr(`attention.${it.value}`, String(it.value))
+  if (w.id === 'core.setup') return tOr(`setup.${it.label}`, it.label)
+  return it.label
+}
+const itemValue = (w: Widget, it: Item) => {
+  if (w.id === 'core.attention') return it.label && it.value !== 'more' ? tOr(`attention.${it.value}`, String(it.value)) : ''
+  if (w.id === 'core.setup') return it.value === 'done' ? '✓' : ''
+  return it.value
+}
+// "Hide" on the setup card is remembered in this browser only.
+const SETUP_HIDDEN = 'smp.setup.hidden'
+const setupHidden = ref(false)
+try {
+  setupHidden.value = localStorage.getItem(SETUP_HIDDEN) === '1'
+} catch {
+  /* storage blocked: the card just stays visible */
+}
+function hideSetup() {
+  setupHidden.value = true
+  try {
+    localStorage.setItem(SETUP_HIDDEN, '1')
+  } catch {
+    /* kept for this visit only */
+  }
+}
 const cardHint = (w: Widget) => (w.hint ? tOr(`widget.${w.id}.hint`, w.hint, w.data ?? {}) : '')
 
 // Every card refreshes on this interval while the tab is visible, and right away when
@@ -36,7 +64,7 @@ const busy = ref(false)
 let timer: number | undefined
 
 const stats = computed(() => widgets.value.filter((w) => w.kind !== 'list'))
-const lists = computed(() => widgets.value.filter((w) => w.kind === 'list'))
+const lists = computed(() => widgets.value.filter((w) => w.kind === 'list' && !(w.id === 'core.setup' && setupHidden.value)))
 const planned = computed(() => (isStaff() ? PLANNED_CARDS.filter((p) => !hasModule(p.module)) : []))
 
 async function load() {
@@ -119,13 +147,14 @@ onBeforeUnmount(() => {
       <div class="spread">
         <h2>{{ w.icon }} {{ cardTitle(w) }}</h2>
         <RouterLink v-if="w.link" :to="w.link" class="small">{{ t('dashboard.see_all') }}</RouterLink>
+        <a v-if="w.id === 'core.setup'" href="#" class="small" @click.prevent="hideSetup">{{ t('setup.hide') }}</a>
       </div>
       <ul v-if="w.items?.length" class="item-list">
         <li v-for="(it, i) in w.items" :key="i">
-          <RouterLink v-if="it.link" :to="it.link" class="item-label" :title="it.label">{{ itemLabel(w, it.label) }}</RouterLink>
-          <span v-else class="item-label" :title="it.label">{{ itemLabel(w, it.label) }}</span>
+          <RouterLink v-if="it.link" :to="it.link" class="item-label" :title="it.label">{{ itemLabel(w, it) }}</RouterLink>
+          <span v-else class="item-label" :title="it.label">{{ itemLabel(w, it) }}</span>
           <span class="muted small item-value">
-            {{ it.value }}<template v-if="it.at"> · {{ fmtRelative(it.at) }}</template>
+            {{ itemValue(w, it) }}<template v-if="it.at"> · {{ fmtRelative(it.at) }}</template>
           </span>
         </li>
       </ul>

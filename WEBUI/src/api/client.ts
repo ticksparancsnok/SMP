@@ -72,6 +72,7 @@ async function send(method: string, path: string, opts: Options = {}): Promise<R
     cache: 'no-store', // always live data (dashboard polling, lists after edits)
     headers,
     body,
+    keepalive: method === 'DELETE', // a delete sent as the page closes still arrives
   })
   noteServerDate(res.headers.get('date'))
   if (!res.ok) throw failure(path, res.status, res.statusText, await res.text().catch(() => ''))

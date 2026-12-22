@@ -7,7 +7,10 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
+import { ask } from '../notify'
 import Modal from './Modal.vue'
+
+vi.mock('../notify', () => ({ ask: vi.fn(async () => false) }))
 
 const wrappers: VueWrapper[] = []
 function open(title: string) {
@@ -27,11 +30,10 @@ const tab = (shiftKey = false) => {
 }
 
 beforeEach(() => {
-  vi.stubGlobal('confirm', vi.fn(() => false))
+  vi.mocked(ask).mockReset().mockResolvedValue(false)
 })
 afterEach(() => {
   wrappers.splice(0).forEach((w) => w.unmount())
-  vi.unstubAllGlobals()
 })
 
 describe('Modal', () => {
@@ -40,7 +42,7 @@ describe('Modal', () => {
     await flushPromises()
     escape()
     expect(close).toHaveBeenCalledOnce()
-    expect(confirm).not.toHaveBeenCalled()
+    expect(ask).not.toHaveBeenCalled()
   })
 
   it('asks before Escape throws away what was typed', async () => {
@@ -50,10 +52,12 @@ describe('Modal', () => {
     input.value = 'half a form'
     input.dispatchEvent(new Event('input', { bubbles: true }))
     escape()
-    expect(confirm).toHaveBeenCalledOnce()
+    await flushPromises()
+    expect(ask).toHaveBeenCalledOnce()
     expect(close).not.toHaveBeenCalled() // "Cancel": keeps the dialog
-    vi.mocked(confirm).mockReturnValue(true)
+    vi.mocked(ask).mockResolvedValue(true)
     escape()
+    await flushPromises()
     expect(close).toHaveBeenCalledOnce()
   })
 

@@ -269,6 +269,9 @@ class Room(UUIDPk, Timestamps, OrgScoped, Base):
     description: Mapped[str] = mapped_column(Text, default="")
     # List of CIDR strings, e.g. ["10.0.12.0/24"].
     subnets: Mapped[list[str]] = mapped_column(JSONType, default=list)
+    # The prebuilt seating plan {"rows", "cols", "positions": {device id: [row, col]}} the Monitoring page starts from
+    # (None: no plan). Validated by the rooms API.
+    layout: Mapped[dict | None] = mapped_column(JSONType, nullable=True)
 
     building: Mapped[Building | None] = relationship(lazy="joined")
 

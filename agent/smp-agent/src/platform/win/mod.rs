@@ -31,6 +31,7 @@
 //!                sessions for the restart decision, InitiateShutdownW, the secure channel's status.
 //!   gui.rs       `smp-agent.exe` without arguments: the install / logs / uninstall window;
 //!                app_entry.rs: its Start-menu shortcut.
+//!   power.rs     shut down, restart, sign out, open a link as the user (capabilities/power).
 //!   software.rs  installing software for capabilities/software: msiexec, detection
 //!                rules (Windows Installer, registry), restarts (shutdown.exe).
 
@@ -44,8 +45,10 @@ pub mod helper;
 mod input_block;
 mod input_inject;
 mod lock_window;
+mod power;
 mod profile;
 mod registry;
+mod registry_values;
 mod security;
 mod session;
 mod software;
@@ -385,9 +388,19 @@ pub fn domain_backend() -> Box<dyn crate::capabilities::domain::backend::DomainB
     Box::new(domain::WindowsDomain)
 }
 
+/// Registry policy values (capabilities/registry_values): HKLM.
+pub fn registry_ops() -> Box<dyn crate::capabilities::registry_values::RegOps> {
+    Box::new(registry_values::WinRegOps)
+}
+
 /// My files (capabilities/files): the Documents folder of the user at the screen, as that user.
 pub fn user_files() -> Box<dyn crate::capabilities::files::sync::UserSide> {
     Box::new(userfiles::WindowsUserFiles::new())
+}
+
+/// Shut down, restart, sign out, open a link (capabilities/power): the Windows side.
+pub fn power_backend() -> Box<dyn crate::capabilities::power::PowerBackend> {
+    Box::new(power::WindowsPower)
 }
 
 /// Is Windows' display language Hungarian? (The tray tooltip is Hungarian or English;

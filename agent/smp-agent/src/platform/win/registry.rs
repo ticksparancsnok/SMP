@@ -9,7 +9,7 @@ use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteKeyValueW, RegDeleteKeyW, RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW, HKEY,
-    KEY_READ, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    KEY_READ, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_ANY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 
 /// A value found by `list_values`.
@@ -29,6 +29,17 @@ pub(super) fn get_string(root: HKEY, path: &str, name: &str) -> Option<String> {
                      Some(buf.as_mut_ptr().cast()), Some(&mut size))
     };
     (err == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
+}
+
+/// The type (REG_*) of a value, whatever it is, without reading it; None: no such value.
+/// Not expanded, so a REG_EXPAND_SZ shows as itself.
+pub(super) fn value_type(root: HKEY, path: &str, name: &str) -> Option<u32> {
+    let mut kind = REG_VALUE_TYPE(0);
+    // SAFETY: kind is ours; no data is asked for.
+    let err = unsafe {
+        RegGetValueW(root, &HSTRING::from(path), &HSTRING::from(name), RRF_RT_ANY | RRF_NOEXPAND, Some(&mut kind), None, None)
+    };
+    (err == ERROR_SUCCESS).then_some(kind.0)
 }
 
 pub(super) fn get_dword(root: HKEY, path: &str, name: &str) -> Option<u32> {

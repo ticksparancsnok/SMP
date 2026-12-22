@@ -44,6 +44,7 @@ from smp.modules.domainjoin import (
     DomainJoinModule,
     agentdns_applies,
     domainjoin_policy,
+    hand_joined,
     initial_state,
     leave_wanted,
     leave_wanted_for,
@@ -208,7 +209,7 @@ class DeviceJoin(BaseModel):
     # None: not on, or not approved yet and nothing happened. Otherwise one of requested, provisioning, ready,
     # joined_pending_reboot, joined, leaving, left_pending_reboot, left, leave_failed, unsupported_edition, invalid_name, joined_other_domain, trust_broken, failed,
     # needs_agent_dns (not joined yet, and agentdns does not apply to it: nothing is provisioned) and external_dc
-    # (not joined yet, and the domain is an external DC: SMP provisions nothing).
+    # (not joined yet, and the domain is an external DC: SMP provisions nothing; or joined by hand: SMP never unjoins it).
     state: str | None = None
     machine_name: str | None = None
     error: str | None = None  # why it failed or was refused (the UI translates the state; this is the detail)
@@ -232,7 +233,9 @@ class DeviceJoin(BaseModel):
 
 async def _entry(s, device: Device, row: DomainJoin | None, enabled: bool, org: Organization) -> DeviceJoin:
     state = row.state if row is not None else (initial_state(device) if enabled and device.status == DeviceStatus.ACTIVE else None)
-    if enabled and state in m.NOT_JOINED and get_settings().external_dc and not get_settings().external_join:
+    if row is not None and hand_joined(row):
+        state = "external_dc"  # shown only: SMP did not join this PC and never unjoins it
+    elif enabled and state in m.NOT_JOINED and get_settings().external_dc and not get_settings().external_join:
         state = "external_dc"  # shown only: SMP provisions no joins with an external domain controller
     elif enabled and state in m.NOT_JOINED and not await agentdns_applies(s, device):
         state = m.NEEDS_AGENT_DNS  # shown only, like external_dc
@@ -240,7 +243,7 @@ async def _entry(s, device: Device, row: DomainJoin | None, enabled: bool, org: 
     if row is None:
         return DeviceJoin(device_id=device.id, enabled=enabled, state=state, leave_capable=capable,
                           error=NAME_HELP if state == m.INVALID_NAME else None)
-    unsupported = row.state in m.NEEDS_LEAVE and leave_wanted_for(org, device, row) and not capable
+    unsupported = row.state in m.NEEDS_LEAVE and not hand_joined(row) and leave_wanted_for(org, device, row) and not capable
     return DeviceJoin(
         device_id=device.id, enabled=enabled, state=state, machine_name=row.machine_name or None, error=row.last_error,
         leave_unsupported=unsupported, leave_capable=capable, repairing=row.repairing,
@@ -371,7 +374,7 @@ async def repair(device_id: uuid.UUID, ctx: Ctx = Depends(require(MANAGE, any_ro
     row = (await ctx.db.execute(ctx.select(DomainJoin).where(DomainJoin.device_id == device.id).with_for_update())).scalar_one_or_none()
     if (row is None or row.state != m.TRUST_BROKEN or device.status != DeviceStatus.ACTIVE or device.agent_public_key is None
             or device.retiring_at is not None or "domain_leave" not in (device.agent_capabilities or [])  # too old to leave
-            or await domainjoin_policy(ctx.db, device) is None):
+            or hand_joined(row) or await domainjoin_policy(ctx.db, device) is None):
         raise AppError(status.HTTP_409_CONFLICT, "domainjoin.not_repairable",
                        f"a computer that is {row.state if row else 'not joined'} cannot be repaired", state=row.state if row else None)
     row.repairing, row.state, row.reuse = True, m.LEAVING, True

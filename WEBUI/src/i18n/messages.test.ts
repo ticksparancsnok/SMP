@@ -24,6 +24,9 @@ const SERVER_KEYS = [
   'code.groups.name_taken',
   'code.users.import_group_ambiguous',
   'code.files.storage_unavailable',
+  'widget.core.attention',
+  'attention.offline',
+  'setup.rooms',
 ]
 
 describe('translations of server keys', () => {

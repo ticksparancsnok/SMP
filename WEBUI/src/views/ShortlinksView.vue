@@ -8,9 +8,11 @@ import { onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { api, errorText } from '../api/client'
 import { copyText } from '../clipboard'
 import type { ShortLink } from '../api/types'
+import DateTimeField from '../components/DateTimeField.vue'
 import Pager from '../components/Pager.vue'
 import { fmtDate, fromLocalInput } from '../format'
 import { t } from '../i18n'
+import { undoable } from '../notify'
 import { usePage } from '../paging'
 import { serverNow } from '../serverClock'
 import { can } from '../session'
@@ -62,14 +64,12 @@ async function toggle(l: ShortLink) {
   }
 }
 
-async function remove(l: ShortLink) {
-  if (!confirm(t('common.confirm_delete', { what: `/s/${l.code}` }))) return
-  try {
-    await api.del(`/shortlinks/links/${l.id}`)
-    load()
-  } catch (e) {
-    error.value = errorText(e)
-  }
+function remove(l: ShortLink) {
+  undoable(t('common.removed', { what: `/s/${l.code}` }), {
+    hide: () => (links.value = links.value.filter((x) => x.id !== l.id)),
+    restore: load,
+    commit: () => api.del(`/shortlinks/links/${l.id}`),
+  })
 }
 
 async function copy(code: string) {
@@ -101,7 +101,7 @@ async function copy(code: string) {
     </div>
     <div class="field">
       <label for="sl-f4">{{ t('common.expires') }}</label>
-      <input id="sl-f4" v-model="form.expires_at" type="datetime-local" />
+      <DateTimeField id="sl-f4" v-model="form.expires_at" type="datetime-local" />
     </div>
     <button>{{ t('shortlinks.create') }}</button>
   </form>

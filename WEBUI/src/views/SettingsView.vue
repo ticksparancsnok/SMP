@@ -8,6 +8,7 @@ import { computed, onMounted, reactive, ref, shallowRef, useId } from 'vue'
 import { api, errorText } from '../api/client'
 import type { components } from '../api/schema'
 import type { DirectoryStatus as DirectoryStatusData, JsonSchema, Token, TokenCreated, TunnelGateway } from '../api/types'
+import DateTimeField from '../components/DateTimeField.vue'
 import DirectoryStatus from '../components/DirectoryStatus.vue'
 import FilesStorage from '../components/FilesStorage.vue'
 import LangSwitch from '../components/LangSwitch.vue'
@@ -16,6 +17,7 @@ import Pager from '../components/Pager.vue'
 import SchemaForm from '../components/SchemaForm.vue'
 import { fmtDate, fmtRelative, fromLocalInput, moduleTitle } from '../format'
 import { t, tOr } from '../i18n'
+import { ask, saved } from '../notify'
 import { usePage } from '../paging'
 import { can, hasModule, session } from '../session'
 
@@ -111,7 +113,7 @@ async function saveSettings(name: string) {
   status[name] = undefined
   try {
     values[name] = await api.put<Record<string, unknown>>(`/modules/${name}/settings`, values[name])
-    status[name] = { ok: true, text: t('common.saved') }
+    saved()
     if (name === 'directory') directoryReload.value++
     if (name === 'tunnel') await loadGateway()
     if (name === 'agent') await loadDcApplied()
@@ -152,7 +154,7 @@ async function createToken() {
 }
 
 async function revoke(token: Token) {
-  if (!confirm(t('tokens.confirm_revoke', { name: token.name }))) return
+  if (!(await ask(t('tokens.confirm_revoke', { name: token.name }), { danger: true }))) return
   try {
     await api.del(`/tokens/${token.id}`)
     loadTokens()
@@ -274,7 +276,7 @@ async function revoke(token: Token) {
         </div>
         <div class="field">
           <label :for="`${uid}-expiry`">{{ t('tokens.expiry') }}</label>
-          <input :id="`${uid}-expiry`" v-model="tokenForm.expires_at" type="datetime-local" />
+          <DateTimeField :id="`${uid}-expiry`" v-model="tokenForm.expires_at" type="datetime-local" />
         </div>
       </div>
       <div class="check-list">

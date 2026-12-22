@@ -43,6 +43,8 @@ export type WatchOut = S['WatchOut']
 export type WatchDevice = S['WatchDevice']
 export type FrameInfo = S['FrameInfo']
 export type LockOut = S['LockOut']
+export type ActionOut = S['ActionOut']
+export type SetLayoutView = S['SetLayoutView']
 export type LockLogoInfo = S['LogoInfo']
 export type SoftwareUpload = S['SoftwareUploadOut']
 export type SoftwarePackage = S['SoftwarePackageOut']
@@ -113,6 +115,7 @@ export interface Manifest {
   events: { subject: string; description: string }[]
   settings_schema: JsonSchema | null
   settings_permission: string | null
+  policy_permission: string | null
   policy_schema: JsonSchema | null
 }
 export type RoomAllowedItem = S['RoomAllowedItem']

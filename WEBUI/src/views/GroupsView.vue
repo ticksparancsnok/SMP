@@ -12,6 +12,7 @@ import Modal from '../components/Modal.vue'
 import Pager from '../components/Pager.vue'
 import { GROUP_KINDS, groupKindLabel, TEACHING_ROLES } from '../format'
 import { t } from '../i18n'
+import { ask, saved } from '../notify'
 import { usePage, useServerPage } from '../paging'
 import { can, canAnywhere, canInBuilding } from '../session'
 
@@ -83,6 +84,7 @@ async function saveGroup() {
     if (edit.value) await api.patch(`/groups/${edit.value.id}`, form)
     else await api.post('/groups', form)
     editOpen.value = false
+    saved()
     load()
   } catch (e) {
     formError.value = errorText(e)
@@ -90,7 +92,7 @@ async function saveGroup() {
 }
 
 async function remove(g: Group) {
-  if (!confirm(t('groups.confirm_delete', { name: g.name }))) return
+  if (!(await ask(t('groups.confirm_delete', { name: g.name }), { danger: true }))) return
   try {
     await api.del(`/groups/${g.id}`)
     load()
@@ -132,6 +134,7 @@ async function saveTeachers() {
   try {
     await api.put(`/groups/${teachersOf.value!.id}/teachers`, [...selectedTeachers.value])
     teachersOf.value = null
+    saved()
     load()
   } catch (e) {
     teacherError.value = errorText(e)
@@ -185,6 +188,7 @@ async function saveMembers() {
   try {
     await api.put(`/groups/${membersOf.value!.id}/members`, [...selected.value])
     membersOf.value = null
+    saved()
     load()
   } catch (e) {
     memberError.value = errorText(e)

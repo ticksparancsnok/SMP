@@ -21,9 +21,10 @@ from smp.core.errors import AppError
 from smp.core.models import DeviceStatus, Organization
 from smp.modules.directory import ldapclient
 from smp.modules.directory.models import KIND_COMPUTER, DirectoryObject
-from smp.modules.domainjoin import dcqueue, service
+from smp.modules.domainjoin import dcqueue, needs_leave, service
 from smp.modules.domainjoin import models as m
 from tests.test_domainjoin import (  # noqa: F401  (dc: an autouse fixture of that module)
+    BLOB,
     INFO,
     REPORT,
     dc,
@@ -36,7 +37,7 @@ from tests.test_domainjoin import (  # noqa: F401  (dc: an autouse fixture of th
     stored_row,
     switch,
 )
-from tests.test_domainjoin_leave import device_of
+from tests.test_domainjoin_leave import device_of, domain
 
 REAL_COMPUTER_OU = service.computer_ou  # the autouse fixture of test_domainjoin.py replaces it by a stub
 EXT_OU = "OU=SMP-PCs,OU=Computers,DC=ad,DC=test"
@@ -183,13 +184,16 @@ async def test_a_garbled_ext_info_keeps_the_fallback_netbios(app, admin, dc, ext
 # --------------------------------------------------------------------------- retire, force retire, repair, delete
 
 
-async def joined(app, admin, dc, hostname: str):
+async def joined(app, admin, dc, hostname: str, hand: bool = False):
+    """A PC that reported `joined`. `hand`: nobody fetched a join file for it (joined by hand, or its device row was replaced)."""
     await switch(admin, "org")
     write_info(dc)
     agent, device_id = await pc(app, admin, hostname=hostname)
     assert (await agent.heartbeat(capabilities=["domain", "domain_leave"])).status_code == 200
     await settle(app)
     assert (await stored_row(device_id)).state == "ready"
+    if not hand:
+        assert (await agent.post(BLOB, {})).status_code == 200
     assert (await agent.post(REPORT, {"state": "joined", "domain": "ad.test"})).status_code == 200
     return agent, device_id
 
@@ -233,6 +237,53 @@ async def test_repair_trust_joins_again_through_the_queue_with_reuse(app, admin,
     assert (await stored_row(device_id)).state == m.READY
     assert dc.seen[-1] == {"machine_name": "EXT-REP1", "ou_dn": EXT_OU, "reuse": True, "expect_sid": "S-1-5-21-1-2-3-1105"}
     await assert_no_directory_writes(ext, device_id)
+
+
+# --------------------------------------------------------------------------- joined by hand: never unjoined
+
+
+async def test_a_hand_joined_pc_is_not_left_on_domain_off(app, admin, dc, ext):
+    agent, device_id = await joined(app, admin, dc, "EXT-HAND1", hand=True)
+    assert (await stored_row(device_id)).delivered_at is None
+    assert (await domain(admin, False)).status_code == 200
+    await settle(app)
+    assert (await stored_row(device_id)).state == "joined"
+    assert await section(app, agent) is None  # no leave section
+    assert (await status_of(admin))[device_id]["state"] == "external_dc"
+    assert (await agent.post(REPORT, {"state": "joined", "domain": "ad.test"})).status_code == 200  # a report changes nothing
+    assert (await stored_row(device_id)).state == "joined"
+
+
+async def test_a_hand_joined_pc_is_skipped_by_the_count_and_retires_at_once(app, admin, dc, ext):
+    _, hand_id = await joined(app, admin, dc, "EXT-HAND2", hand=True)
+    _, ours_id = await joined(app, admin, dc, "EXT-OURS2")
+    org, mod = await org_and_module(app)
+    async with db.sessionmaker()() as s:
+        assert (await mod.toggle_check(s, org, False))["domain"]["will_leave"] == 1  # only the SMP-joined PC
+        assert await needs_leave(s, await device_of(hand_id)) is False
+        assert await needs_leave(s, await device_of(ours_id)) is True
+    r = await admin.post(f"/api/v1/devices/{hand_id}/retire")
+    assert r.status_code == 200, r.text
+    await settle(app)
+    assert (await device_of(hand_id)).status == DeviceStatus.RETIRED  # no leave to wait for
+    assert (await stored_row(hand_id)).state == "joined"
+
+
+async def test_a_hand_joined_pc_does_not_block_the_uninstall_and_cannot_be_repaired(app, admin, dc, ext):
+    agent, device_id = await joined(app, admin, dc, "EXT-HAND3", hand=True)
+    ours_agent, ours_id = await joined(app, admin, dc, "EXT-OURS3")
+    assert (await domain(admin, False)).status_code == 200
+    await settle(app)
+    _, mod = await org_and_module(app)
+    async with db.sessionmaker()() as s:
+        assert await mod.uninstall_blocked(s, await device_of(device_id)) is False
+        assert await mod.uninstall_blocked(s, await device_of(ours_id)) is True  # an SMP-joined PC still leaves first
+    assert (await ours_agent.post(REPORT, {"state": "joined", "domain": "ad.test"})).status_code == 200
+    assert (await stored_row(ours_id)).state == "leaving"
+    assert (await domain(admin, True)).status_code == 200
+    assert (await agent.post(REPORT, {"state": "trust_broken", "domain": "ad.test"})).status_code == 200
+    r = await admin.post(f"/api/v1/domainjoin/devices/{device_id}/repair")
+    assert r.status_code == 409 and r.json()["code"] == "domainjoin.not_repairable", r.text
 
 
 async def assert_no_directory_writes(writes: list[str], device_id: str) -> None:
