@@ -750,29 +750,31 @@ def _v4(text: str | None) -> ipaddress.IPv4Address | None:
 
 
 async def _wake(ctx: Ctx, request: Request, room: Room, chosen: list[Device], exemption: bool) -> ActionOut:
-    """Wake-on-LAN: the PC is off, so the order goes to online PCs on its network (the room's subnets, else the PC's
-    /24) that report "wol"; they broadcast the magic packet. Same-room PCs first, at most WAKE_RELAYS per network."""
+    """Wake-on-LAN: the PC is off, so the order goes to online PCs on its network (the room's subnet its address is in;
+    every subnet of the room when it is in none; without subnets the PC's /24) that report "wol"; they broadcast the
+    magic packet, which stays on their own network. Same-room PCs first, at most WAKE_RELAYS per network."""
     on = [d for d in chosen if _online(d)]
     off = [d for d in chosen if not _online(d)]
     candidates = [d for d in off if d.mac]
-    room_nets = [n for n in (ipaddress.ip_network(s, strict=False) for s in room.subnets) if n.version == 4]
-    groups: dict[tuple[str, ...], list[Device]] = {}  # network(s) -> the PCs to wake there
+    room_nets = [n for n in (ipaddress.ip_network(s, strict=False) for s in room.subnets) if isinstance(n, ipaddress.IPv4Network)]
+    groups: dict[ipaddress.IPv4Network, list[Device]] = {}  # network -> the PCs to wake there
     for d in candidates:
         ip = _v4(d.last_ip)
-        nets = tuple(str(n) for n in room_nets) or ((str(ipaddress.ip_network(f"{ip}/24", strict=False)),) if ip else ())
-        groups.setdefault(nets, []).append(d)
+        own = [n for n in room_nets if ip is not None and ip in n]
+        for net in own or room_nets or ([ipaddress.IPv4Network(f"{ip}/24", strict=False)] if ip else []):
+            groups.setdefault(net, []).append(d)
     pool = [d for d in (await ctx.db.execute(ctx.select(Device).where(Device.agent_id.is_not(None), Device.last_ip.is_not(None)))).scalars()
             if "wol" in (d.agent_capabilities or []) and _online(d) and not is_staff(d, exemption)]
     pool.sort(key=lambda d: (d.room_id != room.id, d.hostname))
     orders: dict[uuid.UUID, tuple[Device, list[str]]] = {}  # relay -> MACs
-    woken: list[Device] = []
-    for nets, pcs in groups.items():
-        found = [d for d in pool if (ip := _v4(d.last_ip)) is not None and any(ip in ipaddress.ip_network(n) for n in nets)]
-        if not found:
-            continue
-        woken += pcs
+    reached: set[uuid.UUID] = set()
+    for net, pcs in groups.items():
+        found = [d for d in pool if (ip := _v4(d.last_ip)) is not None and ip in net]
         for relay in found[:WAKE_RELAYS]:
-            orders.setdefault(relay.id, (relay, []))[1].extend(d.mac for d in pcs if d.mac)
+            macs = orders.setdefault(relay.id, (relay, []))[1]
+            macs.extend(d.mac for d in pcs if d.mac and d.mac not in macs)
+            reached.update(d.id for d in pcs)
+    woken = [d for d in candidates if d.id in reached]
     out = ActionOut(sent=len(woken), unsupported=len(off) - len(candidates), already_on=len(on),
                     no_relay=len(candidates) - len(woken))
     now = datetime.now(UTC)

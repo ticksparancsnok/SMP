@@ -352,6 +352,21 @@ async def test_wake_uses_the_rooms_subnets_and_chunks_macs(app, admin):
     assert len(await wake_rows()) == 3  # the first order and two chunks
 
 
+async def test_wake_picks_relays_on_the_sleeping_pcs_own_subnet(app, admin):
+    room, agents = await setup_room(app, admin, "Lab A", 6)
+    assert (await admin.patch(f"/api/v1/rooms/{room['id']}", json={"subnets": ["10.6.1.0/24", "10.6.2.0/24", "10.6.3.0/24"]})).status_code == 200
+    await new_agents(agents[:3], [*NEW, "wol"])
+    await place("LabA-PC1", "10.6.1.1", True)
+    await place("LabA-PC2", "10.6.1.2", True)  # two relays that come first, on another subnet than PC4
+    await place("LabA-PC3", "10.6.2.3", True)
+    await place("LabA-PC4", "10.6.2.4", False)
+    await place("LabA-PC5", "10.6.3.5", False)  # nobody is on in its subnet
+    await place("LabA-PC6", "10.6.3.6", True)
+    r = await admin.post(f"{API}/rooms/{room['id']}/actions", json={"kind": "wake"})
+    assert (r.json()["sent"], r.json()["no_relay"]) == (1, 1)
+    assert [(h, len(m)) for h, m in await wake_rows()] == [("LabA-PC3", 1)]
+
+
 async def test_wake_permission_and_online_pcs(app, admin):
     room_a, (a1,) = await setup_room(app, admin, "Lab A", 1)
     room_b, (b1,) = await setup_room(app, admin, "Lab B", 1)
