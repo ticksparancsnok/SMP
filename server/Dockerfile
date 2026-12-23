@@ -27,7 +27,7 @@ RUN nice -n 10 node_modules/.bin/vite build
 
 # ---- Windows agent (Rust, cross-compiled here; SMP offers it at /downloads/smp-agent.exe)
 # Same toolchain as agent/Dockerfile.build: keep the two versions in step.
-FROM rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS agent
+FROM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS agent
 # mingw links the exe; curl and unzip fetch Wintun (1b below). One apt-get: one package index.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 ca-certificates curl unzip \
