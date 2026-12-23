@@ -6,7 +6,7 @@
 
 # ---- versions: each build stage gets only its own section of Version.toml, so a stage is
 # rebuilt when its own version changes, not on every release (the agent takes minutes)
-FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS versions
+FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f AS versions
 COPY Version.toml tools/version.sh /v/
 RUN for s in WEBUI agent; do \
         v=$(sh /v/version.sh "$s" /v/Version.toml) || exit 1; \
@@ -86,7 +86,7 @@ RUN touch smp-agent/src/main.rs \
 # The sources are here only for that check (SMP's version is dynamic, so uv builds its metadata to
 # compare); while the lock is current, requirements.txt stays the same and the server stage below
 # keeps its dependency layer. uv itself comes from PyPI (the build needs PyPI anyway), pinned.
-FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS pydeps
+FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f AS pydeps
 ENV PIP_NO_CACHE_DIR=1 PIP_ROOT_USER_ACTION=ignore PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_RETRIES=10 PIP_DEFAULT_TIMEOUT=60 UV_NO_CACHE=1
 RUN pip install --quiet uv==0.13.13
@@ -100,7 +100,7 @@ RUN SMP_VERSION_FILE=/p/Version.toml uv export --locked --no-emit-project --form
 # Hashes are checked as below (for python-ldap: of its source archive).
 # Installed with uv (from stage pydeps), not pip: it downloads in parallel, ~2.5x as fast. Bytecode
 # compiled in advance (--compile-bytecode), as pip does: the server image doesn't write any.
-FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS pybuild
+FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f AS pybuild
 ENV UV_NO_CACHE=1 UV_PYTHON_DOWNLOADS=never UV_HTTP_RETRIES=10 UV_HTTP_TIMEOUT=60
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc libc6-dev libldap-dev libsasl2-dev \
@@ -110,7 +110,7 @@ COPY --from=pydeps /p/requirements.txt /tmp/requirements.txt
 RUN uv pip install --quiet --system --compile-bytecode --require-hashes --prefix=/install -r /tmp/requirements.txt
 
 # ---- server
-FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
+FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
 # PIP_RETRIES / PIP_DEFAULT_TIMEOUT: a slow or briefly unreachable PyPI (school networks)
 # doesn't fail the build at once; pip also downloads setuptools for every build here.
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 \
