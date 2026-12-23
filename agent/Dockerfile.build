@@ -4,7 +4,7 @@
 # Build environment for the agent: the pinned Rust toolchain plus the MinGW linker,
 # so the Windows .exe is cross-compiled on Linux (no Windows or Visual Studio needed).
 #   docker build -t smp-agent-build -f agent/Dockerfile.build agent
-FROM rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578
+FROM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 \
  && rm -rf /var/lib/apt/lists/* \
