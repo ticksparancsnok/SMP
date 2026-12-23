@@ -12,7 +12,7 @@ Site blocking, users and classes, classroom screens, software deployment and a W
 domain, all from one web page, on your own server.
 
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.4-informational)](Version.toml)
+[![Version](https://img.shields.io/badge/version-1.1.6-informational)](Version.toml)
 [![Server: Docker Compose](https://img.shields.io/badge/server-Docker%20Compose-2496ED)](docker-compose.yml)
 [![Agent: Windows 10/11](https://img.shields.io/badge/agent-Windows%2010%2F11-0078D6)](agent/README.md)
 
@@ -31,11 +31,14 @@ domain, all from one web page, on your own server.
 |---|---|---|
 | 🚫 | **Site blocking** | The school's DNS filter, with a block page. The agent keeps it on when a laptop goes home. |
 | 👥 | **Users and classes** | Import students from Excel, hand out one-time passwords, give staff roles for the school, a building or a room. |
-| 🖥️ | **Classroom monitoring** | Teachers see their room's screens live, lock them with a message, or control one PC. |
+| 🖥️ | **Classroom monitoring** | Teachers see their room's screens live, lock them with a message, control one PC, or shut down, restart and wake PCs. |
+| 🗓️ | **Timetable** | Lessons for each class, with a bell plan. Rules can apply only during lessons. |
+| 📋 | **Policies** | Rules for PCs, set for the school, a building, a room or a class, on a schedule. They can also set Windows registry values. |
 | 📦 | **Software deployment** | Upload an `.msi` or `.exe` once. The PCs install it by themselves. |
 | 🪟 | **Windows domain** | A built-in domain controller (Samba AD). PCs join it by themselves. |
 | 🌍 | **Works away from school** | PCs and staff reach SMP from home through a small VPS or the school's public IP. |
 | 💾 | **Safe upgrades and backups** | Encrypted scheduled backups, optional copy to B2, S3, SFTP, Google Drive (rclone). Upgrades roll back by themselves on failure. |
+| 📁 | **My files** | Every user has a folder in the browser. On domain PCs it also appears in `Documents\SMP`. It can live on a file server. |
 | 🔗 | **Link shortener** | Short links for teachers. |
 
 Everything runs on your own server. It builds the Windows agent, and the PCs download it from there.
@@ -92,6 +95,7 @@ Not sure? Start with **local**. Everything inside the school works the same in e
 
 - [Operations](docs/operations.md): install, update, backups, access modes, certificates, DNS, agents, software.
 - [Security](docs/security.md): operator checklist and review decisions.
+- [Release notes](docs/releases/v1.1.6.md): the current release and its upgrade notes.
 - [VPS for the public route](docs/frps-vps.md): `frps` for hybrid and online mode.
 - [Domain controller](docs/domain-controller.md), [directory sync](docs/directory.md), [domain join](docs/domainjoin.md): the Windows domain.
 - [Tunnel gateway](docs/tunnel-gateway.md): the WireGuard tunnel that brings PCs back to school.

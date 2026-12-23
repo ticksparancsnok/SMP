@@ -2,9 +2,11 @@
 
 The program that runs on the school's computers. It asks the SMP server to manage
 the computer (an admin approves it), keeps a heartbeat, and runs **capabilities**:
-screen monitoring, the screen lock, software installation and (when the server turns it
-on) a WireGuard tunnel to the school's gateway, a local DNS resolver that sends every
-lookup to the school's sinkhole, and the join to the school's domain.
+screen monitoring, the screen lock, remote control, power actions (shut down, restart,
+sign out, open a link, Wake-on-LAN), software installation, registry values, the
+My files sync, guest profile clean-up, and (when the server turns it on) a WireGuard
+tunnel to the school's gateway, a local DNS resolver that sends every lookup to the
+school's sinkhole, and the join to the school's domain.
 
 One `smp-agent.exe` (about 4 MB, no runtime or DLLs to install) does everything; what
 it does depends on the command it's started with.
@@ -375,7 +377,7 @@ device tunnel, then as DNS over HTTPS to the SMP server, with a cache. The capab
 the heartbeat's `capabilities`; its config section is `agentdns`.
 
 The resolver also answers the names of the config's `browser_blocklist` itself, on every route
-(the unit's list plus the extras the server adds for this PC's building, room or device, which the
+(the school's list plus the extras the server adds for this PC's building, room or device, which the
 sinkhole can't tell apart): `example.com` covers the name and its subdomains, `.example.com` that
 name only. A listed A, AAAA, HTTPS or SVCB query is answered as the sinkhole would (A = `block_ip`,
 AAAA = `::1`, HTTPS/SVCB empty) while the LAN route is in use, and with `0.0.0.0` / `::` otherwise
@@ -383,7 +385,7 @@ AAAA = `::1`, HTTPS/SVCB empty) while the LAN route is in use, and with `0.0.0.0
 SMP server's own name and rule zones go on as before, and with no list (an old server, or a
 teacher's unfiltered session) nothing changes.
 
-An alias of a blocked name is blocked too. The sinkhole does that for the unit's list (unless the
+An alias of a blocked name is blocked too. The sinkhole does that for the school's list (unless the
 asked name is on the allowlist); the extras of the PC's building, room or device it doesn't know,
 so the server also sends those on their own (`place_blocklist`) and the resolver checks every
 answer from a route: a CNAME or DNAME record that leads to one of them gets the blocked answer
@@ -829,7 +831,7 @@ log on to.
   from the Internet (`Zone.Identifier`), so Windows asks before it runs a program from
   there.
 - **Skipped:** links and junctions (never followed), hidden and system files, files over
-  the size limit (25 MB by default, Settings → My files) and names SMP can't store
+  the size limit (25 MB by default, Settings → Cloud folders) and names SMP can't store
   (Windows' rules: reserved names like `CON`, trailing dots or spaces, more than 8 folders
   deep...). More than 2,000 files pauses the sync.
 - **Notices:** a balloon from the tray icon, in Hungarian or English by the Windows
@@ -886,10 +888,16 @@ within 30 minutes of the last one; a PC whose sessions can't be read is not rest
 restart that was asked for but didn't happen (cancelled, or blocked by an app with unsaved
 work) is not asked for again: restart the PC by hand.
 
-`trust_broken` is detection only (repair comes later): every 30 minutes the agent verifies the
+`trust_broken` is only detected on the PC: every 30 minutes the agent verifies the
 secure channel against a DC (`I_NetLogonControl2`, `NETLOGON_CONTROL_TC_VERIFY`, like
 `nltest /sc_verify`; the cached status of `TC_QUERY` would not notice a reset password) and
 reports it only for "access denied" / "no trust account" codes, never for "no DC reachable".
+The repair ("Repair trust" in SMP) is a leave and a new join, done with the same steps as
+above ([domainjoin.md](domainjoin.md)).
+
+With an external domain controller the agent works the same. The server never orders a
+leave for a PC it did not join (one an admin joined by hand): it stays in the domain, and
+only a hand uninstall of the agent on it still makes the PC leave.
 
 The code: `src/capabilities/domain/` (decisions in `engine.rs` and `rules.rs`, tested on
 Linux with a fake PC and a fake server) and `src/platform/win/domain.rs` (the Windows calls).
@@ -922,7 +930,7 @@ school, at most 10000): in every pass a profile on the PC (`ProfileList`) with o
 that user is logged on. The list is kept in `guest-profiles.json` like the group, so a boot without the server still
 wipes; an answer without it clears it, and invalid entries are ignored. A SID that leaves the list (the guest was
 deleted on the server) is recorded like a seen guest first, so a profile of it still on the PC is deleted once. The
-server sends these keys whether or not Monitoring is on for the unit (then in a `classroom` section with
+server sends these keys whether or not Monitoring is on for the school (then in a `classroom` section with
 `"active": false`; an older server sent them only while it was on). Log: `guest profile ... wiped` in agent.log.
 
 ## Power actions
@@ -936,14 +944,27 @@ never repeats. An action older than 2 minutes is dropped by the server.
 |---|---|
 | shut down, restart | `InitiateShutdownW`, forced, no grace period |
 | sign out | `WTSLogoffSession` on the session at the screen |
-| open a link | starts the browser as the signed-in user (their token, environment and `winsta0\default`), never as SYSTEM; only `http(s)` links, passed as one argument |
+| open a link | starts the browser as the signed-in user (their token, environment and `winsta0\default`), never as SYSTEM; only `http(s)` links, passed as one argument. The teacher picks Edge, Chrome or Firefox (a browser that isn't installed, and "default", open the link through Explorer, so the user's default browser) |
+| wake | broadcasts a Wake-on-LAN magic packet for each MAC in the order (UDP to `255.255.255.255:9`, so only this PC's own network); invalid MACs are skipped and logged |
 
-The code: `src/capabilities/power/` (actions, `launch.rs` link rules, tested on Linux) and
-`src/platform/win/power.rs` (the Windows calls).
+- **Markers:** the agent reports `power` (shut down, restart), `logoff`, `open_url` and `wol` in
+  its heartbeat's `capabilities`; the server sends an action only to an agent that reports its marker.
+- **Wake:** a sleeping PC can't take an order, so the server gives the `wake` action to up to 2 online
+  PCs of the sleeping PC's network that report `wol`, with the MACs to wake (at most 200 per action).
+- **Unknown actions:** a kind this agent doesn't know is logged once and left unacknowledged.
+
+The code: `src/capabilities/power/` (actions, `launch.rs` link rules, `wol.rs` the packets, tested on
+Linux) and `src/platform/win/power.rs` (the Windows calls).
 
 ## Registry values
 
 The server's `registry` section (sent only to agents that report the `registry` capability) is a list of HKLM values, text or number. The agent writes them and saves what was there before in `registry_values.json` (state folder) first; when a value leaves the list, the policy ends, or the agent is uninstalled, the old value is put back, unless someone changed it since. Values SMP manages itself and values of other types (binary, expandable text) are skipped; keys are never deleted. Log: `registry:` lines in agent.log.
+
+- **Skipped, SMP's own:** `HKLM\SOFTWARE\SMP` (also under `WOW6432Node`), the `SMPAgent` service key, the DNS resolver's and browsers' policy values and the lock screen's Ctrl+Alt+Del policies (`capabilities/dns/policies.rs`, `capabilities/lock/ctrl_alt_del.rs`).
+- **Limits:** text up to 2047 characters, names up to 255; an item the agent can't read, a repeated value or a bad one is skipped and logged, the others still apply.
+- **Restore:** the old value comes back only if the value still holds what SMP wrote; a value that did not exist is deleted. While SMP can't be reached the values stay as they are.
+- **Needs:** the `registry` capability; a 1.1.x agent doesn't report it, so it never gets the section.
+- The code: `src/capabilities/registry_values/` (decisions, tested on Linux) and `src/platform/win/registry_values.rs` (HKLM).
 
 ## How it works
 
@@ -951,8 +972,8 @@ The server's `registry` section (sent only to agents that report the `registry` 
                       C:\Program Files\SMP\smp-agent.exe
  ┌───────────────────────────── session 0 ─────────────────────────────┐
  │ service (SYSTEM): join -> heartbeat (long poll) -> capabilities:     │
- │   screen (uploads JPEGs), lock, remote, software (installers),       │
- │   tunnel (WireGuard to the gateway), updates                         │
+ │   screen (uploads JPEGs), lock, remote, power, software (installers),│
+ │   registry values, files, dns, domain, tunnel (WireGuard), updates   │
  └──────────────┬──────────────────┬────────────────────────────────────┘
                 │ private named pipes (SYSTEM/admins only, checked process id):
                 │ requests/answers │ remote control input (one way)
@@ -987,13 +1008,19 @@ The server's `registry` section (sent only to agents that report the `registry` 
   SMP settings (school-wide) and `classroom` policies (per room / lesson schedule).
 - **Aspect ratio:** the picture keeps the screen's shape (16:9, 16:10, 4:3, 1:1, ...);
   only the primary display is captured.
+- **How the screen is read** (`platform/win/capture.rs`): DXGI Desktop Duplication first,
+  which shows what the display really shows, also a full-screen game that GDI sees as black or
+  stale; GDI is the fallback (no GPU device, a rotated screen, remote desktop quirks). The lock
+  screen and UAC prompts (the secure desktop) can't be captured by either.
 - **Screen lock:** the config's `classroom` section carries `"lock": {"message": ...,
   "logo": {"sha256", "size", "url"}}` while the PC is locked (nothing otherwise). The
   logo (a PNG) is downloaded once with a signed request and kept in memory by its
   SHA-256; the lock doesn't wait for it (SMP's logo until it's there). The helper shows
   a topmost window over the whole virtual screen (every monitor), puts itself on top
   again every half second, and blocks input with low-level keyboard and mouse hooks on a
-  thread of their own (`platform/win/lock_window.rs`, `input_block.rs`).
+  thread of their own (`platform/win/lock_window.rs`, `input_block.rs`). A full-screen game
+  draws past every topmost window until it loses the focus, so a foreground window of another
+  program that covers a whole monitor is minimized and the lock takes the focus.
 - **Remote control:** the teacher's browser and SMP talk over a WebSocket; the agent
   keeps to signed HTTP, like everything else. While `classroom.remote` is in the config,
   one thread captures the screen with the pointer every `interval_ms` (200 = 5 pictures a
@@ -1073,10 +1100,12 @@ agent/
                                 (endpoint.rs), the adapter trait + a fake (tun.rs), the
                                 tunnel itself (session.rs), the control thread (worker.rs),
                                 embedded wintun.dll on disk (wintun_file.rs), tests (tests.rs)
-        registry_values/       registry policy values: write, remember, put back (mod.rs), tests (tests.rs)
+        registry_values/        registry policy values: write, remember, put back (mod.rs), tests (tests.rs)
+        files/                  My files: the sync pass (sync.rs), the three-way plan (plan.rs),
+                                the folder (local.rs)
         guest/                  guest accounts: who to wipe (pending.rs), the worker (mod.rs)
         power/                  teacher actions: the worker, config, acknowledgement (mod.rs),
-                                link rules + command line (launch.rs)
+                                link rules + command line (launch.rs), Wake-on-LAN packets (wol.rs)
         domain/                 domain join: config (config.rs), the join data (blob.rs, wiped after use),
                                 plain rules (rules.rs), domainjoin.json (store.rs), the signed requests
                                 (api.rs), the OS trait (backend.rs), the state machine (engine.rs),
@@ -1095,7 +1124,8 @@ agent/
                                 the DNS resolver's sockets, adapters and browser policies (dns.rs),
                                 the domain join: offline join, sessions, restart (domain.rs),
                                 shut down, sign out, open a link as the user (power.rs),
-                                registry helpers (registry.rs),
+                                registry helpers (registry.rs), HKLM values for registry
+                                policies (registry_values.rs), the user's files (userfiles.rs),
                                 DPAPI, ACLs (mod.rs explains how they fit together)
 ```
 

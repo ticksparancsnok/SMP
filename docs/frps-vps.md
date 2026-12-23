@@ -218,7 +218,7 @@ What a run does:
 | Switch it off | `smp-frps-update --remove-timer` | `SMP_FRPC_UPDATE=off` in `.env` |
 | The log | `journalctl -u smp-frps-update` | `journalctl -u 'smp-frpc-update-*'` |
 
-A changed wait counts from the next run on. **Change it on both sides together:** they don't know each other's setting, and different waits leave the two on different versions for that time. Run the commands as root.
+At the school the running version is pinned in `SMP_FRPC_IMAGE` in `.env`, which the script writes (`install.sh` drops it again when SMP itself brings a newer frpc). A changed wait counts from the next run on. After switching `SMP_FRPC_UPDATE` back on, run `tools/frpc-update.sh --install-timer` (or `./install.sh`). **Change it on both sides together:** they don't know each other's setting, and different waits leave the two on different versions for that time. Run the commands as root.
 
 The timer runs the copy of the script that is on the VPS; SMP's upgrades don't reach it. When a release of SMP changes `tools/frps-update.sh`, copy it over and run `--install-timer` again (`/etc/frp/update.env` is kept).
 
@@ -256,7 +256,7 @@ Also: SSH with keys only (`PasswordAuthentication no`), automatic security updat
 
 `auth.token` is the only key to the VPS: a client holding it can register any hostname while the school's own `frpc` is not connected (it still could not read the traffic or present a valid certificate, but it could break the route). Keep the token in `.env` and `/etc/frp/token` only and rotate it if it leaks (see "Operating it").
 
-## The device tunnel's UDP port (not needed now)
+## The device tunnel's UDP port (optional)
 
 The device tunnel (WireGuard; see `docs/tunnel-gateway.md`) needs one public **UDP** port, and only for PCs outside the school's network. It is optional: leave it out and the tunnel works inside the school only. To offer it:
 
@@ -333,7 +333,7 @@ Only after these pass, point the public hostname's DNS record (DNS only) at the 
 ## Not verified against the frp documentation
 
 - Whether `allowPorts` restricts `https` (vhost) proxies, and whether an empty `allowPorts` list means "no ports". The configuration avoids depending on either.
-- The behavior of frp's UDP forwarding in practice (that `allowPorts` is enforced for `udp` proxies was tested with v0.72.0, see "Later phases").
+- The behavior of frp's UDP forwarding in practice (that `allowPorts` is enforced for `udp` proxies was tested with v0.72.0, see "The device tunnel's UDP port").
 - `transport.tls.useSystemCa` against a real, publicly trusted certificate on `frps` (it was tested only with a lab CA added to the image's CA bundle).
 - Behavior with an unregistered name; per-client tokens through `httpPlugins`. (A name two clients claim: tested, the second is refused while the first is connected, and succeeds once the first is gone.)
 - The exact wording of `frpc`'s success lines in its log.

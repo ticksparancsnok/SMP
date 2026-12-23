@@ -11,7 +11,8 @@ depends on the command it is started with.
 - Reports to the server with a regular heartbeat.
 - Shows the screen to the teacher, and can lock the screen.
 - Lets a teacher use the PC remotely.
-- Does what a teacher asks once: shut down, restart, sign out, open a link in the user's browser, wake sleeping PCs of the same network (Wake-on-LAN).
+- Does what a teacher asks once: shut down, restart, sign out, open a link in the user's browser. It can also wake sleeping PCs of the same network (Wake-on-LAN).
+- Sets Windows registry values (HKLM) that a policy lists, and puts the old values back when the policy ends.
 - Installs software the admin chose.
 - Blocks sites, with a local DNS resolver that sends every lookup to the school's sinkhole.
 - Opens a WireGuard tunnel to the school's gateway (when the server turns it on).

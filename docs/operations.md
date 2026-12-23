@@ -12,7 +12,8 @@ branch or tag, e.g. `--ref main` for unreleased code; `--download-url` a modifie
 server; `--help` lists the options) into its folder, creates `.env` with random secrets, works out SMP's
 addresses (it asks for extra names such as `smp.iskola.hu`), builds and starts the
 containers, waits until everything is up, and on first setup asks for the school name
-and the administrator's username. It ends by printing the administrator's **one-time
+and the administrator's username. At a terminal the questions can be edited, and typing `<` goes back
+to the previous one. It ends by printing the administrator's **one-time
 password**: sign in at https://localhost (or the LAN address it lists) with it, and
 SMP asks you to choose your own. Keep a backup of `.env`; without it the database can't
 be opened. As root it also writes `/etc/sysctl.d/90-smp.conf` with
@@ -43,7 +44,7 @@ it, so `./upgrade.sh` offers it as a newer version. Other fixes wait for the nex
 `./upgrade.sh --ref main` installs the unreleased code of the `main` branch instead (what is being
 worked on, not tested as a release; add `--force-components` when `[release]` is the same). If GitHub has no release or can't be reached, `./upgrade.sh` says
 so and uses `main`. A newer build in between (e.g. its components
-went from `1.0.3 B` to `1.0.3 C`) is installed with `./upgrade.sh --force-components`,
+went from `1.1.5 B` to `1.1.5 C`) is installed with `./upgrade.sh --force-components`,
 which upgrades when any component's version differs (`./upgrade.sh` alone points this
 out). `--force` reinstalls or downgrades whatever the versions say. Before changing
 anything it checks that Docker can reach the package registries the rebuild downloads
@@ -123,12 +124,12 @@ in another case than its own finds neither. Delete one of each pair (Users page;
 then make the names unique in the database: `docker compose exec db psql -U smp smp -c "CREATE UNIQUE INDEX uq_users_org_username_ci ON users (org_id, lower(username))"`.
 Until then SMP still refuses any new such name.
 
-**Upgrading to 1.1.2: old audit entries, input checks.** The audit log is now trimmed: entries older than the unit's
+**Upgrading to 1.1.2: old audit entries, input checks.** The audit log is now trimmed: entries older than the school's
 "Audit log retention" setting (365 days unless set) are deleted soon after the server starts, and then every 6 hours, together
 with expired sign-in sessions. Export the log first if older entries must be kept. Requests that used to fail with a server
 error on odd input (a NUL character, a value too long for its field, a page or date out of range) now get a 422 with
 `input.invalid`; a PATCH that sends `null` for a field that can't be empty is refused instead of failing. A schedule made
-without a time zone gets the unit's own (it used to be a fixed one). An install that was upgraded from a release before
+without a time zone gets the school's own (it used to be a fixed one). An install that was upgraded from a release before
 buildings existed keeps what those upgrades did; a new upgrade from such a release now names one building for
 room texts that differ only in case, leaves the school's public host name empty,
 keeps a site-blocking policy of the old `dns` kind as a disabled DNS policy with its domains (shown in the audit log as
@@ -347,7 +348,7 @@ PCs, which keep their files and try again; nothing is deleted meanwhile (the cle
 contents alone). `smp files-backup` refuses too, so a scheduled backup that saves the files fails and keeps
 nothing until the share is back (the home page's Backups card says so), and `tools/backup.sh --restore`
 stops before it changes anything.
-Settings → My files shows where the files are, the free space, whether the share is reachable and the last
+Settings → Cloud folders shows where the files are, the free space, whether the share is reachable and the last
 problem. Everything works again within 30 seconds of the share coming back.
 
 **Backups.** The scheduled backups keep saving the users' files from the share (`SMP_BACKUP_FILES`, on by
@@ -478,7 +479,7 @@ host doesn't have yet works. Without root it warns and prints the command:
 DNS filtering is a per-school feature on the **Modules** page (or `smp modules --disable dns`: see below).
 It can't be switched off while Domain is on and available, and Domain can't be switched on
 while it is off: only the agent's resolver knows the AD domain, and without it the PCs use the
-LAN's DNS and domain logons fail ([docs/architecture.md](architecture.md), "Per-unit feature switches").
+LAN's DNS and domain logons fail ([docs/architecture.md](architecture.md), "Feature switches").
 
 `smp modules` lists the school's features; `--enable FEATURE` / `--disable FEATURE` switches one
 (`--yes` skips the question below). It runs the same checks as the Modules page: a feature that needs one
@@ -509,7 +510,9 @@ PC then shows up in **Devices → Waiting for approval** with a fingerprint; app
 if the fingerprint matches what the PC printed, and put it in a room (fixed, or
 "by network" for laptops that move between rooms/VLANs). Teachers then see the room's
 screens on the **Monitoring** page, while the page is open; the PCs show an SMP tray
-icon all the time, in colour while their screen is being viewed. After that first
+icon all the time, in colour while their screen is being viewed. From there they can also lock the
+screens, take over one PC, shut down, restart or sign out a room's PCs, open a link on them, or wake
+them up (below). After that first
 install the agents update themselves to the version SMP offers (it comes with every SMP
 update; **Settings → Device agents** can switch it off), and reconnect by themselves
 when SMP was away. A PC on which the new version keeps failing to start goes back to its
@@ -521,11 +524,35 @@ the Start-menu entry **SMP Agent** remove it completely: the PC leaves SMP's dom
 back, the agent and its files go, and SMP removes the device and its computer account (**Retire**
 keeps the agent). See [agent.md](agent.md).
 
+## Power actions and Wake-on-LAN
+
+On the **Monitoring** page teachers can shut down, restart or sign out a room's PCs, open a link on them, or wake them up (permissions `classroom.power` and `classroom.open_url`, teachers by default, only for their rooms).
+
+- **Who gets it:** only online PCs whose agent can do it (1.1.x agents are counted as "unsupported"). A PC with a staff member signed in is skipped while the staff exemption is on.
+- **How long:** an order waits 2 minutes for the PC. A PC that was off does not shut down when it starts later.
+- **Wake-on-LAN** needs three things:
+  - Wake-on-LAN is on in the sleeping PC's BIOS and network card.
+  - SMP knows the PC's MAC address (Devices).
+  - An online PC with a recent agent is in the same network (the room's subnets, else the PC's /24). It sends the packet; SMP picks up to 2 per network. Routers don't pass the broadcast, so a PC in another network can't wake it.
+- **The answer** counts the PCs it told, those already on, those without a MAC or agent support, and those with no PC to send the packet (`no_relay`).
+- **Wi-Fi PCs:** a PC with only a per-user Wi-Fi profile is offline at the sign-in screen. A remote restart works, but SMP can't reach the PC again until someone signs in. Give such PCs an all-users Wi-Fi profile.
+- Every action is in the audit log (`classroom.action.*`).
+
+## Registry values
+
+**Policies → Registry values** sets values in `HKEY_LOCAL_MACHINE` on the PCs the policy is assigned to (text or number). The agent writes them as SYSTEM, so only school managers and admins (`registry.write`) can create, change or assign them.
+
+- **What is refused:** other hives than HKLM, SMP's own keys (`SOFTWARE\SMP`, the `SMPAgent`, `Tcpip` and `Tcpip6` services) and the `SAM` and `SECURITY` hives. Up to 100 values per policy.
+- **Taking it back:** when the policy stops applying, or the agent is uninstalled, the old values come back (a value that did not exist is deleted), unless someone changed the value since. Keys are never deleted.
+- **One winner per PC** (highest priority, then the most specific target): lists never merge, so put all of a PC's values in one policy.
+- **No secrets:** teachers can read policies, and the audit log keeps the full value list.
+- 1.1.x agents ignore these policies.
+
 ## Software
 
 **Software.** In **Software deployment**, admins upload a program's installer (`.msi` or
 `.exe`, kept on the server's `softwaredata` volume) with its silent-install arguments,
 how to recognise it as installed, how to remove it and whether to restart afterwards,
-then assign it to the whole school, a room or one computer. The PCs install it by
+then assign it to the whole school, a building, a room or one computer. The PCs install it by
 themselves (a few download at once, so a 100 Mbps network isn't flooded) and SMP shows
 each computer's state; teachers see their rooms'. Only a "remove" assignment uninstalls.
