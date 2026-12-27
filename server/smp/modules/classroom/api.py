@@ -207,6 +207,11 @@ async def put_screen_state(request: Request):
     _mod(request).screens.put(device.id, state.lock, state.foreign_desktop)
 
 
+async def _purge_actions(ctx: Ctx, now: datetime) -> None:
+    """Delete the orders nobody took: not at once, or a late confirmation finds none and is taken for a repeated one."""
+    await ctx.db.execute(delete(ClassroomAction).where(ClassroomAction.expires_at < now - timedelta(minutes=10)))
+
+
 class ActionsDoneIn(BaseModel):
     ids: list[uuid.UUID] = Field(max_length=50)
 
@@ -790,7 +795,7 @@ async def _wake(ctx: Ctx, request: Request, room: Room, chosen: list[Device], ex
     out = ActionOut(sent=len(woken), unsupported=len(off) - len(candidates), already_on=len(on),
                     no_relay=len(candidates) - len(woken))
     now = datetime.now(UTC)
-    await ctx.db.execute(delete(ClassroomAction).where(ClassroomAction.expires_at < now))
+    await _purge_actions(ctx, now)
     for relay, macs in orders.values():
         for i in range(0, len(macs), WAKE_MACS):
             ctx.db.add(ClassroomAction(org_id=ctx.org_id, device_id=relay.id, kind="wake", created_by=ctx.principal.id,
@@ -825,7 +830,7 @@ async def run_action(room_id: uuid.UUID, body: ActionIn, request: Request, ctx: 
     out = ActionOut(sent=len(targets), offline=len(able) - len(online), unsupported=len(chosen) - len(able),
                     skipped=len(online) - len(targets))
     now = datetime.now(UTC)
-    await ctx.db.execute(delete(ClassroomAction).where(ClassroomAction.expires_at < now))  # orders nobody took
+    await _purge_actions(ctx, now)
     ctx.db.add_all(ClassroomAction(org_id=ctx.org_id, device_id=d.id, kind=body.kind, created_by=ctx.principal.id,
                                    payload={"url": url, "browser": body.browser} if url else {}, expires_at=now + ACTION_TTL)
                    for d in targets)

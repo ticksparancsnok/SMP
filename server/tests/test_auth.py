@@ -310,6 +310,14 @@ async def test_a_login_with_the_old_password_during_a_change_gets_no_session(app
             assert (await login(fresh, "race.u", "Masik-Jelszo-55")).status_code == 200
 
 
+async def test_no_one_time_password_for_yourself(admin):
+    """It would end the session before the password could be read."""
+    me = (await admin.get("/api/v1/auth/me")).json()["id"]
+    r = await admin.post(f"/api/v1/users/{me}/password", json={})
+    assert r.status_code == 400 and r.json()["code"] == "users.cannot_reset_self"
+    assert (await admin.get("/api/v1/auth/me")).status_code == 200
+
+
 async def test_an_admin_reset_during_a_password_change_wins(app, admin, monkeypatch):
     """Whoever knew the old password must not get past a reset by changing it at the same moment."""
     from smp.core.api import auth as auth_api

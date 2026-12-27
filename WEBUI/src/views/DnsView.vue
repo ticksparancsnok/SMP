@@ -44,6 +44,7 @@ const limits = computed<StatusLimits>(() => (status.value ?? {}) as StatusLimits
 // ---------------------------------------------------------------- blocklist (paged on the server)
 // It can hold 100k+ imported domains: only one page is ever downloaded and rendered.
 const entries = shallowRef<DnsEntry[]>([])
+const removing = new Set<string>() // deletes that wait for their Undo: a reload meanwhile doesn't bring them back
 const total = ref(0)
 const offset = ref(0)
 const limit = usePageSize('dns.blocklist', DNS_PAGE_SIZES)
@@ -64,8 +65,8 @@ async function loadBlocklist() {
       offset.value = Math.max(0, offset.value - limit.value)
       return
     }
-    entries.value = page.items
-    total.value = page.total
+    entries.value = page.items.filter((x) => !removing.has(x.id))
+    total.value = page.total - (page.items.length - entries.value.length)
     error.value = ''
   } catch (e) {
     if (seq === loadSeq) error.value = errorText(e)
@@ -121,7 +122,8 @@ const allowPage = usePage(() => allowlist.value?.entries ?? [], { key: 'dns.allo
 
 async function loadAllowlist() {
   try {
-    allowlist.value = await api.get<DnsAllowlist>('/dns/allowlist')
+    const found = await api.get<DnsAllowlist>('/dns/allowlist')
+    allowlist.value = { ...found, entries: found.entries.filter((x) => !removing.has(x.id)) }
   } catch (e) {
     error.value = errorText(e)
   }
@@ -327,11 +329,13 @@ async function createEntry() {
 function removeEntry(entry: DnsEntry) {
   undoable(t('common.removed', { what: entry.domain }), {
     hide() {
+      removing.add(entry.id)
       entries.value = entries.value.filter((x) => x.id !== entry.id)
       total.value = Math.max(0, total.value - 1)
       count('entries', -1)
     },
     restore() {
+      removing.delete(entry.id)
       count('entries', 1)
       void loadBlocklist()
     },
@@ -378,10 +382,12 @@ function removeAllow(entry: DnsAllowEntry) {
   const before = allowlist.value?.entries ?? []
   undoable(t('common.removed', { what: entry.domain }), {
     hide() {
+      removing.add(entry.id)
       setAllowEntries(before.filter((x) => x.id !== entry.id))
       count('allowlist_entries', -1)
     },
     restore() {
+      removing.delete(entry.id)
       count('allowlist_entries', 1)
       void loadAllowlist()
     },

@@ -43,6 +43,7 @@ const TABS = ['assignments', 'policies', 'schedules'] as const
 const policies = shallowRef<Policy[]>([])
 const schedules = shallowRef<Schedule[]>([])
 const assignments = shallowRef<Assignment[]>([])
+const removing = new Set<string>() // deletes that wait for their Undo: a reload meanwhile doesn't bring them back
 // Rooms and groups (small lists) are only needed by the assignment dialog: loaded when
 // it first opens. Devices and users are searched on the server there (RemotePicker).
 const rooms = shallowRef<Room[]>([])
@@ -151,7 +152,8 @@ async function load() {
 async function loadAssignments() {
   loadedAt = serverNow()
   try {
-    assignments.value = await api.get<Assignment[]>('/policy-assignments')
+    const all = await api.get<Assignment[]>('/policy-assignments')
+    assignments.value = all.filter((x) => !removing.has(x.id))
     assignmentsLoaded = true
     now.value = serverNow()
   } catch (e) {
@@ -222,8 +224,14 @@ async function del(path: string, what: string) {
 function delAssignment(a: Assignment) {
   const what = t('policies.the_assignment')
   undoable(t('common.removed', { what: what.charAt(0).toUpperCase() + what.slice(1) }), {
-    hide: () => (assignments.value = assignments.value.filter((x) => x.id !== a.id)),
-    restore: () => void loadAssignments(),
+    hide() {
+      removing.add(a.id)
+      assignments.value = assignments.value.filter((x) => x.id !== a.id)
+    },
+    restore() {
+      removing.delete(a.id)
+      void loadAssignments()
+    },
     commit: async () => {
       await api.del(`/policy-assignments/${a.id}`)
       load()

@@ -1275,6 +1275,9 @@ async def set_password(user_id: uuid.UUID, body: PasswordSet, ctx: Ctx = Depends
         raise AppError(
             status.HTTP_403_FORBIDDEN, "users.reset_own_students_only", "you can only reset students of groups you teach"
         )
+    if user.id == ctx.principal.id and body.password is None:
+        # It would end this session before the password could be read.
+        raise AppError(status.HTTP_400_BAD_REQUEST, "users.cannot_reset_self", "change your own password on the Account page")
     guest = role_table.is_guest(ra.role for ra in user.roles)
     if guest and body.password is None:
         raise AppError(

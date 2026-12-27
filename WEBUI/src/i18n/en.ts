@@ -246,6 +246,7 @@ const en = {
   'code.users.cannot_disable_self': 'You cannot disable yourself.',
   'code.users.cannot_remove_own_admin': 'You cannot remove your own administrator role.',
   'code.users.cannot_delete_self': 'You cannot delete yourself.',
+  'code.users.cannot_reset_self': 'You cannot give yourself a one-time password. Change your password on the Account page.',
   'code.users.typed_password_admin_only': 'Only administrators can set a typed password.',
   'code.users.reset_own_students_only': 'You can only reset passwords of students in groups you teach.',
   'code.users.role_not_grantable': 'You may not give this role.',
@@ -508,6 +509,7 @@ const en = {
   'otp.sheet_title': 'One-time passwords',
   'otp.sheet_print': 'Print',
   'otp.sheet_close': 'Close the list? These passwords are shown only once.',
+  'otp.close': 'Close? This password is shown only once.',
   'otp.sheet_hint': 'Sign in once with this password, then choose your own.',
   'otp.valid_until': 'Valid until: {until}.',
   'otp.export_hint':

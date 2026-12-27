@@ -6,13 +6,14 @@
 "registry" section of the agent config (only for active PCs whose agent reports the capability)."""
 
 import re
+import uuid
 from pathlib import Path
 
 import pytest
 from sqlalchemy import select
 
 from smp.core import db
-from smp.core.models import Device, DeviceStatus
+from smp.core.models import Device, DeviceStatus, Policy
 from smp.modules.agent.api import agent_config
 from smp.modules.registry import _AGENT_KEYS, _AGENT_VALUES, RegistryPolicy
 from tests.conftest import login_scoped, make_building
@@ -36,6 +37,7 @@ def clean(*items):
         ("hkey_local_machine\\SOFTWARE\\X\\", "SOFTWARE\\X"),
         ("SOFTWARE/Policies/X", "SOFTWARE\\Policies\\X"),
         ("Computer\\HKEY_LOCAL_MACHINE\\SOFTWARE\\X", "SOFTWARE\\X"),  # Registry Editor's address bar
+        ("Computer\\HKLM\\SOFTWARE\\X", "SOFTWARE\\X"),
         ("Számítógép\\HKEY_LOCAL_MACHINE\\SOFTWARE\\X", "SOFTWARE\\X"),
     ],
 )
@@ -49,6 +51,8 @@ def test_key_is_normalised(key, expected):
         item(key="HKCU\\SOFTWARE\\X"),
         item(key="HKEY_USERS\\.DEFAULT\\X"),
         item(key="HKLM\\HKCR\\X"),
+        item(key="Computer\\HKEY_CURRENT_USER\\Software\\X"),
+        item(key="Számítógép\\HKEY_USERS\\X"),
         item(key=""),
         item(key="HKLM\\"),
         item(key="SOFTWARE\\\\X"),
@@ -196,6 +200,12 @@ async def test_the_section_goes_to_active_pcs_with_the_marker_only(app, admin):
     q = await admin.post(f"{API}/policies", json={"kind": "registry", "name": "dev", "data": {"items": [item(name="Only")]}})
     assert (await admin.post(f"{API}/policy-assignments", json={"policy_id": q.json()["id"], "target_type": "device", "target_id": new_id})).status_code == 201
     assert [i["name"] for i in (await section(app, new))["items"]] == ["Only"]
+    # A value saved before a check was added is left out; the others stay on the PCs.
+    async with db.sessionmaker()() as s:
+        row = await s.get(Policy, uuid.UUID(q.json()["id"]))
+        row.data = {"items": [item(key="SOFTWARE\\Policies\\Google\\Chrome", name="BookmarkBarEnabled"), item(name="Only")]}
+        await s.commit()
+    assert await section(app, new) == {"items": clean(item(name="Only"))}
     # Not active (retired): nothing.
     async with db.sessionmaker()() as s:
         d = (await s.execute(select(Device).where(Device.agent_id == new.fingerprint))).scalar_one()

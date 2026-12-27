@@ -18,6 +18,7 @@ import { serverNow } from '../serverClock'
 import { can } from '../session'
 
 const links = shallowRef<ShortLink[]>([])
+const removing = new Set<string>() // deletes that wait for their Undo: a reload meanwhile doesn't bring them back
 const showAll = ref(false)
 const linkPage = usePage(links, { key: 'shortlinks', resetOn: [showAll] })
 const error = ref('')
@@ -30,7 +31,8 @@ const expired = (l: ShortLink) => !!l.expires_at && Date.parse(l.expires_at) <= 
 
 async function load() {
   try {
-    links.value = await api.get<ShortLink[]>('/shortlinks/links', { all: showAll.value || undefined })
+    const all = await api.get<ShortLink[]>('/shortlinks/links', { all: showAll.value || undefined })
+    links.value = all.filter((x) => !removing.has(x.id))
     error.value = ''
   } catch (e) {
     error.value = errorText(e)
@@ -66,8 +68,14 @@ async function toggle(l: ShortLink) {
 
 function remove(l: ShortLink) {
   undoable(t('common.removed', { what: `/s/${l.code}` }), {
-    hide: () => (links.value = links.value.filter((x) => x.id !== l.id)),
-    restore: load,
+    hide() {
+      removing.add(l.id)
+      links.value = links.value.filter((x) => x.id !== l.id)
+    },
+    restore() {
+      removing.delete(l.id)
+      void load()
+    },
     commit: () => api.del(`/shortlinks/links/${l.id}`),
   })
 }

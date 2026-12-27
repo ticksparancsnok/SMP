@@ -241,6 +241,7 @@ const hu: Dictionary = {
   'code.users.cannot_disable_self': 'Saját magadat nem tilthatod le.',
   'code.users.cannot_remove_own_admin': 'A saját adminisztrátor szerepkörödet nem veheted el.',
   'code.users.cannot_delete_self': 'Saját magadat nem törölheted.',
+  'code.users.cannot_reset_self': 'Saját magadnak nem adhatsz egyszer használatos jelszót. A jelszavadat a Fiók oldalon módosíthatod.',
   'code.users.typed_password_admin_only': 'Egyedi jelszót csak adminisztrátor állíthat be.',
   'code.users.reset_own_students_only': 'Csak a saját csoportjaid diákjainak adhatsz új jelszót.',
   'code.users.role_not_grantable': 'Ezt a szerepkört nem adhatod meg.',
@@ -504,6 +505,7 @@ const hu: Dictionary = {
   'otp.sheet_title': 'Egyszeri jelszavak',
   'otp.sheet_print': 'Nyomtatás',
   'otp.sheet_close': 'Bezárod a listát? Ezek a jelszavak csak most láthatók.',
+  'otp.close': 'Bezárod? Ez a jelszó csak most látható.',
   'otp.sheet_hint': 'Lépj be egyszer ezzel a jelszóval, aztán válassz sajátot.',
   'otp.valid_until': 'Érvényes eddig: {until}.',
   'otp.export_hint':

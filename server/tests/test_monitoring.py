@@ -7,7 +7,7 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from smp.core import db
 from smp.core.models import Device, DeviceStatus
@@ -160,6 +160,12 @@ async def test_expired_actions_are_not_sent_and_are_purged(app, admin, monkeypat
     assert (await admin.post(f"{API}/rooms/{room['id']}/actions", json={"kind": "reboot"})).json()["sent"] == 2
     assert await actions_of(pc1) == []  # already expired: never delivered
     assert await row_count() == 2
+    # kept for a while, so that a late confirmation is refused, not taken for a repeated one
+    await admin.post(f"{API}/rooms/{room['id']}/actions", json={"kind": "reboot"})
+    assert await row_count() == 4
+    async with db.sessionmaker()() as s:
+        await s.execute(update(ClassroomAction).values(expires_at=datetime.now(UTC) - timedelta(minutes=11)))
+        await s.commit()
     monkeypatch.setattr(classroom_api, "ACTION_TTL", timedelta(seconds=120))
     await admin.post(f"{API}/rooms/{room['id']}/actions", json={"kind": "shutdown", "device_ids": [(await device_ids(admin, room))["LabA-PC1"]]})
     assert await row_count() == 1  # the new one; the expired ones went with it

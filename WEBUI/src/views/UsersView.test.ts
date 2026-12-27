@@ -121,9 +121,15 @@ describe('UsersView bulk actions', () => {
     expect(vm.sheet!.warnings).toHaveLength(1)
     notify.ask.mockResolvedValueOnce(false)
     expect(await leave.guard()).toBe(false)
+    const reload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(reload)
+    expect(reload.defaultPrevented).toBe(true)
     session.me = null // signed out: the login page must not wait
     expect(await leave.guard()).toBe(true)
     wrapper.unmount()
+    const later = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(later)
+    expect(later.defaultPrevented).toBe(false)
   })
 
   it('adds the selected to the members the group already has', async () => {

@@ -5,7 +5,7 @@
 -->
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { onBeforeRouteLeave, useRoute } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { api, ApiError, errorText } from '../api/client'
 import type { Building, DirectoryWarning, Group, Page, PasswordReset, Room, User } from '../api/types'
 import ImportDialog from '../components/ImportDialog.vue'
@@ -16,6 +16,7 @@ import Pager from '../components/Pager.vue'
 import UserDialog from '../components/UserDialog.vue'
 import { fmtDate, fmtRelative, groupLabels, roleLabel, roleScopeName, ROLES, warningText } from '../format'
 import { locale, t } from '../i18n'
+import { guardLeaving } from '../leaveGuard'
 import { ask, saved as savedToast, toast } from '../notify'
 import { usePageSize } from '../paging'
 import { can, canAnywhere, session } from '../session'
@@ -122,11 +123,7 @@ async function runOtp() {
   load()
 }
 // The new passwords are shown only once: leaving the page must not lose them (a sign-out may).
-onBeforeRouteLeave(async () => {
-  if (!session.me) return true
-  if (otpRun.value?.running) return false
-  return !sheet.value?.rows.length || (await ask(t('otp.sheet_close'), { danger: true }))
-})
+guardLeaving(() => (otpRun.value?.running ? false : sheet.value?.rows.length ? t('otp.sheet_close') : null))
 
 // Add to a group: the group's members plus the selected ones, in one request.
 // shortcut: a member added by someone else between the GET and the PUT can be lost; add POST /groups/{id}/members/add if this bites.
@@ -423,7 +420,7 @@ function saved() {
     <Pager v-model:offset="offset" v-model:limit="limit" :total="total" />
   </div>
 
-  <Modal v-if="issued" :title="t('users.new_otp')" @close="issued = null">
+  <Modal v-if="issued" :title="t('users.new_otp')" :close-question="t('otp.close')" @close="issued = null">
     <div v-for="(w, i) in issued.warnings" :key="i" class="alert warn">{{ warningText(w) }}</div>
     <OtpDisplay :username="issued.username" :otp="issued.otp" :until="issued.until" />
     <div class="modal-foot">

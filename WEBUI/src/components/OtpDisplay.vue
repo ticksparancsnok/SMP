@@ -9,9 +9,11 @@ import { ref } from 'vue'
 import { copyText } from '../clipboard'
 import { fmtDate } from '../format'
 import { t } from '../i18n'
+import { guardLeaving } from '../leaveGuard'
 
 const props = defineProps<{ username: string; otp: string; until: string | null; showExportHint?: boolean }>()
 const copied = ref(false)
+guardLeaving(() => t('otp.close'))
 
 async function copy() {
   if (await copyText(props.otp, t('otp.label'))) {

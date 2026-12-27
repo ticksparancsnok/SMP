@@ -10,7 +10,7 @@ import type { Building, DirectoryStatus, DirectoryWarning, Group, PasswordReset,
 import { groupKindLabel, groupLabels, passwordRules, roleLabel, roomLabels, ROLE_TABLE, ROLES, warningText } from '../format'
 import { t } from '../i18n'
 import { ask } from '../notify'
-import { can, canAnywhere, grantableRoles, hasModule } from '../session'
+import { can, canAnywhere, grantableRoles, hasModule, session } from '../session'
 import Modal from './Modal.vue'
 import OtpDisplay from './OtpDisplay.vue'
 
@@ -88,9 +88,10 @@ onMounted(async () => {
     /* unknown: keep the buttons */
   }
 })
+// Not your own: it ends your session, and the new password with it (Account has a form for that).
 const canReset = computed(
   () =>
-    !isNew && mayEdit && (props.user!.auth_source === 'local' || (props.user!.auth_source === 'ldap' && !externalDc.value)),
+    !isNew && mayEdit && props.user!.id !== session.me?.id && (props.user!.auth_source === 'local' || (props.user!.auth_source === 'ldap' && !externalDc.value)),
 )
 
 /** A new role may not fit the old scope (e.g. a manager only sits at a building). */
@@ -205,7 +206,7 @@ async function resetPassword(generate: boolean) {
 </script>
 
 <template>
-  <Modal :title="isNew ? t('userdlg.new_title') : t('userdlg.edit_title', { username: props.user!.username })" @close="issued || finished ? emit('saved') : emit('close')">
+  <Modal :title="isNew ? t('userdlg.new_title') : t('userdlg.edit_title', { username: props.user!.username })" :close-question="issued ? t('otp.close') : undefined" @close="issued || finished ? emit('saved') : emit('close')">
     <div v-if="issued || finished" class="stack">
       <div v-for="(w, i) in warnings" :key="i" class="alert warn">{{ warningText(w) }}</div>
       <OtpDisplay v-if="issued" :username="issued.username" :otp="issued.otp" :until="issued.until" show-export-hint />

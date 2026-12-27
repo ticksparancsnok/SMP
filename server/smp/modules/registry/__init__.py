@@ -30,8 +30,9 @@ log = logging.getLogger(__name__)
 
 WRITE = "registry.write"
 
-# as typed, or copied from Registry Editor's address bar ("Computer\HKEY_LOCAL_MACHINE\...")
-_HIVE_PREFIX = re.compile(r"^([^\\]+\\(?=HKEY_))?(HKLM|HKEY_LOCAL_MACHINE)(\\|$)", re.IGNORECASE)
+# as copied from Registry Editor's address bar ("Computer\HKEY_LOCAL_MACHINE\...", the first word in Windows' language)
+_COMPUTER = re.compile(r"^([^\\]+\\(?=HKEY_)|Computer\\(?=HK))", re.IGNORECASE)
+_HIVE_PREFIX = re.compile(r"^(HKLM|HKEY_LOCAL_MACHINE)(\\|$)", re.IGNORECASE)
 _OTHER_HIVE = re.compile(r"^HK(EY_.*|CU|CR|U|CC|LM)$", re.IGNORECASE)
 # Whole components, case-insensitive: SMP's own keys, the agent service, the network stack, the security hives.
 _DENIED = re.compile(
@@ -81,7 +82,7 @@ class RegistryItem(BaseModel):
     @field_validator("key")
     @classmethod
     def _key(cls, v: str) -> str:
-        key = _HIVE_PREFIX.sub("", v.strip().replace("/", "\\")).strip("\\")
+        key = _HIVE_PREFIX.sub("", _COMPUTER.sub("", v.strip().replace("/", "\\").strip("\\"))).strip("\\")
         parts = key.split("\\")
         if not key or any(not p.strip() for p in parts):
             raise _invalid("the key needs a path under HKEY_LOCAL_MACHINE, without empty parts")
@@ -146,8 +147,11 @@ class RegistryModule(Module):
             return None
         if (ep := (await effective_policies(db, device.org_id, device=device, kinds={"registry"})).get("registry")) is None:
             return None
-        try:
-            return RegistryPolicy.model_validate(ep.policy.data).model_dump(mode="json")
-        except ValidationError:
-            log.warning("registry: policy %s has invalid data; nothing sent", ep.policy.id)
-            return None
+        # One by one: a value saved before a check was added must not take the policy's others off the PCs.
+        items = []
+        for raw in ep.policy.data.get("items", []):
+            try:
+                items.append(RegistryItem.model_validate(raw).model_dump(mode="json"))
+            except ValidationError:
+                log.warning("registry: policy %s has a value that isn't allowed any more; it is not sent", ep.policy.id)
+        return {"items": items}

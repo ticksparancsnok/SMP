@@ -92,6 +92,7 @@ function openDay(d: string) {
   view.value = 'day'
 }
 const week = shallowRef<TimetableWeek | null>(null)
+const removing = new Set<string>() // deletes that wait for their Undo: a reload meanwhile doesn't bring them back
 const loading = ref(false)
 
 let seq = 0
@@ -106,7 +107,7 @@ async function loadWeek() {
   try {
     const found = await api.get<TimetableWeek>('/timetable/week', { day: day.value, [`${by.value}_id`]: id })
     if (mine !== seq) return
-    week.value = found
+    week.value = { ...found, entries: found.entries.filter((e) => !removing.has(e.lesson.id)) }
     error.value = ''
   } catch (e) {
     if (mine === seq) error.value = errorText(e)
@@ -324,9 +325,13 @@ function removeLesson() {
   undoable(t('common.removed', { what: entry.lesson.subject }), {
     hide() {
       dlg.value = null
+      removing.add(entry.lesson.id)
       if (week.value) week.value = { ...week.value, entries: week.value.entries.filter((e) => e.lesson.id !== entry.lesson.id) }
     },
-    restore: loadWeek,
+    restore() {
+      removing.delete(entry.lesson.id)
+      void loadWeek()
+    },
     async commit() {
       await api.del(`/timetable/lessons/${entry.lesson.id}`)
       await loadWeek()
@@ -339,7 +344,8 @@ const daysOff = shallowRef<DayOff[]>([])
 const offForm = reactive({ name: '', first_day: '', last_day: '' })
 async function loadDaysOff() {
   try {
-    daysOff.value = await api.get<DayOff[]>('/timetable/days-off')
+    const all = await api.get<DayOff[]>('/timetable/days-off')
+    daysOff.value = all.filter((x) => !removing.has(x.id))
   } catch (e) {
     error.value = errorText(e)
   }
@@ -360,8 +366,14 @@ const addDayOff = () =>
   })
 function removeDayOff(d: DayOff) {
   undoable(t('common.removed', { what: d.name }), {
-    hide: () => (daysOff.value = daysOff.value.filter((x) => x.id !== d.id)),
-    restore: loadDaysOff,
+    hide() {
+      removing.add(d.id)
+      daysOff.value = daysOff.value.filter((x) => x.id !== d.id)
+    },
+    restore() {
+      removing.delete(d.id)
+      void loadDaysOff()
+    },
     async commit() {
       await api.del(`/timetable/days-off/${d.id}`)
       await Promise.all([loadDaysOff(), loadWeek()])
