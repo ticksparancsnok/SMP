@@ -248,7 +248,7 @@ const hu: Dictionary = {
   'code.users.scope_not_allowed': 'Ez a szerepkör arra a területre nem adható (egész iskola, épület vagy terem).',
   'code.users.out_of_scope': 'Ez az épület vagy terem nem tartozik a kezelt épületeid közé.',
   'code.users.not_editable': 'Ezt a felhasználót nem módosíthatod (más épülethez tartozik, vagy magasabb szintű nálad).',
-  'code.users.role_required': 'Adj az új felhasználónak legalább egy szerepkört.',
+  'code.users.role_required': 'Adj a felhasználónak legalább egy szerepkört.',
   'code.users.cannot_change_own_roles': 'A saját szerepköreidet nem módosíthatod.',
   'code.users.guest_password_required': 'A vendégnek begépelt jelszó kell; egyszeri jelszó nem lehetséges.',
   'code.users.guest_only_role': 'A vendég szerepkör nem vonható össze más szerepkörökkel.',
@@ -1775,6 +1775,7 @@ const hu: Dictionary = {
   'policies.assign_needs_policy': 'Előbb hozz létre egy szabályt',
   'policies.target_not_applied': 'Nem érvényesül',
   'policies.target_not_applied_hint': 'Ez a szabálytípus számítógépekre hat (iskola, épület, terem vagy gép szerint), nem a bejelentkezett személyekre: ez a hozzárendelés nem csinál semmit. Rendeld inkább termekhez vagy gépekhez.',
+  'code.core.policy.used_elsewhere': 'Ez az épületeiden kívül is hozzá van rendelve (például az egész iskolához), ezért csak iskolai szinten módosítható.',
   'code.core.policy.target_not_applied': 'Ez a szabálytípus számítógépekre hat: az iskolához, egy épülethez, teremhez vagy géphez rendeld, ne csoporthoz vagy felhasználóhoz.',
 
   // ------------------------------------------------------------ felhőmappák (Saját fájlok)

@@ -253,7 +253,7 @@ const en = {
   'code.users.scope_not_allowed': 'This role cannot be given for that scope (whole school, building or room).',
   'code.users.out_of_scope': 'That building or room is outside the buildings you manage.',
   'code.users.not_editable': 'You may not change this user (outside your buildings, or above your level).',
-  'code.users.role_required': 'Give the new user at least one role.',
+  'code.users.role_required': 'Give the user at least one role.',
   'code.users.cannot_change_own_roles': 'You cannot change your own roles.',
   'code.users.guest_password_required': 'A guest needs a password you type; a one-time password is not possible.',
   'code.users.guest_only_role': 'The guest role cannot be combined with other roles.',
@@ -1787,6 +1787,7 @@ const en = {
   'policies.assign_needs_policy': 'Create a policy first',
   'policies.target_not_applied': 'Not applied',
   'policies.target_not_applied_hint': 'This kind of policy acts on computers (by school, building, room or computer), not on the people logged in: this assignment does nothing. Assign it to rooms or computers instead.',
+  'code.core.policy.used_elsewhere': 'This is also assigned outside your buildings (to the whole school, for example), so only the school level can change it.',
   'code.core.policy.target_not_applied': 'This kind of policy acts on computers: assign it to the school, a building, a room or a computer, not to a group or a user.',
 
   // ------------------------------------------------------------ cloud folders (My files)

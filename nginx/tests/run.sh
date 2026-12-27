@@ -329,6 +329,15 @@ expect_contains "new names: the certificate is still kept (the PC agents pinned 
     "SMP_SERVER_NAMES changed, but the self-signed certificate is kept" "delete fullchain.pem and privkey.pem"
 expect_eq "...unchanged" "$(file_fingerprint)" "$first_cert"
 expect_eq "...and served" "$(served_fingerprint -servername new.test)" "$first_cert"
+docker exec "$nginx" mv /etc/nginx/certs/privkey.pem /etc/nginx/certs/kept.pem
+stop
+
+# A certificate whose key isn't there (yet, or misnamed): a new pair would overwrite it.
+expect_refused "a certificate without its key: nginx refuses to start" "has fullchain.pem but no privkey.pem" certs \
+    'SMP_SERVER_NAMES=smp.test,10.0.0.5,*.units.test'
+docker run --rm -v "$run-certs":/c --entrypoint mv "$image" /c/kept.pem /c/privkey.pem
+start restored certs 'SMP_SERVER_NAMES=smp.test,10.0.0.5,*.units.test'
+expect_eq "...and the certificate is left as it was" "$(file_fingerprint)" "$first_cert"
 docker exec "$nginx" rm /etc/nginx/certs/fullchain.pem /etc/nginx/certs/privkey.pem
 stop
 

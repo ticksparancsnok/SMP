@@ -325,8 +325,9 @@ async def _locked(ctx: Ctx, room_id: uuid.UUID) -> set[uuid.UUID]:
 
 def _can_lock(d: Device) -> bool:
     """Its agent can lock the screen: it reports the "lock" capability. An agent too old to lock (or one that hasn't
-    reported since it was approved) would ignore a lock while the teacher believes the PC locked."""
-    return "lock" in (d.agent_capabilities or [])
+    reported since it was approved) would ignore a lock while the teacher believes the PC locked. A retired PC's is refused
+    by the server, so it would never hear of it."""
+    return d.status == DeviceStatus.ACTIVE and "lock" in (d.agent_capabilities or [])
 
 
 def _online(d: Device) -> bool:
@@ -824,7 +825,7 @@ async def run_action(room_id: uuid.UUID, body: ActionIn, request: Request, ctx: 
     exemption = await staff_exemption_enabled(ctx.db, ctx.org_id)
     if body.kind == "wake":
         return await _wake(ctx, request, room, chosen, exemption)
-    able = [d for d in chosen if ACTION_MARKERS[body.kind] in (d.agent_capabilities or [])]
+    able = [d for d in chosen if d.status == DeviceStatus.ACTIVE and ACTION_MARKERS[body.kind] in (d.agent_capabilities or [])]
     online = [d for d in able if _online(d)]
     targets = [d for d in online if not is_staff(d, exemption)]
     out = ActionOut(sent=len(targets), offline=len(able) - len(online), unsupported=len(chosen) - len(able),

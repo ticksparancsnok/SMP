@@ -412,6 +412,18 @@ async def test_wake_leaves_retired_pcs_off(app, admin):
     assert await wake_rows() == []
 
 
+async def test_a_retired_pc_is_not_counted_as_locked_or_shut_down(app, admin):
+    """The server refuses its agent, so neither would ever reach it."""
+    room, agents = await setup_room(app, admin, "Lab A", 2)
+    await new_agents(agents, [*NEW, "lock", "power"])
+    async with db.sessionmaker()() as s:
+        pc = (await s.execute(select(Device).where(Device.hostname == "LabA-PC2"))).scalar_one()
+        pc.status = DeviceStatus.RETIRED
+        await s.commit()
+    r = await admin.post(f"{API}/rooms/{room['id']}/actions", json={"kind": "shutdown"})
+    assert (r.status_code, r.json()["sent"]) == (200, 1), r.text
+
+
 async def test_wake_permission_and_online_pcs(app, admin):
     room_a, (a1,) = await setup_room(app, admin, "Lab A", 1)
     room_b, (b1,) = await setup_room(app, admin, "Lab B", 1)

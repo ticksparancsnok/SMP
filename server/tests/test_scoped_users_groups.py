@@ -125,6 +125,9 @@ async def test_manager_creates_users_in_own_building(app, admin):
         assert r.status_code == 403 and r.json()["code"] == "users.out_of_scope"
         r = await m.post(U, json={"username": "bad3"})  # would be an orphan nobody could reach
         assert r.status_code == 422 and r.json()["code"] == "users.role_required"
+        t2 = next(u for u in (await m.get(U)).json()["items"] if u["username"] == "t2")
+        r = await m.put(f"{U}/{t2['id']}/roles", json=[])  # the same orphan, made of an existing user
+        assert r.status_code == 422 and r.json()["code"] == "users.role_required"
         assert (await m.post(U, json={"username": "bad4", "roles": [{"role": "student", "room_id": a1}]})).status_code == 422
         # nothing half-created
         assert names(await admin.get(U, params={"q": "bad"})) == set()
