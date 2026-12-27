@@ -94,10 +94,12 @@ onMounted(() => {
   connect()
   sendTimer = window.setInterval(flush, SEND_EVERY_MS)
   clockTimer = window.setInterval(() => (now.value = Date.now()), 1000)
+  window.addEventListener('mouseup', onButtonUpAnywhere)
   surface.value?.focus()
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('mouseup', onButtonUpAnywhere)
   letGo()
   flush()
   window.clearInterval(sendTimer)
@@ -137,6 +139,12 @@ function onButton(e: MouseEvent, down: boolean) {
   if (down) buttonsDown.add(e.button)
   else if (!buttonsDown.delete(e.button)) return // pressed outside: nothing to let go
   queueEvent({ t: 'button', b: e.button, down })
+}
+
+/** A button let go beside the picture (a drag that ended outside): the PC must hear of it too, or it keeps the button
+ *  down. On the surface itself onButton was first, and there is nothing left to let go. */
+function onButtonUpAnywhere(e: MouseEvent) {
+  if (buttonsDown.delete(e.button)) queueEvent({ t: 'button', b: e.button, down: false })
 }
 
 function onWheel(e: WheelEvent) {

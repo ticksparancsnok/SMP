@@ -34,6 +34,8 @@ const total = ref(0)
 const offset = ref(0)
 const rooms = ref<Room[]>([])
 const error = ref('')
+// What a button's action answered: apart from `error`, which every (10 s) refresh of the list clears.
+const actionError = ref('')
 // '' = all, '__none' = no room, otherwise a room id. Kept in the URL so dashboard/room links work.
 const roomFilter = ref(typeof route.query.room_id === 'string' ? route.query.room_id : '')
 const q = ref(typeof route.query.q === 'string' ? route.query.q : '')
@@ -116,7 +118,11 @@ async function moveSelected() {
 const roomLabel = computed(() => roomLabels(rooms.value))
 const roomName = (id: string | null | undefined) => (id ? (roomLabel.value.get(id) ?? '?') : '–')
 
+// An answer older than the one shown is dropped: it is for the filters before.
+let loads = 0
+let shownLoad = 0
 async function load() {
+  const mine = ++loads
   try {
     const page = await api.get<Page<Device>>('/devices', {
       room_id: roomFilter.value && roomFilter.value !== '__none' ? roomFilter.value : undefined,
@@ -127,10 +133,13 @@ async function load() {
       limit: limit.value,
       offset: offset.value,
     })
+    if (mine < shownLoad) return
+    shownLoad = mine
     devices.value = page.items
     total.value = page.total
     error.value = ''
   } catch (e) {
+    if (mine < shownLoad) return
     error.value = errorText(e)
   }
   loadTunnel()
@@ -325,9 +334,9 @@ async function retryJoin(d: Device) {
   retryingJoin.value = new Set(retryingJoin.value).add(d.id)
   try {
     await api.post(`/domainjoin/devices/${d.id}/retry`)
-    error.value = ''
+    actionError.value = ''
   } catch (e) {
-    error.value = errorText(e)
+    actionError.value = errorText(e)
   } finally {
     const next = new Set(retryingJoin.value)
     next.delete(d.id)
@@ -346,9 +355,9 @@ async function repairTrust() {
   retryingJoin.value = new Set(retryingJoin.value).add(d.id)
   try {
     await api.post(`/domainjoin/devices/${d.id}/repair`)
-    error.value = ''
+    actionError.value = ''
   } catch (e) {
-    error.value = errorText(e)
+    actionError.value = errorText(e)
   } finally {
     const next = new Set(retryingJoin.value)
     next.delete(d.id)
@@ -371,9 +380,9 @@ async function retryLeave(d: Device) {
   retryingJoin.value = new Set(retryingJoin.value).add(d.id)
   try {
     await api.post(`/domainjoin/devices/${d.id}/retry-leave`)
-    error.value = ''
+    actionError.value = ''
   } catch (e) {
-    error.value = errorText(e)
+    actionError.value = errorText(e)
   } finally {
     const next = new Set(retryingJoin.value)
     next.delete(d.id)
@@ -608,9 +617,10 @@ async function loadJoinRequests() {
 async function allowAgain(r: JoinRequest) {
   try {
     await api.post(`/agent/join-requests/${r.id}/allow`)
+    actionError.value = ''
     loadJoinRequests()
   } catch (e) {
-    error.value = errorText(e)
+    actionError.value = errorText(e)
   }
 }
 
@@ -675,9 +685,10 @@ async function reject(r: JoinRequest) {
   if (!(await ask(t('devices.confirm_reject', { hostname: r.hostname }), { danger: true }))) return
   try {
     await api.post(`/agent/join-requests/${r.id}/reject`)
+    actionError.value = ''
     loadJoinRequests()
   } catch (e) {
-    error.value = errorText(e)
+    actionError.value = errorText(e)
   }
 }
 
@@ -698,9 +709,9 @@ async function confirmLifecycle() {
   confirming.value = null
   try {
     await api.post(`/devices/${d.id}/${RETIRE_ACTIONS[action].path}`)
-    error.value = ''
+    actionError.value = ''
   } catch (e) {
-    error.value = errorText(e)
+    actionError.value = errorText(e)
   }
   load() // also refreshes the domain state
 }
@@ -727,10 +738,11 @@ async function confirmRemove() {
   removing.value = null
   try {
     await api.del(`/devices/${d.id}`)
+    actionError.value = ''
     open.value = false
     load()
   } catch (e) {
-    error.value = formError.value = errorText(e) // the edit dialog may cover the page
+    actionError.value = formError.value = errorText(e) // the edit dialog may cover the page
   }
 }
 
@@ -785,6 +797,7 @@ async function showPolicies(d: Device) {
   </div>
 
   <div v-if="error" class="alert err">{{ error }}</div>
+  <div v-if="actionError" class="alert err">{{ actionError }}</div>
 
   <div v-if="selected.size" class="toolbar">
     <span>{{ t('common.selected', { count: selected.size }) }}</span>

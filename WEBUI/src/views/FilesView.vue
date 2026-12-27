@@ -324,24 +324,25 @@ async function saveMove() {
 
 async function removeFile(e: FileEntry) {
   if (!(await ask(t('files.confirm_delete_file', { name: nameOf(e.path) }), { danger: true }))) return
-  try {
-    await api.del(`/files/content?${new URLSearchParams({ path: e.path, base: e.sha256 ?? 'new' })}`)
-    error.value = ''
-  } catch (err) {
-    error.value = errorText(err)
-  }
-  await load()
+  await remove(`/files/content?${new URLSearchParams({ path: e.path, base: e.sha256 ?? 'new' })}`)
 }
 
-async function removeFolder(path: string, count: number) {
+async function removeFolder(path: string) {
+  await load() // a PC may have put more into it since this page was opened: the question names what goes now
+  const count = listing.value.folders.find((f) => pathKey(f.path) === pathKey(path))?.count ?? 0
   if (!(await ask(t('files.confirm_delete_folder', { name: nameOf(path), count }), { danger: true }))) return
+  await remove(`/files/folder?${new URLSearchParams({ path })}`)
+}
+
+async function remove(url: string) {
+  let refused = ''
   try {
-    await api.del(`/files/folder?${new URLSearchParams({ path })}`)
-    error.value = ''
+    await api.del(url)
   } catch (err) {
-    error.value = errorText(err)
+    refused = errorText(err)
   }
   await load()
+  if (refused) error.value = refused // after the list: loading it clears the message
 }
 </script>
 
@@ -443,7 +444,7 @@ async function removeFolder(path: string, count: number) {
               <td class="actions">
                 <div class="actions">
                   <button class="ghost small" @click="openMove(f.path, true)">{{ t('files.move') }}</button>
-                  <button class="danger small" @click="removeFolder(f.path, f.count)">{{ t('common.delete') }}</button>
+                  <button class="danger small" @click="removeFolder(f.path)">{{ t('common.delete') }}</button>
                 </div>
               </td>
             </tr>
