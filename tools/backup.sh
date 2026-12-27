@@ -22,7 +22,7 @@
 #                                   stderr (the journal), when anything failed.
 #                                   With SMP_BACKUP_REMOTE set it then copies them to that rclone remote
 #                                   and deletes the copies there older than SMP_BACKUP_REMOTE_KEEP_DAYS (below), but
-#                                   never the newest 3 there, never ones of another database server (db-cluster), and
+#                                   never the newest 3 there or the newest one with the domain, never ones of another database server (db-cluster), and
 #                                   nothing at all at the first run of an install (one local backup) or without db-cluster.
 #                                   Every run (and --install-timer, for the interval) also tells the server how it went
 #                                   (smp backup report): the administrators' home page card. Best effort: that never
@@ -336,7 +336,7 @@ rclone_run() {  # rclone_run ARGS...: rclone in its image, as the calling user; 
 
 remote_ready() {  # remote_ready -> sets $remote; dies unless a remote, its config and docker are there
     [ -f .env ] || die "no .env in $here"
-    remote=$(backup_remote)
+    remote=$(backup_remote) || exit 1
     [ -n "$remote" ] || die "SMP_BACKUP_REMOTE is not set in .env (see: tools/backup.sh --help)"
     [ -f "$RCLONE_CONF_DIR/rclone.conf" ] || die "no rclone config ($RCLONE_CONF_DIR/rclone.conf): run tools/backup.sh --remote-config"
     command -v docker >/dev/null || die "docker is not installed"
@@ -345,34 +345,37 @@ remote_ready() {  # remote_ready -> sets $remote; dies unless a remote, its conf
 }
 
 # remote_kept REMOTE CLUSTER_FILE: sets REMOTE_KEPT to the backups on the remote that are never deleted there, one name
-# per line: the newest REMOTE_KEEP_NEWEST, and those of another database server than CLUSTER_FILE names (db-cluster: a
+# per line: the newest REMOTE_KEEP_NEWEST, this server's newest one with the domain in it (see prune), and those of another database server than CLUSTER_FILE names (db-cluster: a
 # rebuilt server's first runs would otherwise delete the old server's backups, the ones a restore needs), and
 # REMOTE_OTHER to how many of those are another server's, and REMOTE_STAMPS to all backup folders there. Returns 1 when
 # the remote can't be read.
 remote_kept() {
-    local own names hashes other newest_n
+    local own names hashes other domains newest_n
     own=$(md5sum <"$2" | cut -d' ' -f1)
     names=$(rclone_run lsf --dirs-only "$1" </dev/null) || return 1
     # (the md5 of each db-cluster file, computed from what it holds: every remote type can do that)
     hashes=$(rclone_run md5sum --download "$1" --include '/*/db-cluster' </dev/null) || return 1
     other=$(awk -v own="$own" '$1 != own { sub("/db-cluster$", "", $2); print $2 }' <<<"$hashes" | grep -E '^[0-9]{8}-[0-9]{6}$' || true)
     REMOTE_OTHER=$(grep -c . <<<"$other" || true)
+    domains=$(rclone_run lsf -R --files-only "$1" --filter '- /.*/**' --filter '+ /*/domain.smpbackup' --filter '- **' </dev/null) || return 1
+    domains=$(sed -n 's|/domain\.smpbackup$||p' <<<"$domains" | grep -E '^[0-9]{8}-[0-9]{6}$' | grep -vxF -f <(grep . <<<"$other") | sort | tail -n 1 || true)
     REMOTE_STAMPS=$(sed -n 's|/$||p' <<<"$names" | grep -E '^[0-9]{8}-[0-9]{6}$' || true)
     newest_n=$(keep_count "$(backup_remote_keep_days)")
     [ "$newest_n" -ge "$REMOTE_KEEP_NEWEST" ] || newest_n=$REMOTE_KEEP_NEWEST
-    REMOTE_KEPT=$({ sed -n 's|/$||p' <<<"$names" | grep -E '^[0-9]{8}-[0-9]{6}$' | sort | tail -n "$newest_n"; printf '%s\n' "$other"; } | grep . | sort -u || true)
+    REMOTE_KEPT=$({ sed -n 's|/$||p' <<<"$names" | grep -E '^[0-9]{8}-[0-9]{6}$' | sort | tail -n "$newest_n"; printf '%s\n' "$domains" "$other"; } | grep . | sort -u || true)
 }
 
 remote_push() {  # remote_push NEWEST_DIR FIRST(yes|no): the copy after a scheduled backup; returns 1 when it failed (the backup is not touched)
-    local remote keep newest=$1 first=$2 n delete=yes filters=()
-    remote=$(backup_remote)
+    local remote keep may_prune newest=$1 first=$2 n delete=yes filters=()
+    remote=$(backup_remote) || return 1
     [ -n "$remote" ] || { REMOTE_STATE=off; return 0; }
     REMOTE_STATE=pending
-    keep=$(backup_remote_keep_days)
+    keep=$(backup_remote_keep_days) || return 1
+    may_prune=$(backup_remote_prune) || return 1
     exec 9>&-  # an upload can take long: let an upgrade, which waits for the lock, go on
     # What may be deleted there: nothing at the first run of an install (a rebuilt server before its restore: the remote
     # holds the only good backups), nothing without this server's identity, and never what remote_kept names.
-    if [ "$(backup_remote_prune)" = no ]; then
+    if [ "$may_prune" = no ]; then
         delete=no  # SMP_BACKUP_REMOTE_PRUNE=no: an append-only remote; old copies go by its own rules
     elif [ "$first" = yes ]; then
         say "the first backup of this install: no backups are deleted on $remote this time"
@@ -395,7 +398,7 @@ remote_push() {  # remote_push NEWEST_DIR FIRST(yes|no): the copy after a schedu
                 grep -qx "$n" <<<"$REMOTE_KEPT" || rclone_run rmdir "$remote/$n" </dev/null 2>/dev/null || true
             done
         }; }; then
-        if [ "$(backup_remote_prune)" = no ]; then
+        if [ "$may_prune" = no ]; then
             say "copied to $remote (SMP_BACKUP_REMOTE_PRUNE=no: nothing is deleted there by this server)"
         else
             say "copied to $remote (kept there $keep days; at least the newest $REMOTE_KEEP_NEWEST are always kept)"
@@ -413,7 +416,7 @@ remote_push() {  # remote_push NEWEST_DIR FIRST(yes|no): the copy after a schedu
 # there are deleted). Reads every remote index; when one can't be read (another server's key, damage) nothing is deleted
 # and a warning says so: that is no failure of the copy.
 remote_files_prune() {
-    local tmp=$SCHEDULED/.remote-index.part names store status=0
+    local tmp=$SCHEDULED/.remote-index.$$ names store status=0  # (not .part: the lock is released, and another run's prune removes those)
     rclone_run lsf "$1/files" --max-depth 1 </dev/null >/dev/null 2>&1 || return 0  # (no contents there yet)
     rm -rf -- "$tmp"
     mkdir -m 700 "$tmp" || return 1
@@ -441,14 +444,15 @@ remote_files_prune() {
 }
 
 remote_test() {
-    local remote keep got
+    local remote keep may_prune got
     remote_ready
-    keep=$(backup_remote_keep_days)
+    keep=$(backup_remote_keep_days) || exit 1
+    may_prune=$(backup_remote_prune) || exit 1
     step "Testing $remote"
     printf 'smp remote test\n' | rclone_run rcat "$remote/.smp-remote-test" || die "can't write to $remote (see above)"
     got=$(rclone_run cat "$remote/.smp-remote-test" </dev/null) || die "wrote to $remote, but can't read it back (see above)"
     [ "$got" = "smp remote test" ] || die "read back something else from $remote"
-    if [ "$(backup_remote_prune)" = no ]; then
+    if [ "$may_prune" = no ]; then
         say "(SMP_BACKUP_REMOTE_PRUNE=no: the test file $remote/.smp-remote-test is left there; the scheduled copies delete nothing)"
     else
         rclone_run deletefile "$remote/.smp-remote-test" </dev/null || warn "can't delete the test file $remote/.smp-remote-test (see above): the scheduled copies would not delete old ones either (an append-only remote: set SMP_BACKUP_REMOTE_PRUNE=no)"
@@ -532,20 +536,26 @@ take_lock() {  # take_lock WHAT; returns 1 when someone else holds it
     printf '%s, pid %s, since %s\n' "$1" "$$" "$(date '+%Y-%m-%d %H:%M:%S')" >backups/.lock
 }
 
-# prune KEEP_DAYS: old scheduled backups, the newest finished one always kept. Only backups of the database server the
+# prune KEEP_DAYS: old scheduled backups, the newest finished one always kept, and the newest one with the domain in it (a
+# domain controller that is down for weeks is left out of the backups: its last one must not age away meanwhile). Only backups of the database server the
 # newest one was made of (db-cluster): ones copied here from another server (a rebuilt one: their files keep their old
 # dates) would otherwise go at the first run of the new install, before anyone restored them. Those stay until deleted
 # by hand. A backup without db-cluster (made before it was recorded) goes by its age alone.
 prune() {
-    local keep=$1 d newest="" removed=0 cluster c other=0 kept
+    local keep=$1 d newest="" removed=0 cluster c other=0 kept domain=""
     for d in "$SCHEDULED"/.*.part; do  # (we hold the lock: none of these is being made)
         [ ! -d "$d" ] || rm -rf -- "$d"
     done
+    find "$SCHEDULED" -mindepth 1 -maxdepth 1 -name '.remote-index.*' -mmin +1440 -exec rm -rf -- {} +  # left by a killed run
     newest=$(complete_backups | tail -n 1)
     kept=$(complete_backups | tail -n "$(keep_count "$keep")")  # never fewer than this, whatever the clock says
     cluster=$(cat "$newest/db-cluster" 2>/dev/null || true)
     while IFS= read -r d; do
-        [ -n "$d" ] && [ "$d" != "$newest" ] || continue
+        c=$(cat "$d/db-cluster" 2>/dev/null || true)
+        if [ -s "$d/domain.smpbackup" ] && { [ -z "$c" ] || [ "$c" = "$cluster" ]; }; then domain=$d; fi
+    done < <(complete_backups)
+    while IFS= read -r d; do
+        [ -n "$d" ] && [ "$d" != "$newest" ] && [ "$d" != "$domain" ] || continue
         ! grep -qxF -- "$d" <<<"$kept" || continue
         c=$(cat "$d/db-cluster" 2>/dev/null || true)
         if [ -n "$c" ] && [ "$c" != "$cluster" ]; then
@@ -574,11 +584,17 @@ prune() {
 }
 
 run_backup() {
-    local keep ts dir installed dc_state=0 db_size dc_size="" first=no start=$SECONDS files_note=""  # (part is global: the EXIT trap reads it)
+    local keep files ts dir installed dc_state=0 db_size dc_size="" first=no start=$SECONDS files_note=""  # (part is global: the EXIT trap reads it)
     ERR_FILE=$(mktemp)
     trap 'rc=$?; [ -z "${part:-}" ] || rm -rf -- "$part"; report_outcome "$rc"' EXIT  # (a run that finds the lock taken exits 0 and reports nothing)
     [ -f .env ] || die "no .env in $here"
-    keep=$(backup_keep_days)
+    # Every setting is read here, before anything is made: a mistyped one stops the run (with its reason) instead of
+    # leaving something out of the backup. (A die in $(...) ends only the subshell: hence the || exit after each.)
+    keep=$(backup_keep_days) || exit 1
+    files=$(backup_files) || exit 1
+    backup_remote >/dev/null || exit 1
+    backup_remote_keep_days >/dev/null || exit 1
+    backup_remote_prune >/dev/null || exit 1
     [ -n "$(env_get SMP_BACKUP_KEY)" ] || die "SMP_BACKUP_KEY is missing in .env (./install.sh --local creates one)"
     command -v docker >/dev/null || die "docker is not installed"
     docker info </dev/null >/dev/null 2>&1 || die "can't talk to the docker daemon (is it running?)"
@@ -607,7 +623,7 @@ run_backup() {
     db_size=$(du -h "$part/database.smpbackup" | cut -f1)
     # The users' files right after the database (the index then lists every content the dump's files use: the server
     # removes unused contents only every few hours, an hour after the last use at the earliest).
-    if [ "$(backup_files)" = yes ]; then
+    if [ "$files" = yes ]; then
         smp_files_backup "$part" "$FILES_STORE" || die "the backup of the users' files failed (see above); nothing was kept"
         files_note=", files ($SMP_FILES_NEW new, $SMP_FILES_NEW_SIZE)"
     fi

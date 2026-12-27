@@ -172,7 +172,9 @@ and checked by reading them back, into `backups/scheduled/<date-time>/` in the i
 `SMP_BACKUP_KEEP_DAYS` how many days they are kept (default 14; the newest one is always kept,
 and upgrade backups are never removed). However old they look, the newest backups the interval makes
 in that time are never removed (14 with daily, 336 with hourly, 2 with weekly; at least 2): a server
-clock that jumps ahead would otherwise make every backup look old at once. The same holds on the remote. Backups of another database server are never removed
+clock that jumps ahead would otherwise make every backup look old at once. The newest backup with the domain in it is
+never removed either, so a domain controller that is down for weeks doesn't lose its last one. The same holds on the
+remote. A mistyped backup setting in `.env` stops the run with its reason, before anything is made or deleted. Backups of another database server are never removed
 either: after a rebuild, the backups you copy back into `backups/scheduled/` (or fetch from the
 remote) keep their old dates, and the new install's first scheduled run would otherwise remove
 them before you restored one. Delete those by hand once you no longer need them (the run says

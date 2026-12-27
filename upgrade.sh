@@ -73,7 +73,8 @@
 # a TERM or the SSH connection dropping no longer stop it half way: the step that was running fails and the upgrade
 # goes back by itself as above (after a dropped connection its output goes to <backup>/upgrade.log). If it is cut off
 # anyway (a power cut, kill -9), the file stays: the next ./upgrade.sh, ./install.sh and tools/backup.sh --restore
-# refuse to run, and ./upgrade.sh --rollback (which takes that backup) goes back to before it.
+# refuse to run, and ./upgrade.sh --rollback (which takes that backup) goes back to before it. The same for a --rollback
+# that is cut off itself: run it again.
 #
 # PCs update their agent by themselves to the one the new version offers (within a few
 # minutes, see agent/README.md "Updates"; Settings -> Device agents can switch it off).
@@ -435,7 +436,9 @@ main() {
     fi
     if [ $started = no ]; then
         printf '\n%sSMP %s did not build or start (see above): going back to %s.%s\n' "$R" "$offered" "$installed" "$N"
-        if ! (rollback_to "$backup" "$offered" yes auto); then
+        # (a subshell starts without the traps above: Ctrl-C would stop it half way)
+        # shellcheck disable=SC2064  # as above
+        if ! (trap '' INT TERM; trap "exec >>'$here/$backup/upgrade.log' 2>&1 </dev/null" HUP; rollback_to "$backup" "$offered" yes auto); then
             printf '\n%sGoing back did not finish either (see above).%s\n' "$R" "$N"
             say "The previous files and the database backup are in $backup/; once the problem is fixed:"
             say "  ./upgrade.sh --rollback $backup"
@@ -685,6 +688,8 @@ rollback_to() {
         fi
     fi
 
+    # Cut off from here on, only finishing it is safe: the marker (see the top) makes everything else refuse until then.
+    printf '%s\n' "$dir" >"$UPGRADE_MARKER"
     step "Putting the files back"
     cert_before=$(sha256sum nginx/certs/fullchain.pem 2>/dev/null | cut -d' ' -f1 || true)
     # shellcheck source=tools/release.sh

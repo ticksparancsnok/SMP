@@ -390,7 +390,7 @@ A restore does not delete what it replaces. The previous domain files are moved 
   docker compose --profile domain up -d samba-dc
   ```
 
-  (If the restore itself stopped half way, `.restore-old.sock` exists and the next restore refuses to run: the old domain is in it; move its files back into `/var/lib/samba` or delete it.)
+  (If the restore itself stopped half way, `.restore-old.sock` exists, and neither the domain controller nor the next restore starts: the old domain is in it, what was not moved yet is still in `/var/lib/samba`. Move its files back into `/var/lib/samba`, over the ones of the same name, and remove the empty directory; or, to run the restore again from the backup, delete it.)
 
 How it works and why not `samba-tool domain backup restore`: that command always creates a **new** controller name (`--newservername`) and deletes the old one, which would change the DC's name, its DNS records and its machine account. An offline backup is a plain copy of the files, so the restore puts the files back: the databases, the TLS certificate, the SYSVOL tree, and it removes the markers that tell Samba "this database is a backup, do not start". `smb.conf` is regenerated at the next start from `.env`.
 

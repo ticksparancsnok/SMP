@@ -56,14 +56,16 @@ case "$*" in
     *"smp files-store check") if [ -e "$FAKE/store-away" ]; then echo "smp files-store: the marker can't be read" >&2; exit 1; fi ;;
     *"rclone/rclone"*" lsf b2:bucket/smp/files --max-depth 1") [ -d "$FAKE/remote-files" ] ;;
     *"rclone/rclone"*" lsf -R --files-only b2:bucket/smp/files "*) cd "$FAKE/remote-files" && find . -type f | sed 's|^\./||' ;;
-    *"rclone/rclone"*" copy b2:bucket/smp /data/.remote-index.part "*)
-        mkdir -p "$PWD/backups/scheduled/.remote-index.part" && cp -R "$FAKE/remote-indexes/." "$PWD/backups/scheduled/.remote-index.part/" ;;
+    *"rclone/rclone"*" copy b2:bucket/smp /data/.remote-index."*)
+        tmp=$PWD/backups/scheduled/$(printf '%s' "$*" | sed 's|.* /data/\(.remote-index.[0-9]*\) .*|\1|')
+        mkdir -p "$tmp" && cp -R "$FAKE/remote-indexes/." "$tmp/" ;;
     *"rclone/rclone"*" delete b2:bucket/smp/files --files-from "*)
         list=$(printf '%s' "$*" | sed 's/.*--files-from \([^ ]*\).*/\1/')
         cp "$PWD/backups/scheduled${list#/data}" "$FAKE/remote-deleted" ;;
     *"rclone/rclone"*" copy b2:bucket/smp/files /data/files --files-from "*)
         list=$PWD/backups/scheduled$(printf '%s' "$*" | sed 's/.*--files-from \/data\([^ ]*\).*/\1/')
         (cd "$FAKE/remote-files" && tar -c -f - -T "$list") | tar -x -f - -C "$PWD/backups/scheduled/files" ;;
+    *"rclone/rclone"*" lsf -R --files-only b2:bucket/smp --filter"*) cat "$FAKE/remote-domains" 2>/dev/null || true ;;
     *"rclone/rclone"*" lsf --dirs-only "*) cat "$FAKE/remote-dirs" ;;
     *"rclone/rclone"*" md5sum --download "*) cat "$FAKE/remote-md5" ;;
     "compose ps -q --status running "*)
@@ -370,6 +372,17 @@ def test_going_back_ends_the_unfinished_upgrade(tmp_path):
     r = auto_rollback(smp, env, backup)
     assert r.returncode == 0, r.stdout + r.stderr
     assert not (smp / MARKER).exists()
+
+
+def test_a_rollback_cut_off_must_be_finished_first(tmp_path):
+    smp, env = folder(tmp_path)
+    (tmp_path / "fake" / "cid-samba-dc").write_text("c0ffee\n")
+    backup = upgrade_backup(smp, "samba-dc c0ffee\n")
+    (smp / "install.sh").write_text("#!/usr/bin/env bash\nexit 1\n")  # the old version doesn't start
+    args = ["bash", "./upgrade.sh", "--rollback", str(backup.relative_to(smp)), "--yes"]
+    r = subprocess.run(args, cwd=smp, env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and "did not start" in r.stderr, r.stdout + r.stderr
+    assert (smp / MARKER).read_text().strip() == str(backup.relative_to(smp))
 
 
 # ---- upgrade.sh: nothing of the download runs before the question
@@ -717,6 +730,69 @@ def test_a_wrong_prune_setting_stops_the_copy(tmp_path):
         f.write("SMP_BACKUP_REMOTE_PRUNE=sometimes\n")
     r = remote_push(smp, env, made(smp, "20261213-030000", "7400000000000000002", 0), "no")
     assert r.returncode != 0 and "use yes or no" in r.stderr
+    # before anything is sent or deleted, and not for another reason later on
+    assert not [c for c in calls(tmp_path) if "rclone/rclone" in c]
+
+
+@pytest.mark.parametrize("line", ["SMP_BACKUP_FILES=on", "SMP_BACKUP_REMOTE=b2-bucket", "SMP_BACKUP_REMOTE_PRUNE=never",
+                                  "SMP_BACKUP_REMOTE_KEEP_DAYS=two", "SMP_BACKUP_KEEP_DAYS=0"])
+def test_a_mistyped_setting_stops_the_run_with_its_reason(tmp_path, line):
+    smp, env = remote_folder(tmp_path)
+    (tmp_path / "fake" / "cid-samba-dc").write_text("c0ffee\n")
+    (smp / "nginx" / "certs").mkdir(parents=True)
+    (smp / "backups" / "scheduled").mkdir(parents=True)
+    with (smp / ".env").open("a") as f:
+        f.write(line + "\n")
+    r = subprocess.run(["bash", "tools/backup.sh", "run"], cwd=smp, env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and line.split("=")[0] in r.stderr, r.stdout + r.stderr
+    assert last_run(smp)["result"] == "failed" and line.split("=")[0] in last_run(smp)["message"]
+    assert not [d for d in (smp / "backups" / "scheduled").iterdir() if not d.name.startswith(".")]
+
+
+def test_the_last_backup_with_the_domain_is_kept_while_the_controller_is_down(tmp_path):
+    smp, env = folder(tmp_path)
+    older, last = (made(smp, f"2026010{i}-030000", "7300000000000000001", 60 - i) for i in (1, 2))
+    copied = made(smp, "20260103-030000", "7400000000000000002", 50)  # another server's, kept anyway: not in its place
+    for d in (older, last, copied):
+        (d / "domain.smpbackup").write_text("dc")
+        aged(d, 50)
+    for i in range(1, 16):
+        made(smp, f"202612{i:02d}-030000", "7300000000000000001", 15 - i)
+    r = prune(smp, env)
+    assert r.returncode == 0, r.stderr
+    assert not older.exists() and last.exists() and copied.exists()
+
+
+def test_the_remote_keeps_the_last_backup_with_the_domain(tmp_path):
+    smp, env = remote_folder(tmp_path)
+    newest = made(smp, "20261216-030000", "7400000000000000002", 0)
+    fake = tmp_path / "fake"
+    mine = ["20261101-030000", "20261102-030000", *(f"202612{i:02d}-030000" for i in range(1, 16))]
+    (fake / "remote-dirs").write_text("".join(f"{n}/\n" for n in ["20261103-030000", *mine]))
+    (fake / "remote-md5").write_text("0123456789abcdef0123456789abcdef  20261103-030000/db-cluster\n")
+    (fake / "remote-domains").write_text("".join(f"202611{i:02d}-030000/domain.smpbackup\n" for i in (1, 2, 3)))
+    r = remote_push(smp, env, newest, "no")
+    assert r.returncode == 0, r.stdout + r.stderr
+    [delete] = [c for c in calls(tmp_path) if "rclone/rclone" in c and " delete " in c]
+    assert "- /20261102-030000/**" in delete and "/20261101-030000/" not in delete
+
+
+# ---- samba-dc/dc-restore: the swap
+
+def test_a_failed_move_aside_loses_no_file_of_the_domain(tmp_path):
+    """Only what was moved goes back: what wasn't yet is the live domain too, and was deleted."""
+    script = (ROOT / "samba-dc" / "dc-restore").read_text()
+    swap = script[script.index("# swap\n"):script.index('mkdir -p "$data/etc"\n')]
+    data = tmp_path / "data"
+    for name in ("a.tdb", "private", "sysvol"):
+        (data / name).mkdir(parents=True)
+    (data / ".restore-stage.sock" / "private").mkdir(parents=True)
+    head = (f'data={data}; stage=$data/.restore-stage.sock; old=$data/.restore-old.sock; keep=$data/.before-restore.sock\n'
+            'say() { :; }; die() { echo "$*" >&2; exit 1; }\n'
+            'mv() { case "$1 $2" in */private\\ *.restore-old.sock/) return 1 ;; esac; command mv "$@"; }\nset -eu\n')
+    r = subprocess.run(["sh", "-c", head + swap], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 1 and "could not move the old files aside" in r.stderr
+    assert sorted(p.name for p in data.iterdir()) == [".restore-stage.sock", "a.tdb", "private", "sysvol"]
 
 
 def test_a_fetched_backup_without_its_version_is_not_kept(tmp_path):
@@ -963,7 +1039,7 @@ def test_the_remote_gets_the_contents_and_loses_those_no_backup_there_lists(tmp_
     [copy] = [c for c in log if " copy /data/files b2:bucket/smp/files " in c]
     assert "--max-age" not in copy and "--ignore-existing" in copy
     assert (fake / "remote-deleted").read_text().split() == [f"aa/{H1}.smpbackup"]
-    assert not (smp / "backups" / "scheduled" / ".remote-index.part").exists()
+    assert not list((smp / "backups" / "scheduled").glob(".remote-index*"))
 
 
 def test_the_remote_contents_are_not_deleted_at_the_first_backup_or_when_append_only(tmp_path):

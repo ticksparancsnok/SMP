@@ -616,6 +616,10 @@ if out=$(restore <"$work/dc.tar.bz2" 2>&1); then
 else
     bad "dc-restore puts the backup back" "$out"
 fi
+in_volume() { docker run --rm --label "$label" -v "$run-main-samba:/v" --entrypoint "" "$image" "$@"; }
+in_volume mkdir /v/.restore-old.sock
+refused_full "a volume whose restore stopped half way doesn't start" "stopped half way" main ""
+in_volume rmdir /v/.restore-old.sock
 p=/v/private
 expect_eq "...and private/ is as closed as before" \
     "$(private_modes docker run --rm --label "$label" -v "$run-main-samba:/v" --entrypoint "" "$image")" "private 700"

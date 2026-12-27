@@ -202,6 +202,15 @@ fi
 
 # swap
 mkdir "$old"
+# put_old_back: what was moved aside goes back. While the old files are still being moved aside, this alone: what is not
+# moved yet is the previous domain too.
+put_old_back() {
+    for f in "$old"/* "$old"/.[!.]*; do
+        [ -e "$f" ] || continue
+        mv "$f" "$data/"
+    done
+    rmdir "$old" 2> /dev/null || true
+}
 swap_back() {
     say "putting the previous domain back"
     for f in "$data"/* "$data"/.[!.]*; do
@@ -209,16 +218,12 @@ swap_back() {
         case $f in "$old" | "$stage" | "$keep") continue ;; esac
         rm -rf "$f"
     done
-    for f in "$old"/* "$old"/.[!.]*; do
-        [ -e "$f" ] || continue
-        mv "$f" "$data/"
-    done
-    rmdir "$old" 2> /dev/null || true
+    put_old_back
 }
 for f in "$data"/* "$data"/.[!.]*; do
     [ -e "$f" ] || continue
     case $f in "$old" | "$stage" | "$keep") continue ;; esac
-    mv "$f" "$old/" || { swap_back; die "could not move the old files aside; the volume was put back"; }
+    mv "$f" "$old/" || { put_old_back; die "could not move the old files aside; the volume was put back"; }
 done
 for f in "$stage"/* "$stage"/.[!.]*; do
     [ -e "$f" ] || continue
@@ -235,7 +240,7 @@ fi
 # deleted now). A volume that held nothing leaves nothing to keep.
 if [ -n "$(ls -A "$old")" ]; then
     rm -rf "$keep"
-    mv "$old" "$keep" || die "the restore worked, but the previous files could not be renamed to $keep; they are still in $old (delete it before the next restore)"
+    mv "$old" "$keep" || die "the restore worked, but the previous files could not be renamed to $keep; they are still in $old (delete it: the domain controller does not start while it exists)"
     say "the previous domain files are kept in $keep inside the volume (until the next restore; see docs/domain-controller.md)"
 else
     rmdir "$old"

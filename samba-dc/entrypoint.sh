@@ -193,6 +193,9 @@ case $lockout_minutes in '' | *[!0-9]* | 0*) misconfigured "SMP_AD_LOCKOUT_MINUT
 # ---- the volume --------------------------------------------------------------------
 
 [ -d "$data" ] && [ -w "$data" ] || misconfigured "$data is missing or not writable (docker-compose.yml mounts the sambadata volume there)"
+# dc-restore moves the previous domain in here while it swaps the files, and out again when it is done.
+[ ! -e "$data/.restore-old.sock" ] \
+    || misconfigured "a restore into this volume stopped half way: the domain that was in it is (partly) in $data/.restore-old.sock. Starting now could make a new, empty domain. See \"The replaced state is kept\" in docs/domain-controller.md"
 mkdir -p "$etc"
 
 # A first provisioning or replica join writes this file before it starts and removes it when it has
