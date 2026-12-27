@@ -28,6 +28,11 @@ The SMP Python API stores entries in PostgreSQL and synchronizes the complete
 canonical `entries` (blocklist) and `allowlist` arrays after every change. The Go
 service replaces its in-memory state and writes both to `blocklist.json`.
 
+The sync also carries `blockPageLanguage` and `upstreams` (at most two `ip:port`,
+tried in order; empty means the Corefile's `forward`). A server that is down is asked
+last. An `NXDOMAIN` from a later server while the first gave no reply is not
+trusted (the name may exist only there, like the AD zone): the client gets `SERVFAIL`.
+
 Decision order for every query (`Match` in `blocklist.go`):
 
 1. **allowlist**: the domain or a parent with `includeSubdomains` → allowed
@@ -117,6 +122,7 @@ school-dns-demo/
         ├── blocklist_test.go
         ├── blockpage.html       the block page in Hungarian
         ├── blockpage.en.html    the same in English (keep the two in step)
+        ├── forwardcache.go      the short answer cache for the synced upstreams
         ├── hostsimport.go
         ├── schoolfilter.go
         └── schoolfilter_test.go
@@ -401,6 +407,8 @@ GET    /api/v1/dns/blocklist/imports/{id}            state, progress, counts (po
 GET    /api/v1/dns/blocklist/imports/{id}/domains    ?kind=new|existing|skipped: preview, paged
 POST   /api/v1/dns/blocklist/imports/{id}/confirm    add the new domains (in the background)
 DELETE /api/v1/dns/blocklist/imports/{id}            forget it (not while saving)
+GET    /api/v1/dns/blocklist/import-batches         the imports still on the list, newest first
+DELETE /api/v1/dns/blocklist/import-batches?added_by=…&added_at=…   remove what that import added
 GET    /api/v1/dns/allowlist
 POST   /api/v1/dns/allowlist
 DELETE /api/v1/dns/allowlist/{entry_id}

@@ -1,6 +1,6 @@
 # SMP server (control plane)
 
-Python 3.15+, FastAPI, SQLAlchemy 2 (async), Alembic, Postgres 15+.
+Python 3.15+, FastAPI, SQLAlchemy 2 (async), Alembic, PostgreSQL 19.
 
 ## Development setup
 
@@ -60,9 +60,12 @@ smp/
     agentdns/       Agent DNS: the PC's own resolver sends lookups to the sinkhole (LAN, tunnel or DoH)
     directory/      directory sync: users, groups and rooms -> the school's Windows domain (Samba AD)
     domainjoin/     offline domain join of approved PCs through the agent
+    files/          My files: every user's own folder, kept on this server or on a file server
+    registry/       registry policies: HKLM values the agent writes on the PCs
   migrations/       Alembic (one history for all modules)
   cli.py            smp preflight | status | migrate | bootstrap | modules | dns-sync | policies-seed
-                    | directory-sync | create-token | reencrypt-otps | backup | openapi | serve (`smp --help`)
+                    | directory-sync | create-token | reencrypt-otps | backup | files-backup | files-store | openapi | serve
+                    (`smp --help`)
 ```
 
 See [architecture.md](../docs/architecture.md), [writing-a-module.md](../docs/writing-a-module.md),

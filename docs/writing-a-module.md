@@ -121,7 +121,7 @@ Then make the migration. All modules share one history in `server/smp/migrations
 ```sh
 cd server                                      # SMP_DATABASE_URL must be set (server/README.md)
 smp migrate                                    # the database must be at the current head first
-alembic revision --autogenerate -m "notes: notes table" --rev-id 0053_notes
+alembic revision --autogenerate -m "notes: notes table" --rev-id 0056_notes
 ```
 
 1. **Read the generated file.** Autogenerate misses renames and data changes, and `downgrade()` must work too.

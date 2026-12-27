@@ -26,7 +26,8 @@ misbehaves, its own documentation often helps most. **✗** means the SMP projec
 | Wintun | ✓ WireGuard project | The virtual network adapter for the tunnel. |
 
 The agent sends screenshots while a teacher watches, shows the screen lock, allows
-remote control, installs software, joins the PC to the Windows domain, and filters DNS.
+remote control, shuts down or restarts the PC when asked, installs software, sets
+registry values, joins the PC to the Windows domain, and filters DNS.
 
 ## On the SMP server
 
@@ -39,7 +40,7 @@ starts it. The others start only when a feature needs them.
 | **nginx** | ✓ nginx | always | The only web entry (ports 80 and 443). It sends each request to the right place. |
 | **db** | ✓ PostgreSQL | always | Stores all of SMP's data. |
 | **dns-sinkhole** | ✓ CoreDNS + SMP plugin | always | The school's DNS server. It points blocked sites at the block page. |
-| **frpc** | ✓ frp | hybrid and online | Connects out to the VPS and carries public traffic back in. |
+| **frpc** | ✓ frp | hybrid and online | Connects out to the VPS and carries public traffic back in. It updates itself every night. |
 | **acme** | ✓ lego | with Let's Encrypt | Gets and renews the HTTPS certificate. |
 | **wg** | ✓ WireGuard + SMP scripts | with the tunnel | The tunnel gateway. PCs reach only the domain controller and DNS through it. |
 | **samba-dc** | ✓ Samba AD + SMP scripts | with the Windows domain | The Windows domain controller. SMP fills it; nobody edits it by hand. |
@@ -60,6 +61,7 @@ starts it. The others start only when a feature needs them.
 | `install.sh` | Installs SMP and creates the first administrator. |
 | `upgrade.sh` | Updates SMP after a backup. It rolls back if the new version fails. |
 | `tools/backup.sh` | Scheduled, encrypted backups. |
+| `tools/files-storage.sh` | Moves the users' files to a file server. |
 | `tools/monitor.sh` | Optional alerts when something fails. |
 
 ## The server's modules
@@ -71,13 +73,15 @@ one login. The web UI builds its menu from them.
 |---|---|---|
 | core | Users, Groups, Buildings, Rooms, Devices, Policies, Audit log, Settings | People, places, rules and the audit trail. |
 | dns | Site blocker | Block and allow lists for the DNS sinkhole. |
-| classroom | Monitoring | Screen watching, screen lock, remote control. |
+| classroom | Monitoring | Screen watching, screen lock, remote control, power menu (shut down, restart, sign out, open a link, wake). |
 | software | Software deployment | Installers assigned to PCs. |
 | agent | Devices | Enrolling PCs, agent settings and updates. |
 | agentdns | (policy and settings) | DNS filtering on the PC, also away from school. |
 | tunnel | (policy and settings) | The WireGuard tunnel from a PC back to school. |
 | directory | (settings) | Copies users, classes and rooms into the Windows domain. |
 | domainjoin | (policy, Devices page) | Joins PCs to the Windows domain by themselves. |
+| files | My files | A folder for every user, also on domain PCs. |
+| registry | (policy) | Windows registry values on the PCs. |
 | shortlinks | Short links | A link shortener for teachers. |
 | timetable | Timetable | Which class is where, when and with whom. Policies can follow it. |
 

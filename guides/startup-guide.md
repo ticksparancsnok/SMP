@@ -210,6 +210,16 @@ are not available with an external DC. Details and the rights the bind account n
 **Backups.** "Scheduled backups": `daily` (default), `hourly`, `weekly` or `off`.
 "Keep for how many days": `14` by default.
 
+**The users' files**
+
+| Question | What to answer |
+|---|---|
+| Users' files | `local` (default): kept on this server. `nfs`, `smb` or `path`: kept on a file server. |
+| The address, and for `smb` the account and password | Only for a file server: `HOST:/EXPORT` (nfs), `//HOST/SHARE` (smb) or a folder this server mounts (path). |
+
+You can move the files later with `tools/files-storage.sh`. Details:
+[docs/operations.md](../docs/operations.md#users-files-on-a-file-server).
+
 **Addresses**
 
 | Question | What to answer |
@@ -313,15 +323,16 @@ sensible; come back later.
 
 ### 4.3 Add users
 
-SMP has five roles, from most to least powerful:
+SMP has six roles, from most to least powerful:
 
 | Role | Can do |
 |---|---|
-| **Admin** | Everything, including settings. |
+| **Administrator** | Everything, including settings. |
 | **School manager** | Runs the whole school: users, buildings, rooms, computers, software. |
-| **Manager** | Runs one building (or several). |
+| **Building manager** | Runs one building (or several). |
 | **Teacher** | Sees and controls the computers in their rooms. |
 | **Student** | Signs in, nothing else. With the domain: logs on to the PCs. |
+| **Guest** | A shared account with a fixed password. Logs on to the domain PCs only, no web sign-in. |
 
 **Staff, one at a time.** Under **Users**, create the user and give them a role. Limit
 a manager to a building, or a teacher to a room, with the role's scope. Each new user

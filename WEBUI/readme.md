@@ -39,7 +39,23 @@ src/
   App.vue            shell: sidebar, mobile top bar
   views/             one file per page
   components/        Modal, Pager, UserDialog, SchemaForm (settings forms from JSON schema)
+  notify.ts          toasts, Undo and the confirm question
+  format.ts          labels and the date/time format
 ```
+
+## Shared pieces
+
+Use these instead of the browser's own:
+
+| Need | Use |
+|---|---|
+| A date or time field | `DateTimeField.vue`, not `<input type="date">`. It follows **Account -> Date and time**, whatever the browser's language. |
+| Showing a date or time | `fmtDay`, `fmtClock`, `fmtDate`, `fmtTime` in `format.ts` |
+| A password field | `PasswordInput.vue` (has the show/hide eye) |
+| "Saved", "Removed - Undo" | `toast()`, `saved()`, `undoable()` in `notify.ts` (shown by `Notices.vue`) |
+| Search anywhere | `SearchPalette.vue`, opened with Ctrl+K |
+
+The UI can be installed as an app from the browser menu (`public/manifest.json` and the icons next to it).
 
 ## Themes
 
