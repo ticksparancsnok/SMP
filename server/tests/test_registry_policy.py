@@ -203,6 +203,7 @@ async def test_the_section_goes_to_active_pcs_with_the_marker_only(app, admin):
     # A value saved before a check was added is left out; the others stay on the PCs.
     async with db.sessionmaker()() as s:
         row = await s.get(Policy, uuid.UUID(q.json()["id"]))
+        assert row is not None
         row.data = {"items": [item(key="SOFTWARE\\Policies\\Google\\Chrome", name="BookmarkBarEnabled"), item(name="Only")]}
         await s.commit()
     assert await section(app, new) == {"items": clean(item(name="Only"))}
