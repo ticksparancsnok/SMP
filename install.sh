@@ -988,7 +988,8 @@ files_save() {
 # files_setup: after the build, before the containers start (the store must exist when the server mounts it). Only
 # while .env names a file server that isn't set up yet (SMP_FILES_STORE_KIND without SMP_FILES_VOLUME).
 files_setup() {
-    local kind addr
+    local kind addr stopped=""
+    [ -z "${NET_DOWN:-}" ] || stopped=" SMP is stopped until then."
     kind=$(env_get SMP_FILES_STORE_KIND)
     addr=$(env_get SMP_FILES_STORE_ADDR)
     case $kind in nfs | smb | path) ;; *) return 0 ;; esac
@@ -1000,7 +1001,7 @@ files_setup() {
     # (in a subshell: its errors end it, not the installer, which says what to do next)
     # shellcheck source=tools/files-storage.sh
     if ! (source tools/files-storage.sh && files_store_setup "$kind" "$addr" "$(env_get SMP_FILES_SMB_USER)" "${FILES_PASS:-}" "$(env_get SMP_FILES_MOUNT_OPTIONS)"); then
-        die "the file server can't hold the users' files (see above). Fix it and run ./install.sh again; or keep the files on this server: delete the SMP_FILES_STORE_KIND line in .env and run ./install.sh again"
+        die "the file server can't hold the users' files (see above). Fix it and run ./install.sh again; or keep the files on this server: delete the SMP_FILES_STORE_KIND line in .env and run ./install.sh again.$stopped"
     fi
     FILES_PASS=""
 }
@@ -1663,6 +1664,7 @@ fi
 if [ -n "$current" ] && [ "$current" != "$subnet" ]; then  # only now: a failed build must leave SMP running
     say "recreating the docker network with subnet $subnet (was ${current}); data is kept"
     dc down >/dev/null
+    NET_DOWN=1  # files_setup says so when it stops
 fi
 files_setup
 step "Starting the containers"

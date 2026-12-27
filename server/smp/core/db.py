@@ -79,6 +79,13 @@ def sessionmaker() -> async_sessionmaker[AsyncSession]:
     return _sessionmaker
 
 
+def engine() -> AsyncEngine:
+    if _engine is None:
+        init_engine()
+    assert _engine is not None
+    return _engine
+
+
 async def dispose_engine() -> None:
     global _engine, _sessionmaker
     if _engine is not None:

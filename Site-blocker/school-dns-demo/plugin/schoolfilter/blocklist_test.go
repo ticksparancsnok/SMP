@@ -92,6 +92,10 @@ func TestParseCommonBlocklistFormats(t *testing.T) {
 ||adblock.example^$third-party
 @@||allowed.example^
 ||withdrawn.example^$badfilter
+||onepath.example^*/impression.php
+||embedded.example^$third-party,domain=somesite.example
+||whole.example^|
+*.wildcard.example
 google.com##.ad-banner
 youtube.com###masthead-ad
 reddit.com,example.org#@#.promoted
@@ -105,7 +109,7 @@ glued.example#not-a-comment
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"plain.example", "hosts.example", "adblock.example", "commented.example"}
+	want := []string{"plain.example", "hosts.example", "adblock.example", "whole.example", "wildcard.example", "commented.example"}
 	if !reflect.DeepEqual(domains, want) {
 		t.Fatalf("ParseHosts() = %#v, want %#v", domains, want)
 	}

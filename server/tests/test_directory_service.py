@@ -22,7 +22,7 @@ import pytest
 import pytest_asyncio
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import inspect, select, update
+from sqlalchemy import delete, inspect, select, update
 
 from smp.core import db
 from smp.core.config import get_settings
@@ -529,6 +529,28 @@ async def test_ensure_user_creates_that_account_now(app, org, dc):  # noqa: F811
         dns = await service_mod.ensure_users(s, many)
         assert set(dns) == {u.id for u in many} and all(dc.has(v) for v in dns.values())
         await s.rollback()
+
+
+async def test_a_full_run_leaves_the_account_of_a_user_not_saved_yet_alone(app, org, dc):  # noqa: F811
+    await school(org)
+    old = await mk_user(org, "leaver", "student")
+    await service.run(org.id)
+    async with db.sessionmaker()() as s:
+        await s.execute(delete(User).where(User.id == old.id))
+        await s.commit()
+    async with db.sessionmaker()() as s:  # an import: the users get their accounts before it commits
+        user = User(org_id=org.id, username="fresh", display_name="Fresh Fiona", password_hash="x",
+                    roles=[RoleAssignment(org_id=org.id, role="student")])
+        s.add(user)
+        await s.flush()
+        dn = await service.ensure_user(s, user)
+        assert (await service.run(org.id)).ok  # the timer's
+        assert dc.has(dn) and dc.find("fresh") and dc.find("leaver")
+        await s.commit()
+    assert (await service.run(org.id)).ok
+    assert dc.has(dn) and dc.find("fresh")
+    with pytest.raises(KeyError):
+        dc.find("leaver")  # deleted for real: retired by the first run after the import
 
 
 async def test_ensure_user_refuses_a_local_only_user_and_reports_why_it_failed(app, org, dc):  # noqa: F811

@@ -170,8 +170,9 @@ class Reconciler:
     def __init__(
         self, ld: LdapDir, desired: Desired, tree: Tree, foreign: Foreign | None, mapping: dict[tuple[str, str], MapEntry],
         *, now: datetime, retention_days: int, domain: str, only_users: set[str] | None = None,
-        only_ous: set[str] | None = None,
+        only_ous: set[str] | None = None, keep_missing: bool = False,
     ) -> None:
+        self.keep_missing = keep_missing  # a user SMP doesn't have may just not be saved yet: its account stays as it is
         self.ld, self.desired, self.tree, self.foreign = ld, desired, tree, foreign
         self.mapping = mapping
         self.now, self.retention_days, self.domain = now, retention_days, domain
@@ -640,6 +641,8 @@ class Reconciler:
     def _soft_delete_users(self) -> None:
         for (kind, key), m in list(self.mapping.items()):
             if kind != KIND_USER or m.state != STATE_ACTIVE or m.drop or key in self.desired.present_users:
+                continue
+            if self.keep_missing:  # really deleted: the next run sees to it
                 continue
             buildings = m.data.get("buildings") or None
             try:

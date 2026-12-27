@@ -216,18 +216,26 @@ _COMMENT = re.compile(r"(^|\s)#.*$")
 _COSMETIC = re.compile(r"#@?[$?%]{0,2}#")
 
 
-def _is_badfilter(rule: str) -> bool:
-    """`||example.com^$badfilter` withdraws the list's own rule for example.com; it
-    never means "block"."""
-    _, sep, modifiers = rule.partition("$")
-    return bool(sep) and "badfilter" in (m.strip().lower() for m in modifiers.split(","))
+# Ad-blocker modifiers that make a rule about less than the site: badfilter withdraws the list's own rule, domain/from/
+# denyallow block it only inside some pages, the others change a request or an answer instead of blocking it.
+_NARROW_MODIFIERS = frozenset({"badfilter", "domain", "from", "denyallow", "removeparam", "queryprune", "csp", "permissions", "replace"})
+
+
+def _is_narrow(rule: str) -> bool:
+    """An ad-blocker rule that doesn't mean "block this site": one part of it (`||example.com^*/ads.php`) or a
+    modifier of _NARROW_MODIFIERS. DNS can only block the whole name, so such a rule is skipped."""
+    pattern, _, modifiers = rule.partition("$")
+    if pattern.partition("^")[2] not in ("", "|"):
+        return True
+    return any(m.partition("=")[0].strip().lower() in _NARROW_MODIFIERS for m in modifiers.split(","))
 
 
 def parse_hosts(content: bytes, progress: Callable[[int, int], None] | None = None) -> list[str]:
     """Domains to block from hosts files and plain/adblock domain lists, in file order,
     without duplicates. Hosts mappings must use a block address (0.0.0.0, ::, 127.0.0.0/8, ::1) or a normal
     unicast one.
-    Comments, allow rules (@@), withdrawn rules ($badfilter), element-hiding rules
+    `*.example.com` counts as example.com (a blocked name covers its subdomains).
+    Comments, allow rules (@@), rules about less than a site (_is_narrow), element-hiding rules
     (example.com##...), system entries and malformed names are skipped.
 
     `progress(lines_done, lines_total)` is called every few thousand lines (imports run
@@ -257,14 +265,14 @@ def parse_hosts(content: bytes, progress: Callable[[int, int], None] | None = No
                 continue
             first_domain = 1
         for token in tokens[first_domain:last_domain]:
-            if token.startswith("@@") or _is_badfilter(token):
+            if token.startswith("@@") or _is_narrow(token):
                 continue
             rule = token.lower().strip()
             if rule.startswith("||"):
                 rule = rule[2:]
             elif rule.startswith("|"):
                 rule = rule[1:]
-            rule = rule.split("$", 1)[0].split("^", 1)[0]
+            rule = rule.split("$", 1)[0].split("^", 1)[0].removeprefix("*.")
             domain = normalize_domain(rule)
             if domain and domain not in seen and domain not in _HOSTS_SYSTEM_NAMES:
                 seen.add(domain)

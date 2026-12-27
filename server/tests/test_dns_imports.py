@@ -10,6 +10,7 @@ import json
 
 import pytest
 
+from smp.modules.dns.domains import parse_hosts
 from tests.conftest import login_as
 
 HDR = {"content-type": "text/plain"}
@@ -280,3 +281,18 @@ async def test_an_import_can_be_removed_as_a_whole(app, admin, synced):
     assert r.status_code == 404
     (audit,) = (await admin.get("/api/v1/audit", params={"action": "dns.blocklist.import_delete"})).json()
     assert audit["details"]["deleted"] == 4
+
+
+def test_rules_about_less_than_a_site_are_skipped_and_wildcards_count():
+    content = b"""||site.example^
+||third.example^$third-party
+||end.example^|
+||onepath.example^*/impression.php
+||embedded.example^$third-party,domain=somesite.example
+||param.example^$removeparam=utm_source
+||withdrawn.example^$badfilter
+*.wildcard.example
+||*.wild2.example^
+0.0.0.0 hosts.example
+"""
+    assert parse_hosts(content) == ["site.example", "third.example", "end.example", "wildcard.example", "wild2.example", "hosts.example"]

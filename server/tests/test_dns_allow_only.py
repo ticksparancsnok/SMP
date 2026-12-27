@@ -109,6 +109,20 @@ async def test_the_allowed_set_is_the_union_of_policy_allowlist_essentials_and_q
     assert marks == {"lab": ("policy.example", "quick.example"), "other": ("policy.example",)}
 
 
+async def test_the_tunnel_endpoint_names_are_allowed(app, admin, dns):  # noqa: F811
+    await configure(admin, upstream=f"127.0.0.1:{dns.port}")
+    await switch(admin, "org")
+    _, device_id = await pc(app, admin)
+    r = await admin.put("/api/v1/modules/tunnel/settings", json={"endpoint_lan": "10.1.2.3", "endpoint_public": "vpn.school.example"})
+    assert r.status_code == 200, r.text
+    await allow_policy(admin, "device", device_id, "ok.example")
+    async with db.sessionmaker()() as s:
+        device = await s.get(Device, uuid.UUID(device_id))
+        assert device is not None
+        flt = await extra_filter(s, device)
+    assert flt.allowed == frozenset(base_names(None)) | {"ok.example", "vpn.school.example"} and flt.bookmarks == ("ok.example",)
+
+
 async def test_block_mode_and_blocked_in_allow_only_mode(app, admin, dns):  # noqa: F811
     await configure(admin, upstream=f"127.0.0.1:{dns.port}")
     await switch(admin, "org")

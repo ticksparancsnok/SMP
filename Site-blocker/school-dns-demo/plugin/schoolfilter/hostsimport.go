@@ -54,7 +54,7 @@ func ParseHosts(reader io.Reader) ([]string, error) {
 			}
 		}
 		for _, token := range tokens[firstDomain:lastDomain] {
-			if isBadfilter(token) {
+			if isNarrow(token) {
 				continue
 			}
 			domain, ok := normalizeImportedDomain(token)
@@ -74,15 +74,24 @@ func ParseHosts(reader io.Reader) ([]string, error) {
 	return domains, nil
 }
 
-// isBadfilter: "||example.com^$badfilter" withdraws the list's own rule for
-// example.com; it never means "block".
-func isBadfilter(rule string) bool {
-	_, modifiers, found := strings.Cut(rule, "$")
-	if !found {
-		return false
+// narrowModifiers make an ad-blocker rule about less than the site: badfilter withdraws the list's own rule,
+// domain/from/denyallow block it only inside some pages, the others change a request or an answer instead of
+// blocking it. Keep equal to _NARROW_MODIFIERS in server/smp/modules/dns/domains.py.
+var narrowModifiers = map[string]bool{
+	"badfilter": true, "domain": true, "from": true, "denyallow": true, "removeparam": true,
+	"queryprune": true, "csp": true, "permissions": true, "replace": true,
+}
+
+// isNarrow: an ad-blocker rule that doesn't mean "block this site": one part of it
+// (||example.com^*/ads.php) or a modifier of narrowModifiers. DNS can only block the whole name.
+func isNarrow(rule string) bool {
+	pattern, modifiers, _ := strings.Cut(rule, "$")
+	if _, rest, _ := strings.Cut(pattern, "^"); rest != "" && rest != "|" {
+		return true
 	}
 	for _, modifier := range strings.Split(modifiers, ",") {
-		if strings.TrimSpace(strings.ToLower(modifier)) == "badfilter" {
+		name, _, _ := strings.Cut(modifier, "=")
+		if narrowModifiers[strings.ToLower(strings.TrimSpace(name))] {
 			return true
 		}
 	}
@@ -126,6 +135,7 @@ func normalizeImportedDomain(domain string) (string, bool) {
 	if ruleEnd := strings.IndexByte(domain, '^'); ruleEnd >= 0 {
 		domain = domain[:ruleEnd]
 	}
+	domain = strings.TrimPrefix(domain, "*.") // a blocked name covers its subdomains
 	domain = strings.TrimSuffix(domain, ".")
 	if domain == "" {
 		return "", false
