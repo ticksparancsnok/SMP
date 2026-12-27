@@ -375,7 +375,7 @@ async def test_the_break_glass_admin_logs_in_while_the_domain_is_down(app, admin
     assert r.status_code == 200
     # a local_only user is never switched, whatever happens
     me = (await admin.get("/api/v1/auth/me")).json()
-    r = await admin.post(f"/api/v1/users/{me['id']}/password", json={})
+    r = await admin.post(f"/api/v1/users/{me['id']}/password", json={"password": "Masik-Jelszo-55"})
     assert r.status_code == 200 and r.json()["warnings"] == []
     assert (await user_row("admin")).auth_source == "local"
     await settle()
