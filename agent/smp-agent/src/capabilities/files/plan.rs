@@ -17,12 +17,14 @@
 //!   = each other           nothing to do (the base learns it)
 //!
 //! Paths are matched without regard to case (Windows doesn't either; the server's key is the same).
-//! Paths the scan skipped (too large, a name the server refuses, can't be read now) take no part at all:
+//! Paths the scan skipped (too large, a name the server refuses, hidden, can't be read now) take no part at all:
 //! their absence must never read as "deleted here".
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+
+use super::local::{MAX_NAME, MAX_PATH};
 
 /// The key a path is matched by on both sides.
 pub fn key(path: &str) -> String {
@@ -72,6 +74,15 @@ pub struct Local {
     pub folders: BTreeMap<String, String>,
     /// Keys left out of this pass (see the top of this file).
     pub skipped: BTreeSet<String>,
+    /// The same without a word to the user: hidden files, links... (local.rs `Scan::hidden`). Of a folder, all in it.
+    pub hidden: BTreeSet<String>,
+}
+
+impl Local {
+    /// Does this key take no part in the pass (itself, or a folder it is in)?
+    pub fn left_out(&self, k: &str) -> bool {
+        self.skipped.contains(k) || self.hidden.contains(k) || parents(k).any(|p| self.skipped.contains(p) || self.hidden.contains(p))
+    }
 }
 
 /// What a pass remembers (files-<sid>.json).
@@ -87,6 +98,10 @@ pub struct State {
     /// went back to a backup older than what this PC synced (sync.rs).
     #[serde(default)]
     pub epoch: String,
+    /// The folder on this PC all this is about ("": saved by an older agent). Another one (Documents was moved):
+    /// what it lacks was never there, so `base` and `folders` say nothing about it (sync.rs).
+    #[serde(default)]
+    pub root: String,
 }
 
 impl State {
@@ -181,7 +196,7 @@ pub fn plan(state: &State, local: &Local, stamp: &str) -> Vec<Action> {
         .keys()
         .chain(local.files.keys())
         .chain(state.server.iter().filter(|(_, e)| !e.is_folder()).map(|(k, _)| k))
-        .filter(|k| !local.skipped.contains(*k))
+        .filter(|k| !local.left_out(k))
         .collect();
     for k in keys {
         let b = state.base.get(k).map(|b| b.sha256.as_str());
@@ -242,7 +257,7 @@ pub fn plan(state: &State, local: &Local, stamp: &str) -> Vec<Action> {
     // Folders. Files bring their folders along (a download creates them, an upload implies them on the
     // server); these rules are for empty folders and for folders deleted as a whole.
     let server_folders = state.server_folders();
-    let keys: BTreeSet<&String> = state.folders.keys().chain(local.folders.keys()).chain(server_folders.keys()).collect();
+    let keys: BTreeSet<&String> = state.folders.keys().chain(local.folders.keys()).chain(server_folders.keys()).filter(|k| !local.left_out(k)).collect();
     let local_file_under = |k: &str| {
         let prefix = format!("{k}/");
         local.files.keys().chain(local.skipped.iter()).any(|f| f.starts_with(&prefix))
@@ -254,7 +269,7 @@ pub fn plan(state: &State, local: &Local, stamp: &str) -> Vec<Action> {
             (Some(path), None) => {
                 if b {
                     actions.push(Action::RemoveLocalFolder { path: path.clone() }); // deleted on the server
-                } else if !local_file_under(k) && !local.skipped.contains(k) {
+                } else if !local_file_under(k) {
                     actions.push(Action::MakeRemoteFolder { path: path.clone() }); // new and empty here
                 }
             }
@@ -307,14 +322,23 @@ pub fn conflict_name(path: &str, stamp: &str, taken: &BTreeSet<String>) -> Strin
         None => ("", path),
     };
     let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
-        _ => (name, ""),
+        Some(i) if i > 0 && name.len() - i <= 32 => (&name[..i], &name[i..]),
+        _ => (name, ""), // (a longer "extension" is a name with a dot in it)
     };
+    // A long name is cut so that the copy's is still one Windows and the server take.
+    let room = MAX_NAME.min(MAX_PATH.saturating_sub(dir.chars().count()));
     let stamp: String = stamp.chars().filter(|c| !"<>:\"|?*\\/".contains(*c) && !c.is_control()).collect();
     (1..)
         .map(|n| {
             let suffix = if n == 1 { String::new() } else { format!(" {n}") };
-            format!("{dir}{stem} (conflict {stamp}{suffix}){ext}")
+            let end = format!(" (conflict {stamp}{suffix}){ext}");
+            let mut left = room.saturating_sub(end.encode_utf16().count());
+            let fits = |c: &char| {
+                let fits = c.len_utf16() <= left;
+                left = if fits { left - c.len_utf16() } else { 0 };
+                fits
+            };
+            format!("{dir}{}{end}", stem.chars().take_while(fits).collect::<String>())
         })
         .find(|candidate| !taken.contains(&key(candidate)))
         .expect("an unused name")
@@ -355,6 +379,31 @@ mod tests {
         let all: Vec<String> = l.files.values().flat_map(|f| parents(&f.path).map(str::to_string).collect::<Vec<_>>()).collect();
         l.folders = all.iter().map(|p| (key(p), p.clone())).collect();
         l
+    }
+
+    #[test]
+    fn a_long_names_conflict_copy_is_cut_to_fit() {
+        let none = BTreeSet::new();
+        for path in ["é".repeat(250) + ".docx", "😀".repeat(125) + ".docx", ["d".repeat(200), "n".repeat(195)].join("/")] {
+            let copy = conflict_name(&path, STAMP, &none);
+            assert_eq!(crate::capabilities::files::local::name_problem(&copy), None, "{copy}");
+            assert!(copy.rsplit('/').next().unwrap().encode_utf16().count() <= 255 && copy.contains(" (conflict PC-1 2026-12-14)"));
+            // a second one of the same day still gets its own name
+            assert_ne!(conflict_name(&path, STAMP, &BTreeSet::from([key(&copy)])), copy);
+        }
+        assert_eq!(conflict_name("a.txt", STAMP, &none), "a (conflict PC-1 2026-12-14).txt");
+    }
+
+    #[test]
+    fn what_was_synced_and_is_hidden_now_takes_no_part() {
+        let mut s = state(vec![sf("a.txt", "1"), sf("d/b.txt", "1"), marker("d")], vec![bf("a.txt", "1"), bf("d/b.txt", "1")]);
+        s.folders = folders(&["d"]);
+        let mut l = local(vec![]);
+        l.hidden = BTreeSet::from(["a.txt".to_string(), "d".to_string()]);
+        assert_eq!(plan(&s, &l, STAMP), vec![]);
+        // nor when the server changed or deleted them meanwhile
+        s.server = [sf("a.txt", "2")].into();
+        assert_eq!(plan(&s, &l, STAMP), vec![]);
     }
 
     #[test]

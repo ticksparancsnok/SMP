@@ -187,7 +187,10 @@ fn put_old_back() -> Result<()> {
     let failed = dir.join(FAILED);
     let _ = std::fs::remove_file(&failed);
     std::fs::rename(&exe, &failed).context("moving the new agent aside")?;
-    if let Err(e) = std::fs::copy(crate::platform::exe_path(), &exe) {
+    // on the disk before the service starts it: a power cut right after must not leave an empty program
+    let copied = std::fs::copy(crate::platform::exe_path(), &exe)
+        .and_then(|_| std::fs::OpenOptions::new().write(true).open(&exe)?.sync_all());
+    if let Err(e) = copied {
         let _ = std::fs::remove_file(&exe); // half a copy
         if let Err(back) = std::fs::rename(&failed, &exe) {
             log::error!("couldn't put the new agent back either: {back}");

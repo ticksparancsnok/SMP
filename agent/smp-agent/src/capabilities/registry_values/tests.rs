@@ -265,6 +265,15 @@ fn a_crash_while_changing_a_value_still_puts_the_original_back() {
     reg.put(KEY, "A", Found::Str("y".into()));
     apply(&reg, dir.path(), &[]);
     assert_eq!(text_of("A"), Some(Found::Str("old".into())));
+
+    // or it changes again, that write fails, and then it ends: the original comes back all the same
+    save(dir.path(), &record).unwrap();
+    reg.put(KEY, "A", Found::Str("y".into()));
+    *reg.fail_writes.lock().unwrap() = true;
+    assert!(!apply(&reg, dir.path(), &[text(KEY, "A", "z")]));
+    *reg.fail_writes.lock().unwrap() = false;
+    apply(&reg, dir.path(), &[]);
+    assert_eq!(text_of("A"), Some(Found::Str("old".into())));
 }
 
 #[test]

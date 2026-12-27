@@ -184,7 +184,7 @@ struct Pass<'a> {
 }
 
 /// One pass for `cfg.user_sid`, updating `state` as it goes (saved by the caller whatever the outcome).
-/// `stamp`: what conflict copies are named with.
+/// `stamp`: what conflict copies are named with. `save` keeps `state` on the disk at once (see `Pass::scan`).
 pub fn pass(
     remote: &dyn Remote,
     user: &mut dyn UserSide,
@@ -192,6 +192,7 @@ pub fn pass(
     state: &mut State,
     stamp: &str,
     notices: &mut Vec<Notice>,
+    save: &dyn Fn(&State) -> Result<()>,
 ) -> Result<Outcome> {
     if cfg.folder.contains(['/', '\\']) || local::name_problem(&cfg.folder).is_some() {
         bail!("the server named an odd folder {:?}", cfg.folder);
@@ -226,7 +227,7 @@ pub fn pass(
         state.epoch.clone_from(&changes.epoch);
     }
 
-    let Some(local) = p.scan(state)? else { return Ok(Outcome::Done) };
+    let Some(local) = p.scan(state, save)? else { return Ok(Outcome::Done) };
     if changes.reset {
         restored_base(state, &changes.entries, &local);
     }
@@ -243,7 +244,7 @@ pub fn pass(
             Err(e) => log::info!("files: {action:?} not done now: {e:#}"),
         }
     }
-    p.settle(state);
+    p.settle(state, &local);
     // Only now: a reset pass that didn't finish is asked for (and done) again.
     state.epoch = changes.epoch;
     Ok(Outcome::Done)
@@ -276,22 +277,30 @@ impl Pass<'_> {
     }
 
     /// The local folder, hashed (unchanged size and time: the base's hash). None: don't sync now.
-    fn scan(&mut self, state: &mut State) -> Result<Option<Local>> {
+    fn scan(&mut self, state: &mut State, save: &dyn Fn(&State) -> Result<()>) -> Result<Option<Local>> {
         let max = self.max;
-        let (created, scanned) = self.as_user(|root| {
-            let created = !root.exists();
-            if created {
-                std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
-            }
-            Ok((created, local::scan(root, MAX_FILES, max)))
-        })?;
-        if created && !state.base.is_empty() {
+        let missing = self.as_user(|root| Ok(!root.try_exists().with_context(|| format!("reading {}", root.display()))?))?;
+        let root = self.root.to_string_lossy().into_owned();
+        let moved = !state.root.is_empty() && key(&state.root) != key(&root);
+        if (missing || moved) && !(state.base.is_empty() && state.folders.is_empty()) {
             // The whole folder is gone (deleted, or Documents moved): that's no reason to delete
             // everything on the server. Start over as on a new PC: everything comes back.
-            log::warn!("files: {} was missing; downloading everything again", self.root.display());
+            log::warn!("files: {root} is {}; comparing everything again", if missing { "missing" } else { "a new place" });
             state.base.clear();
             state.folders.clear();
+            state.root = root;
+            // On the disk before the folder is there: were the PC switched off halfway through the downloads, the
+            // next start would find the folder, and with the old state take what isn't back yet for deleted.
+            save(state).context("saving the sync state")?;
+        } else {
+            state.root = root;
         }
+        let scanned = self.as_user(|root| {
+            if missing {
+                std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
+            }
+            Ok(local::scan(root, MAX_FILES, max))
+        })?;
         let scanned = match scanned {
             Ok(s) => s,
             Err(ScanError::TooMany) => {
@@ -300,7 +309,7 @@ impl Pass<'_> {
             }
             Err(ScanError::Io(e)) => return Err(e),
         };
-        let mut out = Local { folders: scanned.folders, ..Default::default() };
+        let mut out = Local { folders: scanned.folders, hidden: scanned.hidden, ..Default::default() };
         for skip in scanned.skipped {
             let (path, notice) = match skip {
                 Skip::TooLarge { path } => (path.clone(), Notice::TooLarge { path, limit_bytes: max }),
@@ -454,17 +463,18 @@ impl Pass<'_> {
     }
 
     /// After the actions: the folders both sides have now, and a base without files that are gone on
-    /// both sides.
-    fn settle(&mut self, state: &mut State) {
+    /// both sides. What the scan left out (`local`) keeps what is known of it.
+    fn settle(&mut self, state: &mut State, local: &Local) {
         let after = self.as_user(|root| local::scan(root, usize::MAX, u64::MAX).map_err(|e| match e {
             ScanError::Io(e) => e,
             ScanError::TooMany => anyhow::anyhow!("too many files"),
         }));
         let Ok(after) = after else { return };
         let server_folders = state.server_folders();
-        state.folders = after.folders.into_iter().filter(|(k, _)| server_folders.contains_key(k)).collect();
+        let left_out = std::mem::take(&mut state.folders).into_iter().filter(|(k, _)| local.left_out(k));
+        state.folders = left_out.chain(after.folders).filter(|(k, _)| server_folders.contains_key(k)).collect();
         let present: BTreeSet<&String> = after.files.keys().chain(state.server.keys()).collect();
-        state.base.retain(|k, _| present.contains(k));
+        state.base.retain(|k, _| present.contains(k) || local.left_out(k));
     }
 }
 
@@ -688,7 +698,7 @@ mod tests {
         fn sync(&mut self) -> Vec<Notice> {
             let mut notices = vec![];
             for _ in 0..3 {
-                match pass(&self.server, &mut self.user, &self.cfg, &mut self.state, "PC-1 2026-12-14", &mut notices).unwrap() {
+                match pass(&self.server, &mut self.user, &self.cfg, &mut self.state, "PC-1 2026-12-14", &mut notices, &|_| Ok(())).unwrap() {
                     Outcome::Done => return notices,
                     Outcome::Again => continue,
                 }
@@ -977,6 +987,88 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_folder_is_forgotten_on_the_disk_before_it_is_made_again() {
+        let mut w = World::new();
+        w.server.put("a.txt", b"1");
+        w.server.put("d/b.txt", b"2");
+        w.sync();
+        fs::remove_dir_all(w.root()).unwrap();
+        // The disk's state when the PC is switched off right after the folder is made.
+        let on_disk = Mutex::new(w.state.clone());
+        let root = w.root();
+        let save = |st: &State| -> Result<()> {
+            assert!(!root.exists(), "saved before the folder is there");
+            *on_disk.lock().unwrap() = st.clone();
+            Ok(())
+        };
+        pass(&w.server, &mut w.user, &w.cfg, &mut w.state, "x", &mut vec![], &save).unwrap();
+        fs::remove_dir_all(w.root()).unwrap();
+        fs::create_dir_all(w.root()).unwrap();
+        w.state = on_disk.into_inner().unwrap();
+        w.sync();
+        assert_eq!(w.server.live(), ["a.txt", "d/b.txt"], "nothing is deleted on the server");
+        assert_eq!(w.read("d/b.txt").unwrap(), b"2");
+        // when it can't be saved, the folder isn't made
+        fs::remove_dir_all(w.root()).unwrap();
+        let fails = |_: &State| -> Result<()> { bail!("disk full") };
+        assert!(pass(&w.server, &mut w.user, &w.cfg, &mut w.state, "x", &mut vec![], &fails).is_err());
+        assert!(!w.root().exists());
+    }
+
+    #[test]
+    fn documents_moved_to_where_an_older_folder_is_deletes_nothing() {
+        let mut w = World::new();
+        w.server.put("a.txt", b"1");
+        w.server.put("b.txt", b"new");
+        w.sync();
+        let elsewhere = tempfile::tempdir().unwrap();
+        w.user.documents = elsewhere.path().to_path_buf();
+        w.write("b.txt", b"old");
+        w.sync_up();
+        assert_eq!(w.server.content("a.txt").unwrap(), b"1");
+        assert_eq!(w.server.content("b.txt").unwrap(), b"new", "the older one doesn't replace it");
+        assert_eq!(w.server.content("b (conflict PC-1 2026-12-14).txt").unwrap(), b"old");
+        assert_eq!(w.read("a.txt").unwrap(), b"1");
+    }
+
+    /// Hidden on Windows; here a link stands in for it (left out by the same rule).
+    #[cfg(unix)]
+    #[test]
+    fn a_synced_file_or_folder_that_is_hidden_now_stays_on_the_server() {
+        let mut w = World::new();
+        w.server.put("a.txt", b"1");
+        w.server.put("d/b.txt", b"2");
+        w.sync();
+        let aside = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "d"] {
+            fs::rename(w.root().join(name), aside.path().join(name)).unwrap();
+            std::os::unix::fs::symlink(aside.path().join(name), w.root().join(name)).unwrap();
+        }
+        w.sync();
+        w.sync();
+        assert_eq!(w.server.live(), ["a.txt", "d/b.txt"]);
+        // shown again: known as before; then really deleted
+        for name in ["a.txt", "d"] {
+            fs::remove_file(w.root().join(name)).unwrap();
+            fs::rename(aside.path().join(name), w.root().join(name)).unwrap();
+        }
+        assert_eq!(w.sync(), vec![]);
+        assert_eq!(w.names(), ["a.txt", "d"]);
+        fs::remove_file(w.root().join("a.txt")).unwrap();
+        w.sync();
+        assert_eq!(w.server.live(), ["d/b.txt"]);
+    }
+
+    #[test]
+    fn a_file_the_scan_ignores_is_not_deleted_on_the_server() {
+        let mut w = World::new();
+        w.server.put("desktop.ini", b"put there in the portal");
+        w.sync();
+        w.sync();
+        assert_eq!(w.server.live(), ["desktop.ini"]);
+    }
+
+    #[test]
     fn too_many_files_pauses() {
         let mut w = World::new();
         fs::create_dir_all(w.root()).unwrap();
@@ -992,7 +1084,7 @@ mod tests {
         let mut w = World::new();
         w.cfg.folder = "../x".into();
         let mut notices = vec![];
-        assert!(pass(&w.server, &mut w.user, &w.cfg, &mut w.state, "x", &mut notices).is_err());
+        assert!(pass(&w.server, &mut w.user, &w.cfg, &mut w.state, "x", &mut notices, &|_| Ok(())).is_err());
     }
 
     #[test]

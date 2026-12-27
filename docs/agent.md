@@ -834,6 +834,11 @@ log on to.
   the size limit (25 MB by default, Settings → Cloud folders) and names SMP can't store
   (Windows' rules: reserved names like `CON`, trailing dots or spaces, more than 8 folders
   deep...). More than 2,000 files pauses the sync.
+  A synced file that is hidden later stays in the cloud as it is, until it is shown again
+  or deleted.
+- **When the folder is gone or moved** (`Documents\SMP` missing, Documents redirected
+  elsewhere): nothing is deleted on the server; everything is compared again as on a new
+  PC, and what is missing is downloaded.
 - **Notices:** a balloon from the tray icon, in Hungarian or English by the Windows
   language, once per thing: a conflict copy was made, a file is too big or its name can't
   be used, the cloud folder is full, too many files.

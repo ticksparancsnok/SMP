@@ -9,7 +9,7 @@
 //! Links (symbolic links, junctions, any reparse point) are never followed, neither by the scan nor on
 //! the way to a file that's written: what's synced is what's really in the folder.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -27,8 +27,8 @@ pub const WORK_DIR: &str = ".smp-sync";
 /// The server's limits (smp/modules/files/storage.py), checked here first so a name it would refuse is
 /// skipped with a notice instead of failing on every pass.
 const MAX_DEPTH: usize = 8;
-const MAX_NAME: usize = 255;
-const MAX_PATH: usize = 400;
+pub const MAX_NAME: usize = 255;
+pub const MAX_PATH: usize = 400;
 const RESERVED: &[&str] = &["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
 
 /// A file the scan found (not hashed yet).
@@ -51,6 +51,9 @@ pub struct Scan {
     pub files: BTreeMap<String, Found>,
     pub folders: BTreeMap<String, String>,
     pub skipped: Vec<Skip>,
+    /// Keys of what is there but not looked at: hidden and system ones, links, Office's and Explorer's own files,
+    /// what can't be read now. Of a folder, everything in it too.
+    pub hidden: BTreeSet<String>,
 }
 
 /// Why a scan gave up.
@@ -134,14 +137,19 @@ pub fn scan(root: &Path, max_files: usize, max_bytes: u64) -> Result<Scan, ScanE
         for entry in entries {
             let entry = entry.with_context(|| format!("reading {}", dir.display())).map_err(ScanError::Io)?;
             let Ok(name) = entry.file_name().into_string() else { continue }; // not Unicode: can't be named on the server
-            if (rel.is_empty() && key(&name) == WORK_DIR) || ignored(&name) {
-                continue;
-            }
-            let Ok(meta) = entry.path().symlink_metadata() else { continue }; // gone meanwhile
-            if not_ours(&meta) {
+            if rel.is_empty() && key(&name) == WORK_DIR {
                 continue;
             }
             let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            // Left out, but there: a file that was synced and is hidden now must not read as deleted.
+            let meta = match entry.path().symlink_metadata() {
+                Ok(meta) if !ignored(&name) && !not_ours(&meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // gone meanwhile
+                _ => {
+                    out.hidden.insert(key(&path));
+                    continue;
+                }
+            };
             if meta.is_dir() {
                 if name_problem(&path).is_some() {
                     out.skipped.push(Skip::BadName { path: path.clone() });
@@ -371,6 +379,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path().join("secret.txt"), dir.path().join("f.txt")).unwrap();
         let s = scan(dir.path(), 10, 10).unwrap();
         assert!(s.files.is_empty() && s.folders.is_empty());
+        assert_eq!(s.hidden.iter().collect::<Vec<_>>(), ["f.txt", "link"]);
         // nor written through
         assert!(write(dir.path(), "link/new.txt", b"x", None).is_err());
         assert!(!outside.path().join("new.txt").exists());

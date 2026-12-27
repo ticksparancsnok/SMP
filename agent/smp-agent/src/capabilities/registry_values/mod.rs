@@ -236,6 +236,10 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) -> bool {
                 // changed, or recorded but never written (a crash in between: it still holds the old value)
                 let unwritten = now.as_ref().and_then(Found::to_data) == e.previous && !now.as_ref().is_some_and(|f| f.is(&item.data));
                 if e.wrote != item.data || e.pending.is_some() || unwritten {
+                    // an earlier change that got as far as the registry (its record didn't): that is what we wrote last
+                    if let Some(p) = e.pending.take_if(|p| now.as_ref().is_some_and(|f| f.is(p))) {
+                        e.wrote = p;
+                    }
                     e.pending = (e.wrote != item.data).then(|| item.data.clone());
                     todo.push((item, false));
                 }

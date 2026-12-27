@@ -24,6 +24,7 @@ pub mod plan;
 pub mod sync;
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -124,8 +125,11 @@ fn run(remote: &dyn Remote, mut user: Box<dyn UserSide>, state_dir: &Path, inbox
         let stamp = stamp();
         let result = (|| -> Result<()> {
             for _ in 0..ATTEMPTS {
-                let outcome = sync::pass(remote, user.as_mut(), cfg, st, &stamp, &mut notices);
-                save(&state_path(state_dir, &sid), st);
+                let path = state_path(state_dir, &sid);
+                let outcome = sync::pass(remote, user.as_mut(), cfg, st, &stamp, &mut notices, &|st| save(&path, st));
+                if let Err(e) = save(&path, st) {
+                    log::warn!("files: {e:#}");
+                }
                 if outcome? == Outcome::Done {
                     return Ok(());
                 }
@@ -200,15 +204,13 @@ fn load(path: &Path) -> State {
     }
 }
 
-fn save(path: &Path, state: &State) {
-    let write = || -> Result<()> {
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(state)?).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
-    };
-    if let Err(e) = write() {
-        log::warn!("files: {e:#}");
-    }
+fn save(path: &Path, state: &State) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec(state)?;
+    std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all())) // on the disk before it replaces the old one
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
 }
 
 /// The server's PC endpoints (smp/modules/files/api.py).
@@ -294,7 +296,7 @@ mod tests {
         assert_eq!(path.file_name().unwrap(), "files-S-1-5-21-9x.json");
         let mut st = State { revision: 7, ..Default::default() };
         st.base.insert("a".into(), plan::BaseFile { path: "A".into(), sha256: "s".into(), size: 1, modified_ns: 2 });
-        save(&path, &st);
+        save(&path, &st).unwrap();
         assert_eq!(load(&path), st);
         std::fs::write(&path, b"{broken").unwrap();
         assert_eq!(load(&path), State::default());
