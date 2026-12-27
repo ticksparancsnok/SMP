@@ -1257,6 +1257,18 @@ fn udp_ask(port: u16, wire: &[u8]) -> Option<Vec<u8>> {
     socket.recv(&mut buf).ok().map(|n| buf[..n].to_vec())
 }
 
+#[test]
+fn an_oversized_datagram_does_not_stop_the_listener() {
+    let port = free_port();
+    let listeners = start_listeners(port, clone_resolver(&big_env()), Limits::default());
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for size in [8193, 20_000, 65_507] {
+        socket.send_to(&vec![0u8; size], ("127.0.0.1", port)).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(listeners.healthy());
+}
+
 fn tcp_exchange(stream: &mut TcpStream, wire: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
     framed.extend_from_slice(wire);

@@ -12,6 +12,9 @@ use windows::Win32::System::Registry::{
     KEY_READ, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_ANY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 
+/// The longest string `get_string` reads (UTF-16 units; the registry itself allows more).
+const MAX_STRING: usize = 1 << 20;
+
 /// A value found by `list_values`.
 pub(super) enum Value {
     String(String),
@@ -21,14 +24,21 @@ pub(super) enum Value {
 }
 
 pub(super) fn get_string(root: HKEY, path: &str, name: &str) -> Option<String> {
-    let mut buf = [0u16; 2048];
-    let mut size = std::mem::size_of_val(&buf) as u32;
-    // SAFETY: buf and size describe our buffer.
-    let err = unsafe {
-        RegGetValueW(root, &HSTRING::from(path), &HSTRING::from(name), RRF_RT_REG_SZ, None,
-                     Some(buf.as_mut_ptr().cast()), Some(&mut size))
-    };
-    (err == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
+    let mut buf = vec![0u16; 2048];
+    loop {
+        let mut size = (buf.len() * 2) as u32;
+        // SAFETY: buf and size describe our buffer.
+        let err = unsafe {
+            RegGetValueW(root, &HSTRING::from(path), &HSTRING::from(name), RRF_RT_REG_SZ, None,
+                         Some(buf.as_mut_ptr().cast()), Some(&mut size))
+        };
+        if err == ERROR_MORE_DATA && buf.len() < MAX_STRING {
+            // A long one (a policy's JSON): it must never read as absent, or somebody else's would be written over.
+            buf.resize((buf.len() * 2).max(size as usize / 2 + 1), 0);
+            continue;
+        }
+        return (err == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]));
+    }
 }
 
 /// The type (REG_*) of a value, whatever it is, without reading it; None: no such value.
@@ -154,5 +164,24 @@ pub(super) fn list_subkeys(root: HKEY, path: &str) -> Option<Vec<String>> {
         }
         let _ = RegCloseKey(key);
         Some(names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    use super::*;
+
+    #[test]
+    fn strings_of_any_length_are_read_back() {
+        let key = r"SOFTWARE\SMP-test-strings";
+        for len in [0, 1, 2046, 2047, 2048, 5000, 100_000] {
+            let text = "á".repeat(len);
+            set_string(HKEY_CURRENT_USER, key, "v", &text).unwrap();
+            assert_eq!(get_string(HKEY_CURRENT_USER, key, "v").as_deref(), Some(text.as_str()), "{len}");
+        }
+        delete_key(HKEY_CURRENT_USER, key);
+        assert_eq!(get_string(HKEY_CURRENT_USER, key, "v"), None);
     }
 }

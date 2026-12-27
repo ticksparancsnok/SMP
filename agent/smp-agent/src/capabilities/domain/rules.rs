@@ -81,6 +81,9 @@ pub struct Pending {
     /// The restart was asked for (at most once per join).
     #[serde(default)]
     pub restart_requested: bool,
+    /// `DomainBackend::boot_time` at the join (None: unknown, or written by an older agent).
+    #[serde(default)]
+    pub boot: Option<u64>,
 }
 
 /// Has Windows restarted since `pending` was written?
@@ -88,11 +91,14 @@ pub struct Pending {
 /// Yes when it has been up for less time than it had been at the join (a restart resets
 /// the uptime). The boot's wall-clock time catches the case of a restart so soon after
 /// the join that the new uptime is already larger, but only once we asked for a restart
-/// ourselves (a clock correction must not be taken for one). Fast Startup (a "shutdown"
+/// ourselves (a clock correction must not be taken for one). `boot_time`, which no correction
+/// changes, also tells a restart somebody else did that early. Fast Startup (a "shutdown"
 /// that hibernates the kernel) keeps the uptime running, so it's correctly *not* a restart.
-pub fn restarted_since(pending: &Pending, uptime_now: Duration, unix_now: u64) -> bool {
+pub fn restarted_since(pending: &Pending, uptime_now: Duration, unix_now: u64, boot_time: Option<u64>) -> bool {
     let boot_now = unix_now.saturating_sub(uptime_now.as_secs());
-    uptime_now.as_secs() < pending.uptime_s || (pending.restart_requested && boot_now.abs_diff(pending.boot_unix) > 120)
+    // (a few seconds' tolerance: a boot time that couldn't be stored is worked out anew each time)
+    let other_boot = matches!((pending.boot, boot_time), (Some(then), Some(now)) if now.abs_diff(then) > 10);
+    uptime_now.as_secs() < pending.uptime_s || other_boot || (pending.restart_requested && boot_now.abs_diff(pending.boot_unix) > 120)
 }
 
 #[cfg(test)]
@@ -169,23 +175,27 @@ mod tests {
     }
 
     fn pending(requested: bool) -> Pending {
-        Pending { domain: "d".into(), uptime_s: 3600, boot_unix: 1_000_000, joined_unix: 1_003_600, restart_requested: requested }
+        Pending { domain: "d".into(), uptime_s: 3600, boot_unix: 1_000_000, joined_unix: 1_003_600, restart_requested: requested, boot: None }
     }
 
     #[test]
     fn a_restart_is_seen_from_the_uptime_or_the_boot_time() {
         // still the same boot, an hour later
-        assert!(!restarted_since(&pending(false), Duration::from_secs(7200), 1_007_200));
-        assert!(!restarted_since(&pending(true), Duration::from_secs(7200), 1_007_200));
+        assert!(!restarted_since(&pending(false), Duration::from_secs(7200), 1_007_200, None));
+        assert!(!restarted_since(&pending(true), Duration::from_secs(7200), 1_007_200, None));
         // rebooted: the uptime is smaller than at the join
-        assert!(restarted_since(&pending(false), Duration::from_secs(90), 1_010_000));
+        assert!(restarted_since(&pending(false), Duration::from_secs(90), 1_010_000, None));
         // joined a minute after boot (uptime 60), restarted, the agent is up again at 80 s
         let early = Pending { uptime_s: 60, boot_unix: 1_000_000, ..pending(true) };
-        assert!(restarted_since(&early, Duration::from_secs(80), 1_000_400));
+        assert!(restarted_since(&early, Duration::from_secs(80), 1_000_400, None));
         // ... but without our own request a clock jump proves nothing
         let early_unasked = Pending { restart_requested: false, ..early };
-        assert!(!restarted_since(&early_unasked, Duration::from_secs(80), 1_000_400));
+        assert!(!restarted_since(&early_unasked, Duration::from_secs(80), 1_000_400, None));
+        // ... unless the boot time Windows kept says it is another boot (restarted by the user)
+        let known = Pending { boot: Some(1_000_000), ..early_unasked };
+        assert!(restarted_since(&known, Duration::from_secs(80), 1_000_400, Some(1_000_320)));
+        assert!(!restarted_since(&known, Duration::from_secs(80), 9_000_000, Some(1_000_000)), "only the clock moved");
         // a clock that moved a few seconds is the same boot
-        assert!(!restarted_since(&pending(true), Duration::from_secs(7200), 1_007_230));
+        assert!(!restarted_since(&pending(true), Duration::from_secs(7200), 1_007_230, None));
     }
 }

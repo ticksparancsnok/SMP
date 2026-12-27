@@ -38,6 +38,8 @@ struct FakeState {
     free_space: Option<u64>,
     /// The version resource of files, by path (a file not listed has none).
     file_versions: BTreeMap<String, String>,
+    /// The package an installer "still runs" for since before the agent started.
+    left_running: Option<String>,
 }
 
 pub struct FakeInstaller {
@@ -105,6 +107,13 @@ impl FakeInstaller {
     }
 
     #[cfg(test)]
+    pub fn set_left_running(&self, package: Option<&str>) {
+        let mut state = self.load();
+        state.left_running = package.map(str::to_string);
+        self.save(&state);
+    }
+
+    #[cfg(test)]
     pub fn set_exit_code(&self, code: i32) {
         let mut state = self.load();
         state.exit_code = code;
@@ -128,6 +137,10 @@ impl Installer for FakeInstaller {
             }
         }
         Ok(state.installed.contains(&Self::key(detection, product_code)))
+    }
+
+    fn left_running(&self) -> Option<String> {
+        self.load().left_running
     }
 
     /// A made-up code from the file's content (stable, like a real one).

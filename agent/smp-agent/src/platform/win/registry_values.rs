@@ -16,7 +16,7 @@ impl RegOps for WinRegOps {
         let kind = registry::value_type(HKEY_LOCAL_MACHINE, key, name)?;
         let found = match kind {
             k if k == REG_DWORD.0 => registry::get_dword(HKEY_LOCAL_MACHINE, key, name).map(Found::Dword),
-            // a string longer than get_string's buffer reads as None: unreadable
+            // (one longer than get_string reads is None: unreadable)
             k if k == REG_SZ.0 => registry::get_string(HKEY_LOCAL_MACHINE, key, name).map(Found::Str),
             _ => None,
         };

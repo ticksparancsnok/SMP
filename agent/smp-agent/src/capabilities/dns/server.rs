@@ -134,13 +134,15 @@ impl Drop for Listeners {
     }
 }
 
+const WSAEMSGSIZE: i32 = 10_040;
+
 fn is_wait(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted)
 }
 
 fn udp_receiver(socket: UdpSocket, queue: &SyncSender<Job>, stop: &AtomicBool, dead: &AtomicBool) {
     let socket = Arc::new(socket);
-    let mut buf = vec![0u8; 8192];
+    let mut buf = vec![0u8; 65_535]; // the largest datagram there is
     let mut dropped = 0u64;
     while !stop.load(Ordering::Relaxed) {
         match socket.recv_from(&mut buf) {
@@ -161,6 +163,9 @@ fn udp_receiver(socket: UdpSocket, queue: &SyncSender<Job>, stop: &AtomicBool, d
                 }
             }
             Err(e) if is_wait(&e) => {}
+            // Windows makes an error of a datagram larger than the buffer. Any program may send one here, and it must
+            // never count as a broken listener: with `fail_open` that would switch the filter off.
+            Err(e) if e.raw_os_error() == Some(WSAEMSGSIZE) => {}
             // Windows reports an ICMP "port unreachable" from an earlier send as an error of the next receive
             Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => {}
             Err(e) => {

@@ -84,6 +84,7 @@ pub(super) fn pending_now(backend: &dyn DomainBackend, domain: &str) -> Pending 
         boot_unix: unix.saturating_sub(uptime.as_secs()),
         joined_unix: unix,
         restart_requested: false,
+        boot: backend.boot_time(),
     }
 }
 
@@ -235,7 +236,7 @@ impl Engine {
     }
 
     fn restarted(&self, pending: &Pending) -> bool {
-        self.backend.uptime().is_some_and(|up| restarted_since(pending, up, self.backend.unix_now()))
+        self.backend.uptime().is_some_and(|up| restarted_since(pending, up, self.backend.unix_now(), self.backend.boot_time()))
     }
 
     /// The restart happened: forget the waiting join (the join time stays, for the guard).

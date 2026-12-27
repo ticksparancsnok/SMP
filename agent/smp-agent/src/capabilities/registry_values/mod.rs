@@ -25,7 +25,7 @@ use crate::core::capability::Capability;
 use crate::core::state;
 
 const RECORD_FILE: &str = "registry_values.json";
-/// Longest string we can read back (platform/win/registry.rs reads 2048 UTF-16 units, one for the end).
+/// Longest string a policy may write (the server's limit too).
 const MAX_STRING: usize = 2047;
 const MAX_NAME: usize = 255; // UTF-16 units, like the server
 

@@ -216,12 +216,15 @@ fn describe(code: i64) -> String {
     }
 }
 
+/// The longest `retry_after_failure`.
+pub const LONGEST_PAUSE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
 /// How long to wait before trying a failed package again: 1 h, 2 h, 4 h, ... at most a
 /// day. Failing installers shouldn't download hundreds of MB every half hour, and an
 /// admin who fixes the package (a changed recipe) gets a retry at once anyway.
 pub fn retry_after_failure(attempts: u32) -> std::time::Duration {
     let hours = 1u64 << attempts.saturating_sub(1).min(5);
-    std::time::Duration::from_secs(hours.min(24) * 3600)
+    std::time::Duration::from_secs(hours * 3600).min(LONGEST_PAUSE)
 }
 
 /// Does the computer restart after this installation? (`restart_needed`: the
