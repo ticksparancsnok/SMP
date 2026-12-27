@@ -28,6 +28,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::resolver::{Resolver, Transport};
+use crate::platform::wait_readable;
 
 /// The resolver the threads use; replaced as a whole when the config changes.
 pub type SharedResolver = Arc<RwLock<Arc<Resolver>>>;
@@ -135,9 +136,12 @@ impl Drop for Listeners {
 }
 
 const WSAEMSGSIZE: i32 = 10_040;
+/// What a read whose timeout expired just as data came can end with on Windows (see `wait_readable`): no broken socket.
+const WSA_IO_PENDING: i32 = 997;
 
 fn is_wait(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted)
+        || e.raw_os_error() == Some(WSA_IO_PENDING)
 }
 
 fn udp_receiver(socket: UdpSocket, queue: &SyncSender<Job>, stop: &AtomicBool, dead: &AtomicBool) {
@@ -145,7 +149,7 @@ fn udp_receiver(socket: UdpSocket, queue: &SyncSender<Job>, stop: &AtomicBool, d
     let mut buf = vec![0u8; 65_535]; // the largest datagram there is
     let mut dropped = 0u64;
     while !stop.load(Ordering::Relaxed) {
-        match socket.recv_from(&mut buf) {
+        match wait_readable(&*socket, POLL).and_then(|()| socket.recv_from(&mut buf)) {
             Ok((n, peer)) => {
                 if !peer.ip().is_loopback() {
                     continue;
@@ -269,7 +273,7 @@ fn read_frame(stream: &mut TcpStream, limits: Limits, stop: &AtomicBool) -> io::
             return Ok(None);
         }
         stream.set_read_timeout(Some(POLL))?;
-        match stream.read(&mut head[..1]) {
+        match wait_readable(stream, POLL).and_then(|()| stream.read(&mut head[..1])) {
             Ok(0) => return Ok(None),
             Ok(_) => break,
             Err(e) if is_wait(&e) => {}
@@ -297,7 +301,7 @@ fn read_exact_until(stream: &mut TcpStream, buf: &mut [u8], end: Instant, stop: 
             return Err(io::Error::new(io::ErrorKind::TimedOut, "a message that doesn't finish"));
         }
         stream.set_read_timeout(Some(POLL))?;
-        match stream.read(&mut buf[filled..]) {
+        match wait_readable(stream, POLL).and_then(|()| stream.read(&mut buf[filled..])) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => filled += n,
             Err(e) if is_wait(&e) => {}

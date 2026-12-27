@@ -35,6 +35,7 @@ use rand_core::RngCore;
 use super::config::{allowed, Cidr4, Kind, TunnelConfig};
 use super::endpoint::Chooser;
 use super::tun::TunDevice;
+use crate::platform::wait_readable;
 
 /// How long a blocking read waits, and so how long the threads take to notice the end.
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
@@ -146,7 +147,7 @@ impl Shared {
         let (mut datagram, mut out) = (vec![0u8; BUFFER], vec![0u8; BUFFER]);
         while !self.done.load(Ordering::SeqCst) {
             let socket = self.socket.read().unwrap_or_else(|p| p.into_inner()).clone();
-            let (n, from) = match socket.recv_from(&mut datagram) {
+            let (n, from) = match wait_readable(&*socket, READ_TIMEOUT).and_then(|()| socket.recv_from(&mut datagram)) {
                 Ok(received) => received,
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
                 Err(e) => {

@@ -1258,6 +1258,19 @@ fn udp_ask(port: u16, wire: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[test]
+fn a_query_that_comes_just_as_a_wait_ends_is_answered() {
+    let port = free_port();
+    let _listeners = start_listeners(port, clone_resolver(&big_env()), Limits::default());
+    let query = packet::simple_query(7, "x.example.org", A).unwrap();
+    let mut lost = 0;
+    for _ in 0..20 {
+        lost += u32::from(udp_ask(port, &query).is_none());
+        std::thread::sleep(Duration::from_millis(100)); // the listener's POLL
+    }
+    assert_eq!(lost, 0);
+}
+
+#[test]
 fn an_oversized_datagram_does_not_stop_the_listener() {
     let port = free_port();
     let listeners = start_listeners(port, clone_resolver(&big_env()), Limits::default());

@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::core::api::Client;
+use crate::platform::wait_readable;
 
 use super::packet::FLAG_TC;
 
@@ -130,7 +131,7 @@ impl NetUpstream {
                 return Err(UpstreamError::Timeout);
             }
             socket.set_read_timeout(Some(left.min(POLL))).map_err(|e| failed("udp", e))?;
-            match socket.recv(&mut buf) {
+            match wait_readable(&socket, left.min(POLL)).and_then(|()| socket.recv(&mut buf)) {
                 // the connected socket only hears our server; the ID must be ours, and it must be an answer
                 Ok(n) if n >= 12 && buf[..2] == query[..2.min(query.len())] && buf[2] & 0x80 != 0 => return Ok(buf[..n].to_vec()),
                 Ok(_) => {}
@@ -172,7 +173,7 @@ fn read_until(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant, abort: 
             return Err(UpstreamError::Timeout);
         }
         stream.set_read_timeout(Some(left.min(POLL))).map_err(|e| failed("tcp", e))?;
-        match stream.read(&mut buf[filled..]) {
+        match wait_readable(stream, left.min(POLL)).and_then(|()| stream.read(&mut buf[filled..])) {
             Ok(0) => return Err(UpstreamError::Failed("tcp: the server closed the connection".into())),
             Ok(n) => filled += n,
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {}

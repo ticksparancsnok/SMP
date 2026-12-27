@@ -53,6 +53,7 @@ mod security;
 mod session;
 mod software;
 pub mod service;
+mod sockets;
 mod token;
 mod tray;
 mod tray_visibility;
@@ -72,6 +73,7 @@ use crate::capabilities::lock::LockTarget;
 use crate::capabilities::screen::source::ScreenSource;
 
 pub use security::{protect, restrict_file, unprotect};
+pub use sockets::wait_readable;
 
 /// End this process so Windows' service manager starts the agent again (its recovery
 /// actions restart it after 5 s): the watchdog's restart. Never returns. (Run by hand,

@@ -16,6 +16,12 @@ pub fn restart_self() -> ! {
     std::process::exit(1)
 }
 
+/// Before a read with a read timeout: only Windows needs it (win/sockets.rs); here the timeout does the waiting.
+#[allow(clippy::unnecessary_wraps)]
+pub fn wait_readable<S>(_socket: &S, _timeout: std::time::Duration) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Updates here: replace the binary, then restart into it. There is no service manager
 /// to fall back on, so no watcher either: this is for development and test machines
 /// (the Windows version, platform/win/update.rs, can undo an update that fails).
