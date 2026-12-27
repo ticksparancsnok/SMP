@@ -16,7 +16,7 @@
 # (DNS, firewall, proxy) the build fails halfway; upgrade.sh checks first, so it stops
 # before changing anything instead of failing and rolling back.
 
-SMP_CHECK_IMAGE=python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d  # the server's base image: already here after a build
+SMP_CHECK_IMAGE=python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f  # the server's base image: already here after a build
 
 smp_check_registries() {
     if ! docker image inspect "$SMP_CHECK_IMAGE" >/dev/null 2>&1 \
