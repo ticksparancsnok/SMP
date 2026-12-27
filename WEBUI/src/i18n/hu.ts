@@ -208,6 +208,7 @@ const hu: Dictionary = {
   'code.auth.guest_no_web': 'A vendégfiókok nem léphetnek be a webes felületre.',
   'code.auth.guest_password_fixed': 'A vendég azt a jelszót használja, amelyet egy adminisztrátor beállított; itt nem módosítható.',
   'code.auth.wrong_current_password': 'A jelenlegi jelszó hibás.',
+  'code.auth.password_changed_meanwhile': 'A jelszavadat közben megváltoztatták. Lépj be újra.',
   'code.auth.password_unchanged': 'Az új jelszó nem lehet ugyanaz, mint a jelenlegi.',
   'code.auth.account_locked': 'Ez a fiók néhány percre zárolva van, mert túl sokszor adtak meg hibás jelszót. Próbáld újra később.',
   'code.auth.directory_unavailable': 'Tartományi jelszóval most nem lehet belépni: a tartományvezérlő nem érhető el. Próbáld újra egy perc múlva.',

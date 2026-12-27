@@ -5,6 +5,7 @@
 """Cloud folders (the files module, #58): the portal's own-folder API, its limits and path rules, and the PCs'
 sync endpoints, bound to the user logged on at the PC."""
 
+import asyncio
 import hashlib
 import itertools
 import json
@@ -202,6 +203,11 @@ async def test_folders_moves_and_what_may_not_overlap(app, admin):
         assert (await st.delete(f"{F}/folder", params={"path": "Maths 2026"})).status_code == 204
         assert await paths(st) == ["NOTES.txt"] and (await tree(st))["used_bytes"] == 1
         assert (await st.delete(f"{F}/folder", params={"path": "Maths 2026"})).status_code == 404
+
+        # a folder without an entry of its own (only its file implies it) can't take a file's name either
+        assert (await put(st, "implied/x.txt", b"x")).status_code == 200
+        r = await st.post(f"{F}/move", json={"from_path": "implied", "to_path": "notes.txt"})
+        assert r.status_code == 409 and r.json()["code"] == "files.exists"
 
 
 @pytest.mark.parametrize(("path", "reason"), [
@@ -637,3 +643,29 @@ async def test_settings_show_where_the_files_are(app, admin, files_dir, monkeypa
     await check(files_dir)
     out = (await admin.get(f"{F}/storage")).json()
     assert out["reachable"] and out["problem"] == "" and out["free_bytes"] > 0
+
+
+async def test_uploads_side_by_side_do_not_pass_the_school_quota(app, admin):
+    """Each user's space has its own lock: the school's sum must be taken one at a time too."""
+    from smp.modules.files import api as files_api
+
+    async with login_as(app, admin, "f.q1", [{"role": "student"}]) as a, login_as(app, admin, "f.q2", [{"role": "student"}]) as b:
+        ids = [uuid.UUID((await c.get("/api/v1/auth/me")).json()["id"]) for c in (a, b)]
+    settings = files_api.FilesSettings(school_quota_gb=1)
+    big = 700 * 1024**2
+    settings.user_quota_mb = 1000
+
+    async def upload(user_id) -> str:
+        async with db.sessionmaker()() as s:
+            org_id = (await s.execute(select(User.org_id).where(User.id == user_id))).scalar_one()
+            space = await files_api._lock_space(s, org_id, user_id)
+            try:
+                await files_api._check_quota(s, org_id, space, big, settings)
+            except files_api.AppError as e:
+                return e.code
+            space.used_bytes += big
+            await asyncio.sleep(0.2)
+            await s.commit()
+            return "ok"
+
+    assert sorted(await asyncio.gather(*map(upload, ids))) == ["files.quota_exceeded", "ok"]

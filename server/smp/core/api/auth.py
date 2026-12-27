@@ -449,7 +449,8 @@ async def _change_password(  # ruff: ignore[too-many-arguments, too-many-positio
         raise AppError(status.HTTP_400_BAD_REQUEST, "auth.wrong_current_password", "The current password is incorrect.")
 
     if not domain:
-        if not await verify_password_async(user.password_hash, body.current_password):
+        checked_hash = user.password_hash
+        if not await verify_password_async(checked_hash, body.current_password):
             await wrong_current()
         throttle.record_success(user.username, org=user.org_id)
     if body.new_password == body.current_password:
@@ -473,7 +474,10 @@ async def _change_password(  # ruff: ignore[too-many-arguments, too-many-positio
     else:
         new_hash = await hash_password_async(body.new_password)
         # Locked until the commit: a login that checked the old password meanwhile fails, or its session is ended below.
-        await ctx.db.execute(select(User.id).where(User.id == user.id).with_for_update())
+        current = await ctx.db.execute(select(User.password_hash, User.disabled).where(User.id == user.id).with_for_update())
+        # An admin's reset (or a disabled account) that came meanwhile wins: the password checked above is no longer the one.
+        if current.one_or_none() != (checked_hash, False):
+            raise AppError(status.HTTP_409_CONFLICT, "auth.password_changed_meanwhile", "the password was changed meanwhile; sign in again")
         user.password_hash = new_hash
     was_forced = user.must_change_password
     user.must_change_password = False

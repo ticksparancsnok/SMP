@@ -71,6 +71,19 @@ async def test_an_uninstall_request_wakes_the_agent_and_its_confirmation_deletes
     assert (await agent.post(UNINSTALLED, {})).status_code == 401  # unknown now
 
 
+async def test_a_reinstalled_pc_approved_as_the_device_is_not_uninstalled(app, admin):
+    """The old agent never answered (new disk): what was asked of it must not hit the new one."""
+    old, device_id = await pc(app, admin)
+    assert (await admin.delete(f"{DEVICES}/{device_id}")).status_code == 202
+    new = FakeAgent(app, hostname=old.hostname, mac=old.mac, ip=old.ip)
+    await new.join()
+    assert await approve(admin, new, device_id=device_id, replace_online=True) == device_id
+    config = (await new.heartbeat(capabilities=["uninstall"])).json()["config"]
+    assert "uninstall" not in config["agent"]
+    d = await stored(device_id)
+    assert d is not None and d.uninstall_requested_at is None and d.retiring_at is None
+
+
 async def test_an_agent_uninstalled_by_hand_deletes_its_device_too(app, admin):
     agent, device_id = await pc(app, admin)
     assert (await agent.post(UNINSTALLED, {})).status_code == 204  # old agents send the same body and are handled the same

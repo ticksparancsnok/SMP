@@ -243,6 +243,8 @@ async def _check_quota(s: AsyncSession, org_id: uuid.UUID, space: FileSpace, gro
     if space.used_bytes + growth > settings.user_quota_bytes:
         raise _over_quota("user", settings.user_quota_bytes)
     if settings.school_quota_bytes:
+        # One at a time until the commit, or uploads side by side would each see room for themselves.
+        await s.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(f"files-quota:{org_id}", 0))))
         total = await s.scalar(select(func.coalesce(func.sum(FileSpace.used_bytes), 0))
                                .where(FileSpace.org_id == org_id)) or 0
         if total + growth > settings.school_quota_bytes:
@@ -376,7 +378,8 @@ async def move(s: AsyncSession, org_id: uuid.UUID, owner_id: uuid.UUID, src: str
             target = await _entry(s, owner_id, new_path)
             if target is not None and not target.deleted:
                 raise _exists()
-        if await _live_under(s, owner_id, dst):  # `dst` is a folder already (its files imply it)
+        in_the_way = await _entry(s, owner_id, dst)  # also for a folder without an entry of its own, whose name isn't in `plans`
+        if (in_the_way is not None and not in_the_way.deleted) or await _live_under(s, owner_id, dst):  # `dst` is a folder already (its files imply it)
             raise _exists()
     space.revision = revision
     for e, new_path in plans:

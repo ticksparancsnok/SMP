@@ -213,6 +213,7 @@ const en = {
   'code.auth.guest_no_web': 'Guest accounts cannot sign in to the web interface.',
   'code.auth.guest_password_fixed': 'A guest keeps the password an administrator set; it cannot be changed here.',
   'code.auth.wrong_current_password': 'The current password is incorrect.',
+  'code.auth.password_changed_meanwhile': 'Your password was changed in the meantime. Sign in again.',
   'code.auth.password_unchanged': 'The new password must be different from the current one.',
   'code.auth.account_locked': 'This account is locked for a few minutes after too many wrong passwords. Try again later.',
   'code.auth.directory_unavailable': 'Signing in with a domain password is not possible right now: the domain controller cannot be reached. Try again in a minute.',

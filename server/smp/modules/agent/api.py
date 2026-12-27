@@ -821,6 +821,8 @@ async def approve(request_id: uuid.UUID, body: ApproveIn, ctx: Ctx = Depends(req
     device.update_failed = None  # the old agent's; the new one reports its own
     device.agent_id, device.agent_public_key = req.fingerprint, req.public_key
     device.status = DeviceStatus.ACTIVE
+    # Asked of the old agent: the new one must not uninstall itself or leave the domain for it.
+    device.uninstall_requested_at = device.retiring_at = None
     device.room_mode = body.room_mode
     device.last_ip, device.observed_ip = req.reported_ip or req.ip, req.ip
     if body.room_mode == "fixed":
