@@ -39,7 +39,10 @@ use windows::Win32::System::ApplicationInstallationAndServicing::{
     MsiViewExecute, MsiViewFetch, INSTALLSTATE_DEFAULT, MSIDBOPEN_READONLY, MSIHANDLE,
 };
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
-use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     PROCESS_TERMINATE,
@@ -349,7 +352,14 @@ impl Job {
         // SAFETY: an unnamed job with default security, ours alone; the child's handle is open.
         let job = unsafe {
             let job = CreateJobObjectW(None, PCWSTR::null()).map(|h| Self(OwnedHandle::from_raw_handle(h.0)));
-            job.and_then(|job| AssignProcessToJobObject(job.handle(), HANDLE(child.as_raw_handle())).map(|()| job))
+            // An installer may ask for a process outside its job: without this, starting that one would fail.
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            let size = size_of_val(&limits) as u32;
+            job.and_then(|job| {
+                SetInformationJobObject(job.handle(), JobObjectExtendedLimitInformation, (&raw const limits).cast(), size).map(|()| job)
+            })
+            .and_then(|job| AssignProcessToJobObject(job.handle(), HANDLE(child.as_raw_handle())).map(|()| job))
         };
         job.inspect_err(|e| log::warn!("software: a timeout would only stop the installer's first process: {e}")).ok()
     }

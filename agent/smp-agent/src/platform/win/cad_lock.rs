@@ -177,11 +177,11 @@ fn set_keys(enabled: bool) -> Result<(), String> {
     let mine = LATEST.fetch_add(1, Ordering::SeqCst) + 1;
     with_wmi(r"ROOT\StandardCimv2\embedded", move |svc| {
         for key in KEYS {
+            let object = get_object(svc, &format!("WEKF_PredefinedKey.Id=\"{key}\""))?;
             // One that was given up on (WMI_TIMEOUT) and goes on now must not undo a newer one: a lock after the unlock.
             if LATEST.load(Ordering::SeqCst) != mine {
                 return Err("overtaken by a newer change".into());
             }
-            let object = get_object(svc, &format!("WEKF_PredefinedKey.Id=\"{key}\""))?;
             // SAFETY: the object and the VARIANT are ours; the property name is a constant.
             unsafe {
                 object.Put(w!("Enabled"), 0, &VARIANT::from(enabled), 0).map_err(|e| e.to_string())?;
