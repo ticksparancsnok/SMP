@@ -896,8 +896,10 @@ def refresh_ext_info(cfg, state):
             write_file_atomic(os.path.join(JOBS_DIR, "ext-info.json"), json.dumps(info).encode("utf-8"), 0o644)
             write_ext_conf(cfg, netbios)
             state["info"] = info
+            check_protected_users(samdb, state)  # before the line below, which tests/run.sh waits for
             log(f"ext-info.json written (NetBIOS name {netbios})")
-        check_protected_users(samdb, state)
+        else:
+            check_protected_users(samdb, state)
         state["next"] = now + EXT_INFO_REFRESH
         state["msg"] = None
     except Exception as e:  # noqa: BLE001
