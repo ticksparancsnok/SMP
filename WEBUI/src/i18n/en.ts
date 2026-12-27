@@ -506,6 +506,7 @@ const en = {
   'otp.label': 'One-time password:',
   'otp.sheet_title': 'One-time passwords',
   'otp.sheet_print': 'Print',
+  'otp.sheet_close': 'Close the list? These passwords are shown only once.',
   'otp.sheet_hint': 'Sign in once with this password, then choose your own.',
   'otp.valid_until': 'Valid until: {until}.',
   'otp.export_hint':

@@ -507,6 +507,38 @@ describe('ClassroomView several rooms', () => {
     wrapper.unmount()
   })
 
+  it('keeps a room as it was, ticks included, when its keep-alive fails once', async () => {
+    const wrapper = mountBoth()
+    await vi.waitFor(() => expect(tiles(wrapper)).toHaveLength(3))
+    pcsOf.r1 = [...pcsOf.r1!, pc('A-3')] // came after the page was loaded
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.waitFor(() => expect(tiles(wrapper)).toHaveLength(4))
+    await tiles(wrapper)[2]!.find('.pick input').setValue(true)
+    const answer = api.post.getMockImplementation()!
+    api.post.mockImplementation((path: string, body: never) =>
+      path === '/classroom/rooms/r1/watch' ? Promise.reject(new Error('blip')) : answer(path, body))
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.text()).toContain('blip')
+    expect(tiles(wrapper)).toHaveLength(4)
+    expect(wrapper.findAll('.toolbar button').some((b) => b.text() === t('classroom.lock_selected', { count: 1 }))).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('drops a PC that left the room from the open action dialog, and never widens it', async () => {
+    rights.r1 = { can_power: true }
+    const wrapper = mountBoth()
+    await vi.waitFor(() => expect(tiles(wrapper)).toHaveLength(3))
+    await wrapper.findAll('.power-items button')[1]!.trigger('click')
+    const ids = () => (wrapper.findComponent({ name: 'PcActionsDialog' }).props('targets') as { device: { id: string } }[]).map((x) => x.device.id)
+    expect(ids()).toEqual(['A-1', 'A-2'])
+    pcsOf.r1 = [pc('A-2'), pc('A-9')] // one left, another came
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.waitFor(() => expect(ids()).toEqual(['A-2']))
+    wrapper.unmount()
+  })
+
   it('locks the ticked PCs of both rooms with one message', async () => {
     const wrapper = mountBoth()
     await vi.waitFor(() => expect(tiles(wrapper)).toHaveLength(3))

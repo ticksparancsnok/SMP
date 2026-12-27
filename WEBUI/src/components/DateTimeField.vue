@@ -60,6 +60,7 @@ function validate() {
 function commit() {
   validate()
   const v = compose()
+  if (v) show(v) // as understood: 2:00 becomes 02:00 AM
   if (v !== props.modelValue) emit('update:modelValue', v)
 }
 // Show what the model holds, unless the typed texts already stand for it (a half-typed entry stays).
@@ -67,6 +68,7 @@ watch(() => props.modelValue, (v) => {
   if (compose() !== v) show(v)
   nextTick(validate)
 })
+watch(() => props.min, () => nextTick(validate))
 // A changed choice rewrites the texts in the new format.
 watch(clock, () => {
   show(props.modelValue)

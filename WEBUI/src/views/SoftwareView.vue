@@ -83,6 +83,8 @@ const sortedCounts = (counts: Record<string, number>) =>
 // ---------------------------------------------------------------- selected package: assignments + computers
 
 const assignments = shallowRef<SoftwareAssignment[]>([])
+const removing = reactive(new Set<string>()) // deletes that wait for their Undo: hidden, whatever is loaded meanwhile
+const shownAssignments = computed(() => assignments.value.filter((a) => !removing.has(a.id)))
 const devices = shallowRef<SoftwareDeviceState[]>([])
 const detailError = ref('')
 
@@ -184,10 +186,9 @@ async function setAction(a: SoftwareAssignment, action: 'install' | 'remove') {
 }
 
 function deleteAssignment(a: SoftwareAssignment) {
-  const before = assignments.value
   undoable(t('common.removed', { what: targetLabel(a) }), {
-    hide: () => (assignments.value = before.filter((x) => x.id !== a.id)),
-    restore: () => (assignments.value = before),
+    hide: () => removing.add(a.id),
+    restore: () => removing.delete(a.id),
     commit: async () => {
       await api.del(`/software/assignments/${a.id}`)
       loadDetail()
@@ -393,7 +394,7 @@ async function deletePackage(p: SoftwarePackage) {
       <div class="table-wrap">
         <table class="stack">
           <tbody>
-            <tr v-for="a in assignments" :key="a.id">
+            <tr v-for="a in shownAssignments" :key="a.id">
               <td :data-label="t('software.target_label')">{{ tOr(`software.target.${a.target_type}`, a.target_type) }}</td>
               <td :data-label="t('common.name')"><strong>{{ targetLabel(a) }}</strong></td>
               <td :data-label="t('software.action_label')"><span class="badge" :class="a.action === 'install' ? 'ok' : 'danger'">{{ tOr(`software.action.${a.action}`, a.action) }}</span></td>
@@ -409,7 +410,7 @@ async function deletePackage(p: SoftwarePackage) {
                 </template>
               </td>
             </tr>
-            <tr v-if="!assignments.length">
+            <tr v-if="!shownAssignments.length">
               <td colspan="4" class="empty">{{ t('software.no_assignments') }}</td>
             </tr>
           </tbody>

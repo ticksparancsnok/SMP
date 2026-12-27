@@ -17,7 +17,14 @@ import { nextTick, onBeforeUnmount, onMounted, ref, useId } from 'vue'
 import { t } from '../i18n'
 import { ask } from '../notify'
 
-defineProps<{ title: string; wide?: boolean }>()
+const props = defineProps<{
+  title: string
+  wide?: boolean
+  /** Something in it would be lost that typing can't show (a dragged seat): ask before closing. */
+  unsaved?: boolean
+  /** Always ask this before closing by Escape, a click beside it or the X. */
+  closeQuestion?: string
+}>()
 const emit = defineEmits<{ close: [] }>()
 
 const titleId = useId()
@@ -28,7 +35,7 @@ let returnFocus: HTMLElement | null = null
 const token = Symbol('modal')
 
 async function closeUnlessEdited() {
-  if (edited.value && !(await ask(t('common.discard_changes')))) return
+  if ((props.closeQuestion || props.unsaved || edited.value) && !(await ask(props.closeQuestion ?? t('common.discard_changes')))) return
   emit('close')
 }
 
@@ -86,7 +93,7 @@ onBeforeUnmount(() => {
              tabindex="-1" @input="edited = true" @change="edited = true">
           <div class="spread modal-head">
             <h2 :id="titleId">{{ title }}</h2>
-            <button class="ghost small" :aria-label="t('common.close')" @click="emit('close')">✕</button>
+            <button class="ghost small" :aria-label="t('common.close')" @click="closeQuestion ? closeUnlessEdited() : emit('close')">✕</button>
           </div>
           <div class="modal-body"><slot /></div>
         </div>

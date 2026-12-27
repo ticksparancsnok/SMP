@@ -49,6 +49,7 @@ const formError = ref('')
 // the prebuilt seat plan: off = the room has none (the Monitoring page then starts from the PCs' order)
 const useLayout = ref(false)
 const layout = ref<NonNullable<Room['layout']>>({ rows: 4, cols: 6, positions: {} })
+const planEdited = ref(false) // seats moved by a tap or drag, which the dialog can't see itself
 const roomDevices = shallowRef<{ id: string; hostname: string }[]>([])
 
 async function loadRoomDevices(id: string) {
@@ -79,6 +80,7 @@ function openEdit(r: Room | null) {
   roomDevices.value = []
   if (r) loadRoomDevices(r.id)
   formError.value = ''
+  planEdited.value = false
   open.value = true
 }
 
@@ -161,7 +163,7 @@ async function remove(r: Room) {
     <Pager v-model:offset="roomPage.offset" v-model:limit="roomPage.limit" :total="roomPage.total" />
   </div>
 
-  <Modal v-if="open" :title="edit ? t('rooms.edit_title') : t('rooms.new_title')" :wide="useLayout" @close="open = false">
+  <Modal v-if="open" :title="edit ? t('rooms.edit_title') : t('rooms.new_title')" :wide="useLayout" :unsaved="planEdited" @close="open = false">
     <form class="stack" @submit.prevent="save">
       <div v-if="formError" class="alert err">{{ formError }}</div>
       <div class="row">
@@ -200,7 +202,7 @@ async function remove(r: Room) {
         <span class="muted small">{{ t('rooms.layout.help') }}</span>
       </div>
       <template v-if="useLayout">
-        <SeatLayoutEditor v-model="layout" :devices="roomDevices" />
+        <SeatLayoutEditor v-model="layout" :devices="roomDevices" @update:model-value="planEdited = true" />
         <p v-if="!edit" class="muted small">{{ t('rooms.layout.new_room') }}</p>
       </template>
       <div class="modal-foot">

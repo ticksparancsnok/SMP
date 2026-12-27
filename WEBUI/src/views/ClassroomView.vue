@@ -205,6 +205,9 @@ async function tick() {
     watching.add(ids[i]!)
     next[ids[i]!] = a.value
   })
+  // A room whose request failed keeps its last answer: back to the page's first load, PCs that came later would lose
+  // their tick, and with none left an action goes to every PC.
+  for (const id of ids) if (!next[id] && statuses.value[id]) next[id] = statuses.value[id]
   statuses.value = next
   queueThumbs(Object.values(next).flatMap((s) => s.devices))
   const failure = answers.find((a) => a.status === 'rejected') as PromiseRejectedResult | undefined
@@ -663,7 +666,18 @@ const lockTitle = computed(() => {
 
 // ---------------------------------------------------------------- power, sign out, open a link
 const powerMenu = ref<HTMLDetailsElement | null>(null)
-const action = ref<{ kind: ActionKind; targets: { roomId: string; device: ScreenDevice }[]; leftOut: number } | null>(null)
+const action = ref<{ kind: ActionKind; ids: string[] } | null>(null)
+const rightFor = (kind: ActionKind) => (kind === 'open_url' ? 'can_open_url' : 'can_power')
+/** Those of these PCs that are still in a shown room granting the right, in the room they are in now. */
+function actionTargets(kind: ActionKind, ids: Iterable<string>): { roomId: string; device: ScreenDevice }[] {
+  const wanted = new Set(ids)
+  return devices.value.flatMap((device) => {
+    const roomId = deviceRoom.value.get(device.id)
+    return wanted.has(device.id) && roomId && views.value[roomId]?.[rightFor(kind)] ? [{ roomId, device }] : []
+  })
+}
+// Settled when the dialog opens, less the PCs that left since: one of those would make the server refuse the room.
+const openTargets = computed(() => (action.value ? actionTargets(action.value.kind, action.value.ids) : []))
 const canLockAny = computed(() => roomRows.value.some((r) => r.view.can_lock))
 const canPower = computed(() => roomRows.value.some((r) => r.view.can_power))
 const canOpenUrl = computed(() => roomRows.value.some((r) => r.view.can_open_url))
@@ -671,15 +685,8 @@ const canOpenUrl = computed(() => roomRows.value.some((r) => r.view.can_open_url
 /** The dialog gets the ticked PCs (else all shown) whose room grants the right; it leaves out those whose agent can't. */
 function openAction(kind: ActionKind) {
   if (powerMenu.value) powerMenu.value.open = false
-  const right = kind === 'open_url' ? 'can_open_url' : 'can_power'
-  const targets = (chosen.value.length ? chosen.value : shown.value).flatMap((device) => {
-    const roomId = deviceRoom.value.get(device.id)
-    return roomId && views.value[roomId]?.[right] ? [{ roomId, device }] : []
-  })
-  // PCs whose agent can't do it are left out by the dialog: counted here, so the result can say so
-  const able = { shutdown: 'can_power', reboot: 'can_power', logoff: 'can_logoff', open_url: 'can_open_url' }[kind] as
-    | 'can_power' | 'can_logoff' | 'can_open_url'
-  if (targets.length) action.value = { kind, targets, leftOut: targets.filter((x) => !x.device[able]).length }
+  const targets = actionTargets(kind, (chosen.value.length ? chosen.value : shown.value).map((d) => d.id))
+  if (targets.length) action.value = { kind, ids: targets.map((x) => x.device.id) }
 }
 
 /** "Turn on": the ticked PCs (else all shown) that are off, per room. The server has a PC on the same network that is on send the packet. */
@@ -703,7 +710,10 @@ async function wake() {
 }
 
 function actionDone(out: ActionOut) {
-  const leftOut = action.value?.leftOut ?? 0
+  // PCs whose agent can't do it were left out by the dialog: counted here, so the result can say so
+  const able = { shutdown: 'can_power', reboot: 'can_power', logoff: 'can_logoff', open_url: 'can_open_url' } as const
+  const flag = action.value && able[action.value.kind]
+  const leftOut = flag ? openTargets.value.filter((x) => !x.device[flag]).length : 0
   say(t('classroom.actions.result', { ...out, unsupported: out.unsupported + leftOut }), out.sent > 0)
 }
 
@@ -1109,7 +1119,7 @@ const resetText = computed(() => (!many.value && single.value?.view.room_layout 
   </div>
   <RemoteControl v-if="controlling" :device="controlling" @close="controlling = null" />
   <RoomAllowedSites v-if="allowedOpen && single" :room-id="single.id" :room-name="single.label" @close="allowedOpen = false" />
-  <PcActionsDialog v-if="action" :kind="action.kind" :targets="action.targets" @close="action = null" @done="actionDone" />
+  <PcActionsDialog v-if="action" :kind="action.kind" :targets="openTargets" @close="action = null" @done="actionDone" />
 
   <Modal v-if="lockTarget" :title="lockTitle" @close="lockTarget = null">
     <form class="stack" @submit.prevent="lock">

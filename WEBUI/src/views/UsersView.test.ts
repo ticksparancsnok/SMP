@@ -11,9 +11,11 @@ const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), patch
 vi.mock('../api/client', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api/client')>()), api }))
 const notify = vi.hoisted(() => ({ ask: vi.fn(), toast: vi.fn() }))
 vi.mock('../notify', () => notify)
-vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }) }))
+const leave = vi.hoisted(() => ({ guard: async (): Promise<boolean> => true }))
+vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }), onBeforeRouteLeave: (g: () => Promise<boolean>) => (leave.guard = g) }))
+const session = vi.hoisted(() => ({ me: null as { id: string } | null, modules: [] }))
 vi.mock('../session', () => ({
-  session: { me: null, modules: [] },
+  session,
   can: () => true,
   canAnywhere: () => false,
   canInBuilding: () => true,
@@ -29,6 +31,7 @@ let answers: Record<string, (v: unknown) => void>
 
 beforeEach(() => {
   vi.resetAllMocks()
+  session.me = null
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   answers = {}
   api.get.mockImplementation((path: string, query?: { q?: string }) => {
@@ -66,8 +69,8 @@ describe('UsersView search', () => {
 type Vm = {
   users: { id: string }[]
   selected: Map<string, unknown>
-  otpRun: { targets: unknown[]; skipped: number } | null
-  sheet: { rows: { username: string; otp: string }[]; failed: { name: string }[] } | null
+  otpRun: { targets: { id: string }[]; skipped: number } | null
+  sheet: { rows: { username: string; otp: string }[]; failed: { name: string }[]; warnings: string[] } | null
   groupAdd: { gid: string } | null
   togglePage(): void
   bulkOtp(): void
@@ -101,6 +104,25 @@ describe('UsersView bulk actions', () => {
     expect(vm.sheet!.rows.map((r) => r.username)).toEqual(['anna', 'cili'])
     expect(vm.sheet!.failed.map((f) => f.name)).toEqual(['bela'])
     expect(vm.selected.size).toBe(0)
+    wrapper.unmount()
+  })
+
+  it('never resets your own password, shows the warnings, and asks before the list is lost', async () => {
+    const { wrapper, vm } = await mounted('anna', 'bela')
+    session.me = { id: 'anna' }
+    api.post.mockResolvedValue({ one_time_password: 'x', otp_expires_at: null, warnings: [{ code: 'directory.unavailable', message: 'dc down' }] })
+    vm.togglePage()
+    vm.bulkOtp()
+    expect(vm.otpRun!.targets.map((u) => u.id)).toEqual(['bela'])
+    expect(vm.otpRun).toMatchObject({ skipped: 1 })
+    const run = vm.runOtp()
+    expect(await leave.guard()).toBe(false) // in the middle: no
+    await run
+    expect(vm.sheet!.warnings).toHaveLength(1)
+    notify.ask.mockResolvedValueOnce(false)
+    expect(await leave.guard()).toBe(false)
+    session.me = null // signed out: the login page must not wait
+    expect(await leave.guard()).toBe(true)
     wrapper.unmount()
   })
 

@@ -116,6 +116,7 @@ function go(h: Hit | undefined) {
 }
 
 function onKey(e: KeyboardEvent) {
+  if (e.defaultPrevented) return // the page used it: remote control sends it to the PC
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault()
     if (!open.value) show()

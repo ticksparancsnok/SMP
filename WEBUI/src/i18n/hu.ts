@@ -502,6 +502,7 @@ const hu: Dictionary = {
   'otp.label': 'Egyszeri jelszó:',
   'otp.sheet_title': 'Egyszeri jelszavak',
   'otp.sheet_print': 'Nyomtatás',
+  'otp.sheet_close': 'Bezárod a listát? Ezek a jelszavak csak most láthatók.',
   'otp.sheet_hint': 'Lépj be egyszer ezzel a jelszóval, aztán válassz sajátot.',
   'otp.valid_until': 'Érvényes eddig: {until}.',
   'otp.export_hint':

@@ -1,6 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { clock } from '../format'
+import { nextTick } from 'vue'
 import DateTimeField from './DateTimeField.vue'
 
 // The datetime.* texts live in the i18n files; the key is enough here.
@@ -50,6 +51,23 @@ describe('DateTimeField', () => {
     expect((input.element as HTMLInputElement).validationMessage).not.toBe('')
     await type(input, '2026-12-22')
     expect((input.element as HTMLInputElement).validationMessage).toBe('')
+  })
+
+  it('checks the day again when min changes', async () => {
+    const w = mount(DateTimeField, { props: { type: 'date', modelValue: '2026-12-10', min: '2026-12-20' } })
+    const el = w.find('input').element as HTMLInputElement
+    expect(el.validationMessage).not.toBe('')
+    await w.setProps({ min: '2026-12-05' })
+    await nextTick()
+    expect(el.validationMessage).toBe('')
+  })
+
+  it('shows how it understood a time without AM or PM', async () => {
+    clock.time = '12h'
+    const w = mount(DateTimeField, { props: { type: 'time', modelValue: '' } })
+    await type(w.find('input'), '2:00')
+    expect(last(w)).toBe('02:00')
+    expect((w.find('input').element as HTMLInputElement).value).toMatch(/AM$/i)
   })
 
   it('keeps the native datetime-local format and passes id and required to the first input', async () => {

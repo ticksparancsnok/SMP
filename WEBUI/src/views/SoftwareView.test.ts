@@ -7,6 +7,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { t } from '../i18n'
+import { toasts } from '../notify'
 import SoftwareView from './SoftwareView.vue'
 
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), del: vi.fn(), uploadWithProgress: vi.fn() }))
@@ -90,5 +91,39 @@ describe('SoftwareView package dialog', () => {
       await w.find('input[placeholder="DisplayVersion"]').setValue('Version')
       await w.find('input[placeholder="24.08"]').setValue('2.0')
     })).toEqual({ ...tool.detection, value: 'Version', at_least: '2.0' })
+  })
+})
+
+describe('SoftwareView unassign', () => {
+  it('Undo brings back only its own row, also after another package was opened', async () => {
+    const row = (id: string, package_id: string) => ({ id, package_id, target_type: 'device', target_id: id, target_name: `PC-${id}`, action: 'install' })
+    api.get.mockImplementation((path: string) =>
+      Promise.resolve(
+        path === '/software/packages' ? [tool, { ...tool, id: 'p2', name: 'Other' }]
+        : path === '/software/packages/p1/assignments' ? [row('a1', 'p1'), row('a2', 'p1')]
+        : path === '/software/packages/p2/assignments' ? [row('b1', 'p2')]
+        : [],
+      ),
+    )
+    const wrapper = mount(SoftwareView, { global: { stubs: { Modal: { template: '<div><slot /></div>' }, RemotePicker: true } } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { selectedId: string; assignments: never[]; deleteAssignment(a: never): void }
+    vm.selectedId = 'p1'
+    await flushPromises()
+    vm.deleteAssignment(vm.assignments[0]!)
+    vm.deleteAssignment(vm.assignments[1]!)
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('PC-a')
+    toasts.find((x) => x.undo)!.undo!()
+    await flushPromises()
+    expect(wrapper.text()).toContain('PC-a1')
+    expect(wrapper.text()).not.toContain('PC-a2') // still waiting for its own Undo
+    vm.selectedId = 'p2'
+    await flushPromises()
+    toasts.find((x) => x.undo)!.undo!()
+    await flushPromises()
+    expect(wrapper.text()).toContain('PC-b1')
+    expect(wrapper.text()).not.toContain('PC-a')
+    wrapper.unmount()
   })
 })

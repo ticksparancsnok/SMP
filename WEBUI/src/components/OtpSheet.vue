@@ -12,13 +12,14 @@ import { t } from '../i18n'
 defineProps<{
   rows: { name: string; username: string; otp: string; until: string | null }[]
   failed: { name: string; error: string }[]
+  warnings?: string[]
 }>()
 defineEmits<{ close: [] }>()
 const print = () => window.print()
 </script>
 
 <template>
-  <Modal wide :title="t('otp.sheet_title')" @close="$emit('close')">
+  <Modal wide :title="t('otp.sheet_title')" :close-question="rows.length ? t('otp.sheet_close') : undefined" @close="$emit('close')">
     <div class="stack">
       <div v-if="failed.length" class="alert err">
         {{ t('common.bulk_failed', { count: failed.length }) }}
@@ -26,6 +27,7 @@ const print = () => window.print()
           <li v-for="(f, i) in failed" :key="i">{{ f.name }}: {{ f.error }}</li>
         </ul>
       </div>
+      <div v-for="(w, i) in warnings" :key="i" class="alert warn">{{ w }}</div>
       <div class="table-wrap">
         <table>
           <thead>
@@ -66,12 +68,13 @@ const print = () => window.print()
 </template>
 
 <style>
-/* Unscoped: the sheet lives in <body> (Teleport) and is the only thing printed. */
+/* Unscoped: the sheet lives in <body> (Teleport) and is the only thing printed. Only while it is there (:has): these
+   styles stay loaded, and the other pages must print too. */
 .otp-print {
   display: none;
 }
 @media print {
-  body > :not(.otp-print) {
+  body:has(> .otp-print) > :not(.otp-print) {
     display: none !important;
   }
   .otp-print {
