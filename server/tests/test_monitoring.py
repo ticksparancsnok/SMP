@@ -421,7 +421,10 @@ async def test_a_retired_pc_is_not_counted_as_locked_or_shut_down(app, admin):
         pc.status = DeviceStatus.RETIRED
         await s.commit()
     r = await admin.post(f"{API}/rooms/{room['id']}/actions", json={"kind": "shutdown"})
-    assert (r.status_code, r.json()["sent"]) == (200, 1), r.text
+    out = r.json()
+    assert (r.status_code, out["sent"], out["unsupported"], out["offline"]) == (200, 1, 0, 0), r.text
+    r = await admin.post(f"{API}/rooms/{room['id']}/lock", json={"message": "x"})
+    assert (r.status_code, len(r.json()["locked"]), r.json()["unsupported"]) == (200, 1, 0), r.text
 
 
 async def test_wake_permission_and_online_pcs(app, admin):

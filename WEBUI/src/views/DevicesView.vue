@@ -93,6 +93,7 @@ function openMove() {
 // One PATCH per PC (the server checks the old and the new room each time).
 // shortcut: sequential, parallelize if moving a whole building is too slow.
 async function moveSelected() {
+  actionError.value = ''
   moveBusy.value = true
   moveErrors.value = []
   moveDone.value = 0
@@ -490,6 +491,7 @@ function openEdit(d: Device | null) {
 }
 
 async function save() {
+  actionError.value = ''
   const common = {
     display_name: form.display_name,
     mac: form.mac || null,
@@ -663,6 +665,7 @@ async function openApprove(r: JoinRequest) {
 }
 
 async function approve() {
+  actionError.value = ''
   const r = approving.value!
   const body: ApproveIn = {
     device_id: approveForm.as === 'existing' ? approveForm.device_id || null : null,

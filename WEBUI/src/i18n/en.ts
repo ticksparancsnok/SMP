@@ -348,6 +348,7 @@ const en = {
   'code.software.package_in_use': 'The package is still assigned ({count}×); delete those assignments first.',
   'code.software.assignment_exists': 'This package is already assigned there; change that assignment instead.',
   'code.software.field_required': '{field} can’t be empty.',
+  'code.shortlinks.code_taken': 'This code is taken (upper and lower case count as the same).',
   'code.shortlinks.limit_reached': 'You reached the limit of {max} short links.',
   'code.shortlinks.not_found_or_expired': 'The link does not exist or has expired.',
   'code.timetable.out_of_scope': 'That class or room is outside the buildings you manage.',

@@ -1660,12 +1660,12 @@ step "Building the containers (the first build compiles the Windows agent too: a
 if ! { dc build server && dc build; }; then
     die "building failed (see above). Most often a download during the build (\"Could not find a version\", \"timed out\", \"Temporary failure in name resolution\"): this server can't reach the package registries (PyPI, npm, Rust crates, Go modules); check its DNS, firewall or proxy, then run ./install.sh again. SMP as it was keeps running."
 fi
-files_setup
-step "Starting the containers"
 if [ -n "$current" ] && [ "$current" != "$subnet" ]; then  # only now: a failed build must leave SMP running
     say "recreating the docker network with subnet $subnet (was ${current}); data is kept"
     dc down >/dev/null
 fi
+files_setup
+step "Starting the containers"
 nonlocal_bind
 # A server container that isn't running (stopped by the last try, or in a restart loop) is made anew: `up -d` would start
 # the old one, which still has the secrets it was made with even when .env was corrected since.

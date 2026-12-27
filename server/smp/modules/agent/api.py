@@ -743,7 +743,7 @@ async def _join_requests(ctx: Ctx, rejected: bool) -> list[JoinRequestOut]:
         if r.mac:  # a MAC match is the better hint (hostnames get reused)
             match_stmt = ctx.select(Device).where(
                 or_(func.lower(Device.hostname) == r.hostname.lower(), Device.mac == r.mac.lower())
-            ).order_by((Device.mac == r.mac.lower()).desc())
+            ).order_by((Device.mac == r.mac.lower()).desc().nulls_last())  # (NULL, no MAC, would come first)
         if rooms is not None:  # a manager hears nothing about devices outside their buildings
             match_stmt = match_stmt.where(Device.room_id.in_(rooms))
         match = (await ctx.db.execute(match_stmt.limit(1))).scalar_one_or_none()
@@ -991,10 +991,14 @@ async def _rollout_out(ctx: Ctx) -> RolloutOut:
     versions = (await ctx.db.execute(fleet.with_only_columns(Device.agent_version, func.count()).group_by(
         Device.agent_version).order_by(Device.agent_version))).all()
     seen = {d.id for d in pilots}
+    # Only those that still exist: the page sends the list back when it saves, and a deleted one is refused then.
+    rooms = set((await ctx.db.execute(ctx.select(Room).with_only_columns(Room.id).where(Room.id.in_(cfg.pilot_room_ids)))).scalars())
+    devices = set((await ctx.db.execute(ctx.select(Device).with_only_columns(Device.id).where(
+        Device.id.in_(cfg.pilot_device_ids)))).scalars())
     return RolloutOut(
         staged_rollout=cfg.staged_rollout, builds=builds, promoted_version=cfg.promoted_version,
-        pilot_room_ids=[r for r in cfg.pilot_room_ids if scope is None or r in scope],
-        pilot_device_ids=[d for d in cfg.pilot_device_ids if scope is None or d in seen],
+        pilot_room_ids=[r for r in cfg.pilot_room_ids if r in rooms and (scope is None or r in scope)],
+        pilot_device_ids=[d for d in cfg.pilot_device_ids if d in devices and (scope is None or d in seen)],
         # the device's platform comes from its os_name (download.platform_of_os); no build for it: not current
         pilot_devices=[PilotDevice(id=d.id, hostname=d.hostname, room_id=d.room_id, agent_version=d.agent_version,
                                    last_seen_at=d.last_seen_at,

@@ -521,6 +521,18 @@ async def test_the_browser_list_is_remembered_until_the_lists_change(app, admin,
     assert (await section_of(app, agent))["browser_blocklist"] == ["friv.com", "poki.com"]
     assert len(calls) == 2
 
+    # Many heartbeats at once, each with its connection: computing the list must not need one more.
+    from smp.core import db
+    from smp.core.orgs import the_org
+
+    async with db.sessionmaker()() as s:
+        org = await the_org(s)
+        assert org is not None
+        cache.invalidate()
+        with monkeypatch.context() as m:
+            m.setattr("smp.modules.agentdns.database.sessionmaker", None)
+            assert list((await cache.get(s, org.id)).entries) == ["friv.com", "poki.com"]
+
 
 # --------------------------------------------------------------------------- DNS over HTTPS
 

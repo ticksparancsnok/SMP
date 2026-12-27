@@ -468,15 +468,16 @@ class BrowserListCache:
             return hit[2]
         return None
 
-    async def get(self, org_id: uuid.UUID) -> BrowserList:
+    async def get(self, db: AsyncSession, org_id: uuid.UUID) -> BrowserList:
+        """`db`: the caller's session. A second one here would wait for a connection while every heartbeat that waits
+        for the lock holds one: with all of the pool's taken (many PCs woken by one change), none would go on."""
         if (hit := self._fresh(org_id)) is not None:
             return hit
         async with self._locks.setdefault(org_id, asyncio.Lock()):  # one computation per school at a time
             if (hit := self._fresh(org_id)) is not None:
                 return hit
             generation = self._generation.get(org_id, 0)
-            async with database.sessionmaker()() as s:
-                result = await browser_blocklist(s, org_id, BROWSER_LIST_MAX)
+            result = await browser_blocklist(db, org_id, BROWSER_LIST_MAX)
             if result.truncated:
                 log.warning("agentdns: school %s: the DNS block list is too long for the browsers' policies "
                             "(max %d); sending the hand-added entries only", org_id, BROWSER_LIST_MAX)
@@ -674,7 +675,7 @@ class AgentDnsModule(Module):
             section["rules"] = [rule]
         # The browsers' block list is the school list too: a staff PC goes without it. The agent clears its
         # browser policy when the field is missing, and it comes back with the next config after the logoff.
-        browser = await self.browser_lists.get(device.org_id)
+        browser = await self.browser_lists.get(db, device.org_id)
         entries, truncated = list(browser.entries), browser.truncated
         flt = await extra_filter(db, device) if not unfiltered else DnsFilter()
         if extra := flt.blocked:

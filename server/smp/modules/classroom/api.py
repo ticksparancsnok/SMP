@@ -632,12 +632,13 @@ class LockOut(BaseModel):
 
 
 def _chosen(devices: list[Device], ids: list[uuid.UUID] | None) -> list[Device]:
+    """The room's computers asked for. Retired ones are left out: the server refuses their agent, nothing reaches them."""
     if ids is None:
-        return devices
+        return [d for d in devices if d.status == DeviceStatus.ACTIVE]
     by_id = {d.id: d for d in devices}
     if missing := [i for i in ids if i not in by_id]:
         raise AppError(status.HTTP_404_NOT_FOUND, "not_found", f"device {missing[0]} not in this room", entity="Device")
-    return [by_id[i] for i in dict.fromkeys(ids)]
+    return [by_id[i] for i in dict.fromkeys(ids) if by_id[i].status == DeviceStatus.ACTIVE]
 
 
 def _lock_details(devices: list[Device], skipped: int = 0, **extra) -> dict:
@@ -825,7 +826,7 @@ async def run_action(room_id: uuid.UUID, body: ActionIn, request: Request, ctx: 
     exemption = await staff_exemption_enabled(ctx.db, ctx.org_id)
     if body.kind == "wake":
         return await _wake(ctx, request, room, chosen, exemption)
-    able = [d for d in chosen if d.status == DeviceStatus.ACTIVE and ACTION_MARKERS[body.kind] in (d.agent_capabilities or [])]
+    able = [d for d in chosen if ACTION_MARKERS[body.kind] in (d.agent_capabilities or [])]
     online = [d for d in able if _online(d)]
     targets = [d for d in online if not is_staff(d, exemption)]
     out = ActionOut(sent=len(targets), offline=len(able) - len(online), unsupported=len(chosen) - len(able),

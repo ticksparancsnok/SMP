@@ -195,6 +195,13 @@ async def _check_owner(ctx: Ctx, building_id: uuid.UUID | None) -> None:
         await ctx.get(Building, building_id)
 
 
+def _used_elsewhere() -> AppError:
+    return AppError(
+        status.HTTP_403_FORBIDDEN, "core.policy.used_elsewhere",
+        "it is also assigned outside your buildings: only the school level can change it",
+    )
+
+
 async def _check_not_used_elsewhere(ctx: Ctx, used_by: ColumnElement[bool]) -> None:
     """A building's policy or schedule that the school level also assigned outside that building (the whole school,
     another building's room): changing it would change those places too, so only the school level may."""
@@ -205,15 +212,16 @@ async def _check_not_used_elsewhere(ctx: Ctx, used_by: ColumnElement[bool]) -> N
         return
     for a in (await ctx.db.execute(select(PolicyAssignment).where(PolicyAssignment.org_id == ctx.org_id, used_by))).scalars():
         kind = TargetType(a.target_type)
+        if kind in (TargetType.GROUP, TargetType.USER) and a.target_id is not None:
+            if await _within_managed(ctx, kind, a.target_id):  # entirely: a school-wide role counts as outside
+                continue
+            raise _used_elsewhere()
         target = None if kind == TargetType.ORG or a.target_id is None else await ctx.db.get(TARGET_MODELS[kind], a.target_id)
         if kind != TargetType.ORG and target is None:
             continue  # its target was deleted: it applies nowhere
         buildings = await assignment_buildings(ctx.db, kind, target)
         if not buildings or not set(buildings) <= mine:
-            raise AppError(
-                status.HTTP_403_FORBIDDEN, "core.policy.used_elsewhere",
-                "it is also assigned outside your buildings: only the school level can change it",
-            )
+            raise _used_elsewhere()
 
 
 def _readable_buildings(ctx: Ctx) -> set[uuid.UUID] | None:

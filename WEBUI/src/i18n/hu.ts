@@ -341,6 +341,7 @@ const hu: Dictionary = {
   'code.software.package_in_use': 'A csomag még hozzá van rendelve ({count}×); előbb törölje ezeket a hozzárendeléseket.',
   'code.software.assignment_exists': 'Ez a csomag már hozzá van rendelve ehhez; azt a hozzárendelést módosítsa.',
   'code.software.field_required': '{field} nem lehet üres.',
+  'code.shortlinks.code_taken': 'Ez a kód már foglalt (a kis- és nagybetű nem számít).',
   'code.shortlinks.limit_reached': 'Elérted a rövid linkek korlátját ({max}).',
   'code.shortlinks.not_found_or_expired': 'A link nem létezik vagy lejárt.',
   'code.timetable.out_of_scope': 'Ez az osztály vagy terem kívül esik az általad kezelt épületeken.',
@@ -546,7 +547,8 @@ const hu: Dictionary = {
   'users.local_only_title': 'Csak helyi: a tartományvezérlő nélkül is működik',
   'users.new_otp': 'Új egyszeri jelszó',
   'users.confirm_reset': 'Új egyszeri jelszót generálsz {name} számára? A jelenlegi jelszava megszűnik.',
-  'users.confirm_delete': 'Biztosan törlöd ezt a felhasználót: {username}?',
+  'users.confirm_delete':
+    'Biztosan törlöd ezt a felhasználót: {username}? Az általa létrehozott API tokenek is törlődnek (az ezeket használó szolgáltatások leállnak).',
 
   'userdlg.new_title': 'Új felhasználó',
   'userdlg.edit_title': 'Szerkesztés: {username}',
