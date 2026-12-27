@@ -30,7 +30,8 @@ log = logging.getLogger(__name__)
 
 WRITE = "registry.write"
 
-_HIVE_PREFIX = re.compile(r"^(HKLM|HKEY_LOCAL_MACHINE)\\", re.IGNORECASE)
+# as typed, or copied from Registry Editor's address bar ("Computer\HKEY_LOCAL_MACHINE\...")
+_HIVE_PREFIX = re.compile(r"^([^\\]+\\(?=HKEY_))?(HKLM|HKEY_LOCAL_MACHINE)(\\|$)", re.IGNORECASE)
 _OTHER_HIVE = re.compile(r"^HK(EY_.*|CU|CR|U|CC|LM)$", re.IGNORECASE)
 # Whole components, case-insensitive: SMP's own keys, the agent service, the network stack, the security hives.
 _DENIED = re.compile(
@@ -39,6 +40,29 @@ _DENIED = re.compile(
     r"|SAM|SECURITY)(\\|$)",
     re.IGNORECASE,
 )
+
+
+# What the agent manages itself (capabilities/dns/policies.rs, lock/ctrl_alt_del.rs) and would skip, compared in lower
+# case; tests/test_registry_policy.py checks them against the agent's tables.
+_CHROMIUM = tuple(f"software\\policies\\{b}" for b in ("google\\chrome", "microsoft\\edge", "bravesoftware\\brave", "vivaldi", "chromium"))
+_FIREFOX = "software\\policies\\mozilla\\firefox"
+_AGENT_VALUES = frozenset(
+    [(k, n) for k in _CHROMIUM for n in ("dnsoverhttpsmode", "proxymode")]
+    + [(k, n) for k in _CHROMIUM if not k.endswith("edge") for n in ("managedbookmarks", "bookmarkbarenabled")]
+    + [(_CHROMIUM[1], "managedfavorites"), (_CHROMIUM[1], "favoritesbarenabled"), (_CHROMIUM[2], "tordisabled")]
+    + [(_FIREFOX, "managedbookmarks"), (_FIREFOX, "displaybookmarkstoolbar")]
+    + [(f"{_FIREFOX}\\{k}", n) for k, n in (("dnsoverhttps", "enabled"), ("dnsoverhttps", "locked"), ("proxy", "mode"), ("proxy", "locked"))]
+    + [("software\\microsoft\\windows\\currentversion\\policies\\system", "hidefastuserswitching")]
+)
+# whole keys: the browsers' block and allow lists
+_AGENT_KEYS = tuple(f"{k}\\{n}" for k in _CHROMIUM for n in ("urlblocklist", "urlallowlist")) + tuple(
+    f"{_FIREFOX}\\websitefilter\\{n}" for n in ("block", "exceptions")
+)
+
+
+def _utf16_len(text: str) -> int:
+    """Length as Windows (and the agent) counts it: an emoji is 2."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
 
 def _invalid(reason: str) -> PydanticCustomError:
@@ -72,16 +96,19 @@ class RegistryItem(BaseModel):
     @field_validator("name")
     @classmethod
     def _name(cls, v: str) -> str:
-        if len(v) > 255:
+        if _utf16_len(v) > 255:
             raise _invalid("the value name is too long (255 characters at most)")
         return v
 
     @model_validator(mode="after")
     def _data(self) -> RegistryItem:
+        key = self.key.lower()
+        if (key, self.name.lower()) in _AGENT_VALUES or any(key == k or key.startswith(k + "\\") for k in _AGENT_KEYS):
+            raise _invalid("SMP sets this value itself (DNS filter, browser lists or screen lock); use its own settings")
         if self.type == "dword":
             if not isinstance(self.data, int) or not 0 <= self.data <= 0xFFFFFFFF:
                 raise _invalid("a number value needs a whole number from 0 to 4294967295")
-        elif not isinstance(self.data, str) or len(self.data) > 2047 or "\0" in self.data:
+        elif not isinstance(self.data, str) or _utf16_len(self.data) > 2047 or "\0" in self.data:
             raise _invalid("a text value needs text of at most 2047 characters, without NUL")
         return self
 

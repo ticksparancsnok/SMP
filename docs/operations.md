@@ -542,7 +542,7 @@ On the **Monitoring** page teachers can shut down, restart or sign out a room's 
 
 **Policies → Registry values** sets values in `HKEY_LOCAL_MACHINE` on the PCs the policy is assigned to (text or number). The agent writes them as SYSTEM, so only school managers and admins (`registry.write`) can create, change or assign them.
 
-- **What is refused:** other hives than HKLM, SMP's own keys (`SOFTWARE\SMP`, the `SMPAgent`, `Tcpip` and `Tcpip6` services) and the `SAM` and `SECURITY` hives. Up to 100 values per policy.
+- **What is refused:** other hives than HKLM, SMP's own keys (`SOFTWARE\SMP`, the `SMPAgent`, `Tcpip` and `Tcpip6` services) and the `SAM` and `SECURITY` hives, and the values SMP sets itself (browser DNS, proxy, bookmark bar and site lists; the lock's `HideFastUserSwitching`). Up to 100 values per policy.
 - **Taking it back:** when the policy stops applying, or the agent is uninstalled, the old values come back (a value that did not exist is deleted), unless someone changed the value since. Keys are never deleted.
 - **One winner per PC** (highest priority, then the most specific target): lists never merge, so put all of a PC's values in one policy.
 - **No secrets:** teachers can read policies, and the audit log keeps the full value list.

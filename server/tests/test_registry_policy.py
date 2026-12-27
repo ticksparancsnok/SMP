@@ -5,13 +5,16 @@
 """Registry policies (issue #117): the value checks, who may create/assign them (`registry.write`), and the
 "registry" section of the agent config (only for active PCs whose agent reports the capability)."""
 
+import re
+from pathlib import Path
+
 import pytest
 from sqlalchemy import select
 
 from smp.core import db
 from smp.core.models import Device, DeviceStatus
 from smp.modules.agent.api import agent_config
-from smp.modules.registry import RegistryPolicy
+from smp.modules.registry import _AGENT_KEYS, _AGENT_VALUES, RegistryPolicy
 from tests.conftest import login_scoped, make_building
 from tests.test_tunnel import pc
 
@@ -32,6 +35,8 @@ def clean(*items):
         ("HKLM\\SOFTWARE\\Policies\\X", "SOFTWARE\\Policies\\X"),
         ("hkey_local_machine\\SOFTWARE\\X\\", "SOFTWARE\\X"),
         ("SOFTWARE/Policies/X", "SOFTWARE\\Policies\\X"),
+        ("Computer\\HKEY_LOCAL_MACHINE\\SOFTWARE\\X", "SOFTWARE\\X"),  # Registry Editor's address bar
+        ("Számítógép\\HKEY_LOCAL_MACHINE\\SOFTWARE\\X", "SOFTWARE\\X"),
     ],
 )
 def test_key_is_normalised(key, expected):
@@ -50,6 +55,11 @@ def test_key_is_normalised(key, expected):
         item(key="SOFTWARE\\" + "a" * 256),
         item(key="SOFTWARE\\" + "\\".join(["abcdefghij"] * 60)),
         item(name="n" * 256),
+        item(name="\U0001f600" * 128),  # 256 UTF-16 units
+        item(type="string", data="\U0001f600" * 1024),
+        item(key="SOFTWARE\\Policies\\Google\\Chrome", name="BookmarkBarEnabled"),  # the agent's own values
+        item(key="software\\policies\\microsoft\\edge\\urlblocklist", name="1", type="string", data="x"),
+        item(key="SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", name="HideFastUserSwitching"),
         item(type="dword", data=-1),
         item(type="dword", data=4294967296),
         item(type="dword", data="1"),
@@ -71,6 +81,26 @@ def test_key_is_normalised(key, expected):
 def test_bad_items_are_refused(bad):
     with pytest.raises(ValueError):
         clean(bad)
+
+
+def test_lengths_count_like_windows():
+    clean(item(name="é" * 255), item(name="b", type="string", data="é" * 2047))
+
+
+def test_the_agents_own_values_are_the_agents_tables():
+    """What the agent would skip (capabilities/registry_values/mod.rs, `protected`) is refused here, and nothing else."""
+    src = Path(__file__).resolve().parents[2] / "agent/smp-agent/src/capabilities"
+    dns = (src / "dns/policies.rs").read_text(encoding="utf-8")
+    values = {(k, n) for k, n in re.findall(r'^    Policy \{ mark: "\w+", key: r"([^"]+)", name: "(\w+)"', dns, re.M)}
+    for k, n, bar in re.findall(r'^    bookmark_policy\("\w+", "\w+", r"([^"]+)", "(\w+)", "(\w+)"', dns, re.M):
+        values |= {(k, n), (k, bar)}
+    lock = (src / "lock/ctrl_alt_del.rs").read_text(encoding="utf-8")
+    system = re.search(r'const HKLM_SYSTEM: &str = r"([^"]+)"', lock)
+    assert system is not None
+    values |= {(system[1], n) for n in re.findall(r'user: false, path: HKLM_SYSTEM, name: "(\w+)"', lock)}
+    assert {(k.lower(), n.lower()) for k, n in values} == _AGENT_VALUES
+    lists = re.findall(r'^    ListPolicy \{ mark: "\w+", key: r"([^"]+)"', dns, re.M)
+    assert {k.lower() for k in lists} == set(_AGENT_KEYS)
 
 
 def test_similar_keys_are_not_denied():
