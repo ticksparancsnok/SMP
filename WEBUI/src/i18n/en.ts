@@ -1327,7 +1327,7 @@ const en = {
   'dns.unreachable': 'Not reachable',
   'dns.block_page_language': 'Block page language',
   'dns.block_page_language_hint': 'The language a blocked site’s page opens in; visitors can still switch it there.',
-  'dns.block_page_language_admins': 'Administrators can change it (visitors can switch it on the page).',
+  'dns.block_page_language_admins': 'Administrators and school managers can change it (visitors can switch it on the page).',
   'dns.entries': (p) => plural(n(p, 'count'), 'blocklist entry', 'blocklist entries'),
   'dns.hosts_import': 'Hosts/domain list import',
   'dns.manual_block': '+ Block manually',

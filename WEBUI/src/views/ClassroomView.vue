@@ -84,6 +84,7 @@ const views = ref<Record<string, ClassroomRoomView>>({}) // by room id
 const setLayout = ref<SetLayoutView | null>(null) // the combined plan, when several rooms are shown
 const statuses = ref<Record<string, WatchOut>>({}) // the last keep-alive answer of each room
 const error = ref('')
+const actionError = ref('') // of an action or a load: the keep-alive clears `error` every few seconds, this one stays
 // A short message that isn't an error (remote control on a phone, an action's result), shown as a toast at the
 // bottom of the screen: the tile just tapped can be far below the top of the page. It goes away by itself.
 const notice = ref<{ text: string; ok: boolean; at: string } | null>(null)
@@ -157,7 +158,7 @@ async function loadViews() {
   ])
   if (mine !== loadGeneration) return
   const failed = answers.find((a) => a.status === 'rejected')
-  error.value = failed ? errorText((failed as PromiseRejectedResult).reason) : ''
+  actionError.value = failed ? errorText((failed as PromiseRejectedResult).reason) : ''
   const found: Record<string, ClassroomRoomView> = {}
   ids.forEach((id, i) => {
     const a = answers[i]!
@@ -648,8 +649,9 @@ async function lock() {
 }
 
 async function unlock(device: ScreenDevice | null) {
+  actionError.value = ''
   const failure = await runLock('unlock', lockGroups(device ? [device] : chosen.value))
-  if (failure) error.value = errorText(failure)
+  if (failure) actionError.value = errorText(failure)
 }
 
 function toggleLock(d: ScreenDevice) {
@@ -812,10 +814,11 @@ async function setMode(mode: 'auto' | 'grid') {
   if (!plan.value) return
   // nothing placed yet: saving the mode would store an empty plan, so open the editor instead
   if (mode === 'grid' && plan.value.mode !== 'grid' && !Object.keys(plan.value.positions).length) return startEditing()
+  actionError.value = ''
   try {
     storePlan(await api.put<ClassroomLayout>(layoutUrl.value, { ...plan.value, mode }))
   } catch (e) {
-    error.value = errorText(e)
+    actionError.value = errorText(e)
   }
 }
 
@@ -876,7 +879,8 @@ const resetText = computed(() => (!many.value && single.value?.view.room_layout 
     </details>
   </div>
 
-  <div v-if="error" class="alert err">{{ error }}</div>
+  <div v-if="actionError" class="alert err">{{ actionError }}</div>
+  <div v-if="error && error !== actionError" class="alert err">{{ error }}</div>
   <p v-if="!rooms.length && !error" class="empty">{{ t('classroom.no_rooms') }}</p>
 
   <template v-if="ready">

@@ -432,6 +432,23 @@ describe('ClassroomView several rooms', () => {
     wrapper.unmount()
   })
 
+  it('keeps the message of a failed unlock when the next keep-alive works', async () => {
+    const wrapper = mountBoth()
+    await vi.waitFor(() => expect(tiles(wrapper)).toHaveLength(3))
+    const works = api.post.getMockImplementation()!
+    api.post.mockImplementation((path: string, body: unknown) =>
+      path.endsWith('/unlock') ? Promise.reject(new Error('no unlock')) : works(path, body))
+    await wrapper.findAll('.toolbar button').find((b) => b.text() === t('classroom.unlock_all'))!.trigger('click')
+    await flushPromises()
+    const text = wrapper.find('.alert.err').text()
+    const before = watchCalls().length
+    document.dispatchEvent(new Event('visibilitychange')) // asks at once
+    await flushPromises()
+    expect(watchCalls().length).toBeGreaterThan(before)
+    expect(wrapper.find('.alert.err').text()).toBe(text)
+    wrapper.unmount()
+  })
+
   it("one PC's lock goes to its own room, and only that room's PCs change", async () => {
     const wrapper = mountBoth()
     await vi.waitFor(() => expect(tiles(wrapper)).toHaveLength(3))

@@ -1319,7 +1319,7 @@ const hu: Dictionary = {
   'dns.unreachable': 'Nem elérhető',
   'dns.block_page_language': 'A tiltóoldal nyelve',
   'dns.block_page_language_hint': 'Ezen a nyelven nyílik meg a letiltott oldalak helyén megjelenő oldal; a látogatók ott átválthatják.',
-  'dns.block_page_language_admins': 'Rendszergazda módosíthatja (a látogatók az oldalon átválthatják).',
+  'dns.block_page_language_admins': 'Rendszergazda és iskolavezető módosíthatja (a látogatók az oldalon átválthatják).',
   'dns.entries': '{count} blokklista-bejegyzés',
   'dns.hosts_import': 'Hosts/domainlista import',
   'dns.manual_block': '+ Kézi blokkolás',

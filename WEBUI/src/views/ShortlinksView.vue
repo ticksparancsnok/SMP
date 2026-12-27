@@ -24,6 +24,7 @@ const linkPage = usePage(links, { key: 'shortlinks', resetOn: [showAll] })
 const error = ref('')
 const form = reactive({ target_url: '', code: '', title: '', expires_at: '' })
 const formError = ref('')
+const creating = ref(false)
 const copied = ref('')
 
 const shortUrl = (code: string) => `${window.location.origin}/s/${code}`
@@ -42,6 +43,8 @@ onMounted(load)
 watch(showAll, load)
 
 async function create() {
+  if (creating.value) return // a double click must not make two links
+  creating.value = true
   formError.value = ''
   try {
     await api.post('/shortlinks/links', {
@@ -54,6 +57,8 @@ async function create() {
     load()
   } catch (e) {
     formError.value = errorText(e)
+  } finally {
+    creating.value = false
   }
 }
 
@@ -111,7 +116,7 @@ async function copy(code: string) {
       <label for="sl-f4">{{ t('common.expires') }}</label>
       <DateTimeField id="sl-f4" v-model="form.expires_at" type="datetime-local" />
     </div>
-    <button>{{ t('shortlinks.create') }}</button>
+    <button :disabled="creating">{{ t('shortlinks.create') }}</button>
   </form>
 
   <div class="toolbar">
