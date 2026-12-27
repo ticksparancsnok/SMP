@@ -116,3 +116,54 @@ def test_piped_input_keeps_back_off(tmp_path: Path) -> None:
     assert "type local, hybrid or online" in r.stdout
     assert "go back" not in r.stdout
     assert 'ACC_MODE="local"' in r.stdout and 'BK_KEEP="14"' in r.stdout
+
+
+def test_a_refused_answer_is_not_put_in_front_of_the_next(tmp_path: Path) -> None:
+    out = drive(
+        tmp_path,
+        [
+            ("(local, hybrid or online) [local]: ", "locall"),  # refused: asked again, on an empty line
+            ("(local, hybrid or online) [local]: ", "local"),
+            ("(1, 2 or 3) [3]: ", "1"),
+            ("AD domain name: ", "school"),
+            ("AD domain name: ", "<"),  # not pre-filled after going back either
+            ("(1, 2 or 3) [3]: ", CTRL_U + "3"),
+            ("(off, hourly, daily or weekly) [daily]: ", "off"),
+            ("(local, nfs, smb or path) [local]: ", "local"),
+        ],
+    )
+    assert "not a valid domain name: school " in out
+    assert 'ACC_MODE="local"' in out and 'DC_MODE="none"' in out
+
+
+def yesno_twice(cwd: Path, first: str, second: str) -> str:
+    """Answers a yes/no question, goes back over it, and answers it again."""
+    ask = 'yesno "Sure?" n KEY; echo "exit=$?"'
+    master, slave = pty.openpty()
+    proc = subprocess.Popen([BASH, "-c", f"source {INSTALL_SH}\nset +e\nBACK_OK=1\n{ask}\n{ask}"], cwd=cwd, stdin=slave, stdout=slave,
+                            stderr=slave, env={**os.environ, "TERM": "xterm"}, close_fds=True)
+    os.close(slave)
+    out, deadline = "", time.monotonic() + 30
+    try:
+        for n, text in enumerate((first, second), 1):
+            while out.count("]: ") < n:
+                assert time.monotonic() < deadline, out
+                if select.select([master], [], [], 0.2)[0]:
+                    out += os.read(master, 4096).decode(errors="replace")
+            os.write(master, (text + "\n").encode())
+        while out.count("exit=") < 2:
+            assert time.monotonic() < deadline, out
+            if select.select([master], [], [], 0.2)[0]:
+                out += os.read(master, 4096).decode(errors="replace")
+    finally:
+        proc.kill()
+        proc.wait()
+        os.close(master)
+    return out
+
+
+@pytest.mark.parametrize("first, second, code", [("y", "n", 1), ("n", "y", 0), ("y", "", 0), ("n", "", 1)])
+def test_an_earlier_yes_or_no_is_the_default_not_typed_text(tmp_path: Path, first: str, second: str, code: int) -> None:
+    out = yesno_twice(tmp_path, first, second)
+    assert f"[{'Y/n' if first == 'y' else 'y/N'}]: " in out.split("exit=")[1]
+    assert out.split("exit=")[2].startswith(str(code))

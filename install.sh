@@ -108,9 +108,11 @@ ans_yesno() {  # ans_yesno KEY DEFAULT(y|n) -> exit status 0 for yes
 }
 
 # Going back (setup_ask sets BACK_OK): a typed "<" makes ask / ask_secret / yesno return 2. PREV holds the earlier answers
-# of the sections: they come back pre-filled and editable (secrets never). SECTION_ASKED counts the answers of a section.
+# of the sections: they come back pre-filled and editable (secrets never; yes/no: as the default). Kept per question, so an
+# answer never turns up at another one. ASKED: the questions of this pass; one asked again was refused, so it starts empty.
+# SECTION_ASKED counts the answers of a section.
 BACK_OK="" SECTION_ASKED=0 KEYS_BOUND=""
-declare -A PREV=()
+declare -A PREV=() ASKED=()
 line_keys() {  # at a terminal: word keys for `read -e` (bound once; all quiet, the shell isn't interactive)
     [ -z "$KEYS_BOUND" ] || return 0
     KEYS_BOUND=1
@@ -122,9 +124,11 @@ line_keys() {  # at a terminal: word keys for `read -e` (bound once; all quiet, 
 }
 ask() {  # ask VAR "question" [default]; dies if input ends with no default (no endless loops)
     [ -z "$ANSWERS" ] || { ans_ask "$@"; return; }
-    local reply="" ed=()
+    local reply="" ed=() k="$1|$2|${3:-}"
     [ ! -t 0 ] || { line_keys; ed=(-e); }
-    [ -z "$BACK_OK" ] || [ -z "${PREV[$1]+x}" ] || ed+=(-i "${PREV[$1]}")
+    [ -z "${ASKED[$k]:-}" ] || PREV[$k]=""
+    ASKED[$k]=1
+    [ -z "$BACK_OK" ] || [ -z "${PREV[$k]:-}" ] || ed+=(-i "${PREV[$k]}")
     if ! read -r ${ed[@]+"${ed[@]}"} -p "$2${3:+ [$3]}: " reply && [ -z "$reply" ] && [ -z "${3:-}" ]; then
         printf '\n' >&2
         die "no answer to \"$2\" (input ended)"
@@ -133,19 +137,19 @@ ask() {  # ask VAR "question" [default]; dies if input ends with no default (no 
     [ -z "$BACK_OK" ] || [[ $reply != *'<' ]] || return 2
     SECTION_ASKED=$((SECTION_ASKED + 1))
     printf -v "$1" '%s' "${reply:-${3:-}}"
-    [ -z "$BACK_OK" ] || PREV[$1]=${!1}
+    [ -z "$BACK_OK" ] || PREV[$k]=${!1}
 }
 dc() { docker compose "$@" </dev/null; }  # docker must never eat the answers on stdin
 yesno() {  # yesno "question" y|n [ANSWERS_KEY]  -> exit status 0 for yes (with --answers: from the file, else the default)
     [ -z "$ANSWERS" ] || { ans_yesno "${3:-NONE}" "$2"; return; }
-    local reply="" hint="y/N" ed=() k="yn:${3:-$1}"
-    [ "$2" = y ] && hint="Y/n"
+    local reply="" hint="y/N" ed=() k="yn:${3:-$1}" def=$2
+    [ -z "$BACK_OK" ] || def=${PREV[$k]:-$2}  # not pre-filled: "n" typed after a "y" would read "yn"
+    [ "$def" = y ] && hint="Y/n"
     [ ! -t 0 ] || { line_keys; ed=(-e); }
-    [ -z "$BACK_OK" ] || [ -z "${PREV[$k]+x}" ] || ed+=(-i "${PREV[$k]}")
     read -r ${ed[@]+"${ed[@]}"} -p "$1 [$hint]: " reply || true
     [ -z "$BACK_OK" ] || [[ $reply != *'<' ]] || return 2
     SECTION_ASKED=$((SECTION_ASKED + 1))
-    reply=${reply:-$2}
+    reply=${reply:-$def}
     if [[ $reply =~ ^[Yy] ]]; then [ -z "$BACK_OK" ] || PREV[$k]=y; return 0; fi
     [ -z "$BACK_OK" ] || PREV[$k]=n
     return 1
@@ -960,7 +964,7 @@ setup_ask() {
     local sections=(access_ask dc_ask backup_ask files_ask) i=0 rc
     [ -n "$ANSWERS" ] || [ ! -t 0 ] || { BACK_OK=1; say "Typed a wrong answer? Type < and press Enter to go back."; }
     while [ $i -lt ${#sections[@]} ]; do
-        SECTION_ASKED=0 rc=0
+        SECTION_ASKED=0 rc=0 ASKED=()
         "${sections[i]}" || rc=$?
         if [ $rc -eq 2 ]; then  # only 2 means back: a section may end with any other status
             [ "$SECTION_ASKED" -gt 0 ] || [ $i -eq 0 ] || i=$((i - 1))
