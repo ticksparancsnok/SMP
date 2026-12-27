@@ -27,7 +27,7 @@ use crate::core::state;
 const RECORD_FILE: &str = "registry_values.json";
 /// Longest string we can read back (platform/win/registry.rs reads 2048 UTF-16 units, one for the end).
 const MAX_STRING: usize = 2047;
-const MAX_NAME: usize = 255;
+const MAX_NAME: usize = 255; // UTF-16 units, like the server
 
 /// The data of a value we write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +88,9 @@ struct Entry {
     name: String,
     wrote: Data,
     previous: Option<Data>,
+    /// A change of `wrote` on its way: saved before the write, so a crash in between still leaves the value known as ours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<Data>,
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -131,7 +134,7 @@ fn parse(section: &Value) -> Option<Vec<Item>> {
         };
         let bad = if item.key.is_empty() {
             Some("no key")
-        } else if item.name.len() > MAX_NAME || item.name.contains('\0') {
+        } else if item.name.encode_utf16().count() > MAX_NAME || item.name.contains('\0') {
             Some("a bad name")
         } else if matches!(&item.data, Data::String(s) if s.encode_utf16().count() > MAX_STRING || s.contains('\0')) {
             Some("a bad text")
@@ -191,7 +194,7 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) -> bool {
         if wanted(e) {
             return true;
         }
-        if !ops.get(&e.key, &e.name).is_some_and(|f| f.is(&e.wrote)) {
+        if !ops.get(&e.key, &e.name).is_some_and(|f| f.is(&e.wrote) || e.pending.as_ref().is_some_and(|p| f.is(p))) {
             log::info!("registry: {} was changed since; leaving it", label(&e.key, &e.name));
             return false;
         }
@@ -224,15 +227,16 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) -> bool {
             log::warn!("registry: {} holds a type SMP can't restore; skipping it", label(&item.key, &item.name));
             continue;
         }
-        match record.iter().find(|e| same(&e.key, &item.key) && same(&e.name, &item.name)) {
+        match record.iter_mut().find(|e| same(&e.key, &item.key) && same(&e.name, &item.name)) {
             None => {
-                record.push(Entry { key: item.key.clone(), name: item.name.clone(), wrote: item.data.clone(), previous: now.and_then(|f| f.to_data()) });
+                record.push(Entry { key: item.key.clone(), name: item.name.clone(), wrote: item.data.clone(), previous: now.and_then(|f| f.to_data()), pending: None });
                 todo.push((item, true));
             }
             Some(e) => {
                 // changed, or recorded but never written (a crash in between: it still holds the old value)
                 let unwritten = now.as_ref().and_then(Found::to_data) == e.previous && !now.as_ref().is_some_and(|f| f.is(&item.data));
-                if e.wrote != item.data || unwritten {
+                if e.wrote != item.data || e.pending.is_some() || unwritten {
+                    e.pending = (e.wrote != item.data).then(|| item.data.clone());
                     todo.push((item, false));
                 }
             }
@@ -251,6 +255,7 @@ fn apply(ops: &dyn RegOps, state_dir: &Path, desired: &[Item]) -> bool {
                 log::info!("registry: set {}", label(&item.key, &item.name));
                 if let Some(e) = record.iter_mut().find(|e| same(&e.key, &item.key) && same(&e.name, &item.name)) {
                     e.wrote = item.data.clone();
+                    e.pending = None;
                 }
             }
             Err(err) => {

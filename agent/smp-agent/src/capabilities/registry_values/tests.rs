@@ -150,13 +150,13 @@ fn a_crash_between_the_record_and_the_write_is_finished_next_time() {
     let (reg, dir) = (FakeRegistry::default(), tempfile::tempdir().unwrap());
     reg.put(KEY, "A", Found::Str("old".into()));
     // the record was saved, the write never happened
-    save(dir.path(), &[Entry { key: KEY.into(), name: "A".into(), wrote: Data::String("new".into()), previous: Some(Data::String("old".into())) }]).unwrap();
+    save(dir.path(), &[Entry { key: KEY.into(), name: "A".into(), wrote: Data::String("new".into()), previous: Some(Data::String("old".into())), pending: None }]).unwrap();
     apply(&reg, dir.path(), &[text(KEY, "A", "new")]);
     assert_eq!(reg.get(KEY, "A"), Some(Found::Str("new".into())));
     apply(&reg, dir.path(), &[]);
     assert_eq!(reg.get(KEY, "A"), Some(Found::Str("old".into())));
     // and a crash with nothing there before
-    save(dir.path(), &[Entry { key: KEY.into(), name: "B".into(), wrote: Data::Dword(1), previous: None }]).unwrap();
+    save(dir.path(), &[Entry { key: KEY.into(), name: "B".into(), wrote: Data::Dword(1), previous: None, pending: None }]).unwrap();
     apply(&reg, dir.path(), &[number(KEY, "B", 1)]);
     assert_eq!(reg.get(KEY, "B"), Some(Found::Dword(1)));
 }
@@ -241,4 +241,35 @@ fn restore_all_puts_everything_back() {
     assert_eq!(reg.get(KEY, "A"), Some(Found::Str("old".into())));
     assert_eq!(reg.get(KEY, "B"), None);
     assert!(!dir.path().join(RECORD_FILE).exists());
+}
+
+#[test]
+fn a_crash_while_changing_a_value_still_puts_the_original_back() {
+    let (reg, dir) = (FakeRegistry::default(), tempfile::tempdir().unwrap());
+    reg.put(KEY, "A", Found::Str("old".into()));
+    apply(&reg, dir.path(), &[text(KEY, "A", "x")]);
+    // the change to "y" was recorded and written, but the record wasn't saved again after it
+    let mut record = record_of(dir.path());
+    record[0].pending = Some(Data::String("y".into()));
+    save(dir.path(), &record).unwrap();
+    reg.put(KEY, "A", Found::Str("y".into()));
+    let text_of = |n: &str| reg.get(KEY, n);
+
+    // the policy goes back to "x": written again
+    apply(&reg, dir.path(), &[text(KEY, "A", "x")]);
+    assert_eq!(text_of("A"), Some(Found::Str("x".into())));
+    assert_eq!(record_of(dir.path())[0].pending, None);
+
+    // or it ends: the original comes back
+    save(dir.path(), &record).unwrap();
+    reg.put(KEY, "A", Found::Str("y".into()));
+    apply(&reg, dir.path(), &[]);
+    assert_eq!(text_of("A"), Some(Found::Str("old".into())));
+}
+
+#[test]
+fn a_name_is_measured_like_windows_does() {
+    let item = |name: String| json!({"items": [{"key": KEY, "name": name, "type": "dword", "data": 1}]});
+    assert_eq!(parse(&item("é".repeat(255))).unwrap().len(), 1);
+    assert!(parse(&item("é".repeat(256))).unwrap().is_empty());
 }

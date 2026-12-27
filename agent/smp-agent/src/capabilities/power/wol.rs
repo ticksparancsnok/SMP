@@ -5,9 +5,9 @@
 //! Wake-on-LAN: the "wake" action carries the MACs of PCs that are off; this PC (awake, in
 //! the same network) broadcasts one magic packet for each. Plain std, the same on every platform.
 
-use std::net::UdpSocket;
+use std::net::{Ipv4Addr, UdpSocket};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Result};
 
 /// The discard port, where magic packets conventionally go.
 const WOL_ADDR: &str = "255.255.255.255:9";
@@ -35,19 +35,41 @@ pub fn magic_packet(mac: &[u8; 6]) -> [u8; 102] {
     packet
 }
 
-/// Broadcasts a packet for every valid MAC (invalid ones are skipped and logged).
-/// Err only when the socket can't be set up.
-pub fn wake(macs: &[String]) -> Result<()> {
-    let socket = UdpSocket::bind("0.0.0.0:0").context("can't open a UDP socket")?;
-    socket.set_broadcast(true).context("can't allow broadcasts")?;
+/// Where the packets leave from. Windows sends a broadcast out of one adapter only, the "best" one, which can be a
+/// virtual one; a socket bound to `address` (this PC's, on the network the server knows it by) uses that adapter.
+fn sockets(address: Option<Ipv4Addr>) -> Vec<UdpSocket> {
+    let from = address.filter(|a| !a.is_loopback() && !a.is_unspecified());
+    from.into_iter()
+        .chain([Ipv4Addr::UNSPECIFIED])
+        .filter_map(|a| {
+            let open = || {
+                let socket = UdpSocket::bind((a, 0))?;
+                socket.set_broadcast(true)?;
+                Ok::<_, std::io::Error>(socket)
+            };
+            open().map_err(|e| log::warn!("power: wake: can't send from {a}: {e}")).ok()
+        })
+        .collect()
+}
+
+/// Broadcasts a packet for every valid MAC (invalid ones are skipped and logged), from `address` and from the
+/// system's own choice. Err only when neither socket can be set up.
+pub fn wake(macs: &[String], address: Option<Ipv4Addr>) -> Result<()> {
+    let sockets = sockets(address);
+    if sockets.is_empty() {
+        return Err(anyhow!("can't open a UDP socket"));
+    }
     for text in macs {
         let Some(mac) = parse_mac(text) else {
             log::warn!("power: wake: {text:?} is not a MAC address, skipped");
             continue;
         };
-        match socket.send_to(&magic_packet(&mac), WOL_ADDR) {
-            Ok(_) => log::info!("power: wake packet sent for {text}"),
-            Err(e) => log::warn!("power: wake packet for {text} failed: {e}"),
+        for socket in &sockets {
+            let from = socket.local_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+            match socket.send_to(&magic_packet(&mac), WOL_ADDR) {
+                Ok(_) => log::info!("power: wake packet sent for {text} (from {from})"),
+                Err(e) => log::warn!("power: wake packet for {text} (from {from}) failed: {e}"),
+            }
         }
     }
     Ok(())
@@ -84,7 +106,15 @@ mod tests {
     }
 
     #[test]
+    fn sends_from_the_pcs_own_address_and_from_the_systems_choice() {
+        let from = |a: Option<Ipv4Addr>| sockets(a).iter().map(|s| s.local_addr().unwrap().ip().to_string()).collect::<Vec<_>>();
+        assert_eq!(from(None), ["0.0.0.0"]);
+        assert_eq!(from(Some(Ipv4Addr::LOCALHOST)), ["0.0.0.0"]);
+        assert_eq!(from(Some(Ipv4Addr::new(192, 0, 2, 1))), ["0.0.0.0"], "an address that is gone doesn't stop the other");
+    }
+
+    #[test]
     fn only_invalid_macs_send_nothing_and_still_succeed() {
-        assert!(wake(&["junk".to_string(), String::new()]).is_ok());
+        assert!(wake(&["junk".to_string(), String::new()], None).is_ok());
     }
 }

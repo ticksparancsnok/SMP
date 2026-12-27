@@ -9,7 +9,7 @@
 
 use std::fmt;
 use std::io::{Read, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -369,6 +369,11 @@ impl Client {
         self.verifier.set_first_use(allowed);
     }
 
+    /// This computer's address on the network the server is reached through (see `PresenceProbe::local_address`).
+    pub fn local_address(&self) -> Option<IpAddr> {
+        PresenceProbe::with_routes(&self.server, self.routes.clone()).local_address()
+    }
+
     pub fn join(&self, info: &SysInfo) -> Result<JoinOut, ApiError> {
         let body = JoinIn {
             public_key: self.identity.public_key_b64(),
@@ -377,7 +382,7 @@ impl Client {
             os_name: &info.os_name,
             os_version: &info.os_version,
             agent_version: AGENT_VERSION,
-            address: PresenceProbe::with_routes(&self.server, self.routes.clone()).local_address().map(|a| a.to_string()),
+            address: self.local_address().map(|a| a.to_string()),
             building: self.building.read().unwrap().clone(),
         };
         self.own_key(self.post("/api/v1/agent/join", &body, Duration::from_secs(30))?)
