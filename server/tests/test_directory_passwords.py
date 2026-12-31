@@ -502,7 +502,10 @@ async def test_a_class_changing_passwords_during_a_sync_leaves_connections_for_t
     names = [f"diak.{c}" for c in "abcdef"]
     for name in names:
         await create(admin, name, password=STRONG)
+    # nothing may still hold a connection when they are counted below: the syncs, then what these publish
     await settle()
+    await app.state.bus.drain()
+    await app.state.registry.get("domainjoin").service.idle()
     row = await user_row(names[0])
 
     async def change(name: str) -> None:
@@ -516,7 +519,12 @@ async def test_a_class_changing_passwords_during_a_sync_leaves_connections_for_t
     before = pool.checkedout()
     async with dirservice.directory_lock(row.org_id):  # a sync of the school is running
         tasks = [asyncio.create_task(change(name)) for name in names]
-        await asyncio.sleep(1)
+        # Count once all of them queue for their turn: under load, some still read (with a connection) after a second.
+        gate = dirservice._waiting[asyncio.get_running_loop()][row.org_id]
+        async with asyncio.timeout(60):
+            while len(gate._waiters or ()) < len(tasks):
+                assert not any(t.done() for t in tasks)
+                await asyncio.sleep(0.01)
         assert not any(t.done() for t in tasks)
         assert pool.checkedout() == before + 1  # the lock's own
     await asyncio.gather(*tasks)
