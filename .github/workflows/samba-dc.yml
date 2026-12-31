@@ -43,11 +43,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # two or three to a runner: a part mostly waits for its controllers, and GitHub runs only twenty jobs at once
+          # up to three to a runner: a part mostly waits for its controllers, and GitHub runs only twenty jobs at once
           - {script: run, parts: settings provision queue}
           - {script: run, parts: external gpo}
           - {script: run, parts: backup}
-          - {script: replica, parts: primary refused join}
+          - {script: replica, parts: primary refused}
+          - {script: replica, parts: join}
           - {script: replica, parts: sysvol return}
           - {script: replica, parts: notify failover}
           - {script: replica, parts: backup}
