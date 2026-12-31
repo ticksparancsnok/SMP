@@ -59,6 +59,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: ./.github/actions/docker-in-memory
       - name: every part has its job
+        if: strategy.job-index == 0  # once is enough
         run: |
           listed=$(python3 -c 'import re, sys; print("\n".join(sorted(m[1] + " " + p for m in re.finditer(r"script: (\w+), parts: ([a-z ]+)}", open(".github/workflows/samba-dc.yml").read()) for p in m[2].split())))')
           known=$(for s in run replica; do samba-dc/tests/$s.sh --list | sed "s/^/$s /"; done | sort)

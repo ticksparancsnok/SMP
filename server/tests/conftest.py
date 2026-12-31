@@ -91,7 +91,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     if not 1 <= index <= count:
         raise pytest.UsageError(f"SMP_TEST_SHARD={shard}: expected i/n with 1 <= i <= n")
     slow = json.loads((Path(__file__).parent / "slow_tests.json").read_text())
-    seconds = {item.nodeid: slow.get(item.nodeid, 0.15) for item in items}
+    seconds = {item.nodeid: slow.get(item.nodeid, 0.1) for item in items}
     totals = [0.0] * count
     mine = set()
     for nodeid in sorted(seconds, key=lambda n: (-seconds[n], n)):

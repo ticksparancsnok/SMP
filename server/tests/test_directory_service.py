@@ -717,13 +717,16 @@ def cli(*args: str, driver: str | None = None, **env: str) -> subprocess.Complet
                           capture_output=True, text=True, timeout=120, cwd=Path(__file__).parent.parent)
 
 
-async def test_cli_exit_codes(app, org, tmp_path):
+async def test_cli_exit_codes_when_the_domain_is_not_there(app, org, tmp_path):
     # no domain on this install: a failure (install.sh and cron should see it)
     r = cli(SMP_AD_DOMAIN="")
     assert r.returncode == 1 and "no domain is configured" in r.stderr
     # the DC has not published its files yet
     r = cli(SMP_AD_SHARE_DIR=str(tmp_path / "empty"))
     assert r.returncode == 1 and "not ready" in r.stderr
+
+
+async def test_cli_exit_codes(app, org):
     # a run that works (against the fake DC, in the subprocess)
     await mk_user(org, "anna", "student")
     r = cli(driver="ok")

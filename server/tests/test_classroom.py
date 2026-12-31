@@ -137,6 +137,7 @@ async def test_a_viewer_that_vanishes_times_out(app, admin, monkeypatch):
     monkeypatch.setattr(api, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": soon}))
     await admin.post(f"/api/v1/classroom/rooms/{room['id']}/watch", json={"session": session()})
     pruner = api._pruner
+    assert pruner is not None
     try:
         assert (await put_frame(pc)).status_code == 204
         for _ in range(500):  # it looks, and leaves a live viewer alone
