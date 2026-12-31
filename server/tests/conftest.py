@@ -10,7 +10,7 @@ DISTINCT and a plpgsql trigger). Start one with:
 
 Override with SMP_TEST_DATABASE_URL. Only the separate smp_test database is touched.
 
-The test database is dropped and recreated on every run.
+The test databases are dropped and recreated on every run.
 
 CI splits the suite over several jobs: SMP_TEST_SHARD=1/12 runs the first of twelve parts (.github/workflows/server.yml).
 
