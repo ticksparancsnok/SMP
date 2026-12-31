@@ -25,7 +25,7 @@
 set -euo pipefail
 
 . "$(dirname "$0")/lib.sh"
-pick_part "primary refused join sysvol notify failover backup" "$@"
+pick_part "primary refused join sysvol notify failover return backup" "$@"
 
 net=${SMP_DC_TEST_LAN:-10.231.77}  # another one for parts run side by side
 lan=$net.0/24  # "the school LAN"
@@ -47,7 +47,8 @@ shorten_intervals() {
     echo "\tkccsrv:periodic_startup_interval = 2"\
     echo "\tkccsrv:periodic_interval = 4"\
     echo "\tdreplsrv:periodic_startup_interval = 2"\
-    echo "\tdreplsrv:periodic_interval = 4"' "$here/../entrypoint.sh" >"$work/fast/entrypoint.sh"
+    echo "\tdreplsrv:periodic_interval = 4"
+        s/^sleep 1$/sleep 0.2/' "$here/../entrypoint.sh" >"$work/fast/entrypoint.sh"
     sed 's/^INTERVAL = 300 /INTERVAL = 10 /' "$here/../dc-status.py" >"$work/fast/dc-status.py"
     sed 's/^STABLE_SECONDS = 30 /STABLE_SECONDS = 2 /; s/^PULL_SECONDS = 60$/PULL_SECONDS = 1/; s/^        time.sleep(5)$/        time.sleep(1)/' \
         "$here/../sysvol_sync.py" >"$work/fast/sysvol_sync.py"
@@ -160,8 +161,8 @@ tls_files='/var/lib/samba/private/tls'
 make_objects() {
 for ou in "OU=Users,$smp_ou" "OU=Students,OU=Users,$smp_ou" "OU=Guests,OU=Users,$smp_ou" "OU=Staff,OU=Users,$smp_ou" \
     "OU=Computers,$smp_ou" "OU=Roles,$smp_ou"; do
-    x1 samba-tool ou create "$ou" >/dev/null
-done
+    printf 'dn: %s\nobjectClass: organizationalUnit\n\n' "$ou"
+done | x1 ldbadd -H /var/lib/samba/private/sam.ldb >/dev/null
 for g in SMP-Admins SMP-UnitManagers; do x1 samba-tool group add "$g" --groupou="OU=Roles,OU=SMP" >/dev/null; done
 x1 samba-tool user create alice 'Alice-Pass-1' >/dev/null
 }
@@ -252,7 +253,7 @@ from_primary() {
 from_pair() {
     if [ -z "$keep" ]; then  # both are running
         [ "${1:-}" = replica ] || docker rm -f "$dc2" >/dev/null
-        [ -n "$stock" ] || stock_primary_intervals  # from its next start on (the part failover stops and starts it)
+        [ -n "$stock" ] || stock_primary_intervals  # from its next start on (the part return stops and starts it)
         return 0
     fi
     have_state pair || { echo "replica.sh: no state 'pair'" >&2; exit 1; }
@@ -489,15 +490,17 @@ expect_contains "DNS: the SRV records" "$(on_pc host -t SRV "_ldap._tcp.$domain"
 expect_ok "Kerberos: kinit alice" on_pc sh -c "printf '%s\n' 'Alice-Pass-1' | kinit alice@$realm >/dev/null"
 expect_contains "SMB: the GPOs in sysvol, with Kerberos" \
     "$(on_pc smbclient "//dc2.$domain/sysvol" --use-kerberos=required -I "$dc2_ip" -c "ls $domain/Policies/*" 2>&1)" "{"
-x2 samba-tool user create dave 'Dave-Pass-1' >/dev/null
 if until_ok 60 3 log_has "$dc2" "SYSVOL stays as it is" "$down_since"; then
     ok "the replica keeps its SYSVOL while the primary is gone"
 else
     bad "the replica keeps its SYSVOL while the primary is gone" "$(docker logs "$dc2" 2>&1 | grep -i sysvol)"
 fi
 expect_eq "...unchanged" "$(stamp_of "$dc2")" "$(docker run --rm --label "$label" -v "$run-dc1-samba:/v:ro" --entrypoint cat "$image" "/v/sysvol/$domain/smp-sysvol.stamp")"
+}
 
+part_return() {  # (the primary is stopped)
 section "the primary returns"
+x2 samba-tool user create dave 'Dave-Pass-1' >/dev/null
 docker start "$dc1" >/dev/null
 wait_healthy "$dc1" 60 || true
 expect_user "the account made on the replica meanwhile reaches the primary" "$dc1" dave
@@ -571,7 +574,7 @@ printf '[libdefaults]\n\tdefault_realm = %s\n\tdns_lookup_kdc = false\n[realms]\
 case $part in
     refused | join | sysvol) need_state primary ;;
     failover) need_state pair ;;
-    notify) if [ -n "$keep" ]; then need_state pair; else joined; fi ;;
+    notify | return) if [ -n "$keep" ]; then need_state pair; else joined; fi ;;
     backup) if [ -n "$keep" ]; then need_state pair; else joined no-wait; fi ;;
 esac
 in_setup=""
@@ -585,6 +588,7 @@ case $part in
         part_back
         part_notify
         part_failover
+        part_return
         part_restart
         part_backup
         ;;
@@ -610,6 +614,10 @@ case $part in
     failover)
         in_setup=1; from_pair replica; in_setup=""
         part_failover
+        ;;
+    return)
+        in_setup=1; from_pair replica; docker stop -t 30 "$dc1" >/dev/null; in_setup=""
+        part_return
         ;;
     backup)
         in_setup=1; from_pair; x1 samba-tool user create dave 'Dave-Pass-1' >/dev/null; in_setup=""

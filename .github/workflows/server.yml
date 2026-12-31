@@ -27,15 +27,25 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        id: uv
         with:
+          cache-suffix: lint  # its own: with mypy's and deptry's packages
           version: "0.13.13"  # the same uv as server/Dockerfile
           python-version: "3.15"
       # --locked: fails if uv.lock no longer matches pyproject.toml ("run `uv lock`")
-      # python-ldap is compiled here (it has no wheels): OpenLDAP's and Cyrus SASL's headers
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libldap-dev libsasl2-dev
+      # python-ldap is compiled here (it has no wheels), with OpenLDAP's and Cyrus SASL's headers; the built wheel is in
+      # uv's cache afterwards
+      - if: steps.uv.outputs.cache-hit != 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libldap-dev libsasl2-dev
       - run: uv sync --locked --extra dev --extra typing
       - name: ruff
         run: uv run --no-sync ruff check smp tests
+      # mypy's results of the last run: it checks again what changed (by content) and what depends on that
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: server/.mypy_cache
+          key: mypy-${{ hashFiles('server/uv.lock') }}-${{ hashFiles('**/*.py') }}
+          restore-keys: mypy-${{ hashFiles('server/uv.lock') }}-
       - name: mypy
         run: uv run --no-sync mypy ..  # the whole repository: also samba-dc/ and agent/tools/
       # unused and undeclared dependencies of pyproject.toml; settings and known cases: [tool.deptry]
@@ -54,6 +64,8 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]  # as many as the "of 12" here, in SMP_TEST_SHARD and the count in the job below
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: ./.github/actions/docker-in-memory
       # what tests/conftest.py expects by default: smp:smp@127.0.0.1:5432. Started by hand, not as a service, so the
       # next steps run while it is pulled and started
       - name: start PostgreSQL
@@ -63,7 +75,6 @@ jobs:
         run: |
           docker run -d --name db -p 127.0.0.1:5432:5432 --tmpfs /var/lib/postgresql \
             -e POSTGRES_USER=smp -e POSTGRES_PASSWORD=smp -e POSTGRES_DB=smp "$IMAGE" -c fsync=off >"$RUNNER_TEMP/db.log" 2>&1 &
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         id: uv
         with:

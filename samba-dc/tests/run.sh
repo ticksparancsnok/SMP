@@ -108,8 +108,8 @@ ldaps() {  # ldaps TOOL [ARGS...]: an OpenLDAP tool over LDAPS as smp-sync, trus
 make_ous() {  # what the directory sync makes: the OUs and the role groups
 for ou in "OU=Users,$smp_ou" "OU=Students,OU=Users,$smp_ou" "OU=Guests,OU=Users,$smp_ou" "OU=Staff,OU=Users,$smp_ou" \
     "OU=Computers,$smp_ou" "OU=Room 101,OU=Computers,$smp_ou" "OU=Roles,$smp_ou"; do
-    dc_exec samba-tool ou create "$ou" >/dev/null
-done
+    printf 'dn: %s\nobjectClass: organizationalUnit\n\n' "$ou"
+done | dc_exec ldbadd -H /var/lib/samba/private/sam.ldb >/dev/null
 for g in SMP-Admins SMP-UnitManagers; do dc_exec samba-tool group add "$g" --groupou="OU=Roles,OU=SMP" >/dev/null; done
 }
 
