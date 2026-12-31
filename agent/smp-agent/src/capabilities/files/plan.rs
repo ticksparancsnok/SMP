@@ -258,9 +258,10 @@ pub fn plan(state: &State, local: &Local, stamp: &str) -> Vec<Action> {
     // server); these rules are for empty folders and for folders deleted as a whole.
     let server_folders = state.server_folders();
     let keys: BTreeSet<&String> = state.folders.keys().chain(local.folders.keys()).chain(server_folders.keys()).filter(|k| !local.left_out(k)).collect();
+    // Also one that isn't synced: a folder deleted on the server stays here for its sake, and must not go back there.
     let local_file_under = |k: &str| {
         let prefix = format!("{k}/");
-        local.files.keys().chain(local.skipped.iter()).any(|f| f.starts_with(&prefix))
+        local.files.keys().chain(&local.skipped).chain(&local.hidden).any(|f| f.starts_with(&prefix))
     };
     for k in keys {
         let b = state.folders.contains_key(k);

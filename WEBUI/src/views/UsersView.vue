@@ -193,6 +193,10 @@ async function load() {
       offset: offset.value,
     })
     if (mine !== loadSeq) return
+    if (!page.items.length && offset.value > 0) {
+      offset.value = Math.max(0, offset.value - limit.value) // the last one of the last page was deleted: the watcher loads
+      return
+    }
     users.value = page.items
     total.value = page.total
     error.value = ''
@@ -228,6 +232,7 @@ async function remove(u: User) {
   if (!(await ask(t('users.confirm_delete', { username: u.username }), { danger: true }))) return
   try {
     await api.del(`/users/${u.id}`)
+    selected.value.delete(u.id) // or the next action on the selected would be refused for it
     load()
   } catch (e) {
     error.value = errorText(e)

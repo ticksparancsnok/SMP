@@ -245,7 +245,7 @@ pub fn uninstall() -> Result<()> {
     // the DNS resolver's changes: the adapters' servers and the browser policy values
     match super::dns::restore_all(&super::state_dir()) {
         Ok(what) => println!("{what}."),
-        Err(e) => println!("Couldn't undo all of the DNS changes ({e}); run `smp-agent dns-restore` again, or fix the adapters' DNS settings by hand."),
+        Err(e) => println!("Couldn't undo all of the DNS changes ({e}); restart the computer; if it still has no DNS, set the network adapters' DNS servers by hand."),
     }
     crate::capabilities::registry_values::restore_all(super::registry_ops().as_ref(), &super::state_dir());
     // After the service is gone (it would join again as a new device) and its DNS resolver

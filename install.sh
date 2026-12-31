@@ -157,7 +157,7 @@ yesno() {  # yesno "question" y|n [ANSWERS_KEY]  -> exit status 0 for yes (with 
 secret() { head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n'; }  # 43 url-safe chars
 env_get() { sed -n "s/^$1=//p" .env | tail -n 1; }                            # never `source` .env
 env_set() {  # env_set KEY value  (values here never contain "|" or newlines)
-    if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else printf '%s=%s\n' "$1" "$2" >> .env; fi
+    if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else env_nl; printf '%s=%s\n' "$1" "$2" >> .env; fi
 }
 key_ok() { local k=$1; [ ${#k} -ge 32 ] && [ "$(printf '%s' "$k" | fold -w1 | sort -u | wc -l)" -ge 10 ]; }
 is_ipv4() {  # four numbers 0-255: 300.1.1.1 would be saved, and docker compose then can't publish its ports
@@ -988,7 +988,8 @@ files_save() {
 # files_setup: after the build, before the containers start (the store must exist when the server mounts it). Only
 # while .env names a file server that isn't set up yet (SMP_FILES_STORE_KIND without SMP_FILES_VOLUME).
 files_setup() {
-    local kind addr
+    local kind addr stopped=""
+    [ -z "${NET_DOWN:-}" ] || stopped=" SMP is stopped until then."
     kind=$(env_get SMP_FILES_STORE_KIND)
     addr=$(env_get SMP_FILES_STORE_ADDR)
     case $kind in nfs | smb | path) ;; *) return 0 ;; esac
@@ -1000,7 +1001,7 @@ files_setup() {
     # (in a subshell: its errors end it, not the installer, which says what to do next)
     # shellcheck source=tools/files-storage.sh
     if ! (source tools/files-storage.sh && files_store_setup "$kind" "$addr" "$(env_get SMP_FILES_SMB_USER)" "${FILES_PASS:-}" "$(env_get SMP_FILES_MOUNT_OPTIONS)"); then
-        die "the file server can't hold the users' files (see above). Fix it and run ./install.sh again; or keep the files on this server: delete the SMP_FILES_STORE_KIND line in .env and run ./install.sh again"
+        die "the file server can't hold the users' files (see above). Fix it and run ./install.sh again; or keep the files on this server: delete the SMP_FILES_STORE_KIND line in .env and run ./install.sh again.$stopped"
     fi
     FILES_PASS=""
 }
@@ -1636,10 +1637,6 @@ env_secrets
 subnet=$(env_get SMP_DOCKER_SUBNET)
 subnet=${subnet:-172.31.255.0/24}
 current=$(docker network inspect "${project}_default" -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null </dev/null || true)
-if [ -n "$current" ] && [ "$current" != "$subnet" ]; then
-    say "recreating the docker network with subnet $subnet (was ${current}); data is kept"
-    dc down >/dev/null
-fi
 
 # Building and starting are separate steps, so a failure says which one it was: a build
 # fails on downloads (no internet, DNS, proxy), starting fails on ports in use.
@@ -1664,10 +1661,21 @@ step "Building the containers (the first build compiles the Windows agent too: a
 if ! { dc build server && dc build; }; then
     die "building failed (see above). Most often a download during the build (\"Could not find a version\", \"timed out\", \"Temporary failure in name resolution\"): this server can't reach the package registries (PyPI, npm, Rust crates, Go modules); check its DNS, firewall or proxy, then run ./install.sh again. SMP as it was keeps running."
 fi
+if [ -n "$current" ] && [ "$current" != "$subnet" ]; then  # only now: a failed build must leave SMP running
+    say "recreating the docker network with subnet $subnet (was ${current}); data is kept"
+    dc down >/dev/null
+    NET_DOWN=1  # files_setup says so when it stops
+fi
 files_setup
 step "Starting the containers"
 nonlocal_bind
+# A server container that isn't running (stopped by the last try, or in a restart loop) is made anew: `up -d` would start
+# the old one, which still has the secrets it was made with even when .env was corrected since.
+if [ -n "$(dc ps -aq server 2>/dev/null)" ] && [ -z "$(dc ps -q --status running server 2>/dev/null)" ]; then
+    dc rm -sf server >/dev/null 2>&1 || true
+fi
 running_before=$(dc ps -q --status running 2>/dev/null || true)  # container ids: which ones `up -d` leaves as they are
+up_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)  # the server's log is judged from here, not by what an earlier start printed
 if ! dc up -d; then
     die "starting the containers failed (see above). If a port is already in use on this machine: SMP_HTTP_PORT / SMP_HTTPS_PORT (80/443) and SMP_DNS_PORT (53) in .env, then run ./install.sh again"
 fi
@@ -1690,18 +1698,18 @@ step "Waiting for the server"
 health='import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/healthz", timeout=2)'
 started=no
 for _ in $(seq 1 90); do
-    if grep -q "SMP can't start" < <(dc logs --no-log-prefix server 2>/dev/null); then
-        break
-    fi
     if dc exec -T server python -c "$health" >/dev/null 2>&1; then
         started=yes
+        break
+    fi
+    if grep -q "SMP can't start" < <(dc logs --no-log-prefix --since "$up_at" server 2>/dev/null); then
         break
     fi
     sleep 2
 done
 if [ $started != yes ]; then
     printf '\n%sThe server did not start.%s\n' "$R" "$N"
-    report=$(dc logs --no-log-prefix server 2>/dev/null | sed -n "/SMP can't start/,/^=====/p" | tail -n 40)
+    report=$(dc logs --no-log-prefix --since "$up_at" server 2>/dev/null | sed -n "/SMP can't start/,/^=====/p" | tail -n 40)
     if [ -n "$report" ]; then say "$report"; else dc logs --no-log-prefix --tail 40 server; fi
     dc stop server >/dev/null 2>&1 || true  # don't leave it in a restart loop
     die "fix the problem above, then run ./install.sh again (server container stopped)"

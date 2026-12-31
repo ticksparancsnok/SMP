@@ -1,0 +1,16 @@
+name: Docker in memory
+description: >-
+  Moves Docker's images, containers and volumes into the runner's memory. The runner's disk is slow, and Docker waits for
+  it with every layer it unpacks. First step of a job: what Docker had before is not there afterwards.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        sudo systemctl stop docker.socket docker containerd
+        for dir in docker containerd; do
+          sudo mkdir -p "/var/lib/$dir"
+          sudo mount -t tmpfs -o size=10g tmpfs "/var/lib/$dir"  # an upper limit: only what is used is taken
+        done
+        sudo systemctl start containerd docker.socket docker

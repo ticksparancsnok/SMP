@@ -135,19 +135,25 @@ def _members(ld: LdapDir, base_dn: str, group_dn: str) -> dict[str, _Person]:
 _guid_filter = ldapconn.guid_filter
 
 
-def _gone(school: School, guids: list[str]) -> set[str]:
-    """Which of these objectGUIDs name no object in the directory any more (deleted). One that can't be looked up counts
-    as there: nothing is concluded from a failed read."""
+GONE, OFF = "its directory object is gone", "disabled in the directory"
+
+
+def _gone(school: School, guids: list[str]) -> dict[str, str]:
+    """Which of these objectGUIDs name no object in the directory any more (deleted), or a disabled account: objectGUID ->
+    GONE or OFF. One that can't be looked up counts as there: nothing is concluded from a failed read."""
     if not guids:
-        return set()
+        return {}
     info = ldapconn.require_ready(school)
-    out: set[str] = set()
+    out: dict[str, str] = {}
     with ldapconn.service_connection(school, patient=True) as conn:
         ld = LdapDir(conn, info)
         for guid in guids:
             try:
-                if not ld._paged(info.base_dn, _guid_filter(guid), ["objectGUID"]):
-                    out.add(guid)
+                found = ld._paged(info.base_dn, _guid_filter(guid), ["objectGUID", "userAccountControl"])
+                if not found:
+                    out[guid] = GONE
+                elif int(_one(parse_entry(found[0])[0], "useraccountcontrol") or 0) & UAC_DISABLED:
+                    out[guid] = OFF
             except (LdapOpError, ValueError):
                 continue
     return out
@@ -189,7 +195,7 @@ def _set_roles(u: User, want: dict[str, bool]) -> tuple[list[str], list[str]]:
 
 
 async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read,
-                 gone: Callable[[list[str]], Awaitable[set[str]]] | None = None) -> dict[str, Any]:
+                 gone: Callable[[list[str]], Awaitable[dict[str, str]]] | None = None) -> dict[str, Any]:
     """Make SMP's users match what was read. `gone`: which of the given objectGUIDs are deleted in the directory (None: not
     asked)."""
     counts: dict[str, Any] = {"users": 0, "created": 0, "updated": 0, "disabled": 0, "enabled": 0, "skipped": 0,
@@ -358,7 +364,7 @@ async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read,
             done.add(u.id)
             counts["users"] += 1
             await put_row(KIND_USER, str(u.id), guid, p.sid, p.sam, p.dn)
-            await set_disabled(u, ad_off, guid, "disabled in the directory")
+            await set_disabled(u, ad_off, guid, OFF)
         if read.groups:
             # Members of no group any more. Nobody is disabled for it while a group is missing: absence proves nothing then.
             for guid, u in synced.items():
@@ -368,13 +374,13 @@ async def _apply(app: Any, org_id: uuid.UUID, refs: dict[str, str], read: _Read,
                     note(u, "core.user.updated")
                 if not read.errors and not u.roles:
                     await set_disabled(u, True, guid, "left the groups")
-        # Users kept enabled by roles SMP gave them whose directory object is gone (deleted): nobody can log on as them
-        # with it, and their logon name may be given to someone new, so they are disabled (and logged out) too.
+        # Users kept enabled by roles SMP gave them whose directory object is gone (deleted) or disabled: nobody can log on
+        # as them with it, and a deleted one's logon name may be given to someone new: disabled (and logged out) too.
         left = [guid for guid, u in synced.items() if u.id not in done and guid not in ext_guids and not u.disabled
                 and any(ra.role not in (STUDENT, TEACHER) or ra.room_id or ra.building_id for ra in u.roles)]
         if gone is not None and left:
-            for guid in sorted(await gone(left)):
-                await set_disabled(synced[guid], True, guid, "its directory object is gone")
+            for guid, why in sorted((await gone(left)).items()):
+                await set_disabled(synced[guid], True, guid, why)
 
         if TEACHER in read.groups:
             g = read.groups[TEACHER]
@@ -421,13 +427,13 @@ async def sync_external(app: Any, school: School) -> dict[str, Any]:
             if ref.strip()}
     read = await asyncio.to_thread(_read, school, refs) if refs else _Read()
 
-    async def gone(guids: list[str]) -> set[str]:
+    async def gone(guids: list[str]) -> dict[str, str]:
         try:
             return await asyncio.to_thread(_gone, school, guids)
         except Exception:  # noqa: BLE001 - nobody is disabled on a failed read; the next run asks again
             log.warning("directory: could not check whether the directory objects of %d users still exist", len(guids),
                         exc_info=True)
-            return set()
+            return {}
 
     counts = await _apply(app, school.org_id, refs, read, gone if refs else None)
     counts["errors"] = read.errors

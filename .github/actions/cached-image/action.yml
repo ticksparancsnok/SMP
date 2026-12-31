@@ -1,0 +1,87 @@
+# Puts the image `tag` into the runner's docker: loaded from the Actions cache when everything it
+# is built from is unchanged (key.py), else built and saved there. No registry, no permissions.
+#
+# On a push to main and on a schedule it never restores: it builds without any cache, so a pinned
+# package version that has vanished is still noticed. Those runs also fill the cache pull requests
+# read (they can read main's caches, not each other's): a workflow using this action needs
+# `push: branches: [main]` with every input of the image in its paths, and a weekly `schedule`
+# (an entry not read for 7 days is dropped), both running the job that uses it.
+name: Cached image
+description: A docker image from the Actions cache, built on a miss
+
+inputs:
+  tag:
+    description: Name of the image in the local docker
+    required: true
+  context:
+    description: Build context folder
+    required: true
+  file:
+    description: Dockerfile (default <context>/Dockerfile)
+    default: ''
+  target:
+    description: Stage to build (default the last)
+    default: ''
+  build-args:
+    description: Build arguments, one NAME=VALUE per line
+    default: ''
+
+outputs:
+  cache-hit:
+    description: "'true' when the image came from the cache"
+    value: ${{ steps.restore.outputs.cache-hit == 'true' }}
+
+runs:
+  using: composite
+  steps:
+    - name: Key of ${{ inputs.tag }}
+      id: key
+      shell: bash
+      env:
+        IMAGE_TAG: ${{ inputs.tag }}
+        IMAGE_CONTEXT: ${{ inputs.context }}
+        IMAGE_FILE: ${{ inputs.file }}
+        IMAGE_TARGET: ${{ inputs.target }}
+        IMAGE_BUILD_ARGS: ${{ inputs.build-args }}
+      run: |
+        key=$("$GITHUB_ACTION_PATH/image.sh" key)
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+        echo "archive=$RUNNER_TEMP/cached-image/${key%-*}.tar.zst" >> "$GITHUB_OUTPUT"
+
+    - name: Restore
+      id: restore
+      if: github.event_name != 'schedule' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: ${{ steps.key.outputs.archive }}
+        key: ${{ steps.key.outputs.key }}
+
+    - name: Load ${{ inputs.tag }}
+      if: steps.restore.outputs.cache-hit == 'true'
+      shell: bash
+      env:
+        IMAGE_TAG: ${{ inputs.tag }}
+        ARCHIVE: ${{ steps.key.outputs.archive }}
+      run: '"$GITHUB_ACTION_PATH/image.sh" load "$ARCHIVE"'
+
+    - name: Build ${{ inputs.tag }}
+      if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        IMAGE_TAG: ${{ inputs.tag }}
+        IMAGE_CONTEXT: ${{ inputs.context }}
+        IMAGE_FILE: ${{ inputs.file }}
+        IMAGE_TARGET: ${{ inputs.target }}
+        IMAGE_BUILD_ARGS: ${{ inputs.build-args }}
+        ARCHIVE: ${{ steps.key.outputs.archive }}
+      run: |
+        "$GITHUB_ACTION_PATH/image.sh" build
+        "$GITHUB_ACTION_PATH/image.sh" save "$ARCHIVE"
+
+    # an entry that already exists is left as it is (the step only says so)
+    - name: Save
+      if: steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: ${{ steps.key.outputs.archive }}
+        key: ${{ steps.key.outputs.key }}

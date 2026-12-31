@@ -325,8 +325,9 @@ async def _locked(ctx: Ctx, room_id: uuid.UUID) -> set[uuid.UUID]:
 
 def _can_lock(d: Device) -> bool:
     """Its agent can lock the screen: it reports the "lock" capability. An agent too old to lock (or one that hasn't
-    reported since it was approved) would ignore a lock while the teacher believes the PC locked."""
-    return "lock" in (d.agent_capabilities or [])
+    reported since it was approved) would ignore a lock while the teacher believes the PC locked. A retired PC's is refused
+    by the server, so it would never hear of it."""
+    return d.status == DeviceStatus.ACTIVE and "lock" in (d.agent_capabilities or [])
 
 
 def _online(d: Device) -> bool:
@@ -631,12 +632,13 @@ class LockOut(BaseModel):
 
 
 def _chosen(devices: list[Device], ids: list[uuid.UUID] | None) -> list[Device]:
+    """The room's computers asked for. Retired ones are left out: the server refuses their agent, nothing reaches them."""
     if ids is None:
-        return devices
+        return [d for d in devices if d.status == DeviceStatus.ACTIVE]
     by_id = {d.id: d for d in devices}
     if missing := [i for i in ids if i not in by_id]:
         raise AppError(status.HTTP_404_NOT_FOUND, "not_found", f"device {missing[0]} not in this room", entity="Device")
-    return [by_id[i] for i in dict.fromkeys(ids)]
+    return [by_id[i] for i in dict.fromkeys(ids) if by_id[i].status == DeviceStatus.ACTIVE]
 
 
 def _lock_details(devices: list[Device], skipped: int = 0, **extra) -> dict:

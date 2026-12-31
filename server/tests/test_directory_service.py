@@ -22,7 +22,7 @@ import pytest
 import pytest_asyncio
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import inspect, select, update
+from sqlalchemy import delete, inspect, select, update
 
 from smp.core import db
 from smp.core.config import get_settings
@@ -531,6 +531,28 @@ async def test_ensure_user_creates_that_account_now(app, org, dc):  # noqa: F811
         await s.rollback()
 
 
+async def test_a_full_run_leaves_the_account_of_a_user_not_saved_yet_alone(app, org, dc):  # noqa: F811
+    await school(org)
+    old = await mk_user(org, "leaver", "student")
+    await service.run(org.id)
+    async with db.sessionmaker()() as s:
+        await s.execute(delete(User).where(User.id == old.id))
+        await s.commit()
+    async with db.sessionmaker()() as s:  # an import: the users get their accounts before it commits
+        user = User(org_id=org.id, username="fresh", display_name="Fresh Fiona", password_hash="x",
+                    roles=[RoleAssignment(org_id=org.id, role="student")])
+        s.add(user)
+        await s.flush()
+        dn = await service.ensure_user(s, user)
+        assert (await service.run(org.id)).ok  # the timer's
+        assert dc.has(dn) and dc.find("fresh") and dc.find("leaver")
+        await s.commit()
+    assert (await service.run(org.id)).ok
+    assert dc.has(dn) and dc.find("fresh")
+    with pytest.raises(KeyError):
+        dc.find("leaver")  # deleted for real: retired by the first run after the import
+
+
 async def test_ensure_user_refuses_a_local_only_user_and_reports_why_it_failed(app, org, dc):  # noqa: F811
     async with db.sessionmaker()() as s:
         local = User(org_id=org.id, username="breakglass", password_hash="x", local_only=True,
@@ -695,13 +717,16 @@ def cli(*args: str, driver: str | None = None, **env: str) -> subprocess.Complet
                           capture_output=True, text=True, timeout=120, cwd=Path(__file__).parent.parent)
 
 
-async def test_cli_exit_codes(app, org, tmp_path):
+async def test_cli_exit_codes_when_the_domain_is_not_there(app, org, tmp_path):
     # no domain on this install: a failure (install.sh and cron should see it)
     r = cli(SMP_AD_DOMAIN="")
     assert r.returncode == 1 and "no domain is configured" in r.stderr
     # the DC has not published its files yet
     r = cli(SMP_AD_SHARE_DIR=str(tmp_path / "empty"))
     assert r.returncode == 1 and "not ready" in r.stderr
+
+
+async def test_cli_exit_codes(app, org):
     # a run that works (against the fake DC, in the subprocess)
     await mk_user(org, "anna", "student")
     r = cli(driver="ok")

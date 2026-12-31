@@ -6,7 +6,7 @@
 ("allow this site for my room until the end of the lesson", mounted under /api/v1/dns/rooms/{room_id}/allowed).
 
 The allowed set of a device is the union of the winning policy's `allowed`, the school's allowlist, the essentials
-(essentials.py), the school's own host name and AD domain, and the room's unexpired quick adds. The agent (feature
+(essentials.py), the school's own host name, AD domain and tunnel endpoints, and the room's unexpired quick adds. The agent (feature
 dns_allow_only) gets it as the agentdns config key `allow_only`, the DoH relay checks it for everybody
 (agentdns/proxy.py). The sites of the policy and the quick adds also go to the agent as `allow_only.bookmarks`: it puts
 them on the browsers' bookmarks bar, because the students can't search for them. The relay caches a device for up to 60 s, but a quick add or remove wakes the agents and clears
@@ -29,7 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from smp.core.api import ORMModel
 from smp.core.context import Ctx, require
 from smp.core.errors import AppError
-from smp.core.models import Device, DeviceStatus, Room
+from smp.core.models import Device, DeviceStatus, ModuleSetting, Room
 from smp.core.orgs import School, the_school
 from smp.core.policy import effective_policies
 from smp.modules.dns import MAX_ALLOWED
@@ -65,12 +65,21 @@ def base_names(school: School | None) -> list[str]:
     return names
 
 
+async def _tunnel_names(db: AsyncSession, org_id: uuid.UUID) -> list[str]:
+    """The host names the tunnel's settings give as endpoints: a PC away from school asks its own filter for them, and
+    without an answer it can't reach the school. (Empty settings use the school's host name or an address.)"""
+    row = await db.get(ModuleSetting, (org_id, "tunnel"))
+    data = (row.data if row else None) or {}
+    names = (normalize_domain(str(data.get(key) or "")) for key in ("endpoint_lan", "endpoint_public"))
+    return [name for name in names if name is not None and not is_public_suffix(name)]
+
+
 async def allowed_and_bookmarks(db: AsyncSession, device: Device, policy_allowed: Iterable[str] | None) -> tuple[frozenset[str], tuple[str, ...]]:
     """The names this device may resolve, and the sites for its browsers' bookmarks bar. `policy_allowed` None = the
     policy data is invalid: only the base set, no bookmarks (fail closed). Over MAX_ALLOWED the policy's own names are
     cut first, so that the base set and the teachers' additions stay. The bookmarks are the policy's own list, then the
     room's quick adds (what the students can't search for): not the essentials, the school allowlist or the school."""
-    names = dict.fromkeys(base_names(await the_school(db)))
+    names = dict.fromkeys(base_names(await the_school(db)) + await _tunnel_names(db, device.org_id))
     bookmarks: dict[str, None] = {}
     if policy_allowed is not None:
         policy_allowed = list(policy_allowed)

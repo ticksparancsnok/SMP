@@ -1176,6 +1176,10 @@ async def set_roles(user_id: uuid.UUID, body: list[RoleIn], ctx: Ctx = Depends(r
     user = await _load_user(ctx, user_id, acc, edit=True)
     await _lock_admins(ctx)
     await _lock_user(ctx, acc, user)  # parallel replacements of the same roles: one after the other, not merged
+    if not body and not acc.org_wide_write:  # nobody of the building could see the user again, to undo it
+        raise AppError(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "users.role_required", "leave the user at least one role (it decides their building)"
+        )
     assignments = await _grant(ctx, acc, body)
     before = [(ra.role, ra.room_id, ra.building_id) for ra in user.roles]
     if role_table.is_guest(r for r, _, _ in before) != role_table.is_guest(r for r, _, _ in assignments):

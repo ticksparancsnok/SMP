@@ -339,6 +339,18 @@ async def test_reset_identity_and_rejoin_as_the_same_device(app, admin):
     assert d["agent_id"] == new.fingerprint and d["status"] == "active"
 
 
+async def test_the_same_mac_is_a_better_hint_than_a_name_without_one(app, admin):
+    first = FakeAgent(app, hostname="LAB1-PC61", mac="aa:bb:cc:00:00:61")
+    await first.join()
+    same_mac = await approve(admin, first)
+    by_hand = await admin.post("/api/v1/devices", json={"hostname": "LAB1-PC62"})
+    assert by_hand.status_code == 201 and by_hand.json()["mac"] is None
+    new = FakeAgent(app, hostname="LAB1-PC62", mac="aa:bb:cc:00:00:61")
+    await new.join()
+    (req,) = [r for r in await pending(admin) if r["fingerprint"] == new.fingerprint]
+    assert req["suggested_device_id"] == same_mac
+
+
 async def test_a_retired_devices_agent_is_told_so_and_an_active_one_is_not(app, admin):
     from smp.core import db
     from smp.core.models import Device

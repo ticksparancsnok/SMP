@@ -34,9 +34,9 @@
 use std::fs::File;
 use std::io::{BufReader, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use windows::core::HSTRING;
@@ -142,11 +142,46 @@ struct Shared {
     /// for a capture. Never locked while `inner` is held by the same thread, except by
     /// the manager in that order (inner, then input): no deadlock.
     input: Mutex<Option<File>>,
+    /// How often `inner` was locked: tells one request that never ends from many short ones (`watch`).
+    requests: AtomicU64,
+    /// The running helper, for `watch` to end.
+    running: Mutex<Option<OwnedHandle>>,
 }
 
 impl Shared {
     fn inner(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap()
+        let inner = self.inner.lock().unwrap();
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        inner
+    }
+}
+
+/// A helper that doesn't answer for this long hangs. Longer than what it may itself wait for (cad_lock's two WMI calls).
+const HANG_AFTER: Duration = Duration::from_secs(90);
+
+/// Ends a helper that hangs. Whoever asked it something waits for the answer with `inner` locked, the manager then waits
+/// for that lock, and so would the lock, the unlock and remote control for ever. Its end closes the pipe: the waiting
+/// request fails, and the manager starts a new helper, which gets the state as it is now.
+fn watch(shared: &Shared) {
+    let mut busy: Option<(u64, Instant)> = None;
+    loop {
+        std::thread::sleep(CHECK_EVERY);
+        let free = !matches!(shared.inner.try_lock(), Err(TryLockError::WouldBlock));
+        let request = shared.requests.load(Ordering::SeqCst);
+        match busy {
+            _ if free => busy = None,
+            Some((same, since)) if same == request => {
+                if since.elapsed() > HANG_AFTER {
+                    log::warn!("the session helper hasn't answered for {} s; stopping it", since.elapsed().as_secs());
+                    if let Some(process) = shared.running.lock().unwrap().take() {
+                        // SAFETY: a valid process handle with terminate rights (we created it).
+                        let _ = unsafe { TerminateProcess(HANDLE(process.as_raw_handle()), 0) };
+                    }
+                    busy = None;
+                }
+            }
+            _ => busy = Some((request, Instant::now())),
+        }
     }
 }
 
@@ -163,7 +198,14 @@ pub fn start() -> HelperLink {
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner { connection: None, monitoring: false, controlled: false, block_local: false, lock: None, session_user: None, staff_group_sid: None }),
             input: Mutex::new(None),
+            requests: AtomicU64::new(0),
+            running: Mutex::new(None),
         });
+        let for_watch = shared.clone();
+        std::thread::Builder::new()
+            .name("session-helper-watch".into())
+            .spawn(move || watch(&for_watch))
+            .expect("starting the session helper's watch thread");
         let for_thread = shared.clone();
         std::thread::Builder::new()
             .name("session-helper".into())
@@ -329,6 +371,7 @@ fn manage(shared: &Shared) {
         if let (None, Some(session)) = (&helper, wanted) {
             match launch(session) {
                 Ok((h, mut connection, input)) => {
+                    *shared.running.lock().unwrap() = h.process.try_clone().ok();
                     // Under the lock: nobody changes the state while the new helper
                     // learns it, so it can't miss a change.
                     let mut inner = shared.inner();

@@ -156,7 +156,7 @@ pub fn leave_on_uninstall(backend: &dyn DomainBackend, api: Option<&dyn JoinApi>
     let waiting_join = saved
         .pending
         .as_ref()
-        .filter(|p| !up.is_some_and(|up| rules::restarted_since(p, up, backend.unix_now())))
+        .filter(|p| !up.is_some_and(|up| rules::restarted_since(p, up, backend.unix_now(), backend.boot_time())))
         .map(|p| p.domain.clone());
     match decide(&membership, &saved, waiting_join) {
         Decision::NotInDomain => UninstallLeave::NotInDomain,

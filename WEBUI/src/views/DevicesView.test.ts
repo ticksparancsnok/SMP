@@ -60,6 +60,31 @@ async function leaveDuringFirstLoad() {
 }
 
 describe('DevicesView refresh', () => {
+  it('drops the slow answer for the filters before', async () => {
+    const wrapper = shallowMount(DevicesView)
+    await flushPromises()
+    slow['/agent/download']!(null)
+    await flushPromises()
+    slow['/rooms']!([])
+    await flushPromises()
+    const answers: ((v: unknown) => void)[] = []
+    api.get.mockImplementation((path: string) => (path === '/devices' ? new Promise((res) => answers.push(res)) : Promise.resolve([])))
+    const pc = (hostname: string) => ({ items: [{ id: hostname, hostname, status: 'active', ip_addresses: [], agent_capabilities: [] }], total: 1 })
+    const search = wrapper.find('#dev-filter-q')
+    await search.setValue('old')
+    await vi.advanceTimersByTimeAsync(1000)
+    await search.setValue('new')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(answers).toHaveLength(2)
+    answers[1]!(pc('NEW-PC'))
+    await flushPromises()
+    answers[0]!(pc('OLD-PC'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('NEW-PC')
+    expect(wrapper.text()).not.toContain('OLD-PC')
+    wrapper.unmount()
+  })
+
   it('stops the 10 s refresh when the page is left during the first requests', async () => {
     const loadsAtUnmount = await leaveDuringFirstLoad()
 

@@ -35,6 +35,7 @@ use rand_core::RngCore;
 use super::config::{allowed, Cidr4, Kind, TunnelConfig};
 use super::endpoint::Chooser;
 use super::tun::TunDevice;
+use crate::platform::wait_readable;
 
 /// How long a blocking read waits, and so how long the threads take to notice the end.
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
@@ -146,7 +147,7 @@ impl Shared {
         let (mut datagram, mut out) = (vec![0u8; BUFFER], vec![0u8; BUFFER]);
         while !self.done.load(Ordering::SeqCst) {
             let socket = self.socket.read().unwrap_or_else(|p| p.into_inner()).clone();
-            let (n, from) = match socket.recv_from(&mut datagram) {
+            let (n, from) = match wait_readable(&*socket, READ_TIMEOUT).and_then(|()| socket.recv_from(&mut datagram)) {
                 Ok(received) => received,
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
                 Err(e) => {
@@ -214,9 +215,10 @@ impl Shared {
     }
 }
 
-/// The addresses of an endpoint, IPv4 first. IP literals don't touch the resolver.
+/// The addresses of an endpoint, IPv4 first. IP literals don't touch the resolver. 0.0.0.0 and :: are what a DNS filter
+/// answers for a blocked name: no address.
 fn resolve(host: &str, port: u16) -> Result<SocketAddr, String> {
-    let mut found: Vec<SocketAddr> = (host, port).to_socket_addrs().map_err(|e| e.to_string())?.collect();
+    let mut found: Vec<SocketAddr> = (host, port).to_socket_addrs().map_err(|e| e.to_string())?.filter(|a| !a.ip().is_unspecified()).collect();
     found.sort_by_key(|a| a.is_ipv6());
     found.into_iter().next().ok_or_else(|| "no address".to_string())
 }
@@ -253,7 +255,7 @@ pub fn run(params: &SessionParams, tun: &dyn TunDevice, should_end: &mut dyn FnM
         scope.spawn(|| shared.adapter_loop(tun));
         scope.spawn(|| shared.network_loop(tun));
 
-        let mut endpoint = Endpoints { shared: &shared, config, chooser: &mut chooser, resolved_at: now, retry_at: None };
+        let mut endpoint = Endpoints { shared: &shared, config, chooser: &mut chooser, resolve_at: now + RESOLVE_REFRESH, retry_at: None };
         endpoint.start_current(now);
 
         let mut next_timers = now;
@@ -293,7 +295,8 @@ struct Endpoints<'a> {
     shared: &'a Shared,
     config: &'a TunnelConfig,
     chooser: &'a mut Chooser,
-    resolved_at: Instant,
+    /// When the current endpoint's name is looked up again while there is no connection.
+    resolve_at: Instant,
     /// The current endpoint didn't resolve: when to try again.
     retry_at: Option<Instant>,
 }
@@ -332,7 +335,7 @@ impl Endpoints<'_> {
             }
         }
         let changed = lock(&self.shared.endpoint).replace(addr) != Some(addr);
-        self.resolved_at = now;
+        self.resolve_at = now + RESOLVE_REFRESH;
         self.retry_at = None;
         if changed {
             log::info!("tunnel: using the {} endpoint {addr}", kind.label());
@@ -347,9 +350,13 @@ impl Endpoints<'_> {
             self.start_current(now);
         } else if self.retry_at.is_some_and(|t| now >= t) {
             self.start_current(now);
-        } else if !connected && now.saturating_duration_since(self.resolved_at) >= RESOLVE_REFRESH {
+        } else if !connected && self.retry_at.is_none() && now >= self.resolve_at {
+            self.resolve_at = now + RESOLVE_RETRY; // if it fails: the old address stays in use until then
             let kind = self.chooser.current();
-            let _ = self.use_endpoint(kind, now); // a new address of the same name
+            // the same name can have a new address
+            if let Err(why) = self.use_endpoint(kind, now) {
+                log::debug!("tunnel: looking up the {} endpoint again: {why}", kind.label());
+            }
         }
     }
 }

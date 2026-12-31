@@ -85,9 +85,9 @@ mod tests {
         let store = Store::new(dir.path());
         assert_eq!(store.load(), Saved::default());
         let saved = Saved {
-            pending: Some(Pending { domain: "d".into(), uptime_s: 5, boot_unix: 6, joined_unix: 7, restart_requested: true }),
+            pending: Some(Pending { domain: "d".into(), uptime_s: 5, boot_unix: 6, joined_unix: 7, restart_requested: true, boot: Some(6) }),
             last_join_unix: Some(7),
-            leave_pending: Some(Pending { domain: "d".into(), uptime_s: 8, boot_unix: 9, joined_unix: 10, restart_requested: false }),
+            leave_pending: Some(Pending { domain: "d".into(), uptime_s: 8, boot_unix: 9, joined_unix: 10, restart_requested: false, boot: None }),
             joined_domain: Some("ad.example.org".into()),
             joined_netbios: Some("EXAMPLE".into()),
         };

@@ -326,6 +326,10 @@ pub fn restore(ops: &dyn AdapterOps, state_dir: &Path) -> Result<usize, String> 
             }
             Err(e) => {
                 log::warn!("dns: can't restore the DNS servers of {}: {e}", entry.name);
+                // At least for after the next restart of Windows: an uninstall deletes this record in a moment.
+                if let Err(e) = ops.store_servers(&guid, &v4, &v6) {
+                    log::warn!("dns: ... nor write them into its settings: {e}");
+                }
                 first_error.get_or_insert(format!("{}: {e}", entry.name));
             }
         }

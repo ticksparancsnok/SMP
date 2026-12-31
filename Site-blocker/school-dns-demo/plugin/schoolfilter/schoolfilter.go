@@ -75,7 +75,24 @@ func (s *SchoolFilter) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dn
 	if upstreams := s.blocklist.Upstreams(); len(upstreams) > 0 {
 		return s.forwardTo(ctx, upstreams, w, r)
 	}
-	return plugin.NextOrFailure(s.Name(), s.Next, ctx, w, r)
+	return plugin.NextOrFailure(s.Name(), s.Next, ctx, &aliasWriter{ResponseWriter: w, s: s, req: r}, r)
+}
+
+// aliasWriter checks the next plugin's answer the way answer() checks a synced upstream's: an alias of a
+// blocked name is blocked too.
+type aliasWriter struct {
+	dns.ResponseWriter
+	s   *SchoolFilter
+	req *dns.Msg
+}
+
+func (w *aliasWriter) WriteMsg(reply *dns.Msg) error {
+	state := request.Request{W: w.ResponseWriter, Req: w.req}
+	if w.s.blockedTarget(state.Name(), reply) {
+		_, err := writeReply(state, w.ResponseWriter, w.s.blockedReply(w.req))
+		return err
+	}
+	return w.ResponseWriter.WriteMsg(reply)
 }
 
 // blockedReply is the answer for a blocked name, whatever the query type: A is the sinkhole (the block

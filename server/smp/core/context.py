@@ -438,14 +438,14 @@ _MAX_TOKEN_CHAIN = 16
 
 async def _creator_ok(db: AsyncSession, token: ApiToken) -> bool:
     """Does whoever created the token still stand behind it? Up the chain of tokens that
-    minted tokens, none may be revoked, and the user at its top must exist and not be
-    disabled. A token made with the `smp` command has no creator."""
+    minted tokens, none may be revoked or expired (or a token could outlive its own time
+    limit by minting another), and the user at its top must exist and not be disabled. A token made with the `smp` command has no creator."""
     creator = token.created_by
     for _ in range(_MAX_TOKEN_CHAIN):
         if creator is None:
             return True
         if (parent := await db.get(ApiToken, creator)) is not None:
-            if parent.revoked_at is not None:
+            if parent.revoked_at is not None or (parent.expires_at and parent.expires_at <= utcnow()):
                 return False
             creator = parent.created_by
             continue

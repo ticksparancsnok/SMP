@@ -180,6 +180,34 @@ async def test_manager_policies_and_schedules(app, admin):
     await new_policy(admin, "ghost", building_id=str(uuid.uuid4()), expect=404)
 
 
+async def test_a_manager_cannot_change_what_applies_outside_their_building(app, admin):
+    """The school level may assign a building's policy more widely; from then on it is not the manager's to change."""
+    a, (a1,) = await make_building("A", ["A1"])
+    _, (b1,) = await make_building("B", ["B1"])
+    async with login_scoped(app, "mgr_a", [{"role": "manager", "building_id": a}]) as m:
+        pol = await new_policy(m, "a-only", building_id=a)
+        sched = (await m.post(f"{API}/schedules", json={"name": "a-lessons", "building_id": a})).json()
+        change = {"name": "a-lessons", "windows": [{"days": [0], "start": "08:00", "end": "09:00"}]}
+
+        async def may_change() -> set[int]:
+            return {(await m.patch(f"{API}/policies/{pol['id']}", json={"description": "x"})).status_code,
+                    (await m.put(f"{API}/schedules/{sched['id']}", json=change)).status_code}
+
+        inside = {"policy_id": pol["id"], "schedule_id": sched["id"], "target_type": "room", "target_id": str(a1)}
+        assert (await m.post(f"{API}/policy-assignments", json=inside)).status_code == 201
+        assert await may_change() == {200}
+        for target in ({"target_type": "org"}, {"target_type": "room", "target_id": str(b1)}):
+            wide = await admin.post(f"{API}/policy-assignments", json={"policy_id": pol["id"], "schedule_id": sched["id"], **target})
+            assert wide.status_code == 201, wide.text
+            assert await may_change() == {403}
+            r = await m.delete(f"{API}/policies/{pol['id']}")
+            assert (r.status_code, r.json()["code"]) == (403, "core.policy.used_elsewhere")
+            assert (await admin.patch(f"{API}/policies/{pol['id']}", json={"description": "y"})).status_code == 200
+            assert (await admin.delete(f"{API}/policy-assignments/{wide.json()['id']}")).status_code == 204
+            assert await may_change() == {200}
+        assert (await m.delete(f"{API}/policies/{pol['id']}")).status_code == 204
+
+
 # --------------------------------------------------------------------------- assignments
 
 

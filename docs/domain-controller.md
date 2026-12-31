@@ -17,7 +17,7 @@ Everything the domain needs is in **one Docker volume**, `sambadata`, mounted at
 
 Start it with `docker compose --profile domain up -d` (or `COMPOSE_PROFILES=...,domain` in `.env`; settings in `.env.example`, written by `install.sh`). The image is built from `samba-dc/` on first use.
 
-Samba and Debian: the image is Debian 13 ("trixie") with Debian's own Samba packages, **Samba 4.22.11** (`4.22.11+dfsg-0+deb13u2`) when this was written. The base image is pinned by digest in `samba-dc/Dockerfile`, and so are the Samba packages (`samba-dc/apt-pins.txt`): a rebuild installs exactly those versions, a newer one only when the pins are refreshed on purpose (see "Upgrading Samba").
+Samba and Debian: the image is Debian 13 ("trixie") with Debian's own Samba packages, **Samba 4.22.11** (`4.22.11+dfsg-0+deb13u3`) when this was written. The base image is pinned by digest in `samba-dc/Dockerfile`, and so are the Samba packages (`samba-dc/apt-pins.txt`): a rebuild installs exactly those versions, a newer one only when the pins are refreshed on purpose (see "Upgrading Samba").
 
 ## Host requirements
 

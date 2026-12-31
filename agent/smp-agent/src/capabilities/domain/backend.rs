@@ -73,6 +73,11 @@ pub trait DomainBackend: Send {
     /// Time since this boot (a restart resets it; Fast Startup does not).
     fn uptime(&self) -> Option<Duration>;
 
+    /// When this boot began (unix seconds), the same for the whole boot whatever the clock does. None: unknown.
+    fn boot_time(&self) -> Option<u64> {
+        None
+    }
+
     fn unix_now(&self) -> u64 {
         SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
     }

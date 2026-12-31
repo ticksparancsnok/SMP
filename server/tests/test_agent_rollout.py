@@ -93,6 +93,15 @@ async def test_only_rollout_managers_change_it_and_managers_read(app, admin, ver
     await put(admin, False)
 
 
+async def test_a_deleted_pilot_room_does_not_block_saving(app, admin, version):
+    _, (kept, gone) = await make_building(f"Roll {next(_n)}", ["R1", "R2"])
+    assert (await put(admin, True, [kept, gone])).status_code == 200
+    assert (await admin.delete(f"/api/v1/rooms/{gone}")).status_code == 204
+    shown = (await admin.get(ROLLOUT)).json()
+    assert shown["pilot_room_ids"] == [str(kept)]
+    assert (await put(admin, False, shown["pilot_room_ids"])).status_code == 200
+
+
 async def test_a_building_manager_sees_only_their_buildings_computers(app, admin, version):
     b1, (r1,) = await make_building(f"Roll A {next(_n)}", ["A1"])
     b2, (r2,) = await make_building(f"Roll B {next(_n)}", ["B1"])

@@ -95,6 +95,27 @@ describe('SoftwareView package dialog', () => {
 })
 
 describe('SoftwareView unassign', () => {
+  it("a late upload of a closed dialog doesn't end up in the next one", async () => {
+    let finish!: (v: unknown) => void
+    api.uploadWithProgress.mockReturnValue(new Promise((res) => (finish = res)))
+    api.patch.mockResolvedValue({})
+    const wrapper = mount(SoftwareView, { global: { stubs: { Modal: { template: '<div><slot /></div>' }, RemotePicker: true } } })
+    await flushPromises()
+    await wrapper.findAll('button').find((b) => b.text() === t('software.new'))!.trigger('click')
+    const input = wrapper.find('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [new File(['abc'], 'other.exe')], configurable: true })
+    await input.trigger('change')
+    await wrapper.findAll('button').find((b) => b.text() === t('common.cancel'))!.trigger('click')
+    await wrapper.findAll('button').find((b) => b.text() === t('common.edit'))!.trigger('click')
+    finish({ id: 'u2', file_name: 'other.exe', kind: 'exe', size: 3 })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('other.exe')
+    await wrapper.find('form.stack').trigger('submit')
+    await flushPromises()
+    expect(api.patch.mock.calls.at(-1)![1]).not.toHaveProperty('upload_id')
+    wrapper.unmount()
+  })
+
   it('Undo brings back only its own row, also after another package was opened', async () => {
     const row = (id: string, package_id: string) => ({ id, package_id, target_type: 'device', target_id: id, target_name: `PC-${id}`, action: 'install' })
     api.get.mockImplementation((path: string) =>

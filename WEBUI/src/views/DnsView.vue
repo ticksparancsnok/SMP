@@ -96,9 +96,9 @@ async function loadStatus() {
   }
 }
 
-// The block page's default language (a DNS module setting, admins only). Saving it
+// The block page's default language (a DNS module setting: admins and school managers). Saving it
 // re-syncs the sinkhole; visitors can still switch the language on the page itself.
-const canSettings = can('core.settings.write')
+const canSettings = can('core.settings.write') || can('dns.settings.manage')
 const savingLanguage = ref(false)
 
 async function setBlockPageLanguage(language: 'hu' | 'en') {
@@ -195,11 +195,15 @@ function poll() {
     try {
       now = await api.get<DnsImportJob>(`/dns/blocklist/imports/${job.id}`)
     } catch (e) {
-      if (run === pollRun) importError.value = errorText(e)
+      if (run !== pollRun) return
+      importError.value = errorText(e)
+      // the server refused (the job is gone): over. No answer or a server that restarts: the job goes on, ask again.
+      if (!(e instanceof ApiError) || e.status >= 500) poller = window.setTimeout(tick, 2000)
       return
     }
     if (run !== pollRun) return
     importJob.value = now
+    importError.value = ''
     if (now.state === 'ready') {
       previewKind.value = 'new'
       await loadPreview()
@@ -215,7 +219,9 @@ function poll() {
   poller = window.setTimeout(tick, 400)
 }
 
+let previewLoads = 0
 async function loadPreview() {
+  const mine = ++previewLoads // only the last question's answer counts
   const job = importJob.value
   if (!job) return
   try {
@@ -224,10 +230,11 @@ async function loadPreview() {
       limit: previewLimit.value,
       offset: previewOffset.value,
     })
+    if (mine !== previewLoads) return
     previewRows.value = page.items
     previewTotal.value = page.total
   } catch (e) {
-    importError.value = errorText(e)
+    if (mine === previewLoads) importError.value = errorText(e)
   }
 }
 watch([previewLimit, previewOffset], loadPreview)

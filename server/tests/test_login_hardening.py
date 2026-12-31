@@ -6,6 +6,7 @@
 failed login, the cookie's name, the idle timeout, and usernames that differ only in case."""
 
 import asyncio
+import time
 import uuid
 from datetime import timedelta
 
@@ -21,15 +22,9 @@ from smp.core.db import utcnow
 from smp.core.models import AuthSession, Organization, User
 from smp.core.security import hash_password, verify_password
 from smp.core.throttle import name_digest, seed_throttle_from_audit
-from tests.conftest import ADMIN_PW, TEST_DB_URL, make_client
+from tests.conftest import ADMIN_PW, LOGIN_PENALTY_SECONDS, TEST_DB_URL, make_client
 from tests.test_scopes import MIG_DB, _alembic, _dsn, _sql
 from tests.test_xlsx import post_import, xlsx
-
-
-@pytest.fixture(autouse=True)
-def _fast_failures(monkeypatch):
-    """Failed logins answer after a fixed second; not needed here."""
-    monkeypatch.setattr("smp.core.api.auth.LOGIN_PENALTY_SECONDS", 0.0)
 
 
 def client_from(app, ip: str) -> httpx.AsyncClient:
@@ -42,6 +37,29 @@ async def login(c, username, password, **extra):
 
 async def failed_logins(admin) -> list[dict]:
     return (await admin.get("/api/v1/audit", params={"action": "core.auth.login_failed", "limit": 1000})).json()
+
+
+# --------------------------------------------------------------------------- the fixed time of a failed login
+
+
+async def test_every_failed_login_is_answered_after_the_same_fixed_time(app, org, monkeypatch):
+    """conftest.py sets the wait to 0 for the other tests: here it is the server's own again."""
+    assert LOGIN_PENALTY_SECONDS >= 1.0
+    for _ in range(5):  # lock one name, while failures are still free
+        async with client_from(app, "10.3.3.3") as c:
+            assert (await login(c, "locked-name", "wrong")).status_code == 401
+    monkeypatch.setattr("smp.core.api.auth.LOGIN_PENALTY_SECONDS", LOGIN_PENALTY_SECONDS)
+
+    async def timed(username: str, password: str) -> tuple[int, float]:
+        async with client_from(app, "10.4.4.4") as c:
+            start = time.perf_counter()
+            status = (await login(c, username, password)).status_code
+            return status, time.perf_counter() - start
+
+    # a wrong password, an unknown name, a locked one (all at once, so the test waits only once)
+    answers = await asyncio.gather(timed("admin", "wrong"), timed("nobody-here", "wrong"), timed("locked-name", "wrong"))
+    assert [status for status, _ in answers] == [401, 401, 429]
+    assert all(seconds >= LOGIN_PENALTY_SECONDS - 0.01 for _, seconds in answers), answers
 
 
 # --------------------------------------------------------------------------- parallel attempts

@@ -131,6 +131,17 @@ describe('FilesView', () => {
     ])
   })
 
+  it('says why a delete was refused, also after the list is loaded again', async () => {
+    vi.mocked(ask).mockResolvedValue(true)
+    api.del.mockRejectedValue(new ApiError(409, 'changed', 'files.conflict'))
+    const wrapper = await mountView()
+    for (const b of wrapper.findAll('button').filter((b) => b.text() === t('common.delete'))) {
+      await b.trigger('click')
+      await flushPromises()
+      expect(wrapper.find('.alert.err').exists()).toBe(true)
+    }
+  })
+
   it('moves a file into another folder', async () => {
     api.post.mockResolvedValue(undefined)
     const wrapper = await mountView()

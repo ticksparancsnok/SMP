@@ -143,6 +143,10 @@ async def test_a_token_only_works_while_its_creators_do(app, admin):
             await s.commit()
 
     assert await works(parent) and await works(child)
+    # A time limit also holds for what the token minted, or it could shed the limit by itself.
+    await set_db(update(ApiToken).where(ApiToken.name == "parent").values(expires_at=utcnow()))
+    assert not await works(parent) and not await works(child)
+    await set_db(update(ApiToken).where(ApiToken.name == "parent").values(expires_at=None))
     await set_db(update(User).where(User.username == "tok.owner").values(disabled=True))
     assert not await works(parent) and not await works(child)
     await set_db(update(User).where(User.username == "tok.owner").values(disabled=False))

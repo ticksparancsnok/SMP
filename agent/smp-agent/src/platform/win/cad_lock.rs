@@ -19,6 +19,9 @@
 
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
 use windows::core::{w, BSTR, PCWSTR};
 use windows::Win32::System::Com::{
@@ -170,9 +173,15 @@ fn feature_state() -> Feature {
 
 /// Enable or disable every predefined key in `KEYS`. Err: Keyboard Filter isn't there (yet).
 fn set_keys(enabled: bool) -> Result<(), String> {
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    let mine = LATEST.fetch_add(1, Ordering::SeqCst) + 1;
     with_wmi(r"ROOT\StandardCimv2\embedded", move |svc| {
         for key in KEYS {
             let object = get_object(svc, &format!("WEKF_PredefinedKey.Id=\"{key}\""))?;
+            // One that was given up on (WMI_TIMEOUT) and goes on now must not undo a newer one: a lock after the unlock.
+            if LATEST.load(Ordering::SeqCst) != mine {
+                return Err("overtaken by a newer change".into());
+            }
             // SAFETY: the object and the VARIANT are ours; the property name is a constant.
             unsafe {
                 object.Put(w!("Enabled"), 0, &VARIANT::from(enabled), 0).map_err(|e| e.to_string())?;
@@ -191,11 +200,16 @@ fn get_object(svc: &IWbemServices, path: &str) -> Result<IWbemClassObject, Strin
     object.ok_or_else(|| format!("{path}: not found"))
 }
 
+/// How long an answer from WMI is waited for. It can hang for good; the service must start and the helper must answer
+/// all the same (a thread stuck in WMI is left behind).
+const WMI_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Run `f` against a WMI namespace on a thread of its own (so its COM apartment is ours alone).
 fn with_wmi<T: Send + 'static>(namespace: &'static str, f: impl FnOnce(&IWbemServices) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    let (done, answer) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         // SAFETY: CoUninitialize follows a CoInitializeEx that succeeded, after every COM object is dropped.
-        unsafe {
+        let result = unsafe {
             let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             let result = (|| {
                 let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
@@ -210,8 +224,11 @@ fn with_wmi<T: Send + 'static>(namespace: &'static str, f: impl FnOnce(&IWbemSer
                 CoUninitialize();
             }
             result
-        }
-    })
-    .join()
-    .unwrap_or_else(|_| Err("WMI thread panicked".into()))
+        };
+        let _ = done.send(result);
+    });
+    answer.recv_timeout(WMI_TIMEOUT).unwrap_or_else(|e| Err(match e {
+        RecvTimeoutError::Timeout => format!("WMI didn't answer within {} s", WMI_TIMEOUT.as_secs()),
+        RecvTimeoutError::Disconnected => "WMI thread panicked".into(),
+    }))
 }

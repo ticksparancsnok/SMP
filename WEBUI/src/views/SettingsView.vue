@@ -36,13 +36,22 @@ function formSchema(m: Mod): JsonSchema {
   const { block_page_language: _lang, ...properties } = schema.properties ?? {}
   return { ...schema, properties }
 }
+/** The settings as the server last gave them (JSON per key): Save sends only what was changed here, so it doesn't undo
+ *  what someone else, or another page, changed meanwhile. */
+const loaded: Record<string, Record<string, string>> = {}
+const remember = (name: string, v: Record<string, unknown>) => {
+  loaded[name] = Object.fromEntries(Object.entries(v).map(([k, x]) => [k, JSON.stringify(x)]))
+  values[name] = v
+}
+const changed = (name: string) =>
+  Object.fromEntries(Object.entries(values[name] ?? {}).filter(([k, x]) => JSON.stringify(x) !== loaded[name]?.[k]))
 const values = reactive<Record<string, Record<string, unknown>>>({})
 const status = reactive<Record<string, { ok: boolean; text: string } | undefined>>({})
 
 onMounted(async () => {
   for (const m of withSettings.value) {
     try {
-      values[m.name] = await api.get<Record<string, unknown>>(`/modules/${m.name}/settings`)
+      remember(m.name, await api.get<Record<string, unknown>>(`/modules/${m.name}/settings`))
     } catch (e) {
       status[m.name] = { ok: false, text: errorText(e) }
     }
@@ -112,7 +121,7 @@ const directoryReload = ref(0)
 async function saveSettings(name: string) {
   status[name] = undefined
   try {
-    values[name] = await api.put<Record<string, unknown>>(`/modules/${name}/settings`, values[name])
+    remember(name, await api.put<Record<string, unknown>>(`/modules/${name}/settings`, changed(name)))
     saved()
     if (name === 'directory') directoryReload.value++
     if (name === 'tunnel') await loadGateway()

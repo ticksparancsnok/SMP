@@ -28,6 +28,9 @@ const canWrite = computed(() => canAnywhere('core.groups.write'))
 // longest new group name: the server's smp/core/group_names.py NAME_MAX (it fits a badge on a phone)
 const NAME_MAX = 32
 const orgWide = computed(() => can('core.groups.write'))
+/** The server's rule: school-wide writers, else only when every building of the group is one of the writer's. */
+const editable = (g: Group) =>
+  orgWide.value || (g.building_ids.length > 0 && g.building_ids.every((id) => canInBuilding('core.groups.write', id)))
 const buildings = shallowRef<Building[]>([])
 const buildingName = (id: string) => buildings.value.find((b) => b.id === id)?.name
 /** The buildings a group may be given: all for school-wide writers, else the manager's own. */
@@ -114,7 +117,11 @@ const teacherPage = useServerPage(
   { key: 'groups.teachers', resetOn: [teacherFilter], onError: errorText },
 )
 
-function openTeachers(g: Group) {
+async function openTeachers(row: Group) {
+  await load() // saving replaces the whole list: start from the teachers it has now, not when the page was opened
+  if (error.value) return
+  const g = groups.value.find((x) => x.id === row.id)
+  if (!g) return
   teachersOf.value = g
   teacherError.value = ''
   teacherFilter.value = ''
@@ -239,8 +246,8 @@ async function saveMembers() {
           <td class="actions">
             <div class="actions">
               <button class="ghost small" @click="openMembers(g)">{{ t('groups.members') }}</button>
-              <button v-if="canWrite" class="ghost small" @click="openTeachers(g)">{{ t('groups.teachers') }}</button>
-              <template v-if="canWrite">
+              <button v-if="editable(g)" class="ghost small" @click="openTeachers(g)">{{ t('groups.teachers') }}</button>
+              <template v-if="editable(g)">
                 <button class="ghost small" @click="openEdit(g)">{{ t('common.edit') }}</button>
                 <button class="danger small" @click="remove(g)">{{ t('common.delete') }}</button>
               </template>
@@ -333,7 +340,7 @@ async function saveMembers() {
       </div>
       <div class="check-list">
         <label v-for="u in memberPage.rows" :key="u.id" class="check" style="padding: 3px 0">
-          <input type="checkbox" :checked="selected.has(u.id)" :disabled="!canWrite || !membersLoaded" @change="toggle(u.id)" />
+          <input type="checkbox" :checked="selected.has(u.id)" :disabled="!editable(membersOf) || !membersLoaded" @change="toggle(u.id)" />
           {{ u.display_name || u.username }} <span class="muted small mono" style="white-space: nowrap">{{ u.username }}</span>
         </label>
         <p v-if="!memberPage.rows.length && !memberPage.loading" class="empty">{{ t('common.no_matches') }}</p>
@@ -342,7 +349,7 @@ async function saveMembers() {
       <div class="modal-foot">
         <span class="muted small" style="margin-right: auto">{{ t('groups.selected', { count: selected.size }) }}</span>
         <button class="ghost" @click="membersOf = null">{{ t('common.close') }}</button>
-        <button v-if="canWrite" :disabled="!membersLoaded" @click="saveMembers">{{ t('common.save') }}</button>
+        <button v-if="editable(membersOf)" :disabled="!membersLoaded" @click="saveMembers">{{ t('common.save') }}</button>
       </div>
     </div>
   </Modal>

@@ -14,7 +14,10 @@
 //!               0, never through cmd.exe: the admin's arguments reach the installer
 //!               as typed (`raw_arg`) and can't chain other commands. An installer that
 //!               shows a dialog anyway would wait for a click nobody can give: the
-//!               package's timeout stops it. Each run gets a temporary folder of its own
+//!               package's timeout stops it, with the processes it started (a job object).
+//!               An installer outlives a restart of the agent: which one runs is noted in the
+//!               registry (gone at the next boot), so the next start waits for it (for its first
+//!               process: which others it started is not known any more by then). Each run gets a temporary folder of its own
 //!               (TEMP, TMP and the working folder) that only SYSTEM and administrators can
 //!               write to: setup programs unpack there and load DLLs from there, and in
 //!               SYSTEM's usual C:\Windows\Temp users can create files. Later runs
@@ -22,6 +25,7 @@
 //!   restarting  shutdown.exe /r /t <seconds> /c <message>: Windows itself warns the
 //!               logged-on user with a countdown and the message.
 
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -29,12 +33,20 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, FILETIME, HANDLE, WAIT_TIMEOUT};
 use windows::Win32::System::ApplicationInstallationAndServicing::{
     MsiCloseHandle, MsiDatabaseOpenViewW, MsiOpenDatabaseW, MsiQueryProductStateW, MsiRecordGetStringW,
     MsiViewExecute, MsiViewFetch, INSTALLSTATE_DEFAULT, MSIDBOPEN_READONLY, MSIHANDLE,
 };
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+};
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
     REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_ANY,
@@ -89,6 +101,8 @@ impl Installer for WindowsInstaller {
         let temp = RunTemp::create()?;
         command.env("TEMP", &temp.0).env("TMP", &temp.0).current_dir(&temp.0);
         let mut child = command.spawn().with_context(|| format!("starting {program}"))?;
+        let job = Job::around(&child);
+        let _note = RunNote::write(&package.id, &child, timeout);
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = child.try_wait()? {
@@ -96,12 +110,19 @@ impl Installer for WindowsInstaller {
             }
             if Instant::now() > deadline {
                 log::warn!("software: {} ran longer than {} s; stopping it", package.label(), timeout.as_secs());
+                if let Some(job) = &job {
+                    job.terminate(); // a setup that only started another one, and what that started
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return Ok(None);
             }
             std::thread::sleep(Duration::from_millis(500));
         }
+    }
+
+    fn left_running(&self) -> Option<String> {
+        RunNote::left_running()
     }
 
     fn boot_time(&self) -> Option<u64> {
@@ -322,9 +343,152 @@ fn msi_property(msi: &Path, property: &str) -> Result<String> {
     }
 }
 
+/// The installer and every process it starts, so that a timeout can stop them all. Closing it stops nothing: an
+/// uninstaller that copies itself and carries on after its first process ended still finishes.
+struct Job(OwnedHandle);
+
+impl Job {
+    fn around(child: &std::process::Child) -> Option<Self> {
+        // SAFETY: an unnamed job with default security, ours alone; the child's handle is open.
+        let job = unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null()).map(|h| Self(OwnedHandle::from_raw_handle(h.0)));
+            // An installer may ask for a process outside its job: without this, starting that one would fail.
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            let size = size_of_val(&limits) as u32;
+            job.and_then(|job| {
+                SetInformationJobObject(job.handle(), JobObjectExtendedLimitInformation, (&raw const limits).cast(), size).map(|()| job)
+            })
+            .and_then(|job| AssignProcessToJobObject(job.handle(), HANDLE(child.as_raw_handle())).map(|()| job))
+        };
+        job.inspect_err(|e| log::warn!("software: a timeout would only stop the installer's first process: {e}")).ok()
+    }
+
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0.as_raw_handle())
+    }
+
+    fn terminate(&self) {
+        // SAFETY: a valid job handle.
+        if let Err(e) = unsafe { TerminateJobObject(self.handle(), 1) } {
+            log::warn!("software: couldn't stop everything the installer started: {e}");
+        }
+    }
+}
+
+fn uptime_ms() -> u64 {
+    // SAFETY: a plain query.
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+/// When a process started (100 ns units since 1601): with its id, that names it for good (ids are used again).
+fn started_at(process: HANDLE) -> Option<u64> {
+    let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    // SAFETY: a valid handle and out pointers of ours.
+    unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// The installer that runs now, as `<process id> <start> <deadline> <package id>` (the deadline in ms of uptime: a clock
+/// that is corrected must not end a healthy installer) in the volatile key of
+/// `platform::boot_time` (only SYSTEM and administrators write there). Taken out when the run is over; what an agent
+/// that stopped meanwhile left there tells the next one what to wait for.
+struct RunNote;
+
+impl RunNote {
+    const KEY: &'static str = r"SOFTWARE\SMP\Boot";
+    const VALUE: &'static str = "Installer";
+
+    fn write(package: &str, child: &std::process::Child, timeout: Duration) -> Self {
+        if super::boot_time().is_some() {
+            // (that made the key: made here, it would outlive the boot)
+            let start = started_at(HANDLE(child.as_raw_handle())).unwrap_or_default();
+            let note = format!("{} {start} {} {package}", child.id(), uptime_ms() + timeout.as_millis() as u64);
+            if let Err(e) = super::registry::set_string(HKEY_LOCAL_MACHINE, Self::KEY, Self::VALUE, &note) {
+                log::warn!("software: couldn't note the running installer: {e}");
+            }
+        }
+        Self
+    }
+
+    fn left_running() -> Option<String> {
+        let note = super::registry::get_string(HKEY_LOCAL_MACHINE, Self::KEY, Self::VALUE)?;
+        let running = Self::package_if_running(&note);
+        if running.is_none() {
+            super::registry::delete_value(HKEY_LOCAL_MACHINE, Self::KEY, Self::VALUE);
+        }
+        running
+    }
+
+    fn package_if_running(note: &str) -> Option<String> {
+        let mut parts = note.splitn(4, ' ');
+        let (pid, start, deadline) = (parts.next()?.parse().ok()?, parts.next()?.parse::<u64>().ok()?, parts.next()?.parse::<u64>().ok()?);
+        let package = parts.next()?.to_string();
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+        // SAFETY: a plain call; the handle is ours to close.
+        let process = unsafe { OpenProcess(access, false, pid).map(|h| OwnedHandle::from_raw_handle(h.0)) }.ok()?;
+        let handle = HANDLE(process.as_raw_handle());
+        // SAFETY: a valid process handle; 0 ms = just check.
+        if started_at(handle) != Some(start) || unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT {
+            return None; // over (another process has the id now, or it ended and somebody still holds it)
+        }
+        if uptime_ms() > deadline {
+            log::warn!("software: the installer of package {package} from before the agent's restart is past its timeout; stopping it");
+            // SAFETY: a valid handle with the right to end it.
+            let _ = unsafe { TerminateProcess(handle, 1) };
+            return None;
+        }
+        Some(package)
+    }
+}
+
+impl Drop for RunNote {
+    fn drop(&mut self) {
+        super::registry::delete_value(HKEY_LOCAL_MACHINE, Self::KEY, Self::VALUE);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sleeper(seconds: u32) -> std::process::Child {
+        Command::new("ping").args(["-n", &(seconds + 1).to_string(), "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap()
+    }
+
+    #[test]
+    fn a_timeout_stops_what_the_installer_started_too() {
+        // cmd starts ping and waits for it: killing cmd alone would leave ping running
+        let mut parent = Command::new("cmd").args(["/c", "ping -n 60 127.0.0.77"]).stdout(Stdio::null()).spawn().unwrap();
+        let job = Job::around(&parent).expect("a job");
+        let pings = || {
+            let list = Command::new("wmic").args(["process", "where", "name='ping.exe'", "get", "commandline"]).output();
+            let list = list.or_else(|_| Command::new("powershell").args(["-NoProfile", "-Command",
+                "(Get-CimInstance Win32_Process -Filter \"name='ping.exe'\").CommandLine"]).output()).unwrap();
+            String::from_utf8_lossy(&list.stdout).contains("127.0.0.77")
+        };
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(pings(), "the child runs");
+        job.terminate();
+        parent.wait().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!pings(), "the child was stopped too");
+    }
+
+    #[test]
+    fn an_installer_is_recognised_by_its_id_and_start() {
+        let mut child = sleeper(60);
+        let start = started_at(HANDLE(child.as_raw_handle())).unwrap();
+        let pid = child.id();
+        let note = |start: u64, deadline: u64| format!("{pid} {start} {deadline} pkg 1");
+        let later = uptime_ms() + 3_600_000;
+        assert_eq!(RunNote::package_if_running(&note(start, later)).as_deref(), Some("pkg 1"));
+        assert_eq!(RunNote::package_if_running(&note(start + 1, later)), None, "another process with the same id");
+        assert_eq!(RunNote::package_if_running("rubbish"), None);
+        assert_eq!(RunNote::package_if_running(&note(start, uptime_ms() - 1)), None, "past its timeout");
+        assert!(!child.wait().unwrap().success(), "and stopped");
+        assert_eq!(RunNote::package_if_running(&note(start, later)), None, "over");
+    }
 
     #[test]
     fn hklm_prefixes() {

@@ -28,3 +28,19 @@ it('Undo of one link does not bring back another whose delete still waits', asyn
   expect(vm.links.map((l) => l.id)).toEqual(['aaa', 'bbb'])
   wrapper.unmount()
 })
+
+it('a double click on Create makes one link', async () => {
+  api.get.mockResolvedValue([])
+  api.post.mockReset()
+  let made: (v: unknown) => void = () => {}
+  api.post.mockReturnValue(new Promise((resolve) => (made = resolve)))
+  const wrapper = mount(ShortlinksView)
+  await flushPromises()
+  const vm = wrapper.vm as unknown as { create(): Promise<void> }
+  vm.create()
+  vm.create()
+  made({})
+  await flushPromises()
+  expect(api.post).toHaveBeenCalledTimes(1)
+  wrapper.unmount()
+})

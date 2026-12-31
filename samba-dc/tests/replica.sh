@@ -10,23 +10,68 @@
 # and leaves nothing behind, the join itself, replication both ways, DNS and the firewalls, the
 # SYSVOL pull (the baseline GPOs, then a later change on the primary), a LAN PC logging on through
 # the replica while the primary is down, and that a two-DC backup is only restored with --rebuild.
-# Takes ten to twenty minutes (most of it waiting for Samba's first replication back to the primary).
+# Takes a few minutes.
 #
 #   samba-dc/tests/replica.sh     needs docker (and nf_tables on the host); leaves nothing behind
 #                                 but the image it builds
+#   samba-dc/tests/replica.sh PART   one part of it alone (--list names them; see "parts" in lib.sh)
+#
+# The waits are for periodic work: Samba's KCC and pull (5 minutes each by default; SMP sets neither), the
+# dc-status.json rewrite (5 minutes), and the SYSVOL stamp and pull (30 and 60 s). This run shortens those
+# intervals; every loop still does its work by itself. After the first replication the primary restarts as it
+# is shipped. SMP_DC_TEST_STOCK_TIMING=1 shortens nothing (CI on main; ten to twenty minutes).
 #
 # CI: .github/workflows/samba-dc.yml
 set -euo pipefail
 
 . "$(dirname "$0")/lib.sh"
+pick_part "primary refused join sysvol notify failover return backup" "$@"
 
-lan=10.231.77.0/24  # "the school LAN"
-dc1_ip=10.231.77.2  # the primary, dc
-dc2_ip=10.231.77.3  # the replica, dc2
-pc_ip=10.231.77.10  # a PC of the LAN
+net=${SMP_DC_TEST_LAN:-10.231.77}  # another one for parts run side by side
+lan=$net.0/24  # "the school LAN"
+dc1_ip=$net.2  # the primary, dc
+dc2_ip=$net.3  # the replica, dc2
+pc_ip=$net.10  # a PC of the LAN
 dc1=$run-dc
 dc2=$run-dc2
 pc=$run-pc
+
+stock=${SMP_DC_TEST_STOCK_TIMING:-}
+primary_opts=()  # extra docker run options of the primary
+replica_mounts=()  # ...and of the replica that joins
+
+# shorten_intervals: copies of some of the image's scripts with short intervals, mounted over them
+shorten_intervals() {
+    mkdir "$work/fast"
+    sed '/^ *echo "\tlog level = 1"$/a\
+    echo "\tkccsrv:periodic_startup_interval = 2"\
+    echo "\tkccsrv:periodic_interval = 4"\
+    echo "\tdreplsrv:periodic_startup_interval = 2"\
+    echo "\tdreplsrv:periodic_interval = 4"
+        s/^sleep 1$/sleep 0.2/' "$here/../entrypoint.sh" >"$work/fast/entrypoint.sh"
+    sed 's/^INTERVAL = 300 /INTERVAL = 10 /' "$here/../dc-status.py" >"$work/fast/dc-status.py"
+    sed 's/^STABLE_SECONDS = 30 /STABLE_SECONDS = 2 /; s/^PULL_SECONDS = 60$/PULL_SECONDS = 1/; s/^        time.sleep(5)$/        time.sleep(1)/' \
+        "$here/../sysvol_sync.py" >"$work/fast/sysvol_sync.py"
+    local f
+    for f in entrypoint.sh dc-status.py sysvol_sync.py; do  # a pattern that no longer matches must not pass
+        ! cmp -s "$here/../$f" "$work/fast/$f" || { echo "replica.sh: no interval to shorten in $f" >&2; exit 1; }
+    done
+    chmod 644 "$work"/fast/*
+    for f in entrypoint.sh dc-status.py sysvol_sync.py; do primary_opts+=(-v "$work/fast/$f:/smp/$f:ro"); done
+    # the replica's own files: the primary's become the shipped ones again (stock_primary_intervals)
+    mkdir "$work/fast2"
+    cp "$work/fast/entrypoint.sh" "$work/fast/sysvol_sync.py" "$work/fast2/"
+    for f in entrypoint.sh sysvol_sync.py; do replica_mounts+=(-v "$work/fast2/$f:/smp/$f:ro"); done
+}
+# stock_primary_intervals: the mounted copies become the shipped files again; takes effect on a restart
+stock_primary_intervals() {
+    cat "$here/../entrypoint.sh" >"$work/fast/entrypoint.sh"  # written in place: the mounts stay valid
+    cat "$here/../dc-status.py" >"$work/fast/dc-status.py"
+    cat "$here/../sysvol_sync.py" >"$work/fast/sysvol_sync.py"
+}
+kcc_interval() {  # the primary's kccsrv:periodic_interval as its smb.conf has it (nothing = Samba's default)
+    x1 testparm -s --parameter-name=kccsrv:periodic_interval 2>/dev/null || true
+}
 
 # The primary as docker-compose.yml (+ docker-compose.dc-lan.yml) runs it, with SMP_DC_PEERS naming
 # the replica. VOLS names its set of volumes.
@@ -39,7 +84,7 @@ start_primary() {  # start_primary VOLS [VAR=VALUE...]
         -v "$(volume "$vols-samba"):/var/lib/samba" -v "$(volume "$vols-share"):/dc-share" -v "$(volume "$vols-jobs"):/dc-jobs" \
         -v "$work/admin-password:/run/secrets/ad_admin_password:ro" \
         -e "SMP_AD_DOMAIN=$domain" -e "SMP_AD_NETBIOS=$netbios" -e "SMP_DC_IP=$dc1_ip" "${env_opts[@]}" \
-        "$image" >/dev/null
+        "${primary_opts[@]}" "$image" >/dev/null
 }
 
 # The replica as docker-compose.dc-replica.yml runs it: one volume, SMP_DC_LAN_ACCESS=on.
@@ -92,22 +137,144 @@ restore() {  # restore VOL [ARGS]: dc-restore into that volume, as docker-compos
         -v "$(volume "$vol"):/var/lib/samba" --entrypoint /smp/dc-restore "$image" "$@"
 }
 
-# ------------------------------------------------------------------ setup
+# A change made right after a pull reaches the primary long before its next periodic one (every 5 minutes):
+# it is the replica's change notification that brings it.
+check_notify() {
+    local edited
+    edited=$(date +%s)
+    x2 samba-tool user create erin 'Erin-Pass-1' >/dev/null
+    if until_ok 40 3 user_on "$dc1" erin; then
+        ok "from then on a change on the replica reaches the primary quickly ($(($(date +%s) - edited))s)"
+    else
+        bad "from then on a change on the replica reaches the primary quickly" "$(x1 samba-tool drs showrepl 2>&1)"
+    fi
+}
 
-build_image
-docker network create --label "$label" --subnet "$lan" "$run" >/dev/null
-ok "docker network $lan (the school LAN)"
-docker run -d --name "$pc" --label "$label" --network "$run" --ip "$pc_ip" --cap-drop ALL \
-    --entrypoint sleep "$image" infinity >/dev/null
-printf '[libdefaults]\n\tdefault_realm = %s\n\tdns_lookup_kdc = false\n[realms]\n\t%s = {\n\t\tkdc = %s\n\t}\n' \
-    "$realm" "$realm" "$dc2_ip" | on_pc sh -c 'cat > /tmp/krb5.conf'
+# ------------------------------------------------------------------ the test's own
 
+tls_files='/var/lib/samba/private/tls'
+
+# ------------------------------------------------------------------ what a part starts from
+
+# What the SMP server's directory sync would make, so that the baseline GPOs are made (and SYSVOL has
+# something to pull), and an account from before the join.
+make_objects() {
+for ou in "OU=Users,$smp_ou" "OU=Students,OU=Users,$smp_ou" "OU=Guests,OU=Users,$smp_ou" "OU=Staff,OU=Users,$smp_ou" \
+    "OU=Computers,$smp_ou" "OU=Roles,$smp_ou"; do
+    printf 'dn: %s\nobjectClass: organizationalUnit\n\n' "$ou"
+done | x1 ldbadd -H /var/lib/samba/private/sam.ldb >/dev/null
+for g in SMP-Admins SMP-UnitManagers; do x1 samba-tool group add "$g" --groupou="OU=Roles,OU=SMP" >/dev/null; done
+x1 samba-tool user create alice 'Alice-Pass-1' >/dev/null
+}
+gpos() { [ "$(docker exec "$1" samba-tool gpo listall 2>/dev/null | grep -c 'SMP Baseline - ')" = 4 ]; }
+
+same_stamp() { local s; s=$(stamp_of "$dc1") && [ -n "$s" ] && [ "$(stamp_of "$dc2")" = "$s" ]; }
+start_replica() {
+replica_args dc2 "$work/admin-password"
+docker run -d --name "$dc2" "${replica_opts[@]}" "${replica_mounts[@]}" "$image" >/dev/null
+wait_healthy "$dc2" 200 || exit 1
+}
+save_primary() {  # save_primary PREFIX: the primary's volume, stopped
+    docker stop -t 30 "$dc1" >/dev/null
+    save_volume "$1.tar.gz" "$run-dc1-samba"
+}
+
+# joined: a primary and a replica that replicate both ways, with alice, bob and carol, without the OUs and the
+# baseline GPOs: for the parts that look at neither them nor SYSVOL
+joined() {  # joined [no-wait]: without waiting for the replication (the part backup: its accounts are all made on the primary)
+    start_primary dc1 SMP_DC_PEERS="$dc2_ip"
+    wait_healthy "$dc1" 120 || exit 1
+    x1 samba-tool user create alice 'Alice-Pass-1' >/dev/null
+    start_replica
+    if [ -n "${1:-}" ]; then
+        x1 samba-tool user create carol 'Carol-Pass-1' >/dev/null
+        return 0
+    fi
+    x1 samba-tool user create bob 'Bob-Pass-1' >/dev/null
+    x2 samba-tool user create carol 'Carol-Pass-1' >/dev/null
+    if ! { until_ok 100 3 user_on "$dc2" bob && until_ok 260 3 user_on "$dc1" carol; }; then
+        bad "the controllers replicate" "$(docker logs "$dc2" 2>&1)"
+        exit 1
+    fi
+}
+
+# need_state primary|pair: "primary" is the provisioned primary with its OUs, baseline GPOs and alice, no
+# replica yet; "pair" is both controllers joined and replicated, with bob and carol, and the same SYSVOL
+# Without a folder to keep states in ($keep empty) nothing is saved: the part goes on with the controllers made here.
+keep=${SMP_TEST_DOMAIN_DIR:-}
+need_state() {
+    [ -z "$keep" ] || ! have_state "$1" || return 0
+    if [ "$1" = primary ]; then
+        start_primary dc1 SMP_DC_PEERS="$dc2_ip"
+        wait_healthy "$dc1" 120 || exit 1
+        make_objects
+        # everything the policy tool waits for is there: it is run now, not at its loop's next turn (30 s)
+        until_ok 40 3 x1 python3 -I /smp/gpo.py settle "$domain" || true
+        if ! { until_ok 100 3 gpos "$dc1" && until_ok 40 3 log_has "$dc1" "stamp written"; }; then
+            bad "the state has its baseline GPOs" "$(docker logs "$dc1" 2>&1)"
+            exit 1
+        fi
+        [ -n "$keep" ] || return 0
+        save_primary samba
+    else
+        need_state primary
+        from_primary
+        [ -z "$keep" ] || have_state pair || true  # state_dir is the pair's again
+        start_replica
+        x1 samba-tool user create bob 'Bob-Pass-1' >/dev/null
+        x2 samba-tool user create carol 'Carol-Pass-1' >/dev/null
+        until_ok 40 3 x1 python3 -I /smp/gpo.py settle "$domain" || true
+        if ! { until_ok 100 3 user_on "$dc2" bob && until_ok 260 3 user_on "$dc1" carol && until_ok 80 3 same_stamp; }; then
+            bad "the state's controllers replicate" "$(docker logs "$dc2" 2>&1)"
+            exit 1
+        fi
+        [ -n "$keep" ] || return 0
+        docker stop -t 30 "$dc2" >/dev/null
+        save_volume dc2.tar.gz "$run-dc2"
+        save_primary dc1
+    fi
+    state_done
+    # what made the state goes away: the part starts from the copy, as it would from a cached one
+    docker rm -fv "$dc1" >/dev/null
+    docker rm -fv "$dc2" >/dev/null 2>&1 || true
+    docker volume rm "$run-dc1-samba" "$run-dc1-share" "$run-dc1-jobs" >/dev/null
+    docker volume rm "$run-dc2" >/dev/null 2>&1 || true
+}
+# from_primary: the primary of the state "primary", running
+from_primary() {
+    [ -n "$keep" ] || return 0  # it is running
+    have_state primary || { echo "replica.sh: no state 'primary'" >&2; exit 1; }
+    load_volume samba.tar.gz dc1-samba
+    start_primary dc1 SMP_DC_PEERS="$dc2_ip"
+    wait_healthy "$dc1" 120 || exit 1
+}
+# from_pair [replica]: both controllers' volumes of the state "pair" and the primary running, with "replica"
+# the replica as well. The primary runs as shipped, as after its restart in a whole run.
+from_pair() {
+    if [ -z "$keep" ]; then  # both are running
+        [ "${1:-}" = replica ] || docker rm -f "$dc2" >/dev/null
+        [ -n "$stock" ] || stock_primary_intervals  # from its next start on (the part return stops and starts it)
+        return 0
+    fi
+    have_state pair || { echo "replica.sh: no state 'pair'" >&2; exit 1; }
+    [ -n "$stock" ] || stock_primary_intervals
+    load_volume dc1.tar.gz dc1-samba
+    load_volume dc2.tar.gz dc2
+    start_primary dc1 SMP_DC_PEERS="$dc2_ip"
+    wait_healthy "$dc1" 120 || exit 1
+    [ "${1:-}" != replica ] || start_replica
+}
+tls_of() {  # tls_of CONTAINER: the digests of its certificates and keys
+    docker exec "$1" sh -c "cd $tls_files && sha256sum ca.pem cert.pem key.pem smp-ca.key"
+}
+
+part_primary() {
 # ------------------------------------------------------------------ the primary
 
 section "the primary, with SMP_DC_PEERS naming the replica"
-start_primary dc1 SMP_DC_PEERS=$dc2_ip
+start_primary dc1 SMP_DC_PEERS="$dc2_ip"
 wait_healthy "$dc1" 120 || exit 1
-tls_files='/var/lib/samba/private/tls'
+[ -n "$stock" ] || [ "$(kcc_interval)" = 4 ] || { bad "the test's short intervals are in the primary's smb.conf" "got: $(kcc_interval)"; exit 1; }
 dc1_tls_before=$(x1 sh -c "cd $tls_files && sha256sum ca.pem cert.pem key.pem smp-ca.key")
 fw=$(x1 nft list table inet smp_dc 2>&1)
 expect_contains "firewall: the replica may reach every port" "$fw" "set dc_peers" "$dc2_ip" "ip saddr @dc_peers accept"
@@ -117,20 +284,16 @@ expect_fails "...but a PC of the LAN may not (SMP_DC_LAN_ACCESS=off)" "" \
 
 # What the SMP server's directory sync would make, so that the baseline GPOs are made (and SYSVOL
 # has something to pull), and an account from before the join.
-for ou in "OU=Users,$smp_ou" "OU=Students,OU=Users,$smp_ou" "OU=Guests,OU=Users,$smp_ou" "OU=Staff,OU=Users,$smp_ou" \
-    "OU=Computers,$smp_ou" "OU=Roles,$smp_ou"; do
-    x1 samba-tool ou create "$ou" >/dev/null
-done
-for g in SMP-Admins SMP-UnitManagers; do x1 samba-tool group add "$g" --groupou="OU=Roles,OU=SMP" >/dev/null; done
-x1 samba-tool user create alice 'Alice-Pass-1' >/dev/null
-gpos() { [ "$(docker exec "$1" samba-tool gpo listall 2>/dev/null | grep -c 'SMP Baseline - ')" = 4 ]; }
+make_objects
 if until_ok 100 3 gpos "$dc1"; then ok "the primary makes the baseline GPOs"; else bad "the primary makes the baseline GPOs" "$(docker logs "$dc1" 2>&1)"; fi
 if until_ok 40 3 log_has "$dc1" "stamp written"; then
     ok "the primary stamps SYSVOL (SMP_DC_PEERS is set)"
 else
     bad "the primary stamps SYSVOL (SMP_DC_PEERS is set)" "$(docker logs "$dc1" 2>&1)"
 fi
+}
 
+part_refused() {
 # ------------------------------------------------------------------ joins that must fail
 
 section "a replica that must not join"
@@ -143,13 +306,13 @@ refused_replica "a wrong Administrator password" "joining the domain failed" wro
 expect_eq "...nothing is kept in its volume (the next start tries again)" \
     "$(docker run --rm --label "$label" -v "$run-wrongpw:/v" --entrypoint sh "$image" -c 'ls /v/private 2>/dev/null | wc -l')" 0
 expect_fails "...and the primary has no dc2" "" x1 samba-tool computer show dc2
+}
 
+part_join() {
 # ------------------------------------------------------------------ the join
 
 section "the replica joins"
-replica_args dc2 "$work/admin-password"
-docker run -d --name "$dc2" "${replica_opts[@]}" "$image" >/dev/null
-wait_healthy "$dc2" 200 || exit 1
+start_replica
 log=$(docker logs "$dc2" 2>&1)
 expect_contains "it joins (no domain of its own)" "$log" "joined $realm as dc2 (replica)"
 expect_lacks "...it does not provision, nor make what SMP owns" "$log" "provisioning" "smp-sync is ready" "password policy:"
@@ -191,7 +354,7 @@ section "replication"
 x1 samba-tool user create bob 'Bob-Pass-1' >/dev/null
 expect_user "an account made on the primary reaches the replica" "$dc2" bob
 # The other way only starts with the primary's first pull from the new controller: Samba's
-# periodic replication, 5 to 10 minutes after the join (checked after SYSVOL, below). Until then
+# periodic replication, at its defaults 5 to 10 minutes after the join (checked after SYSVOL, below). Until then
 # showrepl on the primary already says "was successful" (at NTTIME(0)), so the data is what counts.
 joined=$(date +%s)
 x2 samba-tool user create carol 'Carol-Pass-1' >/dev/null
@@ -205,7 +368,9 @@ expect_contains "firewall on the replica: the primary (SMP_DC_PRIMARY_IP) may re
     "set dc_peers" "$dc1_ip" "ip saddr @dc_peers accept"
 expect_lacks "...no tunnel rule (a replica has no tunnel)" "$fw" "10.77.0.0/16"
 expect_contains "...the LAN may reach it (SMP_DC_LAN_ACCESS=on)" "$(sed -n '/@dc_peers accept/,$p' <<<"$fw")" "accept"
+}
 
+part_sysvol() {
 # ------------------------------------------------------------------ SYSVOL
 
 section "SYSVOL"
@@ -216,7 +381,9 @@ else
 fi
 # The primary stamps again when its SYSVOL changes (its GPOs are still being made and linked), and the
 # replica pulls every 60 s: wait until it has caught up with the latest stamp.
-same_stamp() { local s; s=$(stamp_of "$dc1") && [ -n "$s" ] && [ "$(stamp_of "$dc2")" = "$s" ]; }
+# The group policy tool stamps after its own changes: finish those first, so that nothing but the primary's
+# stamp loop can bring the logon script written below to the replica.
+until_ok 40 3 x1 python3 -I /smp/gpo.py settle "$domain" || true
 until_ok 60 3 same_stamp || true
 expect_eq "...it applied the primary's stamp" "$(stamp_of "$dc2")" "$(stamp_of "$dc1")"
 expect_eq "...and its SYSVOL is the primary's" "$(sysvol_digest "$dc2")" "$(sysvol_digest "$dc1")"
@@ -230,9 +397,13 @@ if until_ok 100 3 script_arrived; then
 else
     bad "a logon script added on the primary reaches the replica" "$(docker logs "$dc2" 2>&1 | grep -i sysvol)"
 fi
+}
 
+part_back() {
 section "replication from the replica to the primary"
-if until_ok 260 3 user_on "$dc1" carol; then  # 13 minutes: measured 5 to 10
+first_tries=60  # 3 minutes with the short intervals: the KCC and the pull run every 4 s
+[ -z "$stock" ] || first_tries=260  # 13 minutes: measured 5 to 10
+if until_ok "$first_tries" 3 user_on "$dc1" carol; then
     ok "an account made on the replica reaches the primary ($(($(date +%s) - joined))s after the join)"
 else
     bad "an account made on the replica reaches the primary" "$(x1 samba-tool drs showrepl 2>&1)"
@@ -245,18 +416,11 @@ expect_eq "...no failures" "$(grep -E '[1-9][0-9]* consecutive failure' <<<"$rep
 repl=$(x2 samba-tool drs showrepl 2>&1)
 expect_contains "drs showrepl on dc2: inbound replication from dc" "$repl" "DC via RPC" "was successful"
 expect_eq "...no failures" "$(grep -E '[1-9][0-9]* consecutive failure' <<<"$repl" || true)" ""
-edited=$(date +%s)
-x2 samba-tool user create erin 'Erin-Pass-1' >/dev/null
-if until_ok 40 3 user_on "$dc1" erin; then
-    ok "from then on a change on the replica reaches the primary quickly ($(($(date +%s) - edited))s)"
-else
-    bad "from then on a change on the replica reaches the primary quickly" "$(x1 samba-tool drs showrepl 2>&1)"
-fi
-
+[ -z "$stock" ] || check_notify  # the primary has just pulled
 # ------------------------------------------------------------------ the status file
 
 section "the primary's status file (the SMP server's domain controllers panel)"
-# dc-status.py rewrites it every 5 minutes, so wait for the first write after the replication above.
+# dc-status.py rewrites it every 5 minutes (10 s with the short intervals), so wait for the first write after the replication above.
 repl_problems() {  # prints what is wrong with the primary's /dc-share/dc-status.json (nothing = good)
     x1 python3 -I -c 'import json, sys
 d = json.load(open("/dc-share/dc-status.json"))
@@ -280,7 +444,41 @@ else
     bad "dc-status.json lists both DCs, and replication with dc2 has no failures" \
         "$(repl_problems 2>&1)"$'\n'"$(x1 cat /dc-share/dc-status.json 2>&1)"
 fi
+}
 
+pulled_since() {  # pulled_since TIME: the primary has pulled every part of the directory from the replica since then
+    x1 samba-tool drs showrepl --json | python3 -c '
+import datetime, json, sys
+times = [r["last attempt time"].removesuffix(" UTC") for r in json.load(sys.stdin)["repsFrom"]]
+at = [datetime.datetime.strptime(t, "%a %b %d %H:%M:%S %Y").replace(tzinfo=datetime.UTC).timestamp() for t in times]
+sys.exit(not at or min(at) < float(sys.argv[1]))' "$1"
+}
+part_notify() {
+# ------------------------------------------------------------------ the primary as shipped
+
+section "after the first replication"
+if [ -z "$stock" ]; then
+    stock_primary_intervals
+    # ...but its first pull comes 2 s after its start instead of 15: only the next one, 5 minutes later, matters here
+    sed -i '/^ *echo "\tlog level = 1"$/a\
+    echo "\tdreplsrv:periodic_startup_interval = 2"' "$work/fast/entrypoint.sh"
+    docker stop -t 30 "$dc1" >/dev/null
+    restarted=$(($(date +%s) + 1))  # (whole seconds: a pull before the stop must not count)
+    sleep 1
+    docker start "$dc1" >/dev/null
+    wait_healthy "$dc1" 60 || exit 1
+    expect_eq "the primary runs with the shipped intervals again" "$(kcc_interval)" ""
+fi
+if [ -z "$stock" ]; then
+    # the restarted primary pulls 2 s after it starts, then every 5 minutes: change something after that pull
+    if ! until_ok 40 3 pulled_since "$restarted"; then
+        bad "the restarted primary pulls once" "$(x1 samba-tool drs showrepl 2>&1)"
+    fi
+    check_notify
+fi
+}
+
+part_failover() {
 # ------------------------------------------------------------------ failover
 
 section "the primary is down: a LAN PC logs on through the replica"
@@ -292,19 +490,23 @@ expect_contains "DNS: the SRV records" "$(on_pc host -t SRV "_ldap._tcp.$domain"
 expect_ok "Kerberos: kinit alice" on_pc sh -c "printf '%s\n' 'Alice-Pass-1' | kinit alice@$realm >/dev/null"
 expect_contains "SMB: the GPOs in sysvol, with Kerberos" \
     "$(on_pc smbclient "//dc2.$domain/sysvol" --use-kerberos=required -I "$dc2_ip" -c "ls $domain/Policies/*" 2>&1)" "{"
-x2 samba-tool user create dave 'Dave-Pass-1' >/dev/null
 if until_ok 60 3 log_has "$dc2" "SYSVOL stays as it is" "$down_since"; then
     ok "the replica keeps its SYSVOL while the primary is gone"
 else
     bad "the replica keeps its SYSVOL while the primary is gone" "$(docker logs "$dc2" 2>&1 | grep -i sysvol)"
 fi
 expect_eq "...unchanged" "$(stamp_of "$dc2")" "$(docker run --rm --label "$label" -v "$run-dc1-samba:/v:ro" --entrypoint cat "$image" "/v/sysvol/$domain/smp-sysvol.stamp")"
+}
 
+part_return() {  # (the primary is stopped)
 section "the primary returns"
+x2 samba-tool user create dave 'Dave-Pass-1' >/dev/null
 docker start "$dc1" >/dev/null
 wait_healthy "$dc1" 60 || true
 expect_user "the account made on the replica meanwhile reaches the primary" "$dc1" dave
+}
 
+part_restart() {
 section "the replica restarts"
 restarted=$(date +%s)
 docker restart -t 30 "$dc2" >/dev/null
@@ -313,12 +515,17 @@ expect_contains "it keeps its LDAPS certificate (a second start does not reissue
     "$(docker logs --since "$restarted" "$dc2" 2>&1)" "LDAPS certificate for dc2.$domain: unchanged"
 expect_eq "...and the files are the same" \
     "$(x2 sh -c "cd $tls_files && sha256sum ca.pem cert.pem key.pem smp-ca.key")" "$tls2_before"
+}
 
+part_backup() {
 # ------------------------------------------------------------------ backup and restore
 
 section "backup and restore with two controllers"
 if x1 /smp/dc-backup >"$work/dc.tar.bz2" 2>"$work/backup.log"; then ok "dc-backup on the primary"; else bad "dc-backup on the primary" "$(cat "$work/backup.log")"; fi
 docker rm -f "$dc1" "$dc2" >/dev/null
+volume rebuilt-samba >/dev/null  # made here: the restore below runs beside the checks that follow, on a volume of its own
+restore rebuilt-samba --rebuild <"$work/dc.tar.bz2" >"$work/rebuild.log" 2>&1 &
+rebuild=$!
 expect_fails "the replica's volume can't be started as the primary" "holds the domain controller 'dc2'" \
     docker run --rm --label "$label" --cap-drop ALL -v "$run-dc2:/var/lib/samba" \
     -e SMP_DC_DRY_RUN=1 -e "SMP_AD_DOMAIN=$domain" -e "SMP_AD_NETBIOS=$netbios" -e "SMP_DC_IP=$dc1_ip" "$image"
@@ -330,10 +537,10 @@ expect_fails "dc-restore --check says so too, before anything is stopped" "the d
     restore dc1-samba --check <"$work/dc.tar.bz2"
 expect_fails "...for the backup's domain as well" "the backup's domain knows 2 domain controllers" \
     restore empty --check <"$work/dc.tar.bz2"
-if out=$(restore rebuilt-samba --rebuild <"$work/dc.tar.bz2" 2>&1); then
+if wait "$rebuild"; then
     ok "dc-restore --rebuild into an empty volume (every controller lost)"
 else
-    bad "dc-restore --rebuild into an empty volume (every controller lost)" "$out"
+    bad "dc-restore --rebuild into an empty volume (every controller lost)" "$(cat "$work/rebuild.log")"
 fi
 start_primary rebuilt
 if wait_healthy "$dc1" 120; then
@@ -346,5 +553,76 @@ if wait_healthy "$dc1" 120; then
     done
 fi
 docker rm -f "$dc1" >/dev/null
+}
+
+# ------------------------------------------------------------------ parts
+
+case $part in
+    "") build_image ;;
+    primary) build_image ;;
+    *) in_setup=1; build_image; in_setup="" ;;
+esac
+[ "$part" = "" ] || [ "$part" = primary ] || in_setup=1
+docker network create --label "$label" --subnet "$lan" "$run" >/dev/null
+ok "docker network $lan (the school LAN)"
+docker run -d --name "$pc" --label "$label" --network "$run" --ip "$pc_ip" --cap-drop ALL \
+    --entrypoint sleep "$image" infinity >/dev/null
+printf '[libdefaults]\n\tdefault_realm = %s\n\tdns_lookup_kdc = false\n[realms]\n\t%s = {\n\t\tkdc = %s\n\t}\n' \
+    "$realm" "$realm" "$dc2_ip" | on_pc sh -c 'cat > /tmp/krb5.conf'
+[ -n "$stock" ] || shorten_intervals
+# "primary" runs on to the end without one
+case $part in
+    refused | join | sysvol) need_state primary ;;
+    failover) need_state pair ;;
+    notify | return) if [ -n "$keep" ]; then need_state pair; else joined; fi ;;
+    backup) if [ -n "$keep" ]; then need_state pair; else joined no-wait; fi ;;
+esac
+in_setup=""
+
+case $part in
+    "")
+        part_primary
+        part_refused
+        part_join
+        part_sysvol
+        part_back
+        part_notify
+        part_failover
+        part_return
+        part_restart
+        part_backup
+        ;;
+    primary) part_primary ;;
+    refused)
+        in_setup=1; from_primary; in_setup=""
+        part_refused
+        ;;
+    join)
+        in_setup=1; from_primary; dc1_tls_before=$(tls_of "$dc1"); in_setup=""
+        part_join
+        part_back
+        part_restart
+        ;;
+    sysvol)
+        in_setup=1; from_primary; start_replica; in_setup=""
+        part_sysvol
+        ;;
+    notify)
+        in_setup=1; from_pair replica; in_setup=""
+        part_notify
+        ;;
+    failover)
+        in_setup=1; from_pair replica; in_setup=""
+        part_failover
+        ;;
+    return)
+        in_setup=1; from_pair replica; docker stop -t 30 "$dc1" >/dev/null; in_setup=""
+        part_return
+        ;;
+    backup)
+        in_setup=1; from_pair; x1 samba-tool user create dave 'Dave-Pass-1' >/dev/null; in_setup=""
+        part_backup
+        ;;
+esac
 
 finish

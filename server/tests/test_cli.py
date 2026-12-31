@@ -55,7 +55,7 @@ def test_preflight_reports_a_broken_external_dc(org):
     assert smp("preflight", "--fail-delay", "0", SMP_DC_MODE="samba", SMP_EXT_DC_URL="http://x").returncode == 0
 
 
-async def test_bootstrap_with_otp_then_status(app, org):
+async def test_before_bootstrap(app, org):
     await _empty_tables()  # the school this test makes is the only one
     before = smp("status")
     assert before.returncode == 0 and kv(before.stdout)["bootstrapped"] == "no"
@@ -64,7 +64,11 @@ async def test_bootstrap_with_otp_then_status(app, org):
 
     r = smp("bootstrap", "--otp", "--org-name", "X", "--admin-username", "igazgato", SMP_DEFAULT_ORG="Not A Slug")
     assert r.returncode != 0 and "SMP_DEFAULT_ORG" in r.stderr
+    assert kv(smp("status").stdout)["bootstrapped"] == "no"
 
+
+async def test_bootstrap_with_otp_then_status(app, org):
+    await _empty_tables()  # the school this test makes is the only one
     r = smp("bootstrap", "--otp", "--machine", "--org-name", "Teszt Gimnázium és Kollégium", "--admin-username", "igazgato",
             SMP_DEFAULT_ORG="cli-school")
     assert r.returncode == 0, r.stderr
@@ -257,12 +261,15 @@ async def test_reencrypt_otps_moves_stored_passwords_to_the_new_key(org):
     assert {a.actor_name for a in runs} == {"cli"} and {a.org_id for a in runs} == {org.id}
 
 
-async def test_modules_runs_the_toggle_checks(org):
-    """`smp modules --enable dns` refuses like the web route while the school's sinkhole doesn't answer."""
+async def test_modules_refuses_what_cannot_be_switched_on(org):
     domain = smp("modules", "--enable", "domain")  # no domain controller here: the module's own check refuses
     assert domain.returncode != 0 and "domain controller" in domain.stderr
+    assert smp("modules", "--enable", "nosuch").returncode != 0
+
+
+async def test_modules_runs_the_toggle_checks(org):
+    """`smp modules --enable dns` refuses like the web route while the school's sinkhole doesn't answer."""
     assert smp("modules", "--disable", "dns").returncode == 0
     on = smp("modules", "--enable", "dns")
     assert on.returncode != 0 and "sinkhole" in on.stderr
     assert "dns=off" in smp("modules").stdout
-    assert smp("modules", "--enable", "nosuch").returncode != 0

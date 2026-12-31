@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coredns/coredns/plugin"
 	"github.com/miekg/dns"
 )
 
@@ -768,6 +769,39 @@ func TestAnAliasOfABlockedNameIsBlocked(t *testing.T) {
 	// A name the school allowed itself keeps its real answer.
 	if m := ask(t, s, "www.allowed.example."); len(m.Answer) != 2 {
 		t.Errorf("an allowlisted alias: %v, want the upstream's answer", m)
+	}
+}
+
+// The default installation: no upstreams set, the Corefile's forward answers.
+func TestAnAliasFromTheNextPluginIsBlocked(t *testing.T) {
+	s := &SchoolFilter{blocklist: NewBlocklist(), sinkhole: net.ParseIP("10.0.0.9")}
+	if err := s.blocklist.apply(blocklistFile{
+		Entries:   []Entry{{Domain: "blocked.example", IncludeSubdomains: true, AddedBy: "admin", AddedAt: "2026-11-22T00:00:00Z"}},
+		Allowlist: []Entry{{Domain: "allowed.example", IncludeSubdomains: true, AddedBy: "admin", AddedAt: "2026-11-22T00:00:00Z"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	next := func(target string) plugin.Handler {
+		return plugin.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
+			m := new(dns.Msg)
+			m.SetReply(r)
+			m.Answer = []dns.RR{
+				&dns.CNAME{Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 60}, Target: target},
+				&dns.A{Hdr: dns.RR_Header{Name: target, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("10.0.0.7")},
+			}
+			return dns.RcodeSuccess, w.WriteMsg(m)
+		})
+	}
+	s.Next = next("cdn.blocked.example.")
+	if m := ask(t, s, "mirror.example."); len(m.Answer) != 1 || !m.Answer[0].(*dns.A).A.Equal(net.ParseIP("10.0.0.9")) {
+		t.Errorf("an alias of a blocked name: %v, want the sinkhole", m)
+	}
+	if m := ask(t, s, "www.allowed.example."); len(m.Answer) != 2 {
+		t.Errorf("an allowlisted alias: %v, want the real answer", m)
+	}
+	s.Next = next("cdn.fine.example.")
+	if m := ask(t, s, "mirror.example."); len(m.Answer) != 2 {
+		t.Errorf("an alias of a name that isn't blocked: %v, want the real answer", m)
 	}
 }
 

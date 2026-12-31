@@ -75,6 +75,14 @@ if [ -s "$crt" ] && [ -s "$key" ]; then
     exit 0
 fi
 
+# Half a pair: a certificate being copied here, or one of the two misnamed. Making a new pair would overwrite it.
+if [ -s "$crt" ] || [ -s "$key" ]; then
+    if [ -s "$crt" ]; then have=fullchain.pem lacks=privkey.pem; else have=privkey.pem lacks=fullchain.pem; fi
+    echo "smp: ERROR: nginx/certs/ has $have but no $lacks (or it is empty). Put the matching $lacks next to it, or" \
+        "delete $have too to get a new self-signed certificate, then restart nginx." >&2
+    exit 1
+fi
+
 san=""
 for n in $names; do
     case $n in
@@ -84,11 +92,14 @@ for n in $names; do
 done
 first=${names%% *}
 if ! err=$(openssl req -x509 -newkey rsa:2048 -nodes -days 825 -subj "/CN=$first/O=SMP self-signed" \
-    -addext "subjectAltName=${san#,}" -keyout "$key" -out "$crt" 2>&1); then
+    -addext "subjectAltName=${san#,}" -keyout "$key.new" -out "$crt.new" 2>&1); then
+    rm -f "$key.new" "$crt.new"
     echo "smp: could not create the self-signed certificate for: $names" >&2
     echo "$err" >&2
     exit 1
 fi
-chmod 600 "$key"
+chmod 600 "$key.new"
+mv -f "$key.new" "$key"
+mv -f "$crt.new" "$crt"
 printf '%s' "$names" > "$marker"
 echo "smp: created a self-signed certificate for: $names"

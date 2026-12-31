@@ -8,15 +8,21 @@ on:
     branches: [main]
     paths:
       - agent/**
+      - .github/actions/cached-image/**
+      - .github/actions/docker-in-memory/**
       - Version.toml  # build.rs reads [agent] version from it
       - tools/fetch-wintun.sh
       - .github/workflows/agent.yml
   pull_request:
     paths:
       - agent/**
+      - .github/actions/cached-image/**
+      - .github/actions/docker-in-memory/**
       - Version.toml
       - tools/fetch-wintun.sh
       - .github/workflows/agent.yml
+  schedule:  # builds the image afresh, and keeps the cached one from being dropped
+    - cron: "51 3 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -28,16 +34,26 @@ concurrency:  # a newer push to the same branch or PR cancels the run still goin
 
 jobs:
   agent:
-    name: cargo test + clippy
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      CARGO_TERM_COLOR: always
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {id: test, target: linux, name: cargo test, command: test --locked}
+          - {id: linux, target: linux, name: "clippy (Linux, with the tests)", command: clippy --locked --all-targets -- -D warnings}
+          - {id: windows, name: clippy (Windows), command: clippy --locked --target x86_64-pc-windows-gnu -- -D warnings}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: ./.github/actions/docker-in-memory
 
-      - name: Build image (agent/Dockerfile.build)
-        run: docker build -t smp-agent-build -f agent/Dockerfile.build agent
+      - uses: ./.github/actions/cached-image
+        with:
+          tag: smp-agent-build${{ matrix.target && '-linux' }}
+          context: agent
+          file: agent/Dockerfile.build
+          target: ${{ matrix.target }}  # without the Windows compiler where it is not used
 
       # Downloaded crates and build output, kept between runs until Cargo.lock or the toolchain changes
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -45,34 +61,24 @@ jobs:
           path: |
             ${{ runner.temp }}/cargo
             ${{ runner.temp }}/target
-          key: agent-${{ hashFiles('agent/Cargo.lock', 'agent/Dockerfile.build') }}
-
-      # `cargo` = cargo inside the build image, like agent/README.md's cargo-docker alias. The
-      # repository root is mounted (build.rs reads ../Version.toml); crates and build output go
-      # to the cached folders above.
-      - name: Set up cargo
-        run: |
-          mkdir -p "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/target" "$RUNNER_TEMP/bin"
-          cat > "$RUNNER_TEMP/bin/cargo" <<EOF
-          #!/bin/sh
-          exec docker run --rm --user $(id -u):$(id -g) -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
-            -e CARGO_TERM_COLOR -v "$RUNNER_TEMP/cargo":/cargo -v "$RUNNER_TEMP/target":/target \
-            -v "$GITHUB_WORKSPACE":/src -w /src/agent smp-agent-build cargo "\$@"
-          EOF
-          chmod +x "$RUNNER_TEMP/bin/cargo"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          key: agent-${{ matrix.id }}-${{ hashFiles('agent/Cargo.lock', 'agent/Dockerfile.build') }}
 
       # Pinned and hash-checked; with it the Windows check also covers the tunnel adapter
       # (platform/win/tunnel.rs, cfg smp_wintun), as in the release build.
       - name: Fetch wintun.dll
+        if: matrix.id == 'windows'
         run: tools/fetch-wintun.sh
 
-      - name: cargo test
-        run: cargo test --locked
-      - name: clippy (Linux, with the tests)
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: clippy (Windows)
-        run: cargo clippy --locked --target x86_64-pc-windows-gnu -- -D warnings
+      # cargo inside the build image, like agent/README.md's cargo-docker alias. The repository root is mounted (build.rs
+      # reads ../Version.toml); crates and build output go to the cached folders above. No debug information and no
+      # incremental state: nothing here reads them, and the build and the cache are smaller without.
+      - name: cargo ${{ matrix.command }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo" "$RUNNER_TEMP/target"
+          docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+            -e CARGO_TERM_COLOR=always -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=0 \
+            -v "$RUNNER_TEMP/cargo":/cargo -v "$RUNNER_TEMP/target":/target \
+            -v "$GITHUB_WORKSPACE":/src -w /src/agent smp-agent-build${{ matrix.target && '-linux' }} cargo ${{ matrix.command }}
 
   unused-deps:
     name: unused dependencies (cargo-machete)
@@ -81,7 +87,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       # It only reads Cargo.toml and the sources: no build, so the runner's own cargo will do.
-      - run: cargo install cargo-machete --version 0.10.1 --locked
+      # The release binary, pinned and hash-checked (building it took most of the job). To move to
+      # a newer one: change the version and put the SHA-256 of the new archive below.
+      - name: Fetch cargo-machete
+        env:
+          VERSION: 0.10.1
+          SHA256: 785d381985140ffa172246d82089adeb7f2eb9c774d961c48f77a4494023afb5
+        run: |
+          name=cargo-machete-v$VERSION-x86_64-unknown-linux-musl
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 3 \
+            -o "$RUNNER_TEMP/$name.tar.gz" \
+            "https://github.com/bnjbvr/cargo-machete/releases/download/v$VERSION/$name.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/$name.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP" --strip-components=1 "$name/cargo-machete"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       # A false positive (a crate used only through a macro, say): list it in smp-agent/Cargo.toml
       # under [package.metadata.cargo-machete] ignored = ["name"], with the reason.
       - run: cargo machete agent

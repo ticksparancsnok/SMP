@@ -13,6 +13,9 @@ on:
       - Version.toml
       - tools/version.sh
       - .dockerignore
+      - tools/build-jobs.sh
+      - .github/actions/cached-image/**
+      - .github/actions/docker-in-memory/**
       - .github/workflows/site-blocker.yml
   pull_request:
     paths:
@@ -20,7 +23,12 @@ on:
       - Version.toml
       - tools/version.sh
       - .dockerignore
+      - tools/build-jobs.sh
+      - .github/actions/cached-image/**
+      - .github/actions/docker-in-memory/**
       - .github/workflows/site-blocker.yml
+  schedule:  # builds the image afresh, and keeps the cached one from being dropped
+    - cron: "21 3 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -31,10 +39,17 @@ concurrency:  # a newer push to the same branch or PR cancels the run still goin
   cancel-in-progress: true
 
 jobs:
+  # vet and the tests compile everything separately (-race): side by side, each with its own cache of modules and build output
   go:
-    name: go vet and tests
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {id: vet, name: "gofmt, go vet, go mod tidy"}
+          - {id: test, name: go test}
     defaults:
       run:
         working-directory: Site-blocker/school-dns-demo
@@ -43,8 +58,15 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: Site-blocker/school-dns-demo/go.mod
-          cache-dependency-path: Site-blocker/school-dns-demo/go.sum
+          cache: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: site-blocker-go-${{ matrix.id }}-${{ hashFiles('Site-blocker/school-dns-demo/go.mod', 'Site-blocker/school-dns-demo/go.sum') }}
       - name: gofmt
+        if: matrix.id == 'vet'
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
@@ -52,14 +74,17 @@ jobs:
             exit 1
           fi
       - run: go vet ./...
+        if: matrix.id == 'vet'
       # go.mod lists only modules the code imports (an unused one is downloaded on every build)
       - name: unused modules (go mod tidy)
+        if: matrix.id == 'vet'
         run: |
           if ! go mod tidy -diff; then
             echo "::error file=Site-blocker/school-dns-demo/go.mod,title=go.mod not tidy::run \`go mod tidy\` in Site-blocker/school-dns-demo and commit go.mod and go.sum"
             exit 1
           fi
       - run: go test -race -count=1 ./...
+        if: matrix.id == 'test'
 
   image:
     name: image tests
@@ -67,4 +92,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: ./.github/actions/docker-in-memory
+      # CoreDNS, compiled, from the cache; the image's build starts from it
+      - uses: ./.github/actions/cached-image
+        with:
+          tag: smp-dns-modules
+          context: .
+          file: Site-blocker/school-dns-demo/Dockerfile
+          target: modules
       - run: Site-blocker/school-dns-demo/tests/run.sh
+        env:
+          SMP_TEST_BUILD_OPTIONS: --build-context modules=docker-image://smp-dns-modules

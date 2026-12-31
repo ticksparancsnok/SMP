@@ -661,7 +661,7 @@ async function saveAssign() {
             <td class="small" :data-label="t('policies.owner')">{{ buildingName(p.building_id) }}</td>
             <td class="muted nowrap" :data-label="t('policies.modified')">{{ fmtDate(p.updated_at) }}</td>
             <td class="actions">
-              <div v-if="canWrite || canEditOwner(p.building_id)" class="actions">
+              <div v-if="kindAllowed(p.kind) && (canWrite || canEditOwner(p.building_id))" class="actions">
                 <button v-if="canWrite" class="ghost small" @click="copyPolicy(p)">{{ t('common.copy') }}</button>
                 <template v-if="canEditOwner(p.building_id)">
                   <button class="ghost small" @click="openPolicy(p)">{{ t('common.edit') }}</button>

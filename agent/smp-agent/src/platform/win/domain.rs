@@ -174,6 +174,10 @@ impl DomainBackend for WindowsDomain {
         Some(Duration::from_millis(unsafe { GetTickCount64() }))
     }
 
+    fn boot_time(&self) -> Option<u64> {
+        super::boot_time()
+    }
+
     fn restart(&self, grace: Duration, message: &str) -> Result<()> {
         enable_shutdown_privilege()?;
         let message: Vec<u16> = message.encode_utf16().chain([0]).collect();

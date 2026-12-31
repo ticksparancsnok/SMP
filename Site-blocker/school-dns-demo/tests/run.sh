@@ -157,18 +157,24 @@ refused_start() {  # refused_start NAME LOG-TEXT [VAR=VALUE...]: the blocker mus
 
 section "setup"
 version=$(sh "$root/tools/version.sh" Site-blocker "$root/Version.toml")
-if out=$(docker build -q -t "$image" -f "$root/Site-blocker/school-dns-demo/Dockerfile" "$root" 2>&1); then
+pc_dockerfile='FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends curl dnsutils && rm -rf /var/lib/apt/lists/*'
+pc_log=$(mktemp)
+docker build -q -t "$client_image" - <<<"$pc_dockerfile" >"$pc_log" 2>&1 &  # beside the other build
+pc_build=$!
+# SMP_TEST_BUILD_OPTIONS: more options for the build (CI names the kept stage "modules" with it)
+# shellcheck disable=SC2086  # word splitting is wanted
+if out=$(docker build -q ${SMP_TEST_BUILD_OPTIONS:-} -t "$image" -f "$root/Site-blocker/school-dns-demo/Dockerfile" "$root" 2>&1); then
     ok "the image builds (from the repository root, as docker compose does)"
 else
     bad "the image builds" "$out"
     exit 1
 fi
-pc_dockerfile='FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends curl dnsutils && rm -rf /var/lib/apt/lists/*'
-if ! out=$(docker build -q -t "$client_image" - <<<"$pc_dockerfile" 2>&1); then
-    bad "the PC's image (curl, dig) builds" "$out"
+if ! wait "$pc_build"; then
+    bad "the PC's image (curl, dig) builds" "$(cat "$pc_log")"
     exit 1
 fi
+rm -f "$pc_log"
 docker network create --label "$label" --subnet "$subnet" "$run" >/dev/null
 docker run -d --name "$client" --label "$label" --network "$run" --ip "$client_ip" \
     --entrypoint sleep "$client_image" infinity >/dev/null

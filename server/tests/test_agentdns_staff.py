@@ -244,7 +244,8 @@ async def test_switching_dns_off_clears_what_the_module_remembers_for_the_school
     module.reports.clear()
     await login(agent, "teacher")
     assert (await agent.post("/api/v1/agentdns/agent/state", {"state": "active", "route": "doh"})).status_code == 204
-    await module.browser_lists.get(await _org_id())
+    async with db.sessionmaker()() as s:
+        await module.browser_lists.get(s, await _org_id())
     assert [str(d) for d in module._unfiltered] == [device_id] and module.reports and module.browser_lists._cached
 
     await switch(admin, "dns", False)

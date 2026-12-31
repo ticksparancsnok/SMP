@@ -67,6 +67,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",                       # the Start-menu shortcut (IShellLinkW, IPersistFile)
     "Win32_System_Console",                   # the window: free the console of a double-click
     "Win32_System_IO",
+    "Win32_System_JobObjects",                # software: a timeout stops the installer's child processes too
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",                     # service <-> session helper
     "Win32_System_Registry",                  # Windows version

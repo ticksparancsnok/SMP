@@ -195,6 +195,35 @@ async def _check_owner(ctx: Ctx, building_id: uuid.UUID | None) -> None:
         await ctx.get(Building, building_id)
 
 
+def _used_elsewhere() -> AppError:
+    return AppError(
+        status.HTTP_403_FORBIDDEN, "core.policy.used_elsewhere",
+        "it is also assigned outside your buildings: only the school level can change it",
+    )
+
+
+async def _check_not_used_elsewhere(ctx: Ctx, used_by: ColumnElement[bool]) -> None:
+    """A building's policy or schedule that the school level also assigned outside that building (the whole school,
+    another building's room): changing it would change those places too, so only the school level may."""
+    p = ctx.principal
+    assert p is not None
+    mine = p.buildings_with("core.policies.write")
+    if mine is None:
+        return
+    for a in (await ctx.db.execute(select(PolicyAssignment).where(PolicyAssignment.org_id == ctx.org_id, used_by))).scalars():
+        kind = TargetType(a.target_type)
+        if kind in (TargetType.GROUP, TargetType.USER) and a.target_id is not None:
+            if await _within_managed(ctx, kind, a.target_id):  # entirely: a school-wide role counts as outside
+                continue
+            raise _used_elsewhere()
+        target = None if kind == TargetType.ORG or a.target_id is None else await ctx.db.get(TARGET_MODELS[kind], a.target_id)
+        if kind != TargetType.ORG and target is None:
+            continue  # its target was deleted: it applies nowhere
+        buildings = await assignment_buildings(ctx.db, kind, target)
+        if not buildings or not set(buildings) <= mine:
+            raise _used_elsewhere()
+
+
 def _readable_buildings(ctx: Ctx) -> set[uuid.UUID] | None:
     """Buildings whose own policies/schedules the caller may read; None = all."""
     assert ctx.principal is not None
@@ -277,6 +306,7 @@ async def update_policy(
     await _check_owner(ctx, old_owner)
     if "building_id" in changes and changes["building_id"] != old_owner:
         await _check_owner(ctx, changes["building_id"])  # moving it needs both ends
+    await _check_not_used_elsewhere(ctx, PolicyAssignment.policy_id == p.id)
     if changes.get("data") is not None:
         changes["data"] = _validate_policy_data(ctx, p.kind, changes["data"])
     old = {k: (_str_or_none(getattr(p, k)) if k == "building_id" else getattr(p, k)) for k in changes}
@@ -300,6 +330,7 @@ async def delete_policy(policy_id: uuid.UUID, ctx: Ctx = Depends(require("core.p
     p = await ctx.get(Policy, policy_id)
     await _check_owner(ctx, p.building_id)
     _check_kind_perm(ctx, p.kind)
+    await _check_not_used_elsewhere(ctx, PolicyAssignment.policy_id == p.id)
     # Its assignments go with it. Each is removed and audited here (not left to the database's cascade),
     # with the buildings of its target, so the managers of the rooms it applied to see that it is gone.
     assignments = (
@@ -368,6 +399,7 @@ async def replace_schedule(
     await _check_owner(ctx, old_owner)
     if new_owner != old_owner:
         await _check_owner(ctx, new_owner)
+    await _check_not_used_elsewhere(ctx, PolicyAssignment.schedule_id == s.id)
     # Its times decide when the policies assigned with it apply, so their kinds' extra permission counts here too.
     kinds = await ctx.db.scalars(
         select(Policy.kind).join(PolicyAssignment, PolicyAssignment.policy_id == Policy.id)

@@ -248,7 +248,7 @@ const hu: Dictionary = {
   'code.users.scope_not_allowed': 'Ez a szerepkör arra a területre nem adható (egész iskola, épület vagy terem).',
   'code.users.out_of_scope': 'Ez az épület vagy terem nem tartozik a kezelt épületeid közé.',
   'code.users.not_editable': 'Ezt a felhasználót nem módosíthatod (más épülethez tartozik, vagy magasabb szintű nálad).',
-  'code.users.role_required': 'Adj az új felhasználónak legalább egy szerepkört.',
+  'code.users.role_required': 'Adj a felhasználónak legalább egy szerepkört.',
   'code.users.cannot_change_own_roles': 'A saját szerepköreidet nem módosíthatod.',
   'code.users.guest_password_required': 'A vendégnek begépelt jelszó kell; egyszeri jelszó nem lehetséges.',
   'code.users.guest_only_role': 'A vendég szerepkör nem vonható össze más szerepkörökkel.',
@@ -341,6 +341,7 @@ const hu: Dictionary = {
   'code.software.package_in_use': 'A csomag még hozzá van rendelve ({count}×); előbb törölje ezeket a hozzárendeléseket.',
   'code.software.assignment_exists': 'Ez a csomag már hozzá van rendelve ehhez; azt a hozzárendelést módosítsa.',
   'code.software.field_required': '{field} nem lehet üres.',
+  'code.shortlinks.code_taken': 'Ez a kód már foglalt (a kis- és nagybetű nem számít).',
   'code.shortlinks.limit_reached': 'Elérted a rövid linkek korlátját ({max}).',
   'code.shortlinks.not_found_or_expired': 'A link nem létezik vagy lejárt.',
   'code.timetable.out_of_scope': 'Ez az osztály vagy terem kívül esik az általad kezelt épületeken.',
@@ -546,7 +547,8 @@ const hu: Dictionary = {
   'users.local_only_title': 'Csak helyi: a tartományvezérlő nélkül is működik',
   'users.new_otp': 'Új egyszeri jelszó',
   'users.confirm_reset': 'Új egyszeri jelszót generálsz {name} számára? A jelenlegi jelszava megszűnik.',
-  'users.confirm_delete': 'Biztosan törlöd ezt a felhasználót: {username}?',
+  'users.confirm_delete':
+    'Biztosan törlöd ezt a felhasználót: {username}? Az általa létrehozott API tokenek is törlődnek (az ezeket használó szolgáltatások leállnak).',
 
   'userdlg.new_title': 'Új felhasználó',
   'userdlg.edit_title': 'Szerkesztés: {username}',
@@ -1317,7 +1319,7 @@ const hu: Dictionary = {
   'dns.unreachable': 'Nem elérhető',
   'dns.block_page_language': 'A tiltóoldal nyelve',
   'dns.block_page_language_hint': 'Ezen a nyelven nyílik meg a letiltott oldalak helyén megjelenő oldal; a látogatók ott átválthatják.',
-  'dns.block_page_language_admins': 'Rendszergazda módosíthatja (a látogatók az oldalon átválthatják).',
+  'dns.block_page_language_admins': 'Rendszergazda és iskolavezető módosíthatja (a látogatók az oldalon átválthatják).',
   'dns.entries': '{count} blokklista-bejegyzés',
   'dns.hosts_import': 'Hosts/domainlista import',
   'dns.manual_block': '+ Kézi blokkolás',
@@ -1775,6 +1777,7 @@ const hu: Dictionary = {
   'policies.assign_needs_policy': 'Előbb hozz létre egy szabályt',
   'policies.target_not_applied': 'Nem érvényesül',
   'policies.target_not_applied_hint': 'Ez a szabálytípus számítógépekre hat (iskola, épület, terem vagy gép szerint), nem a bejelentkezett személyekre: ez a hozzárendelés nem csinál semmit. Rendeld inkább termekhez vagy gépekhez.',
+  'code.core.policy.used_elsewhere': 'Ez az épületeiden kívül is hozzá van rendelve (például az egész iskolához), ezért csak iskolai szinten módosítható.',
   'code.core.policy.target_not_applied': 'Ez a szabálytípus számítógépekre hat: az iskolához, egy épülethez, teremhez vagy géphez rendeld, ne csoporthoz vagy felhasználóhoz.',
 
   // ------------------------------------------------------------ felhőmappák (Saját fájlok)

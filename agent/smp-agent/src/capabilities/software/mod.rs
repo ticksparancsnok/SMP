@@ -72,8 +72,11 @@ const RECHECK: Duration = Duration::from_secs(30 * 60);
 const BUSY_RETRY: Duration = Duration::from_secs(5 * 60);
 /// A download that broke off continues after this.
 const DOWNLOAD_RETRY: Duration = Duration::from_secs(2 * 60);
+/// An installer from before the agent's restart is still running: look again after this.
+const LEFT_RUNNING_RETRY: Duration = Duration::from_secs(60);
 /// Nobody logged on: restart after this short pause instead of the warning time.
 const RESTART_NOBODY_THERE: Duration = Duration::from_secs(30);
+const STILL_RUNNING: &str = "an installer started before the agent's restart is still running";
 const MB: u64 = 1024 * 1024;
 /// What a download must leave free on the disk (the installation itself needs room too).
 const KEEP_FREE: u64 = 1024 * MB;
@@ -88,6 +91,11 @@ pub trait Installer: Send {
     /// Run it and wait at most `timeout`. Ok(Some(exit code)), or Ok(None): it didn't
     /// finish in time and was stopped. `package` is only for logs (and the fake).
     fn run(&self, package: &Package, invocation: &Invocation, timeout: Duration) -> Result<Option<i32>>;
+    /// The id of the package whose installer still runs from before this agent started (a restart of the agent doesn't
+    /// stop it). None: nothing left running.
+    fn left_running(&self) -> Option<String> {
+        None
+    }
     /// When this computer started (unix seconds, approximate; Windows keeps the value it
     /// gave first in this boot, so a later correction of the clock doesn't change it).
     fn boot_time(&self) -> Option<u64>;
@@ -129,7 +137,7 @@ impl Capability for Software {
     fn stop(&mut self) {
         // The worker sees the channel close and ends after the package it's on. An
         // installer that is running keeps running (stopping an installation halfway
-        // would leave a broken program); the next start finds it by its rule.
+        // would leave a broken program); the next start waits for it (`left_running`), then finds it by its rule.
         self.configs = None;
     }
 }
@@ -306,10 +314,16 @@ impl Worker {
     /// One package: do what's needed, remember and report how it went.
     fn handle(&mut self, p: &Package, status_path: &str) -> Handled {
         let recipe = recipe(p);
+        if self.installer.left_running().as_deref() == Some(p.id.as_str()) {
+            // Not judged by its rule yet either: it may find a program that is only half there.
+            self.reporter.set(Report::new(&p.id, "waiting", &p.sha256).with(None, STILL_RUNNING));
+            return Handled { again: Some(LEFT_RUNNING_RETRY), keep_file: true, ..Handled::default() };
+        }
         if let Some(f) = self.local.failures.get(&p.id) {
             if f.recipe != recipe || f.state != failed_state(p.action) {
                 self.local.failures.remove(&p.id); // the package changed: a new try at once
-            } else if unix_now() < f.retry_at {
+            } else if (unix_now()..=unix_now() + plan::LONGEST_PAUSE.as_secs()).contains(&f.retry_at) {
+                // (a time further away than any pause was set while the clock was wrong: not waited for)
                 let report = Report::new(&p.id, failed_state(p.action), &p.sha256).with(f.exit_code, &f.message);
                 let again = Duration::from_secs(f.retry_at - unix_now());
                 self.reporter.set(report);
@@ -534,6 +548,9 @@ impl Worker {
         } else {
             String::new()
         };
+        if self.installer.left_running().is_some() {
+            return Err(Problem::Busy { after: LEFT_RUNNING_RETRY, why: STILL_RUNNING.into() });
+        }
         match self.installer.run(p, invocation, Duration::from_secs(p.timeout_s)) {
             Err(e) => Err(failed(p.action, None, format!("couldn't start it: {e:#}"))),
             Ok(None) => Err(failed(p.action, None, format!("it didn't finish within {} minutes and was stopped{see_log}", p.timeout_s / 60))),
@@ -616,6 +633,9 @@ impl Worker {
     fn restart_if_needed(&mut self, config: &SoftwareConfig, programs: &[String]) {
         if programs.is_empty() {
             return;
+        }
+        if self.installer.left_running().is_some() {
+            return; // not in the middle of an installation: still owed, asked for in a later round
         }
         if let (Some(boot), Some(asked)) = (self.boot, self.local.restart_requested_boot) {
             if local::same_boot(boot, asked) {
@@ -769,6 +789,45 @@ mod tests {
         remove.uninstall_command = "\"C:\\Tool\\uninst.exe\" /S /FORCE".into(); // the admin fixed it
         w.handle(&remove, "/s");
         assert!(!w.local.failures.contains_key(&remove.id));
+        assert_eq!(w.reporter.queued().last().unwrap().state, "removed");
+    }
+
+    #[test]
+    fn a_pause_saved_while_the_clock_was_years_ahead_is_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(dir.path());
+        let remove = registry_package("remove");
+        let fake = FakeInstaller::new(dir.path().join("fake.json"));
+        fake.mark_installed(&remove.detection);
+        fake.set_exit_code(1603);
+        w.handle(&remove, "/s");
+        fake.set_exit_code(0);
+        w.local.failures.get_mut(&remove.id).unwrap().retry_at = unix_now() + 4 * 365 * 86_400;
+        w.handle(&remove, "/s");
+        assert_eq!(w.reporter.queued().last().unwrap().state, "removed");
+    }
+
+    #[test]
+    fn an_installer_left_running_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(dir.path());
+        let remove = registry_package("remove");
+        let fake = FakeInstaller::new(dir.path().join("fake.json"));
+        fake.mark_installed(&remove.detection);
+        for (running, why) in [(remove.id.as_str(), "its own"), ("another", "another package's")] {
+            fake.set_left_running(Some(running));
+            assert_eq!(w.handle(&remove, "/s").again, Some(LEFT_RUNNING_RETRY), "{why}");
+            assert_eq!(w.reporter.queued().last().unwrap().state, "waiting", "{why}");
+            assert!(fake.is_installed(&remove.detection, None).unwrap(), "{why}: nothing was started");
+        }
+        w.boot = Some(1_000_000);
+        w.local.owe_restart("Driver".into(), w.boot);
+        let config = SoftwareConfig::from_section(Some(&section(vec![]))).unwrap();
+        w.restart_if_needed(&config, &["Driver".into()]);
+        assert_eq!(w.local.restart_requested_boot, None, "no restart in the middle of it");
+        assert_eq!(w.local.restart_owed(w.boot), ["Driver"], "but later");
+        fake.set_left_running(None);
+        w.handle(&remove, "/s");
         assert_eq!(w.reporter.queued().last().unwrap().state, "removed");
     }
 

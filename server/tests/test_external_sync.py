@@ -104,7 +104,7 @@ class FakeAD:
         if m := re.fullmatch(r"\(objectGUID=((?:\\[0-9a-f]{2}){16})\)", flt):  # one object, by its GUID
             want = uuid.UUID(bytes_le=bytes.fromhex(m.group(1).replace("\\", "")))
             self.guid_searches.append(str(want))
-            return [self.entry(dn, d, {}) for dn, d in [*self.users.items(), *self.groups.items()] if d["guid"] == want]
+            return [self.entry(dn, d, {"userAccountControl": str(d.get("uac", ""))}) for dn, d in [*self.users.items(), *self.groups.items()] if d["guid"] == want]
         raise AssertionError(f"unexpected search {flt!r}")
 
     def connection(self) -> SimpleNamespace:
@@ -340,6 +340,14 @@ async def test_a_user_with_an_smp_role_who_left_the_groups_stays_while_the_objec
     u = await stored_user("it.admin")
     assert (u.disabled, counts["disabled"], roles_of(u)) == (False, 0, {("admin", True)})
     assert ad.guid_searches == [str(ad.users[dn]["guid"])]  # asked whether it still exists, and it does
+    # disabled there: disabled here too, though it is in no group any more
+    ad.users[dn]["uac"] = 514
+    assert (await sync(org))["disabled"] == 1 and (await stored_user("it.admin")).disabled is True
+    ad.users[dn]["uac"] = 512
+    async with db.sessionmaker()() as s:  # an admin lets the user in again
+        (await s.execute(select(User).where(User.username == "it.admin"))).scalar_one().disabled = False
+        await s.commit()
+    assert (await sync(org))["disabled"] == 0
     # a failed lookup concludes nothing
     del ad.users[dn]
     ad.search_fails = True

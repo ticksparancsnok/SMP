@@ -223,7 +223,10 @@ const noVersionCheck = computed(() =>
 /** The value a registry rule compares when the admin gives data but no value name: the version Windows shows under "Apps". */
 const DEFAULT_REG_VALUE = 'DisplayVersion'
 
+let dialogs = 0 // counts the dialogs opened: an upload still going up when its dialog was closed isn't the next one's
 function openDialog(p: SoftwarePackage | null) {
+  dialogs++
+  uploading.value = null
   editing.value = p
   upload.value = null
   formError.value = ''
@@ -245,23 +248,28 @@ async function chooseFile(e: Event) {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
+  const mine = dialogs
   formError.value = ''
   uploading.value = 0
   try {
-    upload.value = await api.uploadWithProgress<SoftwareUpload>(
+    const sent = await api.uploadWithProgress<SoftwareUpload>(
       `/software/uploads?filename=${encodeURIComponent(file.name)}`,
       file,
       'application/octet-stream',
-      (sent) => (uploading.value = sent),
+      (share) => {
+        if (mine === dialogs) uploading.value = share
+      },
     )
+    if (mine !== dialogs) return
+    upload.value = sent
     if (!form.name) form.name = file.name.replace(/\.(msi|exe)$/i, '')
     // An .exe can't use the product code rule; an .msi starts with it.
     if (upload.value.kind === 'exe' && form.detType === 'msi') form.detType = 'registry'
     if (upload.value.kind === 'msi' && !editing.value) form.detType = 'msi'
   } catch (err) {
-    formError.value = errorText(err)
+    if (mine === dialogs) formError.value = errorText(err)
   } finally {
-    uploading.value = null
+    if (mine === dialogs) uploading.value = null
     input.value = ''
   }
 }

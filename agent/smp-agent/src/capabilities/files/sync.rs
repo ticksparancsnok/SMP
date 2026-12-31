@@ -1060,6 +1060,40 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_deleted_in_the_portal_does_not_come_back_for_a_file_that_is_not_synced() {
+        let mut w = World::new();
+        w.server.put("d/a.txt", b"1");
+        w.sync();
+        w.write("d/desktop.ini", b"Explorer's own");
+        w.server.set("d/a.txt", None);
+        for _ in 0..3 {
+            w.sync();
+        }
+        assert_eq!(w.names(), ["d"], "it still has a file of its own");
+        assert!(w.server.live().is_empty(), "{:?}", w.server.live());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_synced_file_or_folder_hidden_in_explorer_stays_on_the_server() {
+        let mut w = World::new();
+        w.server.put("a.txt", b"1");
+        w.server.put("d/b.txt", b"2");
+        w.sync();
+        let attrib = |how: &str, name: &str| {
+            assert!(std::process::Command::new("attrib").arg(how).arg(w.user.documents.join("SMP").join(name)).status().unwrap().success());
+        };
+        attrib("+h", "a.txt");
+        attrib("+h", "d");
+        attrib("-h", "a.txt");
+        attrib("+s", "a.txt");
+        w.sync();
+        w.sync();
+        assert_eq!(w.server.live(), ["a.txt", "d/b.txt"]);
+        assert_eq!((w.read("a.txt").unwrap(), w.read("d/b.txt").unwrap()), (b"1".to_vec(), b"2".to_vec()));
+    }
+
+    #[test]
     fn a_file_the_scan_ignores_is_not_deleted_on_the_server() {
         let mut w = World::new();
         w.server.put("desktop.ini", b"put there in the portal");

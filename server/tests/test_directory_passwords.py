@@ -15,13 +15,14 @@ import pytest
 from openpyxl import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
 from sqlalchemy import select
+from sqlalchemy.pool import QueuePool
 
 from smp.core import db
 from smp.core.config import get_settings
 from smp.core.models import AuditLog, User
 from smp.core.security import OTP_ALPHABET, generate_otp
 from smp.core.xlsx_users import HEADERS, XLSX_MIME
-from smp.modules.directory import ldapconn
+from smp.modules.directory import ldapconn, passwords
 from smp.modules.directory import service as dirservice
 from smp.modules.directory.identity import LdapIdentityProvider
 from smp.modules.directory.ldapclient import LdapError
@@ -492,6 +493,41 @@ async def test_a_reset_waits_for_a_running_sync(app, admin, dc):
     r = await task
     assert r.status_code == 200, r.text
     assert dc.password_of("diak.var") == "Masik-Jelszo-55"
+    await settle()
+
+
+async def test_a_class_changing_passwords_during_a_sync_leaves_connections_for_the_others(app, admin, dc):
+    import asyncio
+
+    names = [f"diak.{c}" for c in "abcdef"]
+    for name in names:
+        await create(admin, name, password=STRONG)
+    await settle()
+    row = await user_row(names[0])
+
+    async def change(name: str) -> None:
+        async with db.sessionmaker()() as s:
+            user = (await s.execute(select(User).where(User.username == name))).scalar_one()
+            await passwords.change_password(s, user, STRONG, "Masik-Jelszo-55")
+            await s.commit()
+
+    pool = db.engine().pool
+    assert isinstance(pool, QueuePool)
+    async with dirservice.directory_lock(row.org_id):  # a sync of the school is running
+        tasks = [asyncio.create_task(change(name)) for name in names]
+        # Count once all of them queue for their turn: under load, some still read (with a connection) after a second.
+        # A connection of other work in the background comes back by itself; one of a waiting request would not.
+        gate = dirservice._waiting[asyncio.get_running_loop()][row.org_id]
+        async with asyncio.timeout(30):
+            while len(gate._waiters or ()) < len(tasks):
+                assert not any(t.done() for t in tasks)
+                await asyncio.sleep(0.01)
+            while pool.checkedout() > 1:  # the lock's own
+                assert not any(t.done() for t in tasks)
+                await asyncio.sleep(0.01)
+        assert not any(t.done() for t in tasks)
+    await asyncio.gather(*tasks)
+    assert {dc.password_of(name) for name in names} == {"Masik-Jelszo-55"}
     await settle()
 
 

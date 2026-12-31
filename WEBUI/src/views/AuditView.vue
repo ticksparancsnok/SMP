@@ -36,7 +36,9 @@ const limit = usePageSize('audit')
 const offset = ref(0)
 let cursors: (number | undefined)[] = [undefined]
 
+let loadSeq = 0 // only the newest request's answer counts (an older one may be for the filters before)
 async function load() {
+  const mine = ++loadSeq
   const index = Math.floor(offset.value / limit.value)
   try {
     // One extra row tells whether there is a next page.
@@ -49,12 +51,13 @@ async function load() {
       before_id: cursors[index],
       limit: limit.value + 1,
     })
+    if (mine !== loadSeq) return
     more.value = rows.length > limit.value
     entries.value = rows.slice(0, limit.value)
     cursors[index + 1] = entries.value.at(-1)?.id
     error.value = ''
   } catch (e) {
-    error.value = errorText(e)
+    if (mine === loadSeq) error.value = errorText(e)
   }
 }
 

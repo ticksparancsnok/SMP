@@ -10,7 +10,9 @@ DISTINCT and a plpgsql trigger). Start one with:
 
 Override with SMP_TEST_DATABASE_URL. Only the separate smp_test database is touched.
 
-The test database is dropped and recreated on every run.
+The test databases are dropped and recreated on every run.
+
+CI splits the suite over several jobs: SMP_TEST_SHARD=1/32 runs the first of 32 parts (tests/run_part.py).
 
 In parallel (pytest-xdist: `pytest -n auto`), each worker has a database of its own, named
 after it (smp_test_gw0, smp_test_gw1, ...), because the tests empty theirs between tests.
@@ -19,17 +21,20 @@ after it (smp_test_gw0, smp_test_gw1, ...), because the tests empty theirs betwe
 
 import asyncio
 import importlib
+import json
 import os
 import threading
 import uuid
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import asyncpg
 import httpx
 import pytest
 import pytest_asyncio
+from argon2 import PasswordHasher
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -45,7 +50,8 @@ os.environ.update(
     SMP_DEFAULT_ORG="default",
 )
 
-from smp.core import db  # noqa: E402
+from smp.core import db, security  # noqa: E402
+from smp.core.api import auth  # noqa: E402
 from smp.core.config import get_settings  # noqa: E402
 from smp.core.events import Event, InProcessEventBus  # noqa: E402
 from smp.core.models import Organization, Role, RoleAssignment, User  # noqa: E402
@@ -58,9 +64,43 @@ from smp.modules.directory import service as dirservice  # noqa: E402
 
 get_settings.cache_clear()
 
+# Real password hashing (64 MiB, about 0.1 s) was over a third of the suite's time: the cheapest argon2 settings instead.
+# tests/test_password_hashing.py checks the real ones.
+security._hasher = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
+security._DUMMY_HASH = security._hasher.hash("smp-dummy-password")
+security._otp_hasher = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
+
+# A failed login is answered only after this many seconds: no test waits them out, except the one that checks the wait
+# itself (tests/test_login_hardening.py).
+LOGIN_PENALTY_SECONDS = auth.LOGIN_PENALTY_SECONDS
+auth.LOGIN_PENALTY_SECONDS = 0.0
+
 ADMIN_PW = "admin-password"
 INITIAL_PW = "kezdo-Jelszo-77"  # set by the admin in login_as()
 OWN_PW = "sajat-Jelszo-88"  # what the user changes it to
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """SMP_TEST_SHARD=i/n: keep the i-th of n parts. The jobs of CI never see each other's choice, but each deals out the
+    same whole list in the same way, so between them they run every test exactly once. Dealt out by time, slowest first, to
+    the part with the least so far: slow_tests.json has the seconds of the slow ones (pytest --durations=0); one that is
+    missing there, or out of date, only makes the parts less even."""
+    if not (shard := os.environ.get("SMP_TEST_SHARD")):
+        return
+    index, count = (int(x) for x in shard.split("/"))
+    if not 1 <= index <= count:
+        raise pytest.UsageError(f"SMP_TEST_SHARD={shard}: expected i/n with 1 <= i <= n")
+    slow = json.loads((Path(__file__).parent / "slow_tests.json").read_text())
+    seconds = {item.nodeid: slow.get(item.nodeid, 0.1) for item in items}
+    totals = [0.0] * count
+    mine = set()
+    for nodeid in sorted(seconds, key=lambda n: (-seconds[n], n)):
+        part = totals.index(min(totals))
+        totals[part] += seconds[nodeid]
+        if part == index - 1:
+            mine.add(nodeid)
+    config.hook.pytest_deselected(items=[item for item in items if item.nodeid not in mine])
+    items[:] = [item for item in items if item.nodeid in mine]
 
 
 class TestPolicy(BaseModel):
@@ -95,6 +135,7 @@ def _recreate_db() -> None:
         try:
             await conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
             await conn.execute(f'CREATE DATABASE "{name}"')
+            await conn.execute(f'ALTER DATABASE "{name}" SET synchronous_commit = off')  # a test database may lose data
         finally:
             await conn.close()
 
@@ -133,7 +174,7 @@ def testpol() -> PolicyTestModule:
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def app(migrated_db, testpol):
     # The app lives for the whole run, so its timers would write while the next test's `org` fixture empties the
-    # tables (a lock cycle with the TRUNCATE). Each one still runs its first pass at startup; tests call the passes
+    # tables (a lock cycle with it). Each one still runs its first pass at startup; tests call the passes
     # themselves (service.tick(), resync_all(), ...), so none of them needs the timer.
     for mod, attr in (
         ("smp.core.features", "WATCH_S"),
@@ -151,15 +192,37 @@ async def app(migrated_db, testpol):
         yield application
 
 
+# Empties what TRUNCATE organizations CASCADE would: that table and all that refer to it, directly or not. But TRUNCATE
+# makes new files for every table and index (0.1 s for each test), and DELETE costs next to nothing on a few rows.
+# session_replication_role = replica: no foreign key checks or triggers, like TRUNCATE.
+_EMPTY_TABLES = """
+DO $$
+DECLARE t regclass;
+BEGIN
+    SET LOCAL session_replication_role = replica;
+    FOR t IN
+        WITH RECURSIVE tree(rel) AS (
+            SELECT 'organizations'::regclass::oid
+            UNION
+            SELECT c.conrelid FROM pg_constraint c JOIN tree ON c.confrelid = tree.rel WHERE c.contype = 'f'
+        )
+        SELECT rel::regclass FROM tree
+    LOOP
+        EXECUTE format('DELETE FROM %s', t);
+    END LOOP;
+END $$
+"""
+
+
 async def _empty_tables() -> None:
-    """TRUNCATE locks its tables one by one, so a timer of the session-wide app (directory sync, domainjoin
+    """This locks its tables one by one, so a timer of the session-wide app (directory sync, domainjoin
     tick, tunnel sync, ...) writing at that moment can deadlock with it, or hold a lock it waits for. Postgres
-    then aborts one side (deadlock) or the lock_timeout does: when that is the TRUNCATE, try it again."""
+    then aborts one side (deadlock) or the lock_timeout does: when that is this one, try it again."""
     for attempt in range(5):
         try:
             async with db.sessionmaker()() as s:
                 await s.execute(text("SET LOCAL lock_timeout = '3s'"))
-                await s.execute(text("TRUNCATE organizations CASCADE"))
+                await s.execute(text(_EMPTY_TABLES))
                 await s.commit()
             return
         except DBAPIError as e:

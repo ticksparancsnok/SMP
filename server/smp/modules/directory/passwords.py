@@ -260,7 +260,8 @@ async def _record(db, user: User, data: dict) -> None:
         row.data = {**(row.data or {}), **data}  # a new dict: JSON columns do not see in-place changes
 
 
-async def _reset_account(db, user: User, password: str, *, must_change: bool, unlock: bool) -> None:
+async def _reset_account(db, user: User, password: str, *, must_change: bool, unlock: bool, release: bool = False) -> None:
+    """`release`: `db` has nothing but reads so far; its connection goes back while this waits for its turn."""
     dn, guid = await _account(db, user)
     school = await directory_school(db)
     guest = is_guest(ra.role for ra in user.roles)
@@ -269,7 +270,9 @@ async def _reset_account(db, user: User, password: str, *, must_change: bool, un
         # Not while a sync runs (it moves and renames accounts: see the module docstring). A guest's pwdLastSet is committed
         # before the next may start: a sync that read the guest's old password from the database and this account after the
         # change would "restore" the old one and record it as SMP's.
-        async with directory_lock(user.org_id), sessionmaker()() as s:
+        if release:
+            await db.commit()
+        async with directory_lock(user.org_id) as s:
             set_at = utcnow()
             last_set = await asyncio.to_thread(_reset_one, school, dn, guid, password, must_change=must_change, unlock=unlock)
             if guest:
@@ -298,7 +301,8 @@ async def set_password(db, user: User, password: str, *, must_change: bool) -> N
 
 async def change_password(db, user: User, old: str, new: str) -> None:
     """The user's own change: the old password is checked by a bind (a right one that "must change" is fine: that is
-    the forced change after a one-time password), then the new one is set. The caller commits.
+    the forced change after a one-time password), then the new one is set. The caller commits, and has changed nothing in
+    `db` before: its transaction ends here (a whole class may be waiting for its turn, each with a connection).
 
     Raises WrongPassword, AccountLocked, PasswordRejected, or another DirectoryError."""
     _refuse_external()
@@ -313,7 +317,7 @@ async def change_password(db, user: User, old: str, new: str) -> None:
             raise DirectoryError("directory.unavailable", "cannot reach the domain controller")
         case _:  # bad, disabled
             raise WrongPassword
-    await _reset_account(db, user, new, must_change=False, unlock=False)
+    await _reset_account(db, user, new, must_change=False, unlock=False, release=True)
     _become_domain_user(user)
 
 

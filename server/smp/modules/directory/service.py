@@ -36,6 +36,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import delete, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -165,25 +166,55 @@ async def _school_or_none() -> School | None:
         return None
 
 
+# Who waits for directory_lock in this process waits here first, without a database connection: a class that changes its
+# passwords during a sync would otherwise take every connection of the pool. (By event loop: the tests have several.)
+_waiting: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[uuid.UUID, asyncio.Lock]] = WeakKeyDictionary()
+
+
 @asynccontextmanager
-async def directory_lock(org_id: uuid.UUID) -> AsyncIterator[None]:
-    """One run per school across processes (the server and `smp directory-sync`); a guest's password set waits for it too
-    (passwords.py, _reset_account)."""
+async def directory_lock(org_id: uuid.UUID) -> AsyncIterator[AsyncSession]:
+    """One run per school across processes (the server and `smp directory-sync`); a password set waits for it too
+    (passwords.py, _reset_account). Yields a session on the lock's own connection: what must be written after a change in
+    the domain never waits for another one. Its commits keep the lock."""
     key = int.from_bytes(org_id.bytes[:8], "big", signed=True) ^ 0x4449524543  # "DIREC"
-    async with db.sessionmaker()() as s:
-        await s.execute(text("SELECT pg_advisory_lock(:k)"), {"k": key})
+    gate = _waiting.setdefault(asyncio.get_running_loop(), {}).setdefault(org_id, asyncio.Lock())
+    async with gate, db.engine().connect() as conn:
+        await conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": key})
+        await conn.commit()  # the lock is the connection's, not the transaction's: none stays open during the work
         try:
-            yield
+            async with AsyncSession(conn, expire_on_commit=False) as s:
+                yield s
         finally:
             try:
-                await s.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
+                await conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
+                await conn.commit()
             except Exception:  # noqa: BLE001
-                await s.invalidate()  # a broken connection drops its locks
+                await conn.invalidate()  # a broken connection drops its locks
+
+
+def _unsaved_key(org_id: uuid.UUID) -> int:
+    return int.from_bytes(org_id.bytes[:8], "big", signed=True) ^ 0x554E5356  # "UNSV"
+
+
+async def _hold_unsaved(session: AsyncSession, org_id: uuid.UUID) -> None:
+    """The caller's transaction may have users nobody else sees yet, whose accounts are about to be made: until it ends,
+    a full run must not take those accounts for deleted users' (_none_unsaved)."""
+    await session.execute(text("SELECT pg_advisory_xact_lock_shared(:k)"), {"k": _unsaved_key(org_id)})
+
+
+async def _none_unsaved(s: AsyncSession, org_id: uuid.UUID) -> bool:
+    """No transaction of _hold_unsaved is open. Asked under directory_lock and before the users are read: a transaction
+    that ended before this is seen by that read, and a later one can't have made an account yet."""
+    key = {"k": _unsaved_key(org_id)}
+    if not (await s.execute(text("SELECT pg_try_advisory_lock(:k)"), key)).scalar_one():
+        return False
+    await s.execute(text("SELECT pg_advisory_unlock(:k)"), key)
+    return True
 
 
 def _work(info: DirInfo, snap: Snapshot, mapping: dict[tuple[str, str], MapEntry], staff_roles: frozenset[str],
           retention_days: int, only_users: set[str] | None, now: datetime, only_ous: set[str] | None = None,
-          school: School | None = None) -> Outcome:
+          school: School | None = None, keep_missing: bool = False) -> Outcome:
     """The blocking part, in a thread: read the directory of `school`'s DC (None: the install-wide one), compute the desired
     state, reconcile."""
     try:
@@ -198,7 +229,7 @@ def _work(info: DirInfo, snap: Snapshot, mapping: dict[tuple[str, str], MapEntry
             )
             desired = build(snap, ctx)
             return Reconciler(ld, desired, tree, foreign, mapping, now=now, retention_days=retention_days,
-                              domain=info.domain, only_users=only_users, only_ous=only_ous).run()
+                              domain=info.domain, only_users=only_users, only_ous=only_ous, keep_missing=keep_missing).run()
     except LdapOpError as e:  # a refused search: the account cannot read OU=SMP, or the OU is missing
         raise DirectoryError("directory.unavailable", f"the directory refused to be read: {e}") from e
 
@@ -461,6 +492,7 @@ class DirectoryService:
         try:
             async with db.sessionmaker()() as s:
                 settings = await load_settings(s, org_id)
+                keep_missing = not await _none_unsaved(s, org_id)
                 rows = (await s.execute(select(DirectoryObject).where(DirectoryObject.org_id == org_id))).scalars().all()
                 mapping = {(r.kind, r.smp_key): MapEntry(r.kind, r.smp_key, r.object_guid, r.object_sid, r.sam_account_name,
                                                         r.dn, r.state, r.deleted_at, dict(r.data or {})) for r in rows}
@@ -471,7 +503,7 @@ class DirectoryService:
             only = {str(u) for u in only_users} if only_users is not None else None
             sids_before = await _agent_sids(org_id)
             outcome = await asyncio.to_thread(_work, info, snap, mapping, _staff_roles(registry, snap),
-                                              settings.deleted_retention_days, only, now, only_ous, school)
+                                              settings.deleted_retention_days, only, now, only_ous, school, keep_missing)
             failure = outcome.fatal
             await self._persist(org_id, outcome, mapping, reason, only_users is not None, st)
             sids_after = await _agent_sids(org_id)
@@ -587,6 +619,7 @@ class DirectoryService:
         for u in users:
             if u.local_only:
                 raise DirectoryError("directory.local_only", f"{u.username}: this user is not part of the domain (local only)", 409)
+        await _hold_unsaved(session, org_id)
         info_out = await self.run(org_id, reason="ensure_user", registry=registry, only_users=ids, session=session)
         async with db.sessionmaker()() as s:
             rows = {r.smp_key: r for r in (await s.execute(
