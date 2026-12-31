@@ -115,6 +115,48 @@ async def test_frames_flow_only_while_watched(app, admin):
     assert {"classroom.watch.start", "classroom.watch.detail", "classroom.watch.stop"} <= set(actions)
 
 
+async def test_a_viewer_that_vanishes_times_out(app, admin, monkeypatch):
+    """A closed tab says nothing: once its time is up the pictures go, the PCs stop sending and the audit log says why."""
+    from types import SimpleNamespace
+
+    from smp.modules.classroom import api
+
+    room, (pc,) = await setup_room(app, admin, n=1)
+    mod = app.state.registry.get("classroom")
+    late = 0.0
+    monkeypatch.setattr(mod.watches, "_clock", lambda: time.monotonic() + late)
+    # a pruner of this test's own, that looks every 10 ms instead of every 5 s
+    looks = 0
+
+    async def soon(_seconds: float) -> None:
+        nonlocal looks
+        looks += 1
+        await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(api, "_pruner", None)
+    monkeypatch.setattr(api, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": soon}))
+    await admin.post(f"/api/v1/classroom/rooms/{room['id']}/watch", json={"session": session()})
+    pruner = api._pruner
+    try:
+        assert (await put_frame(pc)).status_code == 204
+        for _ in range(500):  # it looks, and leaves a live viewer alone
+            if looks >= 3:
+                break
+            await asyncio.sleep(0.01)
+        assert looks >= 3 and mod.watches.watched_rooms() == {uuid.UUID(room["id"])}
+        late = 3600.0
+        for _ in range(500):
+            if stops := (await admin.get("/api/v1/audit", params={"action": "classroom.watch.stop"})).json():
+                break
+            await asyncio.sleep(0.01)
+        assert [e["details"] for e in stops] == [{"reason": "timeout"}]
+        assert mod.watches.watched_rooms() == set()
+        assert (await put_frame(pc)).json()["code"] == "classroom.not_watched"
+        assert not pruner.done()  # it goes on looking
+    finally:
+        pruner.cancel()
+
+
 async def test_watching_wakes_waiting_agents(app, admin, monkeypatch):
     monkeypatch.setattr(get_settings(), "agent_longpoll_seconds", 5)
     room, (pc1,) = await setup_room(app, admin, n=1)

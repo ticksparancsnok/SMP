@@ -240,6 +240,31 @@ async def test_control_ends_when_the_right_to_it_does(app, admin, monkeypatch):
     assert sorted(reasons) == ["access lost", "access lost", "signed out"]
 
 
+async def test_control_goes_on_while_the_right_to_it_lasts(app, admin, monkeypatch):
+    """The same checks, passed: they end nothing, and the next one still finds what changed."""
+    from smp.modules.classroom import api as classroom_api
+
+    monkeypatch.setattr(classroom_api, "REMOTE_RECHECK_S", 0.01)
+    real, answers = classroom_api._remote_denied, []
+
+    async def denied(websocket, remote_session):
+        answers.append(await real(websocket, remote_session))
+        return answers[-1]
+
+    monkeypatch.setattr(classroom_api, "_remote_denied", denied)
+    room, (pc,), (device_id,) = await setup(app, admin)
+    ws = await WsClient(app, f"/api/v1/classroom/devices/{device_id}/remote", cookie_of(admin)).connect()
+    assert (await ws.json())["type"] == "ready"
+    for _ in range(500):
+        if len(answers) >= 3:
+            break
+        await asyncio.sleep(0.01)
+    assert len(answers) >= 3 and set(answers) == {None}
+    assert await remote_of(pc) is not None
+    await admin.patch(f"/api/v1/devices/{device_id}", json={"room_id": None})
+    assert await ws.close_code() == (4000, "classroom.remote_access_lost")
+
+
 async def test_policy_without_monitoring_allows_no_control(app, admin, monkeypatch):
     """A classroom policy with monitoring switched off (e.g. outside lessons) refuses remote control, gives
     the PC no "remote" entry, and ends a session that is running when it takes effect."""
