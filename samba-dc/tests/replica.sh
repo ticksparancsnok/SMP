@@ -175,8 +175,10 @@ save_primary() {  # save_primary PREFIX: the primary's volume, stopped
 
 # need_state primary|pair: "primary" is the provisioned primary with its OUs, baseline GPOs and alice, no
 # replica yet; "pair" is both controllers joined and replicated, with bob and carol, and the same SYSVOL
+# Without a folder to keep states in ($keep empty) nothing is saved: the part goes on with the controllers made here.
+keep=${SMP_TEST_DOMAIN_DIR:-}
 need_state() {
-    have_state "$1" && return 0
+    [ -z "$keep" ] || ! have_state "$1" || return 0
     if [ "$1" = primary ]; then
         start_primary dc1 SMP_DC_PEERS="$dc2_ip"
         wait_healthy "$dc1" 120 || exit 1
@@ -185,11 +187,12 @@ need_state() {
             bad "the state has its baseline GPOs" "$(docker logs "$dc1" 2>&1)"
             exit 1
         fi
+        [ -n "$keep" ] || return 0
         save_primary samba
     else
         need_state primary
         from_primary
-        have_state pair || true  # state_dir is the pair's again
+        [ -z "$keep" ] || have_state pair || true  # state_dir is the pair's again
         start_replica
         x1 samba-tool user create bob 'Bob-Pass-1' >/dev/null
         x2 samba-tool user create carol 'Carol-Pass-1' >/dev/null
@@ -198,6 +201,7 @@ need_state() {
             bad "the state's controllers replicate" "$(docker logs "$dc2" 2>&1)"
             exit 1
         fi
+        [ -n "$keep" ] || return 0
         docker stop -t 30 "$dc2" >/dev/null
         save_volume dc2.tar.gz "$run-dc2"
         save_primary dc1
@@ -211,6 +215,7 @@ need_state() {
 }
 # from_primary: the primary of the state "primary", running
 from_primary() {
+    [ -n "$keep" ] || return 0  # it is running
     have_state primary || { echo "replica.sh: no state 'primary'" >&2; exit 1; }
     load_volume samba.tar.gz dc1-samba
     start_primary dc1 SMP_DC_PEERS="$dc2_ip"
@@ -219,6 +224,15 @@ from_primary() {
 # from_pair [replica]: both controllers' volumes of the state "pair" and the primary running, with "replica"
 # the replica as well. The primary runs as shipped, as after its restart in a whole run.
 from_pair() {
+    if [ -z "$keep" ]; then  # both are running
+        [ "${1:-}" = replica ] || docker rm -f "$dc2" >/dev/null
+        if [ -z "$stock" ] && [ "$part" != notify ]; then  # (that part restarts it itself)
+            stock_primary_intervals
+            docker restart -t 30 "$dc1" >/dev/null
+            wait_healthy "$dc1" 60 || exit 1
+        fi
+        return 0
+    fi
     have_state pair || { echo "replica.sh: no state 'pair'" >&2; exit 1; }
     [ -n "$stock" ] || stock_primary_intervals
     load_volume dc1.tar.gz dc1-samba

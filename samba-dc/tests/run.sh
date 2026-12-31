@@ -140,9 +140,15 @@ linked() {  # the GPOs are made first, then linked: wait for the links too
 
 # need_state base|gpo: "base" is a freshly provisioned domain; "gpo" is one with the OUs, the role groups and
 # the baseline GPOs as well
+# Without a folder to keep states in, the part goes on with the domain made here: it is "main" at once.
 need_state() {
-    have_state "$1" && return 0
-    start_dc seed seed
+    local seed=seed
+    if [ -n "${SMP_TEST_DOMAIN_DIR:-}" ]; then
+        have_state "$1" && return 0
+    else
+        seed=main
+    fi
+    start_dc "$seed" "$seed"
     if [ "$1" = gpo ]; then
         make_ous
         if ! { until_ok 100 3 gpo_count && until_ok 40 3 linked; }; then
@@ -151,6 +157,7 @@ need_state() {
         fi
         dc_exec python3 -I /smp/gpo.py settle "$domain" >/dev/null
     fi
+    [ "$seed" = seed ] || return 0
     docker stop -t 30 "$dc" >/dev/null
     save_volume samba.tar.gz "$run-seed-samba"
     state_done
@@ -167,8 +174,10 @@ docker run -d --name "$client" --label "$label" --network "$run" -v "$run-main-s
 from_state() {
     in_setup=1
     need_state "$1"
-    load_volume samba.tar.gz main-samba
-    start_dc main main
+    if [ -n "${SMP_TEST_DOMAIN_DIR:-}" ]; then
+        load_volume samba.tar.gz main-samba
+        start_dc main main
+    fi
     in_setup=""
 }
 
