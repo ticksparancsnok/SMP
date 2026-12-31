@@ -12,7 +12,7 @@ Override with SMP_TEST_DATABASE_URL. Only the separate smp_test database is touc
 
 The test databases are dropped and recreated on every run.
 
-CI splits the suite over several jobs: SMP_TEST_SHARD=1/12 runs the first of twelve parts (.github/workflows/server.yml).
+CI splits the suite over several jobs: SMP_TEST_SHARD=1/48 runs the first of 48 parts (tests/run_part.sh).
 
 In parallel (pytest-xdist: `pytest -n auto`), each worker has a database of its own, named
 after it (smp_test_gw0, smp_test_gw1, ...), because the tests empty theirs between tests.

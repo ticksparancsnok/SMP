@@ -53,7 +53,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: uv run --no-sync --with deptry==0.25.1 deptry .
 
-  # the test suite in twelve parts side by side (SMP_TEST_SHARD: tests/conftest.py); the job "pytest" below puts their
+  # the test suite in twelve parts side by side (tests/run_part.sh); the job "pytest" below puts their
   # coverage together and holds it to the floor
   test:
     name: pytest (${{ matrix.shard }} of 12)
@@ -62,7 +62,7 @@ jobs:
     strategy:
       fail-fast: false  # the other parts' failures are wanted too
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]  # as many as the "of 12" here, in SMP_TEST_SHARD and the count in the job below
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]  # as many as the "of 12" here, the 12 of run_part.sh and the count in the job below
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: ./.github/actions/docker-in-memory
@@ -104,17 +104,15 @@ jobs:
           path: ${{ runner.temp }}/pycache
           key: server-pycache-${{ hashFiles('server/uv.lock') }}-${{ hashFiles('server/smp/**/*.py', 'server/tests/**/*.py') }}
           restore-keys: server-pycache-${{ hashFiles('server/uv.lock') }}-
-      # in parallel, one database per worker (see pyproject.toml and tests/conftest.py), with coverage, which is
+      # in parallel, one database per process (tests/run_part.sh), with coverage, which is
       # only stored here: each part alone covers less than the whole suite
-      - run: uv run --no-sync pytest --cov --cov-report= --durations=5
+      - run: uv run --no-sync tests/run_part.sh ${{ matrix.shard }} 12
         env:
-          SMP_TEST_SHARD: ${{ matrix.shard }}/12
-          COVERAGE_FILE: coverage.${{ matrix.shard }}
           PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: coverage-${{ matrix.shard }}
-          path: server/coverage.${{ matrix.shard }}
+          path: server/coverage.${{ matrix.shard }}.*
           if-no-files-found: error
           overwrite: true  # a re-run of the job
           retention-days: 1
@@ -143,6 +141,6 @@ jobs:
           enable-cache: false
       - name: coverage of the whole suite
         run: |
-          for i in $(seq 12); do test -f "coverage.$i"; done
-          uvx coverage@7.18.0 combine coverage.[1-9]*
+          for i in $(seq 12); do for process in 1 2 3 4; do test -f "coverage.$i.$process"; done; done
+          uvx coverage@7.18.0 combine coverage.[1-9]*.[1-4]
           uvx coverage@7.18.0 report --fail-under=93
