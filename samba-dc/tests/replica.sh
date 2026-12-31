@@ -486,7 +486,9 @@ section "the primary returns"
 docker start "$dc1" >/dev/null
 wait_healthy "$dc1" 60 || true
 expect_user "the account made on the replica meanwhile reaches the primary" "$dc1" dave
+}
 
+part_restart() {
 section "the replica restarts"
 restarted=$(date +%s)
 docker restart -t 30 "$dc2" >/dev/null
@@ -503,6 +505,9 @@ part_backup() {
 section "backup and restore with two controllers"
 if x1 /smp/dc-backup >"$work/dc.tar.bz2" 2>"$work/backup.log"; then ok "dc-backup on the primary"; else bad "dc-backup on the primary" "$(cat "$work/backup.log")"; fi
 docker rm -f "$dc1" "$dc2" >/dev/null
+volume rebuilt-samba >/dev/null  # made here: the restore below runs beside the checks that follow, on a volume of its own
+restore rebuilt-samba --rebuild <"$work/dc.tar.bz2" >"$work/rebuild.log" 2>&1 &
+rebuild=$!
 expect_fails "the replica's volume can't be started as the primary" "holds the domain controller 'dc2'" \
     docker run --rm --label "$label" --cap-drop ALL -v "$run-dc2:/var/lib/samba" \
     -e SMP_DC_DRY_RUN=1 -e "SMP_AD_DOMAIN=$domain" -e "SMP_AD_NETBIOS=$netbios" -e "SMP_DC_IP=$dc1_ip" "$image"
@@ -514,10 +519,10 @@ expect_fails "dc-restore --check says so too, before anything is stopped" "the d
     restore dc1-samba --check <"$work/dc.tar.bz2"
 expect_fails "...for the backup's domain as well" "the backup's domain knows 2 domain controllers" \
     restore empty --check <"$work/dc.tar.bz2"
-if out=$(restore rebuilt-samba --rebuild <"$work/dc.tar.bz2" 2>&1); then
+if wait "$rebuild"; then
     ok "dc-restore --rebuild into an empty volume (every controller lost)"
 else
-    bad "dc-restore --rebuild into an empty volume (every controller lost)" "$out"
+    bad "dc-restore --rebuild into an empty volume (every controller lost)" "$(cat "$work/rebuild.log")"
 fi
 start_primary rebuilt
 if wait_healthy "$dc1" 120; then
@@ -564,6 +569,7 @@ case $part in
         part_back
         part_notify
         part_failover
+        part_restart
         part_backup
         ;;
     primary) part_primary ;;
@@ -575,6 +581,7 @@ case $part in
         in_setup=1; from_primary; dc1_tls_before=$(tls_of "$dc1"); in_setup=""
         part_join
         part_back
+        part_restart
         ;;
     sysvol)
         in_setup=1; from_primary; start_replica; in_setup=""
@@ -585,7 +592,7 @@ case $part in
         part_notify
         ;;
     failover)
-        in_setup=1; from_pair replica; tls2_before=$(tls_of "$dc2"); in_setup=""
+        in_setup=1; from_pair replica; in_setup=""
         part_failover
         ;;
     backup)

@@ -48,3 +48,5 @@ jobs:
       # the gateway and the test PCs create wg0 inside containers: load the module on the host
       - run: sudo modprobe wireguard
       - run: bash wg/tests/e2e.sh
+        env:
+          SMP_WG_TEST_STOCK: ${{ github.event_name != 'pull_request' && '1' || '' }}  # the shipped poll interval on main

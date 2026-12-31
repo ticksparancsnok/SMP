@@ -22,7 +22,16 @@ pick_part "settings provision queue gpo external backup" "$@"
 
 dc_ip=10.77.0.2
 dc=""  # the domain controller under test
-gpo_mount=()  # the part "gpo" on its own: the policy loop looks every 5 s
+fast_mounts=()  # copies of the image's scripts with shorter waits, mounted over them (shorten)
+
+# shorten FILE SED_PATTERN: a loop still does its work by itself, but looks more often. Only for a part run on its own: a
+# whole run (CI on main and weekly) has everything as shipped.
+shorten() {
+    sed "$2" "$here/../$1" >"$work/$1"
+    ! cmp -s "$here/../$1" "$work/$1" || { echo "run.sh: no interval to shorten in $1" >&2; exit 1; }
+    chmod 755 "$work/$1"  # dc-jobs.py is also run by its name
+    fast_mounts+=(-v "$work/$1:/smp/$1:ro")
+}
 
 # ------------------------------------------------------------------ containers
 
@@ -43,7 +52,7 @@ start_dc() {  # start_dc NAME VOLS [VAR=VALUE...]: start the DC and wait until i
     shift 2
     dc_args "$vols" "$work/admin-password"
     envs "$@"
-    docker run -d --name "$name" "${dc_opts[@]}" "${env_opts[@]}" "${gpo_mount[@]}" "$image" >/dev/null
+    docker run -d --name "$name" "${dc_opts[@]}" "${env_opts[@]}" "${fast_mounts[@]}" "$image" >/dev/null
     dc=$name
     wait_healthy "$dc" 120 || exit 1  # the first start provisions (about a minute); every check after this would fail too
 }
@@ -572,7 +581,7 @@ ext_run() {  # ext_run NAME DC_IP: the helper as docker-compose.ext-join.yml run
         -e "SMP_AD_DOMAIN=$domain" -e "SMP_DC_IP=$2" -e "SMP_EXT_DC_TLS_NAME=dc.$domain" \
         -e SMP_EXT_DC_CA_FILE=/run/ext_dc/ca.pem -e "SMP_EXT_DC_BIND_USER=smp-ext@$domain" \
         -e SMP_EXT_DC_BIND_PASSWORD_FILE=/run/ext_dc/bind_password -e "SMP_EXT_DC_COMPUTERS_OU=$ext_ou" \
-        -e SMP_DC_JOBS_DIR=/dc-jobs --entrypoint /smp/dc-jobs.py "$image" serve-external >/dev/null
+        "${fast_mounts[@]}" -e SMP_DC_JOBS_DIR=/dc-jobs --entrypoint /smp/dc-jobs.py "$image" serve-external >/dev/null
 }
 ext_info_written() { grep -q 'ext-info.json written' <<<"$(docker logs --since "${1:-1970-01-01T00:00:00Z}" "$ext" 2>&1)"; }
 ext_run "$ext" "$dc_real_ip"
@@ -734,21 +743,19 @@ case $part in
     settings) part_settings ;;
     provision) part_provision ;;
     queue)
+        shorten dc-jobs.py 's/^POLL_SECONDS = 2$/POLL_SECONDS = 0.2/'
         from_state base
         in_setup=1; make_ous; in_setup=""
         part_queue
         ;;
     gpo)
-        # its loop still does the work by itself, but every 5 s instead of 30 (as shipped in a whole run: CI on main and weekly)
-        sed 's/gpo_sleep 30$/gpo_sleep 5/' "$here/../lib.sh" >"$work/lib.sh"
-        ! cmp -s "$here/../lib.sh" "$work/lib.sh" || { echo "run.sh: no interval to shorten in lib.sh" >&2; exit 1; }
-        chmod 644 "$work/lib.sh"
-        gpo_mount=(-v "$work/lib.sh:/smp/lib.sh:ro")
+        shorten lib.sh 's/gpo_sleep 30$/gpo_sleep 5/'
         from_state base
         printf 'username = Administrator\npassword = %s\ndomain = %s\n' "$admin_pw" "$netbios" | dc_exec sh -c 'cat > /tmp/auth'
         part_gpo
         ;;
     external)
+        shorten dc-jobs.py 's/^POLL_SECONDS = 2$/POLL_SECONDS = 0.2/'
         from_state base
         dc_real_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$run\").IPAddress}}" "$dc")
         part_external

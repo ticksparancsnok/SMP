@@ -78,6 +78,12 @@ publish() { mv "$T/peers.new" "$T/shared/peers.json"; }
 # ---- setup -------------------------------------------------------------------------
 
 mkdir -p "$T/shared" "$T/data"
+# The gateway looks for changes every 5 seconds; here every second, unless SMP_WG_TEST_STOCK is set (CI on main).
+cp -R "$here" "$T/smp"
+if [ -z "${SMP_WG_TEST_STOCK:-}" ]; then
+    sed -i 's/^poll_seconds=5$/poll_seconds=1/' "$T/smp/entrypoint.sh"
+    ! cmp -s "$here/entrypoint.sh" "$T/smp/entrypoint.sh" || { echo "no poll_seconds to shorten in entrypoint.sh"; exit 2; }
+fi
 wgm_down
 docker pull -q python:3-alpine > /dev/null 2>&1 &  # the stubs' image, while the gateway's is built (`docker run` below pulls it otherwise)
 docker image inspect "$IMG" > /dev/null 2>&1 || docker build -q -t "$IMG" "$here" > /dev/null || { echo "cannot build the image"; exit 2; }
@@ -124,14 +130,14 @@ docker run -d --name wgm-gw --network "$NET" --ip "$GWIP" --read-only --tmpfs /r
     --cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_OVERRIDE --sysctl net.ipv4.ip_forward=1 \
     -e SMP_DC_IP=10.77.0.2 -e SMP_WG_DC_HOST=wgm-dc0 -e SMP_WG_DNS_UPSTREAM=wgm-dns0:1053 \
     -e SMP_WG_PORT=51999 -e SMP_WG_PUBLIC_UDP_PORT=51888 -e SMP_ACCESS_MODE=hybrid -e SMP_PUBLIC_ROUTE=frp \
-    -v "$here:/smp:ro" -v "$T/data:/data" -v "$T/shared:/shared" --entrypoint /bin/sh "$IMG" /smp/entrypoint.sh > /dev/null || exit 2
+    -v "$T/smp:/smp:ro" -v "$T/data:/data" -v "$T/shared:/shared" --entrypoint /bin/sh "$IMG" /smp/entrypoint.sh > /dev/null || exit 2
 # The second gateway, for the LAN mode checks at the end (it needs a few polls of its own: started here, beside the first).
 mkdir -p "$T/shared2" "$T/data2"
 # A fixed address above the ones docker hands out to the stubs and PCs (from .2 up)
 docker run -d --name wgm-gw2 --network "$NET" --ip 172.29.77.250 --read-only --tmpfs /run/wg:mode=0700 \
     --cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_OVERRIDE --sysctl net.ipv4.ip_forward=1 \
     -e SMP_DC_IP=192.0.2.50 -e SMP_WG_DC_HOST=wgm-dclan -e SMP_WG_DNS_UPSTREAM= \
-    -v "$here:/smp:ro" -v "$T/data2:/data" -v "$T/shared2:/shared" --entrypoint /bin/sh "$IMG" /smp/entrypoint.sh > /dev/null || exit 2
+    -v "$T/smp:/smp:ro" -v "$T/data2:/data" -v "$T/shared2:/shared" --entrypoint /bin/sh "$IMG" /smp/entrypoint.sh > /dev/null || exit 2
 for _ in $(seq 1 20); do [ -s "$T/shared/status.json" ] && break; sleep 1; done
 GWPUB=$(jq -r .gateway_public_key "$T/shared/status.json")
 [ -n "$GWPUB" ] && [ "$GWPUB" != null ] || { echo "no gateway public key"; docker logs wgm-gw; exit 2; }
