@@ -15,6 +15,7 @@ on:
       - .dockerignore
       - tools/build-jobs.sh
       - .github/actions/cached-image/**
+      - .github/actions/docker-in-memory/**
       - .github/workflows/site-blocker.yml
   pull_request:
     paths:
@@ -24,6 +25,7 @@ on:
       - .dockerignore
       - tools/build-jobs.sh
       - .github/actions/cached-image/**
+      - .github/actions/docker-in-memory/**
       - .github/workflows/site-blocker.yml
   schedule:  # builds the image afresh, and keeps the cached one from being dropped
     - cron: "21 3 * * 1"
@@ -90,6 +92,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: ./.github/actions/docker-in-memory
       # CoreDNS, compiled, from the cache; the image's build starts from it
       - uses: ./.github/actions/cached-image
         with:

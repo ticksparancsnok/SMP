@@ -13,11 +13,13 @@ on:
     paths:
       - samba-dc/**
       - .github/actions/cached-image/**
+      - .github/actions/docker-in-memory/**
       - .github/workflows/samba-dc.yml
   pull_request:
     paths:
       - samba-dc/**
       - .github/actions/cached-image/**
+      - .github/actions/docker-in-memory/**
       - .github/workflows/samba-dc.yml
   schedule:  # builds the image afresh, and keeps the cached one from being dropped
     - cron: "41 3 * * 1"
@@ -54,6 +56,7 @@ jobs:
           - {script: replica, parts: backup}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: ./.github/actions/docker-in-memory
       - name: every part has its job
         run: |
           listed=$(python3 -c 'import re, sys; print("\n".join(sorted(m[1] + " " + p for m in re.finditer(r"script: (\w+), parts: ([a-z ]+)}", open(".github/workflows/samba-dc.yml").read()) for p in m[2].split())))')

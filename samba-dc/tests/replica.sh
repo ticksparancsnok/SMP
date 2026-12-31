@@ -49,7 +49,7 @@ shorten_intervals() {
     echo "\tdreplsrv:periodic_startup_interval = 2"\
     echo "\tdreplsrv:periodic_interval = 4"' "$here/../entrypoint.sh" >"$work/fast/entrypoint.sh"
     sed 's/^INTERVAL = 300 /INTERVAL = 10 /' "$here/../dc-status.py" >"$work/fast/dc-status.py"
-    sed 's/^STABLE_SECONDS = 30 /STABLE_SECONDS = 5 /; s/^PULL_SECONDS = 60$/PULL_SECONDS = 5/' \
+    sed 's/^STABLE_SECONDS = 30 /STABLE_SECONDS = 2 /; s/^PULL_SECONDS = 60$/PULL_SECONDS = 1/; s/^        time.sleep(5)$/        time.sleep(1)/' \
         "$here/../sysvol_sync.py" >"$work/fast/sysvol_sync.py"
     local f
     for f in entrypoint.sh dc-status.py sysvol_sync.py; do  # a pattern that no longer matches must not pass
@@ -180,11 +180,15 @@ save_primary() {  # save_primary PREFIX: the primary's volume, stopped
 
 # joined: a primary and a replica that replicate both ways, with alice, bob and carol, without the OUs and the
 # baseline GPOs: for the parts that look at neither them nor SYSVOL
-joined() {
+joined() {  # joined [no-wait]: without waiting for the replication (the part backup: its accounts are all made on the primary)
     start_primary dc1 SMP_DC_PEERS="$dc2_ip"
     wait_healthy "$dc1" 120 || exit 1
     x1 samba-tool user create alice 'Alice-Pass-1' >/dev/null
     start_replica
+    if [ -n "${1:-}" ]; then
+        x1 samba-tool user create carol 'Carol-Pass-1' >/dev/null
+        return 0
+    fi
     x1 samba-tool user create bob 'Bob-Pass-1' >/dev/null
     x2 samba-tool user create carol 'Carol-Pass-1' >/dev/null
     if ! { until_ok 100 3 user_on "$dc2" bob && until_ok 260 3 user_on "$dc1" carol; }; then
@@ -441,6 +445,13 @@ else
 fi
 }
 
+pulled_since() {  # pulled_since TIME: the primary has pulled every part of the directory from the replica since then
+    x1 samba-tool drs showrepl --json | python3 -c '
+import datetime, json, sys
+times = [r["last attempt time"].removesuffix(" UTC") for r in json.load(sys.stdin)["repsFrom"]]
+at = [datetime.datetime.strptime(t, "%a %b %d %H:%M:%S %Y").replace(tzinfo=datetime.UTC).timestamp() for t in times]
+sys.exit(not at or min(at) < float(sys.argv[1]))' "$1"
+}
 part_notify() {
 # ------------------------------------------------------------------ the primary as shipped
 
@@ -450,14 +461,18 @@ if [ -z "$stock" ]; then
     # ...but its first pull comes 2 s after its start instead of 15: only the next one, 5 minutes later, matters here
     sed -i '/^ *echo "\tlog level = 1"$/a\
     echo "\tdreplsrv:periodic_startup_interval = 2"' "$work/fast/entrypoint.sh"
-    docker restart -t 30 "$dc1" >/dev/null
+    docker stop -t 30 "$dc1" >/dev/null
+    restarted=$(($(date +%s) + 1))  # (whole seconds: a pull before the stop must not count)
+    sleep 1
+    docker start "$dc1" >/dev/null
     wait_healthy "$dc1" 60 || exit 1
     expect_eq "the primary runs with the shipped intervals again" "$(kcc_interval)" ""
 fi
 if [ -z "$stock" ]; then
-    back=$(date +%s)
     # the restarted primary pulls 2 s after it starts, then every 5 minutes: change something after that pull
-    while [ "$(($(date +%s) - back))" -lt 8 ]; do sleep 1; done
+    if ! until_ok 40 3 pulled_since "$restarted"; then
+        bad "the restarted primary pulls once" "$(x1 samba-tool drs showrepl 2>&1)"
+    fi
     check_notify
 fi
 }
@@ -556,7 +571,8 @@ printf '[libdefaults]\n\tdefault_realm = %s\n\tdns_lookup_kdc = false\n[realms]\
 case $part in
     refused | join | sysvol) need_state primary ;;
     failover) need_state pair ;;
-    notify | backup) if [ -n "$keep" ]; then need_state pair; else joined; fi ;;
+    notify) if [ -n "$keep" ]; then need_state pair; else joined; fi ;;
+    backup) if [ -n "$keep" ]; then need_state pair; else joined no-wait; fi ;;
 esac
 in_setup=""
 

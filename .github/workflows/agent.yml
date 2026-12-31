@@ -9,6 +9,7 @@ on:
     paths:
       - agent/**
       - .github/actions/cached-image/**
+      - .github/actions/docker-in-memory/**
       - Version.toml  # build.rs reads [agent] version from it
       - tools/fetch-wintun.sh
       - .github/workflows/agent.yml
@@ -16,6 +17,7 @@ on:
     paths:
       - agent/**
       - .github/actions/cached-image/**
+      - .github/actions/docker-in-memory/**
       - Version.toml
       - tools/fetch-wintun.sh
       - .github/workflows/agent.yml
@@ -44,6 +46,7 @@ jobs:
           - {id: windows, name: clippy (Windows), command: clippy --locked --target x86_64-pc-windows-gnu -- -D warnings}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: ./.github/actions/docker-in-memory
 
       - uses: ./.github/actions/cached-image
         with:
