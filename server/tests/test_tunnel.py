@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import select
 
 from smp.core import db
@@ -43,9 +44,10 @@ def wg_key() -> str:
 GATEWAY_KEY = wg_key()
 
 
-@pytest.fixture(autouse=True)
-def gateway_dir(tmp_path, monkeypatch, app):
+@pytest_asyncio.fixture(autouse=True, loop_scope="session")
+async def gateway_dir(tmp_path, monkeypatch, app):
     """An empty shared directory for the test, and a server that remembers nothing of the last one."""
+    await settle(app)  # a render the last test started would otherwise end after the reset
     d = tmp_path / "wg-shared"
     d.mkdir()
     monkeypatch.setenv("SMP_WG_SHARED_DIR", str(d))

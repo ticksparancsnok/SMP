@@ -21,12 +21,13 @@ after it (smp_test_gw0, smp_test_gw1, ...), because the tests empty theirs betwe
 
 import asyncio
 import importlib
+import json
 import os
 import threading
 import uuid
-import zlib
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import asyncpg
@@ -80,16 +81,26 @@ OWN_PW = "sajat-Jelszo-88"  # what the user changes it to
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """SMP_TEST_SHARD=i/n: keep the i-th of n parts. A test's part follows from its name alone, so the jobs of CI, which
-    never see each other's list, between them run every test exactly once."""
+    """SMP_TEST_SHARD=i/n: keep the i-th of n parts. The jobs of CI never see each other's choice, but each deals out the
+    same whole list in the same way, so between them they run every test exactly once. Dealt out by time, slowest first, to
+    the part with the least so far: slow_tests.json has the seconds of the slow ones (pytest --durations=0); one that is
+    missing there, or out of date, only makes the parts less even."""
     if not (shard := os.environ.get("SMP_TEST_SHARD")):
         return
     index, count = (int(x) for x in shard.split("/"))
     if not 1 <= index <= count:
         raise pytest.UsageError(f"SMP_TEST_SHARD={shard}: expected i/n with 1 <= i <= n")
-    mine = [zlib.crc32(item.nodeid.encode()) % count == index - 1 for item in items]
-    config.hook.pytest_deselected(items=[item for item, keep in zip(items, mine, strict=True) if not keep])
-    items[:] = [item for item, keep in zip(items, mine, strict=True) if keep]
+    slow = json.loads((Path(__file__).parent / "slow_tests.json").read_text())
+    seconds = {item.nodeid: slow.get(item.nodeid, 0.15) for item in items}
+    totals = [0.0] * count
+    mine = set()
+    for nodeid in sorted(seconds, key=lambda n: (-seconds[n], n)):
+        part = totals.index(min(totals))
+        totals[part] += seconds[nodeid]
+        if part == index - 1:
+            mine.add(nodeid)
+    config.hook.pytest_deselected(items=[item for item in items if item.nodeid not in mine])
+    items[:] = [item for item in items if item.nodeid in mine]
 
 
 class TestPolicy(BaseModel):

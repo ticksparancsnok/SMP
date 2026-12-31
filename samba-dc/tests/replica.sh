@@ -14,6 +14,7 @@
 #
 #   samba-dc/tests/replica.sh     needs docker (and nf_tables on the host); leaves nothing behind
 #                                 but the image it builds
+#   samba-dc/tests/replica.sh PART   one part of it alone (--list names them; see "parts" in lib.sh)
 #
 # The waits are for periodic work: Samba's KCC and pull (5 minutes each by default; SMP sets neither), the
 # dc-status.json rewrite (5 minutes), and the SYSVOL stamp and pull (30 and 60 s). This run shortens those
@@ -24,11 +25,13 @@
 set -euo pipefail
 
 . "$(dirname "$0")/lib.sh"
+pick_part "primary refused join sysvol notify failover backup" "$@"
 
-lan=10.231.77.0/24  # "the school LAN"
-dc1_ip=10.231.77.2  # the primary, dc
-dc2_ip=10.231.77.3  # the replica, dc2
-pc_ip=10.231.77.10  # a PC of the LAN
+net=${SMP_DC_TEST_LAN:-10.231.77}  # another one for parts run side by side
+lan=$net.0/24  # "the school LAN"
+dc1_ip=$net.2  # the primary, dc
+dc2_ip=$net.3  # the replica, dc2
+pc_ip=$net.10  # a PC of the LAN
 dc1=$run-dc
 dc2=$run-dc2
 pc=$run-pc
@@ -141,24 +144,100 @@ check_notify() {
     fi
 }
 
-# ------------------------------------------------------------------ setup
+# ------------------------------------------------------------------ the test's own
 
-build_image
-docker network create --label "$label" --subnet "$lan" "$run" >/dev/null
-ok "docker network $lan (the school LAN)"
-docker run -d --name "$pc" --label "$label" --network "$run" --ip "$pc_ip" --cap-drop ALL \
-    --entrypoint sleep "$image" infinity >/dev/null
-printf '[libdefaults]\n\tdefault_realm = %s\n\tdns_lookup_kdc = false\n[realms]\n\t%s = {\n\t\tkdc = %s\n\t}\n' \
-    "$realm" "$realm" "$dc2_ip" | on_pc sh -c 'cat > /tmp/krb5.conf'
+tls_files='/var/lib/samba/private/tls'
 
+# ------------------------------------------------------------------ what a part starts from
+
+# What the SMP server's directory sync would make, so that the baseline GPOs are made (and SYSVOL has
+# something to pull), and an account from before the join.
+make_objects() {
+for ou in "OU=Users,$smp_ou" "OU=Students,OU=Users,$smp_ou" "OU=Guests,OU=Users,$smp_ou" "OU=Staff,OU=Users,$smp_ou" \
+    "OU=Computers,$smp_ou" "OU=Roles,$smp_ou"; do
+    x1 samba-tool ou create "$ou" >/dev/null
+done
+for g in SMP-Admins SMP-UnitManagers; do x1 samba-tool group add "$g" --groupou="OU=Roles,OU=SMP" >/dev/null; done
+x1 samba-tool user create alice 'Alice-Pass-1' >/dev/null
+}
+gpos() { [ "$(docker exec "$1" samba-tool gpo listall 2>/dev/null | grep -c 'SMP Baseline - ')" = 4 ]; }
+
+same_stamp() { local s; s=$(stamp_of "$dc1") && [ -n "$s" ] && [ "$(stamp_of "$dc2")" = "$s" ]; }
+start_replica() {
+replica_args dc2 "$work/admin-password"
+docker run -d --name "$dc2" "${replica_opts[@]}" "${replica_mounts[@]}" "$image" >/dev/null
+wait_healthy "$dc2" 200 || exit 1
+}
+save_primary() {  # save_primary PREFIX: the primary's volume, stopped
+    docker stop -t 30 "$dc1" >/dev/null
+    save_volume "$1.tar.gz" "$run-dc1-samba"
+}
+
+# need_state primary|pair: "primary" is the provisioned primary with its OUs, baseline GPOs and alice, no
+# replica yet; "pair" is both controllers joined and replicated, with bob and carol, and the same SYSVOL
+need_state() {
+    have_state "$1" && return 0
+    if [ "$1" = primary ]; then
+        start_primary dc1 SMP_DC_PEERS=$dc2_ip
+        wait_healthy "$dc1" 120 || exit 1
+        make_objects
+        if ! { until_ok 100 3 gpos "$dc1" && until_ok 40 3 log_has "$dc1" "stamp written"; }; then
+            bad "the state has its baseline GPOs" "$(docker logs "$dc1" 2>&1)"
+            exit 1
+        fi
+        save_primary samba
+    else
+        need_state primary
+        from_primary
+        have_state pair || true  # state_dir is the pair's again
+        start_replica
+        x1 samba-tool user create bob 'Bob-Pass-1' >/dev/null
+        x2 samba-tool user create carol 'Carol-Pass-1' >/dev/null
+        until_ok 40 3 x1 python3 -I /smp/gpo.py settle "$domain" || true
+        if ! { until_ok 100 3 user_on "$dc2" bob && until_ok 260 3 user_on "$dc1" carol && until_ok 80 3 same_stamp; }; then
+            bad "the state's controllers replicate" "$(docker logs "$dc2" 2>&1)"
+            exit 1
+        fi
+        docker stop -t 30 "$dc2" >/dev/null
+        save_volume dc2.tar.gz "$run-dc2"
+        save_primary dc1
+    fi
+    state_done
+    # what made the state goes away: the part starts from the copy, as it would from a cached one
+    docker rm -fv "$dc1" >/dev/null
+    docker rm -fv "$dc2" >/dev/null 2>&1 || true
+    docker volume rm "$run-dc1-samba" "$run-dc1-share" "$run-dc1-jobs" >/dev/null
+    docker volume rm "$run-dc2" >/dev/null 2>&1 || true
+}
+# from_primary: the primary of the state "primary", running
+from_primary() {
+    have_state primary || { echo "replica.sh: no state 'primary'" >&2; exit 1; }
+    load_volume samba.tar.gz dc1-samba
+    start_primary dc1 SMP_DC_PEERS=$dc2_ip
+    wait_healthy "$dc1" 120 || exit 1
+}
+# from_pair [replica]: both controllers' volumes of the state "pair" and the primary running, with "replica"
+# the replica as well. The primary runs as shipped, as after its restart in a whole run.
+from_pair() {
+    have_state pair || { echo "replica.sh: no state 'pair'" >&2; exit 1; }
+    [ -n "$stock" ] || stock_primary_intervals
+    load_volume dc1.tar.gz dc1-samba
+    load_volume dc2.tar.gz dc2
+    start_primary dc1 SMP_DC_PEERS=$dc2_ip
+    wait_healthy "$dc1" 120 || exit 1
+    [ "${1:-}" != replica ] || start_replica
+}
+tls_of() {  # tls_of CONTAINER: the digests of its certificates and keys
+    docker exec "$1" sh -c "cd $tls_files && sha256sum ca.pem cert.pem key.pem smp-ca.key"
+}
+
+part_primary() {
 # ------------------------------------------------------------------ the primary
 
 section "the primary, with SMP_DC_PEERS naming the replica"
-[ -n "$stock" ] || shorten_intervals
 start_primary dc1 SMP_DC_PEERS=$dc2_ip
 wait_healthy "$dc1" 120 || exit 1
 [ -n "$stock" ] || [ "$(kcc_interval)" = 10 ] || { bad "the test's short intervals are in the primary's smb.conf" "got: $(kcc_interval)"; exit 1; }
-tls_files='/var/lib/samba/private/tls'
 dc1_tls_before=$(x1 sh -c "cd $tls_files && sha256sum ca.pem cert.pem key.pem smp-ca.key")
 fw=$(x1 nft list table inet smp_dc 2>&1)
 expect_contains "firewall: the replica may reach every port" "$fw" "set dc_peers" "$dc2_ip" "ip saddr @dc_peers accept"
@@ -168,20 +247,16 @@ expect_fails "...but a PC of the LAN may not (SMP_DC_LAN_ACCESS=off)" "" \
 
 # What the SMP server's directory sync would make, so that the baseline GPOs are made (and SYSVOL
 # has something to pull), and an account from before the join.
-for ou in "OU=Users,$smp_ou" "OU=Students,OU=Users,$smp_ou" "OU=Guests,OU=Users,$smp_ou" "OU=Staff,OU=Users,$smp_ou" \
-    "OU=Computers,$smp_ou" "OU=Roles,$smp_ou"; do
-    x1 samba-tool ou create "$ou" >/dev/null
-done
-for g in SMP-Admins SMP-UnitManagers; do x1 samba-tool group add "$g" --groupou="OU=Roles,OU=SMP" >/dev/null; done
-x1 samba-tool user create alice 'Alice-Pass-1' >/dev/null
-gpos() { [ "$(docker exec "$1" samba-tool gpo listall 2>/dev/null | grep -c 'SMP Baseline - ')" = 4 ]; }
+make_objects
 if until_ok 100 3 gpos "$dc1"; then ok "the primary makes the baseline GPOs"; else bad "the primary makes the baseline GPOs" "$(docker logs "$dc1" 2>&1)"; fi
 if until_ok 40 3 log_has "$dc1" "stamp written"; then
     ok "the primary stamps SYSVOL (SMP_DC_PEERS is set)"
 else
     bad "the primary stamps SYSVOL (SMP_DC_PEERS is set)" "$(docker logs "$dc1" 2>&1)"
 fi
+}
 
+part_refused() {
 # ------------------------------------------------------------------ joins that must fail
 
 section "a replica that must not join"
@@ -194,13 +269,13 @@ refused_replica "a wrong Administrator password" "joining the domain failed" wro
 expect_eq "...nothing is kept in its volume (the next start tries again)" \
     "$(docker run --rm --label "$label" -v "$run-wrongpw:/v" --entrypoint sh "$image" -c 'ls /v/private 2>/dev/null | wc -l')" 0
 expect_fails "...and the primary has no dc2" "" x1 samba-tool computer show dc2
+}
 
+part_join() {
 # ------------------------------------------------------------------ the join
 
 section "the replica joins"
-replica_args dc2 "$work/admin-password"
-docker run -d --name "$dc2" "${replica_opts[@]}" "${replica_mounts[@]}" "$image" >/dev/null
-wait_healthy "$dc2" 200 || exit 1
+start_replica
 log=$(docker logs "$dc2" 2>&1)
 expect_contains "it joins (no domain of its own)" "$log" "joined $realm as dc2 (replica)"
 expect_lacks "...it does not provision, nor make what SMP owns" "$log" "provisioning" "smp-sync is ready" "password policy:"
@@ -256,7 +331,9 @@ expect_contains "firewall on the replica: the primary (SMP_DC_PRIMARY_IP) may re
     "set dc_peers" "$dc1_ip" "ip saddr @dc_peers accept"
 expect_lacks "...no tunnel rule (a replica has no tunnel)" "$fw" "10.77.0.0/16"
 expect_contains "...the LAN may reach it (SMP_DC_LAN_ACCESS=on)" "$(sed -n '/@dc_peers accept/,$p' <<<"$fw")" "accept"
+}
 
+part_sysvol() {
 # ------------------------------------------------------------------ SYSVOL
 
 section "SYSVOL"
@@ -270,7 +347,6 @@ fi
 # The group policy tool stamps after its own changes: finish those first, so that nothing but the primary's
 # stamp loop can bring the logon script written below to the replica.
 until_ok 40 3 x1 python3 -I /smp/gpo.py settle "$domain" || true
-same_stamp() { local s; s=$(stamp_of "$dc1") && [ -n "$s" ] && [ "$(stamp_of "$dc2")" = "$s" ]; }
 until_ok 60 3 same_stamp || true
 expect_eq "...it applied the primary's stamp" "$(stamp_of "$dc2")" "$(stamp_of "$dc1")"
 expect_eq "...and its SYSVOL is the primary's" "$(sysvol_digest "$dc2")" "$(sysvol_digest "$dc1")"
@@ -284,7 +360,9 @@ if until_ok 100 3 script_arrived; then
 else
     bad "a logon script added on the primary reaches the replica" "$(docker logs "$dc2" 2>&1 | grep -i sysvol)"
 fi
+}
 
+part_back() {
 section "replication from the replica to the primary"
 first_tries=60  # 3 minutes with the short intervals: the KCC and the pull run every 10 s
 [ -z "$stock" ] || first_tries=260  # 13 minutes: measured 5 to 10
@@ -329,7 +407,9 @@ else
     bad "dc-status.json lists both DCs, and replication with dc2 has no failures" \
         "$(repl_problems 2>&1)"$'\n'"$(x1 cat /dc-share/dc-status.json 2>&1)"
 fi
+}
 
+part_notify() {
 # ------------------------------------------------------------------ the primary as shipped
 
 section "after the first replication"
@@ -345,7 +425,9 @@ if [ -z "$stock" ]; then
     while [ "$(($(date +%s) - back))" -lt 30 ]; do sleep 1; done
     check_notify
 fi
+}
 
+part_failover() {
 # ------------------------------------------------------------------ failover
 
 section "the primary is down: a LAN PC logs on through the replica"
@@ -378,7 +460,9 @@ expect_contains "it keeps its LDAPS certificate (a second start does not reissue
     "$(docker logs --since "$restarted" "$dc2" 2>&1)" "LDAPS certificate for dc2.$domain: unchanged"
 expect_eq "...and the files are the same" \
     "$(x2 sh -c "cd $tls_files && sha256sum ca.pem cert.pem key.pem smp-ca.key")" "$tls2_before"
+}
 
+part_backup() {
 # ------------------------------------------------------------------ backup and restore
 
 section "backup and restore with two controllers"
@@ -411,5 +495,67 @@ if wait_healthy "$dc1" 120; then
     done
 fi
 docker rm -f "$dc1" >/dev/null
+}
+
+# ------------------------------------------------------------------ parts
+
+case $part in
+    "") build_image ;;
+    primary) build_image ;;
+    *) in_setup=1; build_image; in_setup="" ;;
+esac
+[ "$part" = "" ] || [ "$part" = primary ] || in_setup=1
+docker network create --label "$label" --subnet "$lan" "$run" >/dev/null
+ok "docker network $lan (the school LAN)"
+docker run -d --name "$pc" --label "$label" --network "$run" --ip "$pc_ip" --cap-drop ALL \
+    --entrypoint sleep "$image" infinity >/dev/null
+printf '[libdefaults]\n\tdefault_realm = %s\n\tdns_lookup_kdc = false\n[realms]\n\t%s = {\n\t\tkdc = %s\n\t}\n' \
+    "$realm" "$realm" "$dc2_ip" | on_pc sh -c 'cat > /tmp/krb5.conf'
+[ -n "$stock" ] || shorten_intervals
+# "primary" runs on to the end without one
+case $part in
+    refused | join | sysvol) need_state primary ;;
+    notify | failover | backup) need_state pair ;;
+esac
+in_setup=""
+
+case $part in
+    "")
+        part_primary
+        part_refused
+        part_join
+        part_sysvol
+        part_back
+        part_notify
+        part_failover
+        part_backup
+        ;;
+    primary) part_primary ;;
+    refused)
+        in_setup=1; from_primary; in_setup=""
+        part_refused
+        ;;
+    join)
+        in_setup=1; from_primary; dc1_tls_before=$(tls_of "$dc1"); in_setup=""
+        part_join
+        part_back
+        ;;
+    sysvol)
+        in_setup=1; from_primary; start_replica; in_setup=""
+        part_sysvol
+        ;;
+    notify)
+        in_setup=1; from_pair replica; in_setup=""
+        part_notify
+        ;;
+    failover)
+        in_setup=1; from_pair replica; tls2_before=$(tls_of "$dc2"); in_setup=""
+        part_failover
+        ;;
+    backup)
+        in_setup=1; from_pair; x1 samba-tool user create dave 'Dave-Pass-1' >/dev/null; in_setup=""
+        part_backup
+        ;;
+esac
 
 finish

@@ -12,11 +12,13 @@
 #
 #   samba-dc/tests/run.sh     needs docker (and nf_tables on the host, like the service itself);
 #                             leaves nothing behind but the image it builds
+#   samba-dc/tests/run.sh PART   one part of it alone (--list names them; see "parts" in lib.sh)
 #
 # CI: .github/workflows/samba-dc.yml
 set -euo pipefail
 
 . "$(dirname "$0")/lib.sh"
+pick_part "settings provision queue gpo external backup" "$@"
 
 dc_ip=10.77.0.2
 dc=""  # the domain controller under test
@@ -91,14 +93,86 @@ ldaps() {  # ldaps TOOL [ARGS...]: an OpenLDAP tool over LDAPS as smp-sync, trus
         "$tool" -x -H "ldaps://dc.$domain" -D "smp-sync@$domain" -y /dc-share/sync-password "$@"
 }
 
-# ------------------------------------------------------------------ setup
+# ------------------------------------------------------------------ what a part starts from
 
-build_image
+make_ous() {  # what the directory sync makes: the OUs and the role groups
+for ou in "OU=Users,$smp_ou" "OU=Students,OU=Users,$smp_ou" "OU=Guests,OU=Users,$smp_ou" "OU=Staff,OU=Users,$smp_ou" \
+    "OU=Computers,$smp_ou" "OU=Room 101,OU=Computers,$smp_ou" "OU=Roles,$smp_ou"; do
+    dc_exec samba-tool ou create "$ou" >/dev/null
+done
+for g in SMP-Admins SMP-UnitManagers; do dc_exec samba-tool group add "$g" --groupou="OU=Roles,OU=SMP" >/dev/null; done
+}
 
-docker network create --label "$label" "$run" >/dev/null
-subnet=$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$run")
-ok "docker network $subnet"
+# request ID JSON [CONTAINER]: written as the server writes it (a dot file, then renamed); CONTAINER is the one whose
+# /dc-jobs queue it goes to (default: the DC)
+request() {
+    docker exec -i "${3:-$dc}" python3 -I -c 'import os, sys
+d = "/dc-jobs/requests/"
+open(d + "." + sys.argv[1], "w").write(sys.argv[2])
+os.rename(d + "." + sys.argv[1], d + sys.argv[1] + ".json")' "$1" "$2"
+}
+result() {  # result ID [CONTAINER]: waits for the answer, prints ok, dn, sid prefix, whether a savefile came, error
+    docker exec -i "${2:-$dc}" python3 -I -c 'import json, os, sys, time
+p = "/dc-jobs/results/" + sys.argv[1] + ".json"
+end = time.monotonic() + 120
+while not os.path.isfile(p):
+    if time.monotonic() > end:
+        sys.exit(print("no result after 120s"))
+    time.sleep(0.2)
+r = json.load(open(p))
+print(r["ok"], r.get("dn"), r.get("sid", "")[:9], len(r.get("savefile_b64", "")) > 100, r.get("error"))' "$1"
+}
+pwd_set() { dc_exec samba-tool computer show "${1:-TESTPC01}" --attributes=pwdLastSet 2>/dev/null | sed -n 's/^pwdLastSet: //p'; }
+field() {  # field ID KEY [CONTAINER]: one key of a result already waited for
+    docker exec -i "${3:-$dc}" python3 -I -c 'import json, sys
+print(json.load(open("/dc-jobs/results/" + sys.argv[1] + ".json")).get(sys.argv[2]))' "$1" "$2"
+}
+tag_of() { dc_exec samba-tool computer show "$1" --attributes=adminDescription 2>/dev/null | sed -n 's/^adminDescription: //p'; }
 
+gpo_count() { [ "$(dc_exec samba-tool gpo listall 2>/dev/null | grep -c 'SMP Baseline - ')" = 4 ]; }
+links="Students:OU=Students,OU=Users Guests:OU=Guests,OU=Users Staff:OU=Staff,OU=Users Computers:OU=Computers"
+linked() {  # the GPOs are made first, then linked: wait for the links too
+    local pair
+    for pair in $links; do
+        grep -qF "SMP Baseline - ${pair%%:*}" < <(dc_exec samba-tool gpo getlink "${pair#*:},$smp_ou" 2>&1) || return 1
+    done
+}
+
+# need_state base|gpo: "base" is a freshly provisioned domain; "gpo" is one with the OUs, the role groups and
+# the baseline GPOs as well
+need_state() {
+    have_state "$1" && return 0
+    start_dc seed seed
+    if [ "$1" = gpo ]; then
+        make_ous
+        if ! { until_ok 100 3 gpo_count && until_ok 40 3 linked; }; then
+            bad "the state has its baseline GPOs" "$(docker logs "$dc" 2>&1)"
+            exit 1
+        fi
+        dc_exec python3 -I /smp/gpo.py settle "$domain" >/dev/null
+    fi
+    docker stop -t 30 "$dc" >/dev/null
+    save_volume samba.tar.gz "$run-seed-samba"
+    state_done
+    stop_dc
+}
+
+start_client() {
+client=$run-client
+docker run -d --name "$client" --label "$label" --network "$run" -v "$run-main-share:/dc-share:ro" \
+    --entrypoint sleep "$image" infinity >/dev/null
+}
+
+# from_state base|gpo: the DC "main", started from that state
+from_state() {
+    in_setup=1
+    need_state "$1"
+    load_volume samba.tar.gz main-samba
+    start_dc main main
+    in_setup=""
+}
+
+part_settings() {
 section "offline self-tests of the tools"
 for tool in dc-jobs.py dc-status.py gpo.py sysvol_sync.py; do
     expect_ok "$tool selftest" docker run --rm --label "$label" --entrypoint python3 "$image" -I "/smp/$tool" selftest
@@ -154,7 +228,9 @@ expect_contains "an unfinished provisioning is removed and started again" "$half
     "provisioning of the domain that did not finish" "does not meet the AD password rules"
 expect_eq "...and what it left is gone" \
     "$(docker run --rm --label "$label" -v "$run-halfway-samba:/v" --entrypoint sh "$image" -c 'ls -A /v/private /v/.smp-setup-incomplete 2>/dev/null | wc -l')" 0
+}
 
+part_provision() {
 # ------------------------------------------------------------------ a provisioned domain
 
 section "first start: provisioning"
@@ -167,19 +243,15 @@ expect_lacks "no password in the log" "$log" "$admin_pw"
 expect_ok "the certificate is good for 180 days more (tls-cert.py check)" \
     dc_exec python3 -I /smp/tls-cert.py check /var/lib/samba/private/tls "$domain" 180
 
-# What the directory sync makes: the OUs and the role groups. From here the entrypoint's background
-# loop finishes the Group Policy baseline (checked below, after the join requests). Made this early, the loop is
-# still in its every-30-seconds phase, and the checks in between run while it works.
-for ou in "OU=Users,$smp_ou" "OU=Students,OU=Users,$smp_ou" "OU=Guests,OU=Users,$smp_ou" "OU=Staff,OU=Users,$smp_ou" \
-    "OU=Computers,$smp_ou" "OU=Room 101,OU=Computers,$smp_ou" "OU=Roles,$smp_ou"; do
-    dc_exec samba-tool ou create "$ou" >/dev/null
-done
-for g in SMP-Admins SMP-UnitManagers; do dc_exec samba-tool group add "$g" --groupou="OU=Roles,OU=SMP" >/dev/null; done
-ok "OUs and role groups made, as the directory sync would"
+# From here the entrypoint's background loop finishes the Group Policy baseline (checked below, after the join
+# requests). Made this early, the loop is still in its every-30-seconds phase, and the checks in between run
+# while it works.
+if [ -z "$part" ]; then
+    make_ous
+    ok "OUs and role groups made, as the directory sync would"
+fi
 
-client=$run-client
-docker run -d --name "$client" --label "$label" --network "$run" -v "$run-main-share:/dc-share:ro" \
-    --entrypoint sleep "$image" infinity >/dev/null
+start_client
 
 section "what the SMP server gets in /dc-share"
 expect_contains "info.json names the domain" "$(dc_exec cat /dc-share/info.json)" \
@@ -320,31 +392,12 @@ userAccountControl: 4096
 EOF
 expect_fails "SMB: a null session gets nothing (restrict anonymous = 2)" "NT_STATUS" \
     dc_exec rpcclient -U% -N 127.0.0.1 -c lsaquery
+}
 
+part_queue() {
 # ------------------------------------------------------------------ what the SMP server's directory sync makes
 
 section "the offline-join queue and the Group Policy baseline"
-# request ID JSON [CONTAINER]: written as the server writes it (a dot file, then renamed); CONTAINER is the one whose
-# /dc-jobs queue it goes to (default: the DC)
-request() {
-    docker exec -i "${3:-$dc}" python3 -I -c 'import os, sys
-d = "/dc-jobs/requests/"
-open(d + "." + sys.argv[1], "w").write(sys.argv[2])
-os.rename(d + "." + sys.argv[1], d + sys.argv[1] + ".json")' "$1" "$2"
-}
-result() {  # result ID [CONTAINER]: waits for the answer, prints ok, dn, sid prefix, whether a savefile came, error
-    local c=${2:-$dc} _
-    for _ in $(seq 120); do  # each try looks every 0.2 s for a second, inside the container
-        if docker exec -i "$c" sh -c 'for _ in 1 2 3 4 5; do test -f "$1" && exit 0; sleep 0.2; done; exit 1' \
-            sh "/dc-jobs/results/$1.json" 2>/dev/null; then
-            docker exec -i "$c" python3 -I -c 'import json, sys
-r = json.load(open("/dc-jobs/results/" + sys.argv[1] + ".json"))
-print(r["ok"], r.get("dn"), r.get("sid", "")[:9], len(r.get("savefile_b64", "")) > 100, r.get("error"))' "$1"
-            return
-        fi
-    done
-    echo "no result after 120s"
-}
 for i in $(seq 30); do dc_exec test -d /dc-jobs/requests 2>/dev/null && break; sleep 1; done
 good=$(printf 'a%031d' 1)
 wrong=$(printf 'b%031d' 2)
@@ -360,7 +413,6 @@ expect_eq "the requests are deleted" "$(dc_exec ls -A /dc-jobs/requests)" ""
 
 # Reuse resets an existing account's password and hands it over: only to the PC whose account it is.
 # (A PC renamed to TESTPC01 asks for reuse with its own account's SID, or none known.)
-pwd_set() { dc_exec samba-tool computer show "${1:-TESTPC01}" --attributes=pwdLastSet 2>/dev/null | sed -n 's/^pwdLastSet: //p'; }
 sid01=$(dc_exec samba-tool computer show TESTPC01 --attributes=objectSid 2>/dev/null | sed -n 's/^objectSid: //p')
 before_pwd=$(pwd_set)
 other=$(printf 'c%031d' 3)
@@ -376,11 +428,6 @@ expect_eq "reuse with the account's own SID gets a new offline-join file" \
 # Without a SID the server knows, an existing account is only reset for the device the DC made it for
 # (its id, "owner", is in the account's adminDescription): a PC renamed to the name of a leftover account
 # (a retired PC's, one made by hand, or one made before the tags) gets nothing.
-field() {  # field ID KEY [CONTAINER]: one key of a result already waited for
-    docker exec -i "${3:-$dc}" python3 -I -c 'import json, sys
-print(json.load(open("/dc-jobs/results/" + sys.argv[1] + ".json")).get(sys.argv[2]))' "$1" "$2"
-}
-tag_of() { dc_exec samba-tool computer show "$1" --attributes=adminDescription 2>/dev/null | sed -n 's/^adminDescription: //p'; }
 dev3=11111111-2222-4333-8444-555555555555
 dev4=66666666-7777-4888-9999-000000000000
 before_pwd=$(pwd_set)
@@ -434,7 +481,13 @@ request "$id" "{\"machine_name\": \"TESTPC03\", \"ou_dn\": \"OU=Room 103,OU=Comp
 expect_eq "a reused account is moved to the requested room" \
     "$(result "$id")" "True CN=TESTPC03,OU=Room 103,OU=Computers,$smp_ou S-1-5-21- True None"
 expect_eq "...without a warning" "$(field "$id" warning)" None
+}
 
+part_gpo() {
+if [ -n "$part" ]; then
+    make_ous
+    ok "OUs and role groups made, as the directory sync would"
+fi
 gpos=""
 # shellcheck disable=SC2034  # i only counts the tries
 for i in $(seq 100); do  # the loop tries every 30 seconds at first
@@ -443,13 +496,6 @@ for i in $(seq 100); do  # the loop tries every 30 seconds at first
     sleep 3
 done
 expect_eq "the four baseline GPOs appear once the OUs and groups exist" "$gpos" 4
-links="Students:OU=Students,OU=Users Guests:OU=Guests,OU=Users Staff:OU=Staff,OU=Users Computers:OU=Computers"
-linked() {  # the GPOs are made first, then linked: wait for the links too
-    local pair
-    for pair in $links; do
-        grep -qF "SMP Baseline - ${pair%%:*}" < <(dc_exec samba-tool gpo getlink "${pair#*:},$smp_ou" 2>&1) || return 1
-    done
-}
 until_ok 40 3 linked || true  # the checks below say which link is missing
 for pair in $links; do
     expect_contains "SMP Baseline - ${pair%%:*} is linked to ${pair#*:},OU=SMP" \
@@ -474,7 +520,9 @@ dc_exec sh -c 'rm -f /dc-jobs/settings/gpo.json && mkfifo /dc-jobs/settings/gpo.
 expect_eq "a FIFO as the server's settings file is not read" "$(timeout 20 docker exec "$dc" python3 -I /smp/gpo.py sig 2>&1)" none
 expect_ok "...and settle does not wait for it" timeout 120 docker exec "$dc" python3 -I /smp/gpo.py settle "$domain"
 dc_exec rm -f /dc-jobs/settings/gpo.json
+}
 
+part_external() {
 # ------------------------------------------------------------------ the external-DC helper against this DC
 
 section "joining against an external DC (serve-external, as docker-compose.ext-join.yml runs it)"
@@ -575,7 +623,9 @@ expect_lacks "as a member of Protected Users: no warning, no failed check" "$(do
 expect_eq "...and a reuse join still works" "$(ext_join EXTPC01 "$ext_ou" true "$xdev1")" \
     "True CN=EXTPC01,$ext_ou S-1-5-21- True None"
 docker rm -f "$ext" "$ext-down" >/dev/null
+}
 
+part_backup() {
 # ------------------------------------------------------------------ backup and restore
 
 section "backup and restore"
@@ -644,6 +694,54 @@ expect_contains "firewall: the LAN allow list is loaded" "$(dc_exec nft list tab
     "set lan_allow" "192.168.1.0/24" "192.168.2.5" "ip saddr @lan_allow accept"
 expect_contains "...and said in the log" "$log" "from the LAN only 192.168.1.0/24, 192.168.2.5"
 stop_dc
+}
+
+# ------------------------------------------------------------------ parts
+
+case $part in
+    "") build_image ;;
+    settings) build_image ;;
+    *) in_setup=1; build_image; in_setup="" ;;
+esac
+
+[ "$part" = "" ] || [ "$part" = settings ] || in_setup=1
+docker network create --label "$label" "$run" >/dev/null
+subnet=$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$run")
+ok "docker network $subnet"
+in_setup=""
+
+case $part in
+    "")
+        part_settings
+        part_provision
+        part_queue
+        part_gpo
+        part_external
+        part_backup
+        ;;
+    settings) part_settings ;;
+    provision) part_provision ;;
+    queue)
+        from_state base
+        in_setup=1; make_ous; in_setup=""
+        part_queue
+        ;;
+    gpo)
+        from_state base
+        printf 'username = Administrator\npassword = %s\ndomain = %s\n' "$admin_pw" "$netbios" | dc_exec sh -c 'cat > /tmp/auth'
+        part_gpo
+        ;;
+    external)
+        from_state base
+        dc_real_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$run\").IPAddress}}" "$dc")
+        part_external
+        ;;
+    backup)
+        from_state gpo
+        start_client
+        part_backup
+        ;;
+esac
 
 # ------------------------------------------------------------------ result
 

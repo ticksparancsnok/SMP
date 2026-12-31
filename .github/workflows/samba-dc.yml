@@ -12,11 +12,15 @@ on:
     branches: [main]
     paths:
       - samba-dc/**
+      - .github/actions/cached-image/**
       - .github/workflows/samba-dc.yml
   pull_request:
     paths:
       - samba-dc/**
+      - .github/actions/cached-image/**
       - .github/workflows/samba-dc.yml
+  schedule:  # builds the image afresh, and keeps the cached one from being dropped
+    - cron: "41 3 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -27,20 +31,49 @@ concurrency:  # a newer push to the same branch or PR cancels the run still goin
   cancel-in-progress: true
 
 jobs:
-  samba-dc:
-    name: image tests
+  # The two scripts in parts, side by side, each on a domain of its own (samba-dc/tests/lib.sh, "parts"). Every part of
+  # `run.sh --list` and `replica.sh --list` has to be in a line here: the first step checks that.
+  parts:
+    name: ${{ matrix.script }} ${{ matrix.parts }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {script: run, parts: settings provision}
+          - {script: run, parts: queue external}
+          - {script: run, parts: gpo backup}
+          - {script: replica, parts: primary refused}
+          - {script: replica, parts: join}
+          - {script: replica, parts: sysvol notify}
+          - {script: replica, parts: failover backup}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - run: samba-dc/tests/run.sh
+      - name: every part has its job
+        run: |
+          listed=$(python3 -c 'import re, sys; print("\n".join(sorted(m[1] + " " + p for m in re.finditer(r"script: (\w+), parts: ([a-z ]+)}", open(".github/workflows/samba-dc.yml").read()) for p in m[2].split())))')
+          known=$(for s in run replica; do samba-dc/tests/$s.sh --list | sed "s/^/$s /"; done | sort)
+          diff <(echo "$listed") <(echo "$known")
+      # Debian's packages (a minute to install) from the cache; what this repository adds is built on top of them
+      - uses: ./.github/actions/cached-image
+        with:
+          tag: smp-samba-packages
+          context: samba-dc
+          target: packages
+      - run: docker build -q -t smp-samba-dc --build-context packages=docker-image://smp-samba-packages samba-dc
+      - run: samba-dc/tests/${{ matrix.script }}.sh ${{ matrix.parts }}
+        env:
+          SMP_TEST_IMAGE: smp-samba-dc
 
-  replica:
-    name: second domain controller
+  # with Samba's own replication intervals (ten minutes), not on pull requests
+  replica-stock:
+    name: second domain controller, stock intervals
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: samba-dc/tests/replica.sh
-        env:  # on main (and run by hand) Samba's own replication intervals, ten minutes slower
-          SMP_DC_TEST_STOCK_TIMING: ${{ github.event_name != 'pull_request' && '1' || '' }}
+        env:
+          SMP_DC_TEST_STOCK_TIMING: "1"

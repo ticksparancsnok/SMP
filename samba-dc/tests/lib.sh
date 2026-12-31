@@ -22,6 +22,7 @@ admin_pw='Smp-Test-Admin-7'
 
 passed=0
 failed=0
+in_setup=""  # set while a part prepares what it starts from
 
 cleanup() {
     docker ps -aq --filter "label=$label" | xargs -r docker rm -fv >/dev/null
@@ -35,6 +36,7 @@ trap cleanup EXIT
 
 section() { printf '\n== %s\n' "$1"; }
 ok() {
+    [ -z "$in_setup" ] || return 0  # a part's preparation is no check of its own
     passed=$((passed + 1))
     printf '  ok    %s\n' "$1"
 }
@@ -90,9 +92,13 @@ finish() {  # the summary line; the exit status says whether everything passed
 
 # ------------------------------------------------------------------ containers
 
-build_image() {
+build_image() {  # SMP_TEST_IMAGE naming an image that is there: it is used instead of building one
     section "build"
-    docker build -q -t "$image" "$here/.." >/dev/null
+    if [ -n "${SMP_TEST_IMAGE:-}" ] && docker image inspect "$SMP_TEST_IMAGE" >/dev/null 2>&1; then
+        image=$SMP_TEST_IMAGE
+    else
+        docker build -q -t "$image" "$here/.." >/dev/null
+    fi
     ok "image built"
     printf '%s\n' "$admin_pw" >"$work/admin-password"
     printf 'short\n' >"$work/weak-password"
@@ -115,11 +121,11 @@ envs() {  # envs VAR=VALUE...: fills the array env_opts
     for e in "$@"; do env_opts+=(-e "$e"); done
 }
 
-# wait_healthy CONTAINER TRIES: looks every second, 3 times TRIES times, until the container's healthcheck
-# passes. Gives up early when it stopped or said NOT STARTED. The log is shown when it fails.
+# wait_healthy CONTAINER TRIES: waits (TRIES times 3 s, looking every second) until the container's healthcheck passes. Gives
+# up early when it stopped or said NOT STARTED. The log is shown when it fails.
 wait_healthy() {
-    local c=$1 polls=$(($2 * 3)) start=$SECONDS _
-    for _ in $(seq "$polls"); do
+    local c=$1 start=$SECONDS end=$((SECONDS + $2 * 3))
+    while [ "$SECONDS" -lt "$end" ]; do
         if docker exec "$c" /smp/healthcheck >/dev/null 2>&1; then
             ok "$c starts and its healthcheck passes ($((SECONDS - start + 1))s or less)"
             return 0
@@ -133,14 +139,72 @@ wait_healthy() {
     return 1
 }
 
-# until_ok TRIES SECONDS COMMAND...: runs the command until it succeeds, sleeping 1 s between runs; fails
-# after TRIES times SECONDS runs (a count, so a slow command does not shorten the wait)
+# until_ok TRIES SECONDS COMMAND...: runs the command every second until it succeeds; fails once it has
+# run TRIES times AND TRIES times SECONDS have passed
 until_ok() {
-    local polls=$(($1 * $2)) i
+    local tries=$1 end=$((SECONDS + $1 * $2)) n=0
     shift 2
-    for i in $(seq "$polls"); do
+    while :; do
         "$@" >/dev/null 2>&1 && return 0
-        [ "$i" = "$polls" ] || sleep 1
+        n=$((n + 1))
+        [ "$n" -lt "$tries" ] || [ "$SECONDS" -lt "$end" ] || return 1
+        sleep 1
     done
-    return 1
+}
+
+# ------------------------------------------------------------------ parts
+# A script run without an argument does everything, in order, on one domain. With a part's name it does that part
+# alone, so that CI can run the parts side by side. A part that does not test provisioning (or the join) starts
+# from a copy of volumes made earlier: a "state". SMP_TEST_DOMAIN_DIR keeps states between runs (CI caches it,
+# keyed by the image); unset, a part makes what it needs itself.
+
+# pick_part "PARTS" [ARG...]: sets part ("" = everything); --list prints the parts. Several parts are run side by
+# side, each as a run of its own, and this one then ends: with 1 when any of them failed.
+pick_part() {
+    local all=$1 p i=0 failures=0
+    shift
+    part=${1:-}
+    if [ "$part" = --list ]; then
+        tr ' ' '\n' <<<"$all"
+        exit 0
+    fi
+    for p in "$@"; do
+        [[ " $all " = *" $p "* ]] || { echo "unknown part '$p': one of $all" >&2; exit 2; }
+    done
+    [ "$#" -gt 1 ] || return 0
+    local pids=()
+    for p in "$@"; do  # a LAN of its own for each (replica.sh)
+        SMP_DC_TEST_LAN=10.231.$((77 + i)) bash "$0" "$p" >"$work/part-$p.log" 2>&1 &
+        pids+=($!)
+        i=$((i + 1))
+    done
+    i=0
+    for p in "$@"; do
+        wait "${pids[$i]}" || failures=$((failures + 1))
+        printf '\n######## part %s\n' "$p"
+        cat "$work/part-$p.log"
+        i=$((i + 1))
+    done
+    printf '\n%d of %d parts failed\n' "$failures" "$#"
+    [ "$failures" = 0 ]
+    exit
+}
+
+# have_state NAME: that state is there, and made with this image
+have_state() {
+    state_dir=${SMP_TEST_DOMAIN_DIR:-$work/states}/$1
+    [ -f "$state_dir/image" ] && [ "$(cat "$state_dir/image")" = "$(docker image inspect -f '{{.Id}}' "$image")" ]
+}
+state_done() {  # after its volumes are saved: the state is complete
+    docker image inspect -f '{{.Id}}' "$image" >"$state_dir/image"
+}
+save_volume() {  # save_volume FILE VOLUME (full name): with the ACLs and extended attributes SYSVOL needs
+    mkdir -p "$state_dir"
+    rm -f "$state_dir/image"
+    docker run --rm --label "$label" -v "$2:/v:ro" --entrypoint tar "$image" \
+        --xattrs --xattrs-include='*' --acls -C /v -czf - . >"$state_dir/$1"
+}
+load_volume() {  # load_volume FILE VOLUME (short name, as volume() takes it)
+    docker run --rm -i --label "$label" -v "$(volume "$2"):/v" --entrypoint tar "$image" \
+        --xattrs --xattrs-include='*' --acls -C /v -xpzf - <"$state_dir/$1"
 }

@@ -103,12 +103,13 @@ threading.Thread(target=udp, daemon=True).start()
 threading.Thread(target=tcp, args=(1053, "DNS-NAME from SRC\n"), daemon=True).start()
 tcp(389, "DC-NAME\n")
 PY
+# (--init: the stub is not PID 1, so `docker stop` ends it at once instead of after its 10 s timeout)
 # stub NAME ADDR: an extra /32 (the DC's tunnel address; none for a sinkhole) and the route
 # back to the whole tunnel space via the gateway (so a block is never just a missing return path)
 stub() {
     local n=$1 addr=$2 setup="ip route add 10.77.0.0/16 via $GWIP;"
     [ -z "$addr" ] || setup="ip addr add $addr/32 dev eth0; $setup"
-    docker run -d --name "wgm-$n" --network "$NET" --cap-add NET_ADMIN -v "$T/stub.py:/stub.py:ro" python:3-alpine \
+    docker run -d --init --name "wgm-$n" --network "$NET" --cap-add NET_ADMIN -v "$T/stub.py:/stub.py:ro" python:3-alpine \
         sh -c "$setup exec python -u /stub.py $n" > /dev/null || exit 2
 }
 stub dc0 10.77.0.2
