@@ -167,6 +167,16 @@ expect_lacks "no password in the log" "$log" "$admin_pw"
 expect_ok "the certificate is good for 180 days more (tls-cert.py check)" \
     dc_exec python3 -I /smp/tls-cert.py check /var/lib/samba/private/tls "$domain" 180
 
+# What the directory sync makes: the OUs and the role groups. From here the entrypoint's background
+# loop finishes the Group Policy baseline (checked below, after the join requests). Made this early, the loop is
+# still in its every-30-seconds phase, and the checks in between run while it works.
+for ou in "OU=Users,$smp_ou" "OU=Students,OU=Users,$smp_ou" "OU=Guests,OU=Users,$smp_ou" "OU=Staff,OU=Users,$smp_ou" \
+    "OU=Computers,$smp_ou" "OU=Room 101,OU=Computers,$smp_ou" "OU=Roles,$smp_ou"; do
+    dc_exec samba-tool ou create "$ou" >/dev/null
+done
+for g in SMP-Admins SMP-UnitManagers; do dc_exec samba-tool group add "$g" --groupou="OU=Roles,OU=SMP" >/dev/null; done
+ok "OUs and role groups made, as the directory sync would"
+
 client=$run-client
 docker run -d --name "$client" --label "$label" --network "$run" -v "$run-main-share:/dc-share:ro" \
     --entrypoint sleep "$image" infinity >/dev/null
@@ -226,9 +236,16 @@ fi
 
 section "LDAP"
 expect_contains "LDAPS to dc.<domain>, verified with ca.pem only, as smp-sync" "$(ldaps ldapwhoami 2>&1)" "smp-sync"
-expect_fails "LDAPS by IP address fails the host name check" "Can't contact LDAP server" \
-    docker exec -e LDAPTLS_CACERT=/dc-share/ca.pem -e LDAPTLS_REQCERT=demand "$client" \
-    ldapwhoami -x -H "ldaps://$dc_ip" -D "smp-sync@$domain" -y /dc-share/sync-password
+# By address: the DC's address on the docker network (the client has no route to SMP_DC_IP, so trying that one
+# would only time out). The certificate names dc.<domain> alone.
+dc_real_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$run\").IPAddress}}" "$dc")
+ldaps_by_ip() {  # ldaps_by_ip REQCERT: ldapwhoami as smp-sync over LDAPS to the DC's address
+    docker exec -e LDAPTLS_CACERT=/dc-share/ca.pem -e LDAPTLS_REQCERT="$1" "$client" \
+        ldapwhoami -d 1 -x -H "ldaps://$dc_real_ip" -o nettimeout=10 -D "smp-sync@$domain" -y /dc-share/sync-password
+}
+expect_contains "LDAPS answers on the DC's docker address (certificate not checked)" \
+    "$(ldaps_by_ip never 2>/dev/null)" "smp-sync"
+expect_fails "LDAPS by IP address fails the host name check" "does not match" ldaps_by_ip demand
 expect_fails "a wrong password is refused" "Invalid credentials" \
     docker exec -e LDAPTLS_CACERT=/dc-share/ca.pem "$client" \
     ldapwhoami -x -H "ldaps://dc.$domain" -D "smp-sync@$domain" -w 'Wrong-Password-1'
@@ -307,15 +324,6 @@ expect_fails "SMB: a null session gets nothing (restrict anonymous = 2)" "NT_STA
 # ------------------------------------------------------------------ what the SMP server's directory sync makes
 
 section "the offline-join queue and the Group Policy baseline"
-# What the directory sync makes: the OUs and the role groups. From here the entrypoint's background
-# loop finishes the Group Policy baseline (checked below, after the join requests).
-for ou in "OU=Users,$smp_ou" "OU=Students,OU=Users,$smp_ou" "OU=Guests,OU=Users,$smp_ou" "OU=Staff,OU=Users,$smp_ou" \
-    "OU=Computers,$smp_ou" "OU=Room 101,OU=Computers,$smp_ou" "OU=Roles,$smp_ou"; do
-    dc_exec samba-tool ou create "$ou" >/dev/null
-done
-for g in SMP-Admins SMP-UnitManagers; do dc_exec samba-tool group add "$g" --groupou="OU=Roles,OU=SMP" >/dev/null; done
-ok "OUs and role groups made, as the directory sync would"
-
 # request ID JSON [CONTAINER]: written as the server writes it (a dot file, then renamed); CONTAINER is the one whose
 # /dc-jobs queue it goes to (default: the DC)
 request() {
@@ -325,15 +333,15 @@ open(d + "." + sys.argv[1], "w").write(sys.argv[2])
 os.rename(d + "." + sys.argv[1], d + sys.argv[1] + ".json")' "$1" "$2"
 }
 result() {  # result ID [CONTAINER]: waits for the answer, prints ok, dn, sid prefix, whether a savefile came, error
-    local i c=${2:-$dc}
-    for i in $(seq 60); do
-        if docker exec -i "$c" test -f "/dc-jobs/results/$1.json" 2>/dev/null; then
+    local c=${2:-$dc} _
+    for _ in $(seq 120); do  # each try looks every 0.2 s for a second, inside the container
+        if docker exec -i "$c" sh -c 'for _ in 1 2 3 4 5; do test -f "$1" && exit 0; sleep 0.2; done; exit 1' \
+            sh "/dc-jobs/results/$1.json" 2>/dev/null; then
             docker exec -i "$c" python3 -I -c 'import json, sys
 r = json.load(open("/dc-jobs/results/" + sys.argv[1] + ".json"))
 print(r["ok"], r.get("dn"), r.get("sid", "")[:9], len(r.get("savefile_b64", "")) > 100, r.get("error"))' "$1"
             return
         fi
-        sleep 2
     done
     echo "no result after 120s"
 }
@@ -490,7 +498,6 @@ expect_ok "smp-ext is delegated the documented rights on the OU" dc_exec samba-t
 (OA;CIIO;WP;bf967950-0de6-11d0-a285-00aa003049e2;$cc;$ext_sid)\
 (OA;CIIO;WP;bf967919-0de6-11d0-a285-00aa003049e2;$cc;$ext_sid)"
 
-dc_real_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$run\").IPAddress}}" "$dc")
 ext=$run-ext
 mkdir "$work/ext_dc"
 printf '%s' "$ext_pw" >"$work/ext_dc/bind_password"

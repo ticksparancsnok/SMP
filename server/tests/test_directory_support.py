@@ -17,6 +17,7 @@ Not a test module itself (no tests): the directory tests import it.
 
 from __future__ import annotations
 
+import functools
 import json
 import struct
 import uuid
@@ -51,6 +52,11 @@ DOMAIN_SID = "S-1-5-21-111-222-333"
 
 _DESC = {0: "success", 16: "noSuchAttribute", 19: "constraintViolation", 32: "noSuchObject", 49: "invalidCredentials",
          50: "insufficientAccessRights", 53: "unwillingToPerform", 66: "notAllowedOnNonLeaf", 68: "entryAlreadyExists"}
+# The fake looks through its whole directory at each search and add: with 1000 accounts that is millions of the same DN
+# comparisons, most of the run time of the biggest sync tests. Both are pure, so their answers are kept.
+_norm_dn = functools.cache(norm_dn)
+_is_below = functools.cache(is_below)
+
 # what Samba says to a wrong password (ldapconn.classify_bind_failure reads the "data" part)
 BAD_PASSWORD_MESSAGE = "80090308: LdapErr: DSID-0C09041C, comment: AcceptSecurityContext error, data 52e, v1db1"
 
@@ -171,7 +177,7 @@ class FakeServer:
     """What the connections to one fake DC share: the entries and the log of the writes."""
 
     def __init__(self) -> None:
-        self.dit: CIDict[Attrs] = CIDict(norm_dn)
+        self.dit: CIDict[Attrs] = CIDict(_norm_dn)
         self.write_log: list[tuple[str, str]] = []
         self.rid = 1000
 
@@ -212,7 +218,7 @@ class DirMock(Connection):
 
     def _used(self, attr: str, value: str, except_dn: str | None = None) -> bool:
         for dn, entry in self._dit.items():
-            if except_dn is not None and norm_dn(dn) == norm_dn(except_dn):
+            if except_dn is not None and _norm_dn(dn) == _norm_dn(except_dn):
                 continue
             if value.lower() in (_text(v).lower() for v in entry.get(attr, [])):
                 return True
@@ -242,8 +248,8 @@ class DirMock(Connection):
         wanted = {a.lower() for a in attributes}
         out = []
         for dn, entry in self._dit.items():
-            here = norm_dn(dn) == norm_dn(base)
-            if (here or (scope != SCOPE_BASE and is_below(dn, base))) and match(entry):
+            here = _norm_dn(dn) == _norm_dn(base)
+            if (here or (scope != SCOPE_BASE and _is_below(dn, base))) and match(entry):
                 out.append(Entry(dn, {k: list(v) for k, v in entry.items() if k.lower() in wanted}))
         self._done(0)
         return out
@@ -294,8 +300,8 @@ class DirMock(Connection):
                     if not vals:
                         new.pop(attr, None)
                     else:
-                        gone = {norm_dn(_text(v)) if attr.lower() == "member" else v for v in vals}
-                        kept = [v for v in new.get(attr, []) if (norm_dn(_text(v)) if attr.lower() == "member" else v) not in gone]
+                        gone = {_norm_dn(_text(v)) if attr.lower() == "member" else v for v in vals}
+                        kept = [v for v in new.get(attr, []) if (_norm_dn(_text(v)) if attr.lower() == "member" else v) not in gone]
                         if kept:
                             new[attr] = kept
                         else:
@@ -309,14 +315,14 @@ class DirMock(Connection):
     def _drop_links(self, gone: str) -> None:
         for entry in self._dit.values():  # links to a deleted object vanish
             if "member" in entry:
-                entry["member"] = [m for m in entry["member"] if norm_dn(_text(m)) != norm_dn(gone)]
+                entry["member"] = [m for m in entry["member"] if _norm_dn(_text(m)) != _norm_dn(gone)]
                 if not entry["member"]:
                     del entry["member"]
 
     def delete(self, dn: str, *, tree: bool = False) -> bool:
         if not self._exists(dn):
             return self._done(32, "no such object")
-        below = [k for k in self._dit if is_below(k, dn)]
+        below = [k for k in self._dit if _is_below(k, dn)]
         if below and not tree:
             return self._done(66, "not allowed on non-leaf")
         for k in below:  # the Tree Delete control: everything below goes too
@@ -334,19 +340,19 @@ class DirMock(Connection):
         if new_superior and not self._exists(new_superior):
             return self._done(32, "the new superior does not exist")
         new_dn = f"{new_rdn},{parent}"
-        if norm_dn(new_dn) != norm_dn(dn) and self._exists(new_dn):
+        if _norm_dn(new_dn) != _norm_dn(dn) and self._exists(new_dn):
             return self._done(68, "entry already exists")
-        if new_superior and (norm_dn(new_superior) == norm_dn(dn) or is_below(new_superior, dn)):
+        if new_superior and (_norm_dn(new_superior) == _norm_dn(dn) or _is_below(new_superior, dn)):
             return self._done(53, "cannot move below itself")
         old_len = len(split_dn(dn))
         new_parts = split_dn(new_dn)
         moves = []  # (old DN, new DN)
         for key in list(self._dit):
-            if norm_dn(key) == norm_dn(dn):
+            if _norm_dn(key) == _norm_dn(dn):
                 moves.append((key, new_dn))
-            elif is_below(key, dn):
+            elif _is_below(key, dn):
                 moves.append((key, ",".join(split_dn(key)[:-old_len] + new_parts)))
-        mapping = {norm_dn(old): new for old, new in moves}
+        mapping = {_norm_dn(old): new for old, new in moves}
         entries = [(new, self._dit.pop(old)) for old, new in moves]
         for new, entry in entries:
             self._dit[new] = entry
@@ -354,7 +360,7 @@ class DirMock(Connection):
         self._dit[new_dn][attr] = [value.encode()]
         for entry in self._dit.values():  # member values follow the objects
             if "member" in entry:
-                entry["member"] = [mapping.get(norm_dn(_text(m)), _text(m)).encode() for m in entry["member"]]
+                entry["member"] = [mapping.get(_norm_dn(_text(m)), _text(m)).encode() for m in entry["member"]]
         self._log.append(("move", dn))
         return self._done(0, "entry renamed or moved")
 
@@ -419,7 +425,7 @@ class FakeDC:
         """Every entry strictly below `below`: DN -> attributes (decoded; binary ones left out)."""
         out = {}
         for dn, entry in self.server.dit.items():
-            if is_below(dn, below):
+            if _is_below(dn, below):
                 out[dn] = {k: [_text(v) for v in vals] for k, vals in entry.items()
                            if k.lower() not in ("objectguid", "objectsid", "unicodepwd")}
         return out
@@ -442,7 +448,7 @@ class FakeDC:
 
     def names_under(self, ou_dn: str) -> list[str]:
         """The RDNs of the direct children of an OU, sorted."""
-        return sorted(split_dn(dn)[0] for dn in self.entries(ou_dn) if norm_dn(parent_dn(dn)) == norm_dn(ou_dn))
+        return sorted(split_dn(dn)[0] for dn in self.entries(ou_dn) if _norm_dn(parent_dn(dn)) == _norm_dn(ou_dn))
 
     def tree_text(self) -> list[str]:
         return sorted(dn for dn in self.entries())

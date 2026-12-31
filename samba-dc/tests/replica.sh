@@ -10,10 +10,15 @@
 # and leaves nothing behind, the join itself, replication both ways, DNS and the firewalls, the
 # SYSVOL pull (the baseline GPOs, then a later change on the primary), a LAN PC logging on through
 # the replica while the primary is down, and that a two-DC backup is only restored with --rebuild.
-# Takes ten to twenty minutes (most of it waiting for Samba's first replication back to the primary).
+# Takes a few minutes.
 #
 #   samba-dc/tests/replica.sh     needs docker (and nf_tables on the host); leaves nothing behind
 #                                 but the image it builds
+#
+# The waits are for periodic work: Samba's KCC and pull (5 minutes each by default; SMP sets neither), the
+# dc-status.json rewrite (5 minutes), and the SYSVOL stamp and pull (30 and 60 s). This run shortens those
+# intervals; every loop still does its work by itself. After the first replication the primary restarts as it
+# is shipped. SMP_DC_TEST_STOCK_TIMING=1 shortens nothing (CI on main; ten to twenty minutes).
 #
 # CI: .github/workflows/samba-dc.yml
 set -euo pipefail
@@ -28,6 +33,37 @@ dc1=$run-dc
 dc2=$run-dc2
 pc=$run-pc
 
+stock=${SMP_DC_TEST_STOCK_TIMING:-}
+primary_opts=()  # extra docker run options of the primary
+replica_mounts=()  # ...and of the replica that joins
+
+# shorten_intervals: copies of some of the image's scripts with short intervals, mounted over them
+shorten_intervals() {
+    mkdir "$work/fast"
+    sed '/^ *echo "\tlog level = 1"$/a\
+    echo "\tkccsrv:periodic_interval = 10"\
+    echo "\tdreplsrv:periodic_interval = 10"' "$here/../entrypoint.sh" >"$work/fast/entrypoint.sh"
+    sed 's/^INTERVAL = 300 /INTERVAL = 10 /' "$here/../dc-status.py" >"$work/fast/dc-status.py"
+    sed 's/^STABLE_SECONDS = 30 /STABLE_SECONDS = 5 /; s/^PULL_SECONDS = 60$/PULL_SECONDS = 5/' \
+        "$here/../sysvol_sync.py" >"$work/fast/sysvol_sync.py"
+    local f
+    for f in entrypoint.sh dc-status.py sysvol_sync.py; do  # a pattern that no longer matches must not pass
+        ! cmp -s "$here/../$f" "$work/fast/$f" || { echo "replica.sh: no interval to shorten in $f" >&2; exit 1; }
+    done
+    chmod 644 "$work"/fast/*
+    for f in entrypoint.sh dc-status.py sysvol_sync.py; do primary_opts+=(-v "$work/fast/$f:/smp/$f:ro"); done
+    replica_mounts=(-v "$work/fast/sysvol_sync.py:/smp/sysvol_sync.py:ro")
+}
+# stock_primary_intervals: the mounted copies become the shipped files again; takes effect on a restart
+stock_primary_intervals() {
+    cat "$here/../entrypoint.sh" >"$work/fast/entrypoint.sh"  # written in place: the mounts stay valid
+    cat "$here/../dc-status.py" >"$work/fast/dc-status.py"
+    cat "$here/../sysvol_sync.py" >"$work/fast/sysvol_sync.py"
+}
+kcc_interval() {  # the primary's kccsrv:periodic_interval as its smb.conf has it (nothing = Samba's default)
+    x1 testparm -s --parameter-name=kccsrv:periodic_interval 2>/dev/null || true
+}
+
 # The primary as docker-compose.yml (+ docker-compose.dc-lan.yml) runs it, with SMP_DC_PEERS naming
 # the replica. VOLS names its set of volumes.
 start_primary() {  # start_primary VOLS [VAR=VALUE...]
@@ -39,7 +75,7 @@ start_primary() {  # start_primary VOLS [VAR=VALUE...]
         -v "$(volume "$vols-samba"):/var/lib/samba" -v "$(volume "$vols-share"):/dc-share" -v "$(volume "$vols-jobs"):/dc-jobs" \
         -v "$work/admin-password:/run/secrets/ad_admin_password:ro" \
         -e "SMP_AD_DOMAIN=$domain" -e "SMP_AD_NETBIOS=$netbios" -e "SMP_DC_IP=$dc1_ip" "${env_opts[@]}" \
-        "$image" >/dev/null
+        "${primary_opts[@]}" "$image" >/dev/null
 }
 
 # The replica as docker-compose.dc-replica.yml runs it: one volume, SMP_DC_LAN_ACCESS=on.
@@ -92,6 +128,19 @@ restore() {  # restore VOL [ARGS]: dc-restore into that volume, as docker-compos
         -v "$(volume "$vol"):/var/lib/samba" --entrypoint /smp/dc-restore "$image" "$@"
 }
 
+# A change made right after a pull reaches the primary long before its next periodic one (every 5 minutes):
+# it is the replica's change notification that brings it.
+check_notify() {
+    local edited
+    edited=$(date +%s)
+    x2 samba-tool user create erin 'Erin-Pass-1' >/dev/null
+    if until_ok 40 3 user_on "$dc1" erin; then
+        ok "from then on a change on the replica reaches the primary quickly ($(($(date +%s) - edited))s)"
+    else
+        bad "from then on a change on the replica reaches the primary quickly" "$(x1 samba-tool drs showrepl 2>&1)"
+    fi
+}
+
 # ------------------------------------------------------------------ setup
 
 build_image
@@ -105,8 +154,10 @@ printf '[libdefaults]\n\tdefault_realm = %s\n\tdns_lookup_kdc = false\n[realms]\
 # ------------------------------------------------------------------ the primary
 
 section "the primary, with SMP_DC_PEERS naming the replica"
+[ -n "$stock" ] || shorten_intervals
 start_primary dc1 SMP_DC_PEERS=$dc2_ip
 wait_healthy "$dc1" 120 || exit 1
+[ -n "$stock" ] || [ "$(kcc_interval)" = 10 ] || { bad "the test's short intervals are in the primary's smb.conf" "got: $(kcc_interval)"; exit 1; }
 tls_files='/var/lib/samba/private/tls'
 dc1_tls_before=$(x1 sh -c "cd $tls_files && sha256sum ca.pem cert.pem key.pem smp-ca.key")
 fw=$(x1 nft list table inet smp_dc 2>&1)
@@ -148,7 +199,7 @@ expect_fails "...and the primary has no dc2" "" x1 samba-tool computer show dc2
 
 section "the replica joins"
 replica_args dc2 "$work/admin-password"
-docker run -d --name "$dc2" "${replica_opts[@]}" "$image" >/dev/null
+docker run -d --name "$dc2" "${replica_opts[@]}" "${replica_mounts[@]}" "$image" >/dev/null
 wait_healthy "$dc2" 200 || exit 1
 log=$(docker logs "$dc2" 2>&1)
 expect_contains "it joins (no domain of its own)" "$log" "joined $realm as dc2 (replica)"
@@ -191,7 +242,7 @@ section "replication"
 x1 samba-tool user create bob 'Bob-Pass-1' >/dev/null
 expect_user "an account made on the primary reaches the replica" "$dc2" bob
 # The other way only starts with the primary's first pull from the new controller: Samba's
-# periodic replication, 5 to 10 minutes after the join (checked after SYSVOL, below). Until then
+# periodic replication, at its defaults 5 to 10 minutes after the join (checked after SYSVOL, below). Until then
 # showrepl on the primary already says "was successful" (at NTTIME(0)), so the data is what counts.
 joined=$(date +%s)
 x2 samba-tool user create carol 'Carol-Pass-1' >/dev/null
@@ -216,6 +267,9 @@ else
 fi
 # The primary stamps again when its SYSVOL changes (its GPOs are still being made and linked), and the
 # replica pulls every 60 s: wait until it has caught up with the latest stamp.
+# The group policy tool stamps after its own changes: finish those first, so that nothing but the primary's
+# stamp loop can bring the logon script written below to the replica.
+until_ok 40 3 x1 python3 -I /smp/gpo.py settle "$domain" || true
 same_stamp() { local s; s=$(stamp_of "$dc1") && [ -n "$s" ] && [ "$(stamp_of "$dc2")" = "$s" ]; }
 until_ok 60 3 same_stamp || true
 expect_eq "...it applied the primary's stamp" "$(stamp_of "$dc2")" "$(stamp_of "$dc1")"
@@ -232,7 +286,9 @@ else
 fi
 
 section "replication from the replica to the primary"
-if until_ok 260 3 user_on "$dc1" carol; then  # 13 minutes: measured 5 to 10
+first_tries=60  # 3 minutes with the short intervals: the KCC and the pull run every 10 s
+[ -z "$stock" ] || first_tries=260  # 13 minutes: measured 5 to 10
+if until_ok "$first_tries" 3 user_on "$dc1" carol; then
     ok "an account made on the replica reaches the primary ($(($(date +%s) - joined))s after the join)"
 else
     bad "an account made on the replica reaches the primary" "$(x1 samba-tool drs showrepl 2>&1)"
@@ -245,18 +301,11 @@ expect_eq "...no failures" "$(grep -E '[1-9][0-9]* consecutive failure' <<<"$rep
 repl=$(x2 samba-tool drs showrepl 2>&1)
 expect_contains "drs showrepl on dc2: inbound replication from dc" "$repl" "DC via RPC" "was successful"
 expect_eq "...no failures" "$(grep -E '[1-9][0-9]* consecutive failure' <<<"$repl" || true)" ""
-edited=$(date +%s)
-x2 samba-tool user create erin 'Erin-Pass-1' >/dev/null
-if until_ok 40 3 user_on "$dc1" erin; then
-    ok "from then on a change on the replica reaches the primary quickly ($(($(date +%s) - edited))s)"
-else
-    bad "from then on a change on the replica reaches the primary quickly" "$(x1 samba-tool drs showrepl 2>&1)"
-fi
-
+[ -z "$stock" ] || check_notify  # the primary has just pulled
 # ------------------------------------------------------------------ the status file
 
 section "the primary's status file (the SMP server's domain controllers panel)"
-# dc-status.py rewrites it every 5 minutes, so wait for the first write after the replication above.
+# dc-status.py rewrites it every 5 minutes (10 s with the short intervals), so wait for the first write after the replication above.
 repl_problems() {  # prints what is wrong with the primary's /dc-share/dc-status.json (nothing = good)
     x1 python3 -I -c 'import json, sys
 d = json.load(open("/dc-share/dc-status.json"))
@@ -279,6 +328,22 @@ if until_ok 120 5 repl_good; then
 else
     bad "dc-status.json lists both DCs, and replication with dc2 has no failures" \
         "$(repl_problems 2>&1)"$'\n'"$(x1 cat /dc-share/dc-status.json 2>&1)"
+fi
+
+# ------------------------------------------------------------------ the primary as shipped
+
+section "after the first replication"
+if [ -z "$stock" ]; then
+    stock_primary_intervals
+    docker restart -t 30 "$dc1" >/dev/null
+    wait_healthy "$dc1" 60 || exit 1
+    expect_eq "the primary runs with the shipped intervals again" "$(kcc_interval)" ""
+fi
+if [ -z "$stock" ]; then
+    back=$(date +%s)
+    # the restarted primary pulls 15 s after it starts, then every 5 minutes: change something after that pull
+    while [ "$(($(date +%s) - back))" -lt 30 ]; do sleep 1; done
+    check_notify
 fi
 
 # ------------------------------------------------------------------ failover

@@ -43,10 +43,16 @@ jobs:
         if: ${{ !cancelled() }}
         run: uv run --no-sync --with deptry==0.25.1 deptry .
 
+  # the test suite in two halves side by side (SMP_TEST_SHARD: tests/conftest.py); the job "pytest" below puts their
+  # coverage together and holds it to the floor
   test:
-    name: pytest
+    name: pytest (${{ matrix.shard }} of 2)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false  # the other half's failures are wanted too
+      matrix:
+        shard: [1, 2]  # as many as the "of 2" here and in SMP_TEST_SHARD and the count in the job below
     services:
       db:  # what tests/conftest.py expects by default: smp:smp@127.0.0.1:5432
         image: postgres:19-alpine@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89  # as in docker-compose.yml
@@ -57,6 +63,7 @@ jobs:
         ports:
           - 5432:5432  # the runner is a throwaway VM
         options: >-
+          --tmpfs /var/lib/postgresql
           --health-cmd "pg_isready -U smp"
           --health-interval 5s
           --health-timeout 5s
@@ -70,6 +77,45 @@ jobs:
       # python-ldap is compiled here (it has no wheels): OpenLDAP's and Cyrus SASL's headers
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libldap-dev libsasl2-dev
       - run: uv sync --locked --extra dev
-      # in parallel, one database per worker (see pyproject.toml and tests/conftest.py), with coverage:
-      # the report is in the log, and the job fails below 93% (the total was 95% on 2026-12-07)
-      - run: uv run --no-sync pytest --cov --cov-report=term --cov-fail-under=93
+      # in parallel, one database per worker (see pyproject.toml and tests/conftest.py), with coverage, which is
+      # only stored here: each half alone covers less than the whole suite
+      - run: uv run --no-sync pytest --cov --cov-report=
+        env:
+          SMP_TEST_SHARD: ${{ matrix.shard }}/2
+          COVERAGE_FILE: coverage.${{ matrix.shard }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: coverage-${{ matrix.shard }}
+          path: server/coverage.${{ matrix.shard }}
+          if-no-files-found: error
+          overwrite: true  # a re-run of the job
+          retention-days: 1
+
+  # fails if a half failed, or if the two together cover less than 93% (the total was 95% on 2026-12-07)
+  coverage:
+    name: pytest
+    needs: test
+    if: ${{ !cancelled() }}  # not skipped when a half fails: a skipped job would look like a passed one
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: both halves passed
+        working-directory: .
+        run: test "${{ needs.test.result }}" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.13"
+          python-version: "3.15"
+      # only the report is made here, so python-ldap (compiled, needs system headers) is left out
+      - run: uv sync --locked --extra dev --no-install-package python-ldap
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: coverage-*
+          path: server
+          merge-multiple: true
+      - name: coverage of the whole suite
+        run: |
+          test -f coverage.1 -a -f coverage.2
+          uv run --no-sync coverage combine coverage.1 coverage.2
+          uv run --no-sync coverage report --fail-under=93

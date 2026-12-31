@@ -115,31 +115,32 @@ envs() {  # envs VAR=VALUE...: fills the array env_opts
     for e in "$@"; do env_opts+=(-e "$e"); done
 }
 
-# wait_healthy CONTAINER TRIES: waits (3 s a try) until the container's healthcheck passes. Gives
-# up early when it stopped or said NOT STARTED. The log is shown when it fails.
+# wait_healthy CONTAINER TRIES: looks every second, 3 times TRIES times, until the container's healthcheck
+# passes. Gives up early when it stopped or said NOT STARTED. The log is shown when it fails.
 wait_healthy() {
-    local c=$1 tries=$2 i
-    for i in $(seq "$tries"); do
+    local c=$1 polls=$(($2 * 3)) start=$SECONDS _
+    for _ in $(seq "$polls"); do
         if docker exec "$c" /smp/healthcheck >/dev/null 2>&1; then
-            ok "$c starts and its healthcheck passes ($((i * 3))s or less)"
+            ok "$c starts and its healthcheck passes ($((SECONDS - start + 1))s or less)"
             return 0
         fi
         if [ "$(docker inspect -f '{{.State.Running}}' "$c")" != true ] || docker logs "$c" 2>&1 | grep -q 'NOT STARTED'; then
             break
         fi
-        sleep 3
+        sleep 1
     done
     bad "$c starts and its healthcheck passes" "$(docker logs "$c" 2>&1)"
     return 1
 }
 
-# until_ok TRIES SECONDS COMMAND...: runs the command until it succeeds; fails after TRIES tries
+# until_ok TRIES SECONDS COMMAND...: runs the command until it succeeds, sleeping 1 s between runs; fails
+# after TRIES times SECONDS runs (a count, so a slow command does not shorten the wait)
 until_ok() {
-    local tries=$1 pause=$2 i
+    local polls=$(($1 * $2)) i
     shift 2
-    for i in $(seq "$tries"); do
+    for i in $(seq "$polls"); do
         "$@" >/dev/null 2>&1 && return 0
-        [ "$i" = "$tries" ] || sleep "$pause"
+        [ "$i" = "$polls" ] || sleep 1
     done
     return 1
 }
