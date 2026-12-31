@@ -103,6 +103,16 @@ build_image() {  # SMP_TEST_IMAGE naming an image that is there: it is used inst
     printf '%s\n' "$admin_pw" >"$work/admin-password"
     printf 'short\n' >"$work/weak-password"
     chmod 644 "$work"/*-password  # the container's root reads it without DAC_OVERRIDE issues under any host setup
+    [ -z "$part" ] || quick_samba_tool
+}
+
+# quick_samba_tool: the containers' samba-tool loads its modules once, not in each of the hundred calls (tests/samba-tool).
+# Only for a part run on its own: a whole run (CI on main and weekly) uses the real one.
+quick_samba_tool() {
+    docker run --rm --entrypoint cat "$image" /usr/bin/samba-tool >"$work/samba-tool.real"
+    cp "$here/samba-tool" "$work/samba-tool"
+    chmod 755 "$work"/samba-tool*
+    dc_security+=(-v "$work/samba-tool:/usr/bin/samba-tool:ro" -v "$work/samba-tool.real:/usr/bin/samba-tool.real:ro")
 }
 
 # The capabilities and options every DC container gets, as the compose files give them.
@@ -133,7 +143,7 @@ wait_healthy() {
         if [ "$(docker inspect -f '{{.State.Running}}' "$c")" != true ] || docker logs "$c" 2>&1 | grep -q 'NOT STARTED'; then
             break
         fi
-        sleep 1
+        sleep 0.25
     done
     bad "$c starts and its healthcheck passes" "$(docker logs "$c" 2>&1)"
     return 1
@@ -148,7 +158,7 @@ until_ok() {
         "$@" >/dev/null 2>&1 && return 0
         n=$((n + 1))
         [ "$n" -lt "$tries" ] || [ "$SECONDS" -lt "$end" ] || return 1
-        sleep 1
+        sleep 0.25
     done
 }
 

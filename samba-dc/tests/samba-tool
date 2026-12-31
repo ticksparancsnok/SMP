@@ -1,0 +1,130 @@
+#!/usr/bin/python3 -IS
+# Copyright (c) 2025-2026 Kiss Benedek, operating as "GG4Ever" (https://github.com/ticksparancsnok/SMP)
+# License: GNU AFFERO GENERAL PUBLIC LICENSE Version 3
+# Attribution required in modified versions: see NOTICE
+"""samba-tool for the tests, mounted over the real one (tests/lib.sh, quick_samba_tool).
+
+A start of the domain controller calls samba-tool some 25 times, and the tests as often again; nearly all of each call
+is Python loading Samba's modules. Here the first call leaves a server behind that has them loaded, and every
+later call is a fork of it: a process of its own as before, with the caller's arguments, environment, folder and
+standard streams, that runs the real script (/usr/bin/samba-tool.real). Whole runs (CI on main and weekly) use the real one.
+"""
+
+import os
+import socket
+import sys
+
+REAL = "/usr/bin/samba-tool.real"
+ADDRESS = "\0smp-test-samba-tool"  # abstract: the container's own, gone with it
+
+
+def serve(listener: socket.socket) -> None:
+    import signal
+
+    sys.path[:] = [p for p in sys.path if p]
+    import site
+
+    site.main()
+    import importlib
+
+    # the real script loads the first and then the command's own; one that is not there is loaded by the call that needs it
+    for module in ("main", "computer", "domain", "drs", "dsacl", "fsmo", "gpo", "group", "ntacl", "ou", "user"):
+        try:
+            importlib.import_module(f"samba.netcmd.{module}")
+        except ImportError:
+            pass
+
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # nobody waits for the handlers
+    listener.listen(64)
+    while True:
+        conn, _ = listener.accept()
+        if os.fork():
+            conn.close()
+            continue
+        listener.close()
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        handle(conn)
+
+
+def handle(conn: socket.socket) -> None:
+    import json
+
+    data, fds, _, _ = socket.recv_fds(conn, 1 << 20, 3)
+    while not data.endswith(b"\n"):
+        data += conn.recv(1 << 20)
+    call = json.loads(data)
+    if pid := os.fork():
+        _, status = os.waitpid(pid, 0)
+        conn.sendall(bytes([os.waitstatus_to_exitcode(status) & 255]))
+        os._exit(0)
+    conn.close()
+    for i, fd in enumerate(fds):
+        os.dup2(fd, i)
+        os.close(fd)
+    os.chdir(call["cwd"])
+    os.umask(call["umask"])
+    os.environ.clear()
+    os.environ.update(call["env"])
+    run(call["args"])
+
+
+def run(args: list[str]) -> None:
+    """The real script, in this process."""
+    import random
+    import runpy
+
+    random.seed()  # not the server's state
+    # sys.stdout and the others stay the server's objects, on the caller's streams now: Samba's modules kept them when loaded
+    sys.argv = [REAL.removesuffix(".real"), *args]
+    code: object = 0
+    try:
+        runpy.run_path(REAL, run_name="__main__")
+    except SystemExit as e:
+        code = e.code
+    except BaseException:
+        import traceback
+
+        traceback.print_exc()
+        code = 1
+    if code is not None and not isinstance(code, int):
+        print(code, file=sys.stderr)
+        code = 1
+    for stream in (sys.stdout, sys.stderr):
+        stream.flush()
+    os._exit(int(code or 0) & 255)
+
+
+def main() -> None:
+    import json
+
+    conn = socket.socket(socket.AF_UNIX)
+    try:
+        conn.connect(ADDRESS)
+    except OSError:
+        start_server()
+        os.execv(REAL, [REAL, *sys.argv[1:]])  # this call: the real one, while the server loads
+    old = os.umask(0)
+    os.umask(old)
+    call = {"args": sys.argv[1:], "cwd": os.getcwd(), "umask": old, "env": dict(os.environ)}
+    socket.send_fds(conn, [json.dumps(call).encode() + b"\n"], [0, 1, 2])
+    os._exit((conn.recv(1) or b"\1")[0])
+
+
+def start_server() -> None:
+    listener = socket.socket(socket.AF_UNIX)
+    try:
+        listener.bind(ADDRESS)  # only one gets it; calls until it listens use the real one
+    except OSError:
+        return
+    if os.fork():
+        listener.close()
+        return
+    os.setsid()
+    os.chdir("/")
+    null = os.open("/dev/null", os.O_RDWR)
+    for i in range(3):
+        os.dup2(null, i)
+    serve(listener)
+
+
+main()
