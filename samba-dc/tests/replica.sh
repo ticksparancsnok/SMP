@@ -178,7 +178,7 @@ save_primary() {  # save_primary PREFIX: the primary's volume, stopped
 need_state() {
     have_state "$1" && return 0
     if [ "$1" = primary ]; then
-        start_primary dc1 SMP_DC_PEERS=$dc2_ip
+        start_primary dc1 SMP_DC_PEERS="$dc2_ip"
         wait_healthy "$dc1" 120 || exit 1
         make_objects
         if ! { until_ok 100 3 gpos "$dc1" && until_ok 40 3 log_has "$dc1" "stamp written"; }; then
@@ -213,7 +213,7 @@ need_state() {
 from_primary() {
     have_state primary || { echo "replica.sh: no state 'primary'" >&2; exit 1; }
     load_volume samba.tar.gz dc1-samba
-    start_primary dc1 SMP_DC_PEERS=$dc2_ip
+    start_primary dc1 SMP_DC_PEERS="$dc2_ip"
     wait_healthy "$dc1" 120 || exit 1
 }
 # from_pair [replica]: both controllers' volumes of the state "pair" and the primary running, with "replica"
@@ -223,7 +223,7 @@ from_pair() {
     [ -n "$stock" ] || stock_primary_intervals
     load_volume dc1.tar.gz dc1-samba
     load_volume dc2.tar.gz dc2
-    start_primary dc1 SMP_DC_PEERS=$dc2_ip
+    start_primary dc1 SMP_DC_PEERS="$dc2_ip"
     wait_healthy "$dc1" 120 || exit 1
     [ "${1:-}" != replica ] || start_replica
 }
@@ -235,7 +235,7 @@ part_primary() {
 # ------------------------------------------------------------------ the primary
 
 section "the primary, with SMP_DC_PEERS naming the replica"
-start_primary dc1 SMP_DC_PEERS=$dc2_ip
+start_primary dc1 SMP_DC_PEERS="$dc2_ip"
 wait_healthy "$dc1" 120 || exit 1
 [ -n "$stock" ] || [ "$(kcc_interval)" = 10 ] || { bad "the test's short intervals are in the primary's smb.conf" "got: $(kcc_interval)"; exit 1; }
 dc1_tls_before=$(x1 sh -c "cd $tls_files && sha256sum ca.pem cert.pem key.pem smp-ca.key")

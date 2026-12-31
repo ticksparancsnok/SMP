@@ -13,6 +13,8 @@ on:
       - Version.toml
       - tools/version.sh
       - .dockerignore
+      - tools/build-jobs.sh
+      - .github/actions/cached-image/**
       - .github/workflows/site-blocker.yml
   pull_request:
     paths:
@@ -20,7 +22,11 @@ on:
       - Version.toml
       - tools/version.sh
       - .dockerignore
+      - tools/build-jobs.sh
+      - .github/actions/cached-image/**
       - .github/workflows/site-blocker.yml
+  schedule:  # builds the image afresh, and keeps the cached one from being dropped
+    - cron: "21 3 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -67,4 +73,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      # CoreDNS, compiled, from the cache; the image's build starts from it
+      - uses: ./.github/actions/cached-image
+        with:
+          tag: smp-dns-modules
+          context: .
+          file: Site-blocker/school-dns-demo/Dockerfile
+          target: modules
       - run: Site-blocker/school-dns-demo/tests/run.sh
+        env:
+          SMP_TEST_BUILD_OPTIONS: --build-context modules=docker-image://smp-dns-modules
