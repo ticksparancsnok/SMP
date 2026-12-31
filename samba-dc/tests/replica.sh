@@ -57,7 +57,10 @@ shorten_intervals() {
     done
     chmod 644 "$work"/fast/*
     for f in entrypoint.sh dc-status.py sysvol_sync.py; do primary_opts+=(-v "$work/fast/$f:/smp/$f:ro"); done
-    replica_mounts=(-v "$work/fast/sysvol_sync.py:/smp/sysvol_sync.py:ro")
+    # the replica's own files: the primary's become the shipped ones again (stock_primary_intervals)
+    mkdir "$work/fast2"
+    cp "$work/fast/entrypoint.sh" "$work/fast/sysvol_sync.py" "$work/fast2/"
+    for f in entrypoint.sh sysvol_sync.py; do replica_mounts+=(-v "$work/fast2/$f:/smp/$f:ro"); done
 }
 # stock_primary_intervals: the mounted copies become the shipped files again; takes effect on a restart
 stock_primary_intervals() {
@@ -266,7 +269,7 @@ part_primary() {
 section "the primary, with SMP_DC_PEERS naming the replica"
 start_primary dc1 SMP_DC_PEERS="$dc2_ip"
 wait_healthy "$dc1" 120 || exit 1
-[ -n "$stock" ] || [ "$(kcc_interval)" = 10 ] || { bad "the test's short intervals are in the primary's smb.conf" "got: $(kcc_interval)"; exit 1; }
+[ -n "$stock" ] || [ "$(kcc_interval)" = 4 ] || { bad "the test's short intervals are in the primary's smb.conf" "got: $(kcc_interval)"; exit 1; }
 dc1_tls_before=$(x1 sh -c "cd $tls_files && sha256sum ca.pem cert.pem key.pem smp-ca.key")
 fw=$(x1 nft list table inet smp_dc 2>&1)
 expect_contains "firewall: the replica may reach every port" "$fw" "set dc_peers" "$dc2_ip" "ip saddr @dc_peers accept"
@@ -444,14 +447,17 @@ part_notify() {
 section "after the first replication"
 if [ -z "$stock" ]; then
     stock_primary_intervals
+    # ...but its first pull comes 2 s after its start instead of 15: only the next one, 5 minutes later, matters here
+    sed -i '/^ *echo "\tlog level = 1"$/a\
+    echo "\tdreplsrv:periodic_startup_interval = 2"' "$work/fast/entrypoint.sh"
     docker restart -t 30 "$dc1" >/dev/null
     wait_healthy "$dc1" 60 || exit 1
     expect_eq "the primary runs with the shipped intervals again" "$(kcc_interval)" ""
 fi
 if [ -z "$stock" ]; then
     back=$(date +%s)
-    # the restarted primary pulls 15 s after it starts, then every 5 minutes: change something after that pull
-    while [ "$(($(date +%s) - back))" -lt 20 ]; do sleep 1; done
+    # the restarted primary pulls 2 s after it starts, then every 5 minutes: change something after that pull
+    while [ "$(($(date +%s) - back))" -lt 8 ]; do sleep 1; done
     check_notify
 fi
 }
