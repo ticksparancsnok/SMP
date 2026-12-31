@@ -43,45 +43,46 @@ jobs:
         if: ${{ !cancelled() }}
         run: uv run --no-sync --with deptry==0.25.1 deptry .
 
-  # the test suite in two halves side by side (SMP_TEST_SHARD: tests/conftest.py); the job "pytest" below puts their
+  # the test suite in eight parts side by side (SMP_TEST_SHARD: tests/conftest.py); the job "pytest" below puts their
   # coverage together and holds it to the floor
   test:
-    name: pytest (${{ matrix.shard }} of 2)
+    name: pytest (${{ matrix.shard }} of 8)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     strategy:
-      fail-fast: false  # the other half's failures are wanted too
+      fail-fast: false  # the other parts' failures are wanted too
       matrix:
-        shard: [1, 2]  # as many as the "of 2" here and in SMP_TEST_SHARD and the count in the job below
-    services:
-      db:  # what tests/conftest.py expects by default: smp:smp@127.0.0.1:5432
-        image: postgres:19-alpine@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89  # as in docker-compose.yml
-        env:
-          POSTGRES_USER: smp
-          POSTGRES_PASSWORD: smp
-          POSTGRES_DB: smp
-        ports:
-          - 5432:5432  # the runner is a throwaway VM
-        options: >-
-          --tmpfs /var/lib/postgresql
-          --health-cmd "pg_isready -U smp"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]  # as many as the "of 8" here, in SMP_TEST_SHARD and the count in the job below
     steps:
+      # what tests/conftest.py expects by default: smp:smp@127.0.0.1:5432. Started by hand, not as a service, so the
+      # next steps run while it is pulled and started
+      - name: start PostgreSQL
+        working-directory: .
+        env:
+          IMAGE: postgres:19-alpine@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89  # as in docker-compose.yml
+        run: |
+          docker run -d --name db -p 127.0.0.1:5432:5432 --tmpfs /var/lib/postgresql \
+            -e POSTGRES_USER=smp -e POSTGRES_PASSWORD=smp -e POSTGRES_DB=smp "$IMAGE" -c fsync=off >"$RUNNER_TEMP/db.log" 2>&1 &
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        id: uv
         with:
           version: "0.13.13"
           python-version: "3.15"
-      # python-ldap is compiled here (it has no wheels): OpenLDAP's and Cyrus SASL's headers
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libldap-dev libsasl2-dev
+      # python-ldap is compiled here (it has no wheels), with OpenLDAP's and Cyrus SASL's headers; the built wheel is in
+      # uv's cache afterwards
+      - if: steps.uv.outputs.cache-hit != 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libldap-dev libsasl2-dev
       - run: uv sync --locked --extra dev
+      - name: wait for PostgreSQL
+        run: |
+          for _ in $(seq 60); do docker exec db pg_isready -q -h 127.0.0.1 -U smp 2>/dev/null && exit 0; sleep 0.5; done
+          cat "$RUNNER_TEMP/db.log"; docker logs db; exit 1
       # in parallel, one database per worker (see pyproject.toml and tests/conftest.py), with coverage, which is
-      # only stored here: each half alone covers less than the whole suite
-      - run: uv run --no-sync pytest --cov --cov-report=
+      # only stored here: each part alone covers less than the whole suite
+      - run: uv run --no-sync pytest --cov --cov-report= --durations=5
         env:
-          SMP_TEST_SHARD: ${{ matrix.shard }}/2
+          SMP_TEST_SHARD: ${{ matrix.shard }}/8
           COVERAGE_FILE: coverage.${{ matrix.shard }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -91,31 +92,30 @@ jobs:
           overwrite: true  # a re-run of the job
           retention-days: 1
 
-  # fails if a half failed, or if the two together cover less than 93% (the total was 95% on 2026-12-07)
+  # fails if a part failed or is missing, or if they all together cover less than 93% (the total was 95% on 2026-12-07)
   coverage:
     name: pytest
     needs: test
-    if: ${{ !cancelled() }}  # not skipped when a half fails: a skipped job would look like a passed one
+    if: ${{ !cancelled() }}  # not skipped when a part fails: a skipped job would look like a passed one
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: both halves passed
+      - name: every part passed
         working-directory: .
         run: test "${{ needs.test.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          version: "0.13.13"
-          python-version: "3.15"
-      # only the report is made here, so python-ldap (compiled, needs system headers) is left out
-      - run: uv sync --locked --extra dev --no-install-package python-ldap
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           pattern: coverage-*
           path: server
           merge-multiple: true
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.13"
+          python-version: "3.15"
+          enable-cache: false
       - name: coverage of the whole suite
         run: |
-          test -f coverage.1 -a -f coverage.2
-          uv run --no-sync coverage combine coverage.1 coverage.2
-          uv run --no-sync coverage report --fail-under=93
+          for i in 1 2 3 4 5 6 7 8; do test -f "coverage.$i"; done
+          uvx coverage@7.18.0 combine coverage.[1-8]
+          uvx coverage@7.18.0 report --fail-under=93
