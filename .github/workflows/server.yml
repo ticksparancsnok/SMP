@@ -75,16 +75,9 @@ jobs:
         run: |
           docker run -d --name db -p 127.0.0.1:5432:5432 --tmpfs /var/lib/postgresql \
             -e POSTGRES_USER=smp -e POSTGRES_PASSWORD=smp -e POSTGRES_DB=smp "$IMAGE" -c fsync=off >"$RUNNER_TEMP/db.log" 2>&1 &
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        id: uv
+      - uses: ./.github/actions/server-env
         with:
-          version: "0.13.13"
-          python-version: "3.15"
-      # python-ldap is compiled here (it has no wheels), with OpenLDAP's and Cyrus SASL's headers; the built wheel is in
-      # uv's cache afterwards
-      - if: steps.uv.outputs.cache-hit != 'true'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libldap-dev libsasl2-dev
-      - run: uv sync --locked --extra dev
+          save: ${{ strategy.job-index == 0 }}
       - name: wait for PostgreSQL
         run: |
           for _ in $(seq 60); do docker exec db pg_isready -q -h 127.0.0.1 -U smp 2>/dev/null && exit 0; sleep 0.5; done
@@ -99,16 +92,21 @@ jobs:
           for line in sys.stdin:
               info, path = line.rstrip("\n").split("\t")
               os.utime(path, (t := int(info.split()[1][:7], 16), t))'
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        id: pycache
         with:
           path: ${{ runner.temp }}/pycache
           key: server-pycache-${{ hashFiles('server/uv.lock') }}-${{ hashFiles('server/smp/**/*.py', 'server/tests/**/*.py') }}
           restore-keys: server-pycache-${{ hashFiles('server/uv.lock') }}-
-      # in parallel, one database per process (tests/run_part.sh), with coverage, which is
-      # only stored here: each part alone covers less than the whole suite
-      - run: uv run --no-sync tests/run_part.sh ${{ matrix.shard }} 12
-        env:
-          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
+      # in parallel, one database per process, with coverage, which is only stored here: each part alone covers less than
+      # the whole suite
+      - run: tests/run_part.sh ${{ matrix.shard }} 12
+      # written by one part (every part loads all the test files), also when a test of it fails
+      - if: ${{ !cancelled() && strategy.job-index == 0 && steps.pycache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pycache
+          key: ${{ steps.pycache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: coverage-${{ matrix.shard }}
@@ -134,13 +132,9 @@ jobs:
           pattern: coverage-*
           path: server
           merge-multiple: true
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          version: "0.13.13"
-          python-version: "3.15"
-          enable-cache: false
+      - uses: ./.github/actions/server-env
       - name: coverage of the whole suite
         run: |
           for i in $(seq 12); do for process in 1 2 3 4; do test -f "coverage.$i.$process"; done; done
-          uvx coverage@7.18.0 combine coverage.[1-9]*.[1-4]
-          uvx coverage@7.18.0 report --fail-under=93
+          coverage combine coverage.[1-9]*.[1-4]
+          coverage report --fail-under=93

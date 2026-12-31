@@ -43,17 +43,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {script: run, parts: settings provision}
-          - {script: run, parts: queue}
-          - {script: run, parts: external}
-          - {script: run, parts: gpo}
+          # two or three to a runner: a part mostly waits for its controllers, and GitHub runs only twenty jobs at once
+          - {script: run, parts: settings provision queue}
+          - {script: run, parts: external gpo}
           - {script: run, parts: backup}
-          - {script: replica, parts: primary refused}
-          - {script: replica, parts: join}
-          - {script: replica, parts: sysvol}
-          - {script: replica, parts: notify}
-          - {script: replica, parts: failover}
-          - {script: replica, parts: return}
+          - {script: replica, parts: primary refused join}
+          - {script: replica, parts: sysvol return}
+          - {script: replica, parts: notify failover}
           - {script: replica, parts: backup}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
