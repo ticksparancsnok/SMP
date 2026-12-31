@@ -53,7 +53,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: uv run --no-sync --with deptry==0.25.1 deptry .
 
-  # the test suite in twelve parts side by side (tests/run_part.sh); the job "pytest" below puts their
+  # the test suite in twelve parts side by side (tests/run_part.py); the job "pytest" below puts their
   # coverage together and holds it to the floor
   test:
     name: pytest (${{ matrix.shard }} of 12)
@@ -62,7 +62,7 @@ jobs:
     strategy:
       fail-fast: false  # the other parts' failures are wanted too
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]  # as many as the "of 12" here, the 12 of run_part.sh and the count in the job below
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]  # as many as the "of 12" here, the 12 of run_part.py and the count in the job below
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: ./.github/actions/docker-in-memory
@@ -100,7 +100,7 @@ jobs:
           restore-keys: server-pycache-${{ hashFiles('server/uv.lock') }}-
       # in parallel, one database per process, with coverage, which is only stored here: each part alone covers less than
       # the whole suite
-      - run: tests/run_part.sh ${{ matrix.shard }} 12
+      - run: python tests/run_part.py ${{ matrix.shard }} 12
       # written by one part (every part loads all the test files), also when a test of it fails
       - if: ${{ !cancelled() && strategy.job-index == 0 && steps.pycache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -136,5 +136,5 @@ jobs:
       - name: coverage of the whole suite
         run: |
           for i in $(seq 12); do for process in 1 2 3 4; do test -f "coverage.$i.$process"; done; done
-          coverage combine coverage.[1-9]*.[1-4]
+          coverage combine coverage.[1-9]*
           coverage report --fail-under=93
