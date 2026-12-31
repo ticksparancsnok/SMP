@@ -78,12 +78,28 @@ jobs:
         run: |
           for _ in $(seq 60); do docker exec db pg_isready -q -h 127.0.0.1 -U smp 2>/dev/null && exit 0; sleep 0.5; done
           cat "$RUNNER_TEMP/db.log"; docker logs db; exit 1
+      # Python's compiled files (the libraries', smp's and the test files as pytest rewrites them) from the last run: ten
+      # seconds otherwise, in every worker of every part. Python takes one only when the source's size and time match, and a
+      # checkout gives every file a new time: here each gets one made from its content's hash instead.
+      - name: file times from the content
+        run: |
+          git ls-files -s -- '*.py' | python3 -c '
+          import os, sys
+          for line in sys.stdin:
+              info, path = line.rstrip("\n").split("\t")
+              os.utime(path, (t := int(info.split()[1][:7], 16), t))'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pycache
+          key: server-pycache-${{ hashFiles('server/uv.lock') }}-${{ hashFiles('server/smp/**/*.py', 'server/tests/**/*.py') }}
+          restore-keys: server-pycache-${{ hashFiles('server/uv.lock') }}-
       # in parallel, one database per worker (see pyproject.toml and tests/conftest.py), with coverage, which is
       # only stored here: each part alone covers less than the whole suite
       - run: uv run --no-sync pytest --cov --cov-report= --durations=5
         env:
           SMP_TEST_SHARD: ${{ matrix.shard }}/12
           COVERAGE_FILE: coverage.${{ matrix.shard }}
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: coverage-${{ matrix.shard }}

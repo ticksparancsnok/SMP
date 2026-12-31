@@ -44,8 +44,10 @@ replica_mounts=()  # ...and of the replica that joins
 shorten_intervals() {
     mkdir "$work/fast"
     sed '/^ *echo "\tlog level = 1"$/a\
-    echo "\tkccsrv:periodic_interval = 10"\
-    echo "\tdreplsrv:periodic_interval = 10"' "$here/../entrypoint.sh" >"$work/fast/entrypoint.sh"
+    echo "\tkccsrv:periodic_startup_interval = 2"\
+    echo "\tkccsrv:periodic_interval = 4"\
+    echo "\tdreplsrv:periodic_startup_interval = 2"\
+    echo "\tdreplsrv:periodic_interval = 4"' "$here/../entrypoint.sh" >"$work/fast/entrypoint.sh"
     sed 's/^INTERVAL = 300 /INTERVAL = 10 /' "$here/../dc-status.py" >"$work/fast/dc-status.py"
     sed 's/^STABLE_SECONDS = 30 /STABLE_SECONDS = 5 /; s/^PULL_SECONDS = 60$/PULL_SECONDS = 5/' \
         "$here/../sysvol_sync.py" >"$work/fast/sysvol_sync.py"
@@ -391,7 +393,7 @@ fi
 
 part_back() {
 section "replication from the replica to the primary"
-first_tries=60  # 3 minutes with the short intervals: the KCC and the pull run every 10 s
+first_tries=60  # 3 minutes with the short intervals: the KCC and the pull run every 4 s
 [ -z "$stock" ] || first_tries=260  # 13 minutes: measured 5 to 10
 if until_ok "$first_tries" 3 user_on "$dc1" carol; then
     ok "an account made on the replica reaches the primary ($(($(date +%s) - joined))s after the join)"
