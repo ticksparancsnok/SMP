@@ -22,6 +22,7 @@ pick_part "settings provision queue gpo external backup" "$@"
 
 dc_ip=10.77.0.2
 dc=""  # the domain controller under test
+gpo_mount=()  # the part "gpo" on its own: the policy loop looks every 5 s
 
 # ------------------------------------------------------------------ containers
 
@@ -42,7 +43,7 @@ start_dc() {  # start_dc NAME VOLS [VAR=VALUE...]: start the DC and wait until i
     shift 2
     dc_args "$vols" "$work/admin-password"
     envs "$@"
-    docker run -d --name "$name" "${dc_opts[@]}" "${env_opts[@]}" "$image" >/dev/null
+    docker run -d --name "$name" "${dc_opts[@]}" "${env_opts[@]}" "${gpo_mount[@]}" "$image" >/dev/null
     dc=$name
     wait_healthy "$dc" 120 || exit 1  # the first start provisions (about a minute); every check after this would fail too
 }
@@ -151,6 +152,8 @@ need_state() {
     start_dc "$seed" "$seed"
     if [ "$1" = gpo ]; then
         make_ous
+        # everything the policy tool waits for is there: it is run now, not at its loop's next turn (30 s)
+        until_ok 40 3 dc_exec python3 -I /smp/gpo.py settle "$domain" >/dev/null || true
         if ! { until_ok 100 3 gpo_count && until_ok 40 3 linked; }; then
             bad "the state has its baseline GPOs" "$(docker logs "$dc" 2>&1)"
             exit 1
@@ -736,6 +739,11 @@ case $part in
         part_queue
         ;;
     gpo)
+        # its loop still does the work by itself, but every 5 s instead of 30 (as shipped in a whole run: CI on main and weekly)
+        sed 's/gpo_sleep 30$/gpo_sleep 5/' "$here/../lib.sh" >"$work/lib.sh"
+        ! cmp -s "$here/../lib.sh" "$work/lib.sh" || { echo "run.sh: no interval to shorten in lib.sh" >&2; exit 1; }
+        chmod 644 "$work/lib.sh"
+        gpo_mount=(-v "$work/lib.sh:/smp/lib.sh:ro")
         from_state base
         printf 'username = Administrator\npassword = %s\ndomain = %s\n' "$admin_pw" "$netbios" | dc_exec sh -c 'cat > /tmp/auth'
         part_gpo

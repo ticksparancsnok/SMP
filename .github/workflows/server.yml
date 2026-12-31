@@ -43,16 +43,16 @@ jobs:
         if: ${{ !cancelled() }}
         run: uv run --no-sync --with deptry==0.25.1 deptry .
 
-  # the test suite in eight parts side by side (SMP_TEST_SHARD: tests/conftest.py); the job "pytest" below puts their
+  # the test suite in twelve parts side by side (SMP_TEST_SHARD: tests/conftest.py); the job "pytest" below puts their
   # coverage together and holds it to the floor
   test:
-    name: pytest (${{ matrix.shard }} of 8)
+    name: pytest (${{ matrix.shard }} of 12)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false  # the other parts' failures are wanted too
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]  # as many as the "of 8" here, in SMP_TEST_SHARD and the count in the job below
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]  # as many as the "of 12" here, in SMP_TEST_SHARD and the count in the job below
     steps:
       # what tests/conftest.py expects by default: smp:smp@127.0.0.1:5432. Started by hand, not as a service, so the
       # next steps run while it is pulled and started
@@ -82,7 +82,7 @@ jobs:
       # only stored here: each part alone covers less than the whole suite
       - run: uv run --no-sync pytest --cov --cov-report= --durations=5
         env:
-          SMP_TEST_SHARD: ${{ matrix.shard }}/8
+          SMP_TEST_SHARD: ${{ matrix.shard }}/12
           COVERAGE_FILE: coverage.${{ matrix.shard }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -116,6 +116,6 @@ jobs:
           enable-cache: false
       - name: coverage of the whole suite
         run: |
-          for i in 1 2 3 4 5 6 7 8; do test -f "coverage.$i"; done
-          uvx coverage@7.18.0 combine coverage.[1-8]
+          for i in $(seq 12); do test -f "coverage.$i"; done
+          uvx coverage@7.18.0 combine coverage.[1-9]*
           uvx coverage@7.18.0 report --fail-under=93

@@ -79,7 +79,9 @@ publish() { mv "$T/peers.new" "$T/shared/peers.json"; }
 
 mkdir -p "$T/shared" "$T/data"
 wgm_down
+docker pull -q python:3-alpine > /dev/null 2>&1 &  # the stubs' image, while the gateway's is built (`docker run` below pulls it otherwise)
 docker image inspect "$IMG" > /dev/null 2>&1 || docker build -q -t "$IMG" "$here" > /dev/null || { echo "cannot build the image"; exit 2; }
+wait
 docker network create --subnet 172.29.77.0/24 "$NET" > /dev/null || exit 2
 
 # stub servers: a DC (TCP 389, banner DC-<name>) and a DNS sinkhole (UDP/TCP 1053, answer
@@ -123,6 +125,13 @@ docker run -d --name wgm-gw --network "$NET" --ip "$GWIP" --read-only --tmpfs /r
     -e SMP_DC_IP=10.77.0.2 -e SMP_WG_DC_HOST=wgm-dc0 -e SMP_WG_DNS_UPSTREAM=wgm-dns0:1053 \
     -e SMP_WG_PORT=51999 -e SMP_WG_PUBLIC_UDP_PORT=51888 -e SMP_ACCESS_MODE=hybrid -e SMP_PUBLIC_ROUTE=frp \
     -v "$here:/smp:ro" -v "$T/data:/data" -v "$T/shared:/shared" --entrypoint /bin/sh "$IMG" /smp/entrypoint.sh > /dev/null || exit 2
+# The second gateway, for the LAN mode checks at the end (it needs a few polls of its own: started here, beside the first).
+mkdir -p "$T/shared2" "$T/data2"
+# A fixed address above the ones docker hands out to the stubs and PCs (from .2 up)
+docker run -d --name wgm-gw2 --network "$NET" --ip 172.29.77.250 --read-only --tmpfs /run/wg:mode=0700 \
+    --cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_OVERRIDE --sysctl net.ipv4.ip_forward=1 \
+    -e SMP_DC_IP=192.0.2.50 -e SMP_WG_DC_HOST=wgm-dclan -e SMP_WG_DNS_UPSTREAM= \
+    -v "$here:/smp:ro" -v "$T/data2:/data" -v "$T/shared2:/shared" --entrypoint /bin/sh "$IMG" /smp/entrypoint.sh > /dev/null || exit 2
 for _ in $(seq 1 20); do [ -s "$T/shared/status.json" ] && break; sleep 1; done
 GWPUB=$(jq -r .gateway_public_key "$T/shared/status.json")
 [ -n "$GWPUB" ] && [ "$GWPUB" != null ] || { echo "no gateway public key"; docker logs wgm-gw; exit 2; }
@@ -179,7 +188,6 @@ expect "v1 DNS works" 0 -- dns_answer wgm-p0 10.77.0.1 dns0
 # ---- 4. LAN mode: the DC's address while its container is away ---------------------------
 
 echo "== LAN-mode DC (SMP_DC_IP outside the tunnel subnet) on a second gateway"
-mkdir -p "$T/shared2" "$T/data2"
 # route_of: what the second gateway routes the LAN-mode DC address to ("blackhole", "via <address>" or nothing)
 route_of() { px wgm-gw2 ip -4 route show exact 192.0.2.50/32 | awk '$1 == "blackhole" { print "blackhole" } $2 == "via" { print "via " $3 }'; }
 wait_route() {  # wait_route WANT: until route_of prints WANT (a few polls)
@@ -189,11 +197,6 @@ wait_route() {  # wait_route WANT: until route_of prints WANT (a few polls)
     done
     return 1
 }
-# A fixed address above the ones docker hands out to the stubs and PCs (from .2 up)
-docker run -d --name wgm-gw2 --network "$NET" --ip 172.29.77.250 --read-only --tmpfs /run/wg:mode=0700 \
-    --cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_OVERRIDE --sysctl net.ipv4.ip_forward=1 \
-    -e SMP_DC_IP=192.0.2.50 -e SMP_WG_DC_HOST=wgm-dclan -e SMP_WG_DNS_UPSTREAM= \
-    -v "$here:/smp:ro" -v "$T/data2:/data" -v "$T/shared2:/shared" --entrypoint /bin/sh "$IMG" /smp/entrypoint.sh > /dev/null || exit 2
 wait_route blackhole && ok "LAN mode: no DC container yet: its address is a blackhole (never the default route to the host)" \
     || bad "LAN mode: route while the DC is missing: '$(route_of)'"
 docker logs wgm-gw2 2>&1 | grep -q "never reachable through the tunnel: .*172\.29\.77\.1" && ok "the Docker host's bridge address is denied" \

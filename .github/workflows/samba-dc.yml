@@ -70,14 +70,18 @@ jobs:
         env:
           SMP_TEST_IMAGE: smp-samba-dc
 
-  # with Samba's own replication intervals (ten minutes), not on pull requests
-  replica-stock:
-    name: second domain controller, stock intervals
+  # each script as one whole run on one domain, with every interval as shipped (ten minutes), not on pull requests
+  whole:
+    name: ${{ matrix.script }}, whole, stock intervals
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        script: [run, replica]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - run: samba-dc/tests/replica.sh
+      - run: samba-dc/tests/${{ matrix.script }}.sh
         env:
           SMP_DC_TEST_STOCK_TIMING: "1"

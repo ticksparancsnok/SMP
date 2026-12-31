@@ -39,17 +39,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: test, name: cargo test, command: test --locked}
-          - {id: linux, name: "clippy (Linux, with the tests)", command: clippy --locked --all-targets -- -D warnings}
+          - {id: test, target: linux, name: cargo test, command: test --locked}
+          - {id: linux, target: linux, name: "clippy (Linux, with the tests)", command: clippy --locked --all-targets -- -D warnings}
           - {id: windows, name: clippy (Windows), command: clippy --locked --target x86_64-pc-windows-gnu -- -D warnings}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - uses: ./.github/actions/cached-image
         with:
-          tag: smp-agent-build
+          tag: smp-agent-build${{ matrix.target && '-linux' }}
           context: agent
           file: agent/Dockerfile.build
+          target: ${{ matrix.target }}  # without the Windows compiler where it is not used
 
       # Downloaded crates and build output, kept between runs until Cargo.lock or the toolchain changes
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -62,6 +63,7 @@ jobs:
       # Pinned and hash-checked; with it the Windows check also covers the tunnel adapter
       # (platform/win/tunnel.rs, cfg smp_wintun), as in the release build.
       - name: Fetch wintun.dll
+        if: matrix.id == 'windows'
         run: tools/fetch-wintun.sh
 
       # cargo inside the build image, like agent/README.md's cargo-docker alias. The repository root is mounted (build.rs
@@ -73,7 +75,7 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
             -e CARGO_TERM_COLOR=always -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=0 \
             -v "$RUNNER_TEMP/cargo":/cargo -v "$RUNNER_TEMP/target":/target \
-            -v "$GITHUB_WORKSPACE":/src -w /src/agent smp-agent-build cargo ${{ matrix.command }}
+            -v "$GITHUB_WORKSPACE":/src -w /src/agent smp-agent-build${{ matrix.target && '-linux' }} cargo ${{ matrix.command }}
 
   unused-deps:
     name: unused dependencies (cargo-machete)

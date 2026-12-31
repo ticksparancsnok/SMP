@@ -173,6 +173,21 @@ save_primary() {  # save_primary PREFIX: the primary's volume, stopped
     save_volume "$1.tar.gz" "$run-dc1-samba"
 }
 
+# joined: a primary and a replica that replicate both ways, with alice, bob and carol, without the OUs and the
+# baseline GPOs: for the parts that look at neither them nor SYSVOL
+joined() {
+    start_primary dc1 SMP_DC_PEERS="$dc2_ip"
+    wait_healthy "$dc1" 120 || exit 1
+    x1 samba-tool user create alice 'Alice-Pass-1' >/dev/null
+    start_replica
+    x1 samba-tool user create bob 'Bob-Pass-1' >/dev/null
+    x2 samba-tool user create carol 'Carol-Pass-1' >/dev/null
+    if ! { until_ok 100 3 user_on "$dc2" bob && until_ok 260 3 user_on "$dc1" carol; }; then
+        bad "the controllers replicate" "$(docker logs "$dc2" 2>&1)"
+        exit 1
+    fi
+}
+
 # need_state primary|pair: "primary" is the provisioned primary with its OUs, baseline GPOs and alice, no
 # replica yet; "pair" is both controllers joined and replicated, with bob and carol, and the same SYSVOL
 # Without a folder to keep states in ($keep empty) nothing is saved: the part goes on with the controllers made here.
@@ -183,6 +198,8 @@ need_state() {
         start_primary dc1 SMP_DC_PEERS="$dc2_ip"
         wait_healthy "$dc1" 120 || exit 1
         make_objects
+        # everything the policy tool waits for is there: it is run now, not at its loop's next turn (30 s)
+        until_ok 40 3 x1 python3 -I /smp/gpo.py settle "$domain" || true
         if ! { until_ok 100 3 gpos "$dc1" && until_ok 40 3 log_has "$dc1" "stamp written"; }; then
             bad "the state has its baseline GPOs" "$(docker logs "$dc1" 2>&1)"
             exit 1
@@ -226,11 +243,7 @@ from_primary() {
 from_pair() {
     if [ -z "$keep" ]; then  # both are running
         [ "${1:-}" = replica ] || docker rm -f "$dc2" >/dev/null
-        if [ -z "$stock" ] && [ "$part" != notify ]; then  # (that part restarts it itself)
-            stock_primary_intervals
-            docker restart -t 30 "$dc1" >/dev/null
-            wait_healthy "$dc1" 60 || exit 1
-        fi
+        [ -n "$stock" ] || stock_primary_intervals  # from its next start on (the part failover stops and starts it)
         return 0
     fi
     have_state pair || { echo "replica.sh: no state 'pair'" >&2; exit 1; }
@@ -436,7 +449,7 @@ fi
 if [ -z "$stock" ]; then
     back=$(date +%s)
     # the restarted primary pulls 15 s after it starts, then every 5 minutes: change something after that pull
-    while [ "$(($(date +%s) - back))" -lt 30 ]; do sleep 1; done
+    while [ "$(($(date +%s) - back))" -lt 20 ]; do sleep 1; done
     check_notify
 fi
 }
@@ -529,7 +542,8 @@ printf '[libdefaults]\n\tdefault_realm = %s\n\tdns_lookup_kdc = false\n[realms]\
 # "primary" runs on to the end without one
 case $part in
     refused | join | sysvol) need_state primary ;;
-    notify | failover | backup) need_state pair ;;
+    failover) need_state pair ;;
+    notify | backup) if [ -n "$keep" ]; then need_state pair; else joined; fi ;;
 esac
 in_setup=""
 
