@@ -15,7 +15,7 @@ while [ "$SECONDS" -lt "$end" ]; do
     # one line per part: "queued", "in_progress", "success", "failure", ... An answer that fails is asked for again.
     if states=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
         --jq ".jobs[] | select(.name | test(\"^pytest \\\\([0-9]+ of $parts\\\\)$\")) | if .status == \"completed\" then .conclusion // \"unknown\" else .status end"); then
-        if [ -n "$(grep -vxE 'success|queued|in_progress|waiting|pending|requested' <<<"$states")" ]; then
+        if grep -qvxE '(success|queued|in_progress|waiting|pending|requested)?' <<<"$states"; then
             printf 'a part did not pass:\n%s\n' "$(sort <<<"$states" | uniq -c)" >&2
             exit 1
         fi
