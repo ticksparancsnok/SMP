@@ -114,8 +114,8 @@ def context_entries(context: str, dockerfile: Path, copies: list[list[str]] | No
         if own_ignore.exists():
             shutil.copyfile(own_ignore, Path(tmp) / "probe.dockerignore")
         archive = Path(tmp) / "context.tar"
-        subprocess.run(
-            ["docker", "build", "--quiet", "--file", str(Path(tmp) / "probe"),
+        subprocess.run(  # noqa: S603  # a fixed command without a shell; its arguments come from this repository's Dockerfiles
+            ["docker", "build", "--quiet", "--file", str(Path(tmp) / "probe"),  # noqa: S607  # the runner's docker
              "--output", f"type=tar,dest={archive}", context],
             check=True, stdout=sys.stderr, env={**os.environ, "DOCKER_BUILDKIT": "1"})
         entries = []
@@ -137,8 +137,8 @@ def image_digest(image: str) -> str:
         sys.exit(f"cached-image: cannot tell which base image '{image}' is: name it without variables")
     if "@sha256:" in image:
         return image
-    done = subprocess.run(
-        ["docker", "buildx", "imagetools", "inspect", image, "--format", "{{.Manifest.Digest}}"],
+    done = subprocess.run(  # noqa: S603  # a fixed command without a shell; its arguments come from this repository's Dockerfiles
+        ["docker", "buildx", "imagetools", "inspect", image, "--format", "{{.Manifest.Digest}}"],  # noqa: S607  # the runner's docker
         check=True, capture_output=True, text=True)
     return f"{image}@{done.stdout.strip()}"
 
