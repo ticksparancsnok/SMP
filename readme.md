@@ -12,7 +12,7 @@ Site blocking, users and classes, classroom screens, software deployment and a W
 domain, all from one web page, on your own server.
 
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.6-informational)](Version.toml)
+[![Version](https://img.shields.io/badge/version-1.2.1-informational)](Version.toml)
 [![Server: Docker Compose](https://img.shields.io/badge/server-Docker%20Compose-2496ED)](docker-compose.yml)
 [![Agent: Windows 10/11](https://img.shields.io/badge/agent-Windows%2010%2F11-0078D6)](agent/README.md)
 
@@ -95,7 +95,7 @@ Not sure? Start with **local**. Everything inside the school works the same in e
 
 - [Operations](docs/operations.md): install, update, backups, access modes, certificates, DNS, agents, software.
 - [Security](docs/security.md): operator checklist and review decisions.
-- [Release notes](docs/releases/v1.1.6.md): the current release and its upgrade notes.
+- [Release notes](docs/releases/v1.2.1.md): the current release and its upgrade notes.
 - [VPS for the public route](docs/frps-vps.md): `frps` for hybrid and online mode.
 - [Domain controller](docs/domain-controller.md), [directory sync](docs/directory.md), [domain join](docs/domainjoin.md): the Windows domain.
 - [Tunnel gateway](docs/tunnel-gateway.md): the WireGuard tunnel that brings PCs back to school.
