@@ -247,7 +247,8 @@ h3 {
 }
 
 .grid {
-    grid-template-columns: repeat(auto-fit,minmax(280px,1fr));
+    --card-min: 280px; /* masonry.ts reads it too */
+    grid-template-columns: repeat(auto-fit,minmax(var(--card-min),1fr));
     gap: 16px;
     margin-bottom: 16px;
     display: grid
