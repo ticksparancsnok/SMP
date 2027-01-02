@@ -147,6 +147,7 @@ async function remove() {
   width: 200px;
   height: 120px;
   display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr); /* the image's max-height needs a row of a fixed height */
   place-items: center;
   padding: 10px;
 }

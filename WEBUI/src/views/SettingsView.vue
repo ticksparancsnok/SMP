@@ -17,6 +17,7 @@ import Pager from '../components/Pager.vue'
 import SchemaForm from '../components/SchemaForm.vue'
 import { fmtDate, fmtRelative, fromLocalInput, moduleTitle } from '../format'
 import { t, tOr } from '../i18n'
+import { vMasonry } from '../masonry'
 import { ask, saved } from '../notify'
 import { usePage } from '../paging'
 import { can, hasModule, session } from '../session'
@@ -181,8 +182,8 @@ async function revoke(token: Token) {
 
   <p v-if="!withSettings.length && !can('core.tokens.manage')" class="muted">{{ t('settings.nothing') }}</p>
 
-  <!-- each card as tall as its own fields (a mosaic), not stretched to the tallest card in its row -->
-  <div class="grid" style="align-items: start">
+  <!-- each card as tall as its own fields, and the next one right under it -->
+  <div v-masonry class="grid">
     <form v-for="m in withSettings" :key="m.name" class="card stack" @submit.prevent="saveSettings(m.name)">
       <h2>{{ moduleTitle(m) }} <span class="badge mono">{{ m.name }}</span></h2>
       <div v-if="status[m.name]" class="alert" :class="status[m.name]!.ok ? 'ok' : 'err'">{{ status[m.name]!.text }}</div>
