@@ -29,7 +29,7 @@
       "typescript": "$typescript"
     },
     "js-beautify": {
-      "glob": "^14.0.9"
+      "glob": "^15.0.14"
     },
     "minimatch@>=7 <11.0.8": "^11.0.13"
   }
