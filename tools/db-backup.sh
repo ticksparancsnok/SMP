@@ -156,8 +156,14 @@ smp_dc_enabled() {
     grep -qx samba-dc <<<"$services"
 }
 
+# The DC's backup is a tar.bz2, and the host's tar needs bzip2 to read it back: a minimal Linux may not have it.
+_smp_dc_bzip2() {
+    command -v bzip2 >/dev/null || { echo "bzip2 is not installed: the domain controller's backups need it (Debian/Ubuntu: sudo apt install bzip2)" >&2; return 1; }
+}
+
 smp_dc_backup() {
     local out=$1 svc=${2:-samba-dc}
+    _smp_dc_bzip2 || return 1
     [ -n "$(docker compose ps -q --status running "$svc" </dev/null 2>/dev/null)" ] \
         || { echo "the domain controller isn't running (docker compose logs $svc)" >&2; return 1; }
     (
@@ -173,6 +179,7 @@ smp_dc_backup() {
 smp_dc_verify() {
     local file=$1 members
     [ -s "$file" ] || { echo "no backup at $file" >&2; return 1; }
+    _smp_dc_bzip2 || return 1
     # The whole file is decrypted (a damaged or cut-off one fails) and must be a tar.bz2 with files in
     # it (samba-tool's format; -j because tar can't detect compression on a pipe); `cat` takes what
     # tar leaves unread (its end padding) so decrypting never stops early.

@@ -1079,3 +1079,31 @@ def test_a_rollback_tells_smp_about_the_restore(tmp_path):
     assert r.returncode == 0, r.stderr
     assert [c for c in calls(tmp_path) if "--entrypoint sh server -c" in c]
     assert "smp_files_restored" in (ROOT / "upgrade.sh").read_text()
+
+
+def without_bzip2(tmp_path: Path, env: dict[str, str]) -> dict[str, str]:
+    """env with a PATH that has every program it had, except bzip2 (a minimal Linux)."""
+    bare = tmp_path / "no-bzip2"
+    bare.mkdir()
+    for folder_ in env["PATH"].split(os.pathsep):
+        for program in Path(folder_).iterdir() if Path(folder_).is_dir() else ():
+            link = bare / program.name
+            if program.name != "bzip2" and not link.is_symlink():
+                link.symlink_to(program)
+    return {**env, "PATH": str(bare)}
+
+
+@pytest.mark.parametrize("step", ["smp_dc_backup new.smpbackup", "smp_dc_verify dc.smpbackup"])
+def test_a_server_without_bzip2_is_told_so_instead_of_blaming_the_key(tmp_path, step):
+    smp, env = folder(tmp_path)
+    dc_backup_file(smp / "dc.smpbackup")
+    (tmp_path / "fake" / "cid-samba-dc").write_text("abc\n")
+    command = ["bash", "-c", f"source tools/db-backup.sh; {step}"]
+
+    r = subprocess.run(command, cwd=smp, env=without_bzip2(tmp_path, env), capture_output=True, text=True, timeout=30)
+
+    assert r.returncode == 1
+    assert "bzip2 is not installed" in r.stderr and "apt install bzip2" in r.stderr
+    assert "SMP_BACKUP_KEY" not in r.stderr and "damaged" not in r.stderr
+    assert not any("dc-backup" in c for c in calls(tmp_path))  # found before the domain is copied
+    assert not list(smp.glob("new.smpbackup*"))
