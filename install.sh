@@ -1818,6 +1818,10 @@ if [ -f tools/backup.sh ]; then
 else
     backups_ok=no
 fi
+if ! command -v bzip2 >/dev/null && grep -qx samba-dc <<<"$(dc config --services 2>/dev/null || true)"; then
+    warn "bzip2 is not installed: the domain controller can't be backed up, so backups and ./upgrade.sh will fail."
+    warn "  Install it: Debian/Ubuntu: sudo apt install bzip2; Fedora: sudo dnf install bzip2; Arch: sudo pacman -S bzip2"
+fi
 
 # ------------------------------------------------------------------ frpc updates
 # With the frp route: frpc follows frp's releases, as the VPS's frps does (docs/frps-vps.md, "Automatic updates").
