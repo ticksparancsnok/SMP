@@ -158,7 +158,7 @@ fn tell(user: &mut dyn UserSide, shown: &mut HashSet<String>, notices: Vec<Notic
     if lines.is_empty() {
         return;
     }
-    let title = if hungarian { "SMP – Saját fájlok" } else { "SMP – My files" };
+    let title = if hungarian { "SMP - Saját fájlok" } else { "SMP – My files" };
     let mut text = lines.iter().take(3).cloned().collect::<Vec<_>>().join("\n");
     if lines.len() > 3 {
         text.push_str(&if hungarian { format!("\n…és még {}", lines.len() - 3) } else { format!("\n…and {} more", lines.len() - 3) });

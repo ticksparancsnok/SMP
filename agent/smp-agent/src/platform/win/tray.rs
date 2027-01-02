@@ -202,10 +202,10 @@ fn load_icon(set: &[(i32, &[u8])]) -> HICON {
 
 fn tooltip(state: &State) -> &'static str {
     match (state.controlled, state.monitoring, state.hungarian) {
-        (true, _, true) => "SMP: távvezérlés – a tanár látja a képernyőt, és használja az egeret és a billentyűzetet",
+        (true, _, true) => "SMP: távvezérlés - a tanár látja a képernyőt, és használja az egeret és a billentyűzetet",
         (true, _, false) => "SMP: remote control – a teacher sees this screen and uses its mouse and keyboard",
-        (false, false, true) => "SMP ügynök fut – a képernyőt most senki sem nézi",
-        (false, true, true) => "SMP: monitorozás aktív – a tanár látja a képernyőt",
+        (false, false, true) => "SMP ügynök fut - a képernyőt most senki sem nézi",
+        (false, true, true) => "SMP: monitorozás aktív - a tanár látja a képernyőt",
         (false, false, false) => "SMP agent running – nobody is viewing this screen",
         (false, true, false) => "SMP: monitoring active – a teacher can see this screen",
     }
