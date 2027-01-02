@@ -140,7 +140,7 @@ impl Installer for WindowsInstaller {
         let minutes = after.as_secs().div_ceil(60);
         let list = programs.join(", ");
         let message = if super::system_language_is_hungarian() {
-            format!("Az SMP programot telepített ({list}). A számítógép {minutes} perc múlva újraindul: mentse a munkáját!")
+            format!("Az SMP programot telepített ({list}). A számítógép {minutes} perc múlva újraindul: mentsd el a munkádat!")
         } else {
             format!("SMP installed software ({list}). This computer restarts in {minutes} minute(s): please save your work.")
         };

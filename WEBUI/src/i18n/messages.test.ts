@@ -18,6 +18,8 @@ const SERVER_KEYS = [
   'classroom.remote_reason.classroom.remote_monitoring_switched_off', // the end reason "monitoring switched off"
   'audit.action.core.unit.rename',
   'audit.action.domainjoin.retry_leave',
+  'audit.action.agent.device.update',
+  'audit.action.classroom.action.wake',
   'audit.action.core.user.export',
   'audit.action.core.user.credentials_export',
   'code.rooms.name_taken',
@@ -47,6 +49,6 @@ describe('translations of server keys', () => {
     const hint = t('widget.core.users.hint', { admin: 1, unit_manager: 2, manager: 1, teacher: 3 })
     expect(hint).toBe('1 admin · 2 school managers · 1 manager · 3 teachers')
     locale.value = 'hu'
-    expect(t('widget.core.users.hint', { unit_manager: 2, manager: 1 })).toBe('2 iskolavezető · 1 menedzser')
+    expect(t('widget.core.users.hint', { unit_manager: 2, manager: 1 })).toBe('2 iskolavezető · 1 épületvezető')
   })
 })

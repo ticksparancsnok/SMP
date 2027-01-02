@@ -186,7 +186,7 @@ async function setAction(a: SoftwareAssignment, action: 'install' | 'remove') {
 }
 
 function deleteAssignment(a: SoftwareAssignment) {
-  undoable(t('common.removed', { what: targetLabel(a) }), {
+  undoable(t('software.assignment_removed', { target: targetLabel(a) }), {
     hide: () => removing.add(a.id),
     restore: () => removing.delete(a.id),
     commit: async () => {
